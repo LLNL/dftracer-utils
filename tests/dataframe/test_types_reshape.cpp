@@ -304,6 +304,23 @@ TEST_SUITE("dataframe_types_reshape") {
         }
     }
 
+    TEST_CASE("unnest refuses a struct field name with a NUL byte") {
+        std::int64_t counts[1] = {5};
+        dstd::Vector<Series> fields;
+        fields.push_back(Series::flat_i64(counts, 1));
+        const dstd::String name("a\0b", 3);
+        Series elems = Series::structs(dstd::Span<const dstd::String>(&name, 1),
+                                       std::move(fields));
+        DataFrame df;
+        df.names = dstd::make_shared_strings({"tk"});
+        df.columns.push_back(Series::list(
+            dftu_utils_test::span_of<std::int32_t>({0, 1}), std::move(elems)));
+        dftu_utils_test::expect_error(
+            df.unnest("tk"),
+            dftracer::utils::common::ErrorCode::InvalidArgument);
+        CHECK(df.explode("tk").has_value());
+    }
+
     TEST_CASE(
         "unnest drops empty lists, keeps them on request, flattens "
         "a struct element") {

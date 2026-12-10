@@ -380,7 +380,7 @@ dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column);
 /// UNNEST a List column: as explode, but an empty or null list drops the row
 /// unless `keep_empty` (then one null-exploded row), and a List<Struct>
 /// column is replaced by one column per struct field, named by the field.
-/// Errors as @ref explode.
+/// Errors as @ref explode, and InvalidArgument for a field name with a NUL.
 dstd::Result<DataFrame> unnest(const DataFrame& b, dstd::StringView column,
                                bool keep_empty);
 

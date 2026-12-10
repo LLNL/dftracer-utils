@@ -353,9 +353,10 @@ class Series {
 
     /// Name of Struct field `i`; empty for a List's element or out of range.
     dstd::String field_name(std::int64_t i) const {
+        std::size_t len = 0;
         const char* s =
-            dftu_series_field_name(handle_, static_cast<std::int32_t>(i));
-        return s ? dstd::String(s) : dstd::String();
+            dftu_series_field_name(handle_, static_cast<std::int32_t>(i), &len);
+        return s ? dstd::String(s, len) : dstd::String();
     }
 
     /// The full nested @ref DataType, walking `num_children()`/`child()` and
@@ -992,6 +993,7 @@ class Series {
     }
 
     static Series structs_from(dstd::Span<const char* const> names,
+                               const std::size_t* lens,
                                dstd::Vector<Series> columns);
 
     template <class T>

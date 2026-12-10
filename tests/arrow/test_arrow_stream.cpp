@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -250,6 +251,62 @@ dstd::Vector<std::int64_t> i64_values(const Series& column) {
 }
 
 }  // namespace
+
+TEST_CASE("arrow export refuses a struct field name with a NUL byte") {
+    dstd::Vector<std::int64_t> values{1};
+    dstd::Vector<Series> fields;
+    fields.push_back(Series::flat_i64(values.data(), 1));
+    const dstd::String name("a\0b", 3);
+    Series st = Series::structs(dstd::Span<const dstd::String>(&name, 1),
+                                std::move(fields));
+    REQUIRE(st.valid());
+    CHECK_FALSE(to_arrow(st).has_value());
+
+    StreamGuard out;
+    REQUIRE(to_arrow_stream(st, &out.stream).has_value());
+    ArrowSchema schema{};
+    CHECK(out.stream.get_schema(&out.stream, &schema) == EINVAL);
+    if (schema.release != nullptr) schema.release(&schema);
+    const char* why = out.stream.get_last_error(&out.stream);
+    REQUIRE(why != nullptr);
+    CHECK(std::strstr(why, "NUL byte") != nullptr);
+}
+
+TEST_CASE("arrow stream: a later batch with a NUL field name is EINVAL") {
+    dstd::Vector<std::int64_t> values{1};
+    auto frame_of = [&](dstd::String name) {
+        dstd::Vector<Series> fields;
+        fields.push_back(Series::flat_i64(values.data(), 1));
+        DataFrame df;
+        df.names.push_back(dstd::SharedString{"s"});
+        df.columns.push_back(Series::structs(
+            dstd::Span<const dstd::String>(&name, 1), std::move(fields)));
+        return df;
+    };
+    dstd::Vector<DataFrame> frames;
+    frames.push_back(frame_of(dstd::String{"a"}));
+    frames.push_back(frame_of(dstd::String("a\0b", 3)));
+    Schema schema;
+    schema.fields.push_back(
+        Field{dstd::String{"s"}, frames[0].columns[0].data_type()});
+    LazyFrame plan = LazyFrame::scan(
+        dstd::make_shared<const ScriptedSource>(schema, std::move(frames)));
+
+    StreamGuard out;
+    REQUIRE(to_arrow_stream(std::move(plan), default_runtime(), &out.stream)
+                .has_value());
+    ArrowArray first_batch{};
+    REQUIRE(out.stream.get_next(&out.stream, &first_batch) == 0);
+    REQUIRE(first_batch.release != nullptr);
+    first_batch.release(&first_batch);
+    ArrowArray second_batch{};
+    CHECK(out.stream.get_next(&out.stream, &second_batch) == EINVAL);
+    CHECK(second_batch.release == nullptr);
+    if (second_batch.release != nullptr) second_batch.release(&second_batch);
+    const char* why = out.stream.get_last_error(&out.stream);
+    REQUIRE(why != nullptr);
+    CHECK(std::strstr(why, "NUL byte") != nullptr);
+}
 
 TEST_CASE("arrow stream: a Series round trips, one array per chunk") {
     dstd::Vector<std::int64_t> values{1, 2, 3};

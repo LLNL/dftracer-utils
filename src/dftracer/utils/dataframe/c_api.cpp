@@ -20,6 +20,7 @@ using dftracer::utils::dataframe::Encoding;
 using dftracer::utils::dataframe::new_buffer;
 using dftracer::utils::dataframe::TypeId;
 using dftracer::utils::dataframe::writable;
+using dftracer::utils::dstd::String;
 
 namespace {
 
@@ -310,7 +311,9 @@ dftu_series* dftu_series_new_string_borrowed(
     return col;
 }
 
-dftu_series* dftu_series_new_struct(dftu_series** fields, const char** names,
+dftu_series* dftu_series_new_struct(dftu_series** fields,
+                                    const char* const* names,
+                                    const std::size_t* lens,
                                     std::int32_t n_fields) {
     if (n_fields < 0 || (n_fields > 0 && fields == nullptr)) return nullptr;
     auto* col = new dftu_series();
@@ -321,8 +324,10 @@ dftu_series* dftu_series_new_struct(dftu_series** fields, const char** names,
     // deref).
     col->length = n_fields > 0 ? fields[0]->length : 0;
     for (std::int32_t i = 0; i < n_fields; ++i) {
-        col->nested.push_back(
-            {adopt_series(fields[i]), names && names[i] ? names[i] : ""});
+        String name;
+        if (names && names[i])
+            name = lens ? String(names[i], lens[i]) : String(names[i]);
+        col->nested.push_back({adopt_series(fields[i]), std::move(name)});
     }
     return col;
 }
@@ -756,12 +761,15 @@ dftu_series* dftu_series_child(const dftu_series* col, std::int32_t i) {
     return new dftu_series(**ch);
 }
 
-const char* dftu_series_field_name(const dftu_series* col, std::int32_t i) {
+const char* dftu_series_field_name(const dftu_series* col, std::int32_t i,
+                                   std::size_t* len) {
     if (!col || col->type != TypeId::Struct) return nullptr;
     const dftu_series* src = type_source(col);
     if (i < 0 || static_cast<std::size_t>(i) >= src->num_fields())
         return nullptr;
-    return src->nested[static_cast<std::size_t>(i)].name.c_str();
+    const String& name = src->nested[static_cast<std::size_t>(i)].name;
+    if (len) *len = name.size();
+    return name.c_str();
 }
 
 std::int32_t dftu_series_time_unit(const dftu_series* col) {

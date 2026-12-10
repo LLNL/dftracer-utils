@@ -387,7 +387,7 @@ struct DataFrame {
     dstd::Result<DataFrame> explode(dstd::StringView column) const;
     /// UNNEST a List `column`: as explode, but an empty/null list drops the
     /// row unless `keep_empty`, and a List<Struct> flattens into one column
-    /// per field.
+    /// per field. InvalidArgument for a field name with a NUL byte.
     dstd::Result<DataFrame> unnest(dstd::StringView column,
                                    bool keep_empty = false) const;
 

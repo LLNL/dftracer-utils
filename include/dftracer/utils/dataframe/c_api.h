@@ -215,9 +215,12 @@ DFTU_EXPORT dftu_series* dftu_series_new_string_borrowed(
     int64_t n, const uint8_t* validity, void (*release)(void* ctx), void* ctx);
 
 /** Create a STRUCT column from `n_fields` child columns (each the same length),
- * named by `names`. Takes ownership of the child columns. */
+ * named by `names`. Name `i` is `lens[i]` bytes and may hold a NUL byte; a NULL
+ * `lens` reads each name up to its NUL. Takes ownership of the child columns.
+ */
 DFTU_EXPORT dftu_series* dftu_series_new_struct(dftu_series** fields,
-                                                const char** names,
+                                                const char* const* names,
+                                                const size_t* lens,
                                                 int32_t n_fields);
 
 /** Create a LIST column: `offsets` (n+1 int32 entries) index into `values` (the
@@ -335,10 +338,11 @@ DFTU_EXPORT int32_t dftu_series_num_children(const dftu_series* col);
 DFTU_EXPORT dftu_series* dftu_series_child(const dftu_series* col, int32_t i);
 
 /** Name of child `i` (a Struct field's name; a List's element has none). NULL
- * if `col` has no name for that child or `i` is out of range. Borrowed,
- * valid while `col` is. */
+ * if `col` has no name for that child or `i` is out of range. Sets `*len`, when
+ * `len` is not NULL, to the name's byte count, which counts any NUL byte in it.
+ * Borrowed, valid while `col` is. */
 DFTU_EXPORT const char* dftu_series_field_name(const dftu_series* col,
-                                               int32_t i);
+                                               int32_t i, size_t* len);
 
 /** Time unit (a dftu_time_unit code) of a Timestamp/Time32/Time64/Duration
  * column; DFTU_TIME_UNIT_MICRO for any other type. */
@@ -1865,8 +1869,8 @@ DFTU_EXPORT dftu_dataframe* dftu_dataframe_explode(const dftu_dataframe* df,
 
 /** UNNEST a List `column`: as dftu_dataframe_explode, but an empty/null list
  * drops the row unless `keep_empty` is nonzero, and a List<Struct> column is
- * replaced by one column per struct field. NULL if `column` is absent or not
- * a List column. */
+ * replaced by one column per struct field. NULL if `column` is absent, not
+ * a List column or has a struct field name with a NUL byte. */
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_unnest(const dftu_dataframe* df,
                                                   const char* column,
                                                   int32_t keep_empty);
@@ -2528,8 +2532,8 @@ DFTU_EXPORT dftu_dataframe* dftu_dataframe_compare_agg(const dftu_dataframe* a,
                                                        int64_t n_key);
 
 /** UNNEST a List `column` per morsel, as dftu_dataframe_unnest. NULL if a
- * handle or `column` is NULL, or the plan's schema shows `column` absent or
- * not a List. */
+ * handle or `column` is NULL, or the plan's schema shows `column` absent,
+ * not a List or with a struct field name holding a NUL byte. */
 DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_unnest(const dftu_lazyframe* lf,
                                                   const char* column,
                                                   int32_t keep_empty);
@@ -2779,13 +2783,15 @@ DFTU_EXPORT int32_t dftu_schema_add_field(
 /** Append a child field nested under `parent_index`, a field already added to
    `schema` whose type is List/LargeList/FixedSizeList/Struct/Map: the single
    element/entry type for a List-like parent, or one member per call for a
-   Struct parent. Same parameters and return convention as
-   dftu_schema_add_field. Returns -1 if `parent_index` is out of range or
-   names a field whose type cannot nest a child. */
+   Struct parent. `name` is `name_len` bytes and may hold a NUL byte. Same
+   other parameters and return convention as dftu_schema_add_field. Returns -1
+   if `parent_index` is out of range or names a field whose type cannot nest a
+   child. */
 DFTU_EXPORT int32_t dftu_schema_add_child_field(
     dftu_schema* schema, int32_t parent_index, const char* name,
-    dftu_dtype type, int32_t nullable, dftu_time_unit time_unit, const char* tz,
-    int32_t decimal_precision, int32_t decimal_scale, int32_t fixed_size);
+    size_t name_len, dftu_dtype type, int32_t nullable,
+    dftu_time_unit time_unit, const char* tz, int32_t decimal_precision,
+    int32_t decimal_scale, int32_t fixed_size);
 
 /** Number of top-level fields in `schema`, or -1 if `schema` is NULL. Reads a
    schema a caller was only handed (a node's input schema), which

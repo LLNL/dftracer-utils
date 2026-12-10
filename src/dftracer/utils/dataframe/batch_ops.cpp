@@ -2954,7 +2954,14 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
         } else if (flatten) {
             const std::int64_t nf = child.num_children();
             for (std::int64_t f = 0; f < nf; ++f) {
-                out.names.emplace_back(child.field_name(f));
+                dstd::String name = child.field_name(f);
+                // A column name is read back as a C string, which ends at a
+                // NUL.
+                if (std::memchr(name.data(), 0, name.size()) != nullptr)
+                    return invalid_argument<
+                        "{}: a field of {} holds a NUL byte in its name, which "
+                        "a column name cannot hold">(who, column);
+                out.names.emplace_back(std::move(name));
                 out.columns.push_back(child.child(f).take(child_idx));
             }
         } else {

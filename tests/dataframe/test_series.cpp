@@ -3749,14 +3749,32 @@ TEST_CASE(
         dataframe::Series::structs({"first", "second"}, std::move(fields));
     REQUIRE(st.valid());
 
-    const char* n0 = dftu_series_field_name(st.handle(), 0);
-    const char* n1 = dftu_series_field_name(st.handle(), 1);
+    std::size_t len = 0;
+    const char* n0 = dftu_series_field_name(st.handle(), 0, &len);
     REQUIRE(n0 != nullptr);
+    CHECK(dstd::String(n0, len) == "first");
+    const char* n1 = dftu_series_field_name(st.handle(), 1, nullptr);
     REQUIRE(n1 != nullptr);
-    CHECK(dstd::String(n0) == "first");
     CHECK(dstd::String(n1) == "second");
-    CHECK(dftu_series_field_name(st.handle(), 2) == nullptr);
-    CHECK(dftu_series_field_name(st.handle(), -1) == nullptr);
+    CHECK(dftu_series_field_name(st.handle(), 2, &len) == nullptr);
+    CHECK(dftu_series_field_name(st.handle(), -1, &len) == nullptr);
+}
+
+TEST_CASE("a struct field name with a NUL byte crosses the C API whole") {
+    const dstd::String name("a\0b", 3);
+    dstd::Vector<std::int64_t> a{1};
+    dstd::Vector<Series> fields;
+    fields.push_back(dataframe::Series::flat_i64(a.data(), 1));
+    dataframe::Series st = dataframe::Series::structs(
+        dstd::Span<const dstd::String>(&name, 1), std::move(fields));
+    REQUIRE(st.valid());
+
+    std::size_t len = 0;
+    const char* got = dftu_series_field_name(st.handle(), 0, &len);
+    REQUIRE(got != nullptr);
+    CHECK(len == 3);
+    CHECK(dstd::String(got, len) == name);
+    CHECK(st.field_name(0) == name);
 }
 
 TEST_CASE("string_at reads dictionary, selection and null rows") {

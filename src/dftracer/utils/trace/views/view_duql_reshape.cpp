@@ -317,6 +317,13 @@ Status Applier::stage(const duql::PipelineExpand& e) {
         return n == dstd::String(e.name) || n == dstd::String(e.index) ||
                (is_struct && n.starts_with(e.name + "."));
     };
+    // A column name is read back as a C string, which ends at a NUL.
+    if (is_struct)
+        for (const auto& f : elem.fields)
+            if (f.name.find('\0') != dstd::String::npos)
+                return refuse<
+                    "'expand': a field of {} holds a NUL byte in its name, "
+                    "which a column name cannot hold">(e.path);
     dstd::Vector<dataframe::query::VectorColumn> next;
     dstd::Vector<bool> drop;
     auto element_columns = [&] {
@@ -374,12 +381,18 @@ Status Applier::stage(const duql::PipelineExpand& e) {
             }
             const auto m = static_cast<std::int64_t>(parent.size());
             dataframe::DataFrame out;
+            bool nul_name = false;
             auto elements = [&] {
                 if (off && lists.child(0).type() == dataframe::TypeId::Struct) {
                     const dataframe::Series child = lists.child(0);
                     for (std::int64_t i = 0; i < child.num_children(); ++i) {
+                        dstd::String field = child.field_name(i);
+                        if (field.find('\0') != dstd::String::npos) {
+                            nul_name = true;
+                            return;
+                        }
                         dstd::String joined_name(name);
-                        joined_name.append(".").append(child.field_name(i));
+                        joined_name.append(".").append(field);
                         out.names.push_back(
                             dstd::SharedString{std::move(joined_name)});
                         out.columns.push_back(child.child(i).take(element));
@@ -412,6 +425,10 @@ Status Applier::stage(const duql::PipelineExpand& e) {
                 }
             }
             if (at >= f.columns.size()) elements();
+            if (nul_name)
+                return refuse<
+                    "'expand': a field of {} holds a NUL byte in its name, "
+                    "which a column name cannot hold">(name);
             return out;
         },
         std::move(next), line);

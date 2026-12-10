@@ -35,9 +35,11 @@ namespace detail {
 
 Series struct_column(const DataFrame& frame) { return as_struct(frame, false); }
 
-void frame_schema(const DataFrame& frame, ArrowSchema* schema) {
-    column_schema(struct_column(frame), schema);
+dstd::Result<void> frame_schema(const DataFrame& frame, ArrowSchema* schema) {
+    dstd::Result<void> named = column_schema(struct_column(frame), schema);
+    if (!named) return named;
     set_frame_metadata(frame, schema);
+    return {};
 }
 
 }  // namespace detail
@@ -48,7 +50,8 @@ dstd::Result<Batch> to_arrow(const Series& col) {
             common::ErrorCode::InvalidArgument);
     ArrowSchema schema;
     ArrowArray array;
-    detail::to_arrow(col, &schema, &array);
+    dstd::Result<void> named = detail::to_arrow(col, &schema, &array);
+    if (!named) return dstd::Unexpected(std::move(named.error()));
     return Batch::adopt(&schema, &array);
 }
 
@@ -61,7 +64,8 @@ dstd::Result<Batch> to_arrow(const DataFrame& frame) {
     Series st = detail::struct_column(frame);
     ArrowSchema schema;
     ArrowArray array;
-    detail::to_arrow(st, &schema, &array);
+    dstd::Result<void> named = detail::to_arrow(st, &schema, &array);
+    if (!named) return dstd::Unexpected(std::move(named.error()));
     detail::set_frame_metadata(frame, &schema);
     return Batch::adopt(&schema, &array);
 }

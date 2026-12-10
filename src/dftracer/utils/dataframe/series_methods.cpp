@@ -29,35 +29,46 @@ Series Series::paired(const Series& other, Op op) const {
 }
 
 Series Series::structs_from(dstd::Span<const char* const> names,
+                            const std::size_t* lens,
                             dstd::Vector<Series> columns) {
     dstd::Vector<dftu_series*> handles;
     handles.reserve(columns.size());
     for (Series& c : columns) handles.push_back(c.release());
-    return Series{dftu_series_new_struct(
-        handles.data(), const_cast<const char**>(names.data()),
-        static_cast<std::int32_t>(handles.size()))};
+    return Series{
+        dftu_series_new_struct(handles.data(), names.data(), lens,
+                               static_cast<std::int32_t>(handles.size()))};
 }
 
 Series Series::structs(dstd::Span<const dstd::String> names,
                        dstd::Vector<Series> columns) {
     dstd::Vector<const char*> cnames;
+    dstd::Vector<std::size_t> lens;
     cnames.reserve(names.size());
-    for (const dstd::String& s : names) cnames.push_back(s.c_str());
-    return structs_from(cnames, std::move(columns));
+    lens.reserve(names.size());
+    for (const dstd::String& s : names) {
+        cnames.push_back(s.data());
+        lens.push_back(s.size());
+    }
+    return structs_from(cnames, lens.data(), std::move(columns));
 }
 
 Series Series::structs(dstd::Span<const dstd::SharedString> names,
                        dstd::Vector<Series> columns) {
     dstd::Vector<const char*> cnames;
+    dstd::Vector<std::size_t> lens;
     cnames.reserve(names.size());
-    for (const dstd::SharedString& s : names) cnames.push_back(s.c_str());
-    return structs_from(cnames, std::move(columns));
+    lens.reserve(names.size());
+    for (const dstd::SharedString& s : names) {
+        cnames.push_back(s.data());
+        lens.push_back(s.size());
+    }
+    return structs_from(cnames, lens.data(), std::move(columns));
 }
 
 Series Series::structs(std::initializer_list<const char*> names,
                        dstd::Vector<Series> columns) {
     return structs_from(
-        dstd::Span<const char* const>(names.begin(), names.size()),
+        dstd::Span<const char* const>(names.begin(), names.size()), nullptr,
         std::move(columns));
 }
 
@@ -82,13 +93,18 @@ DataType Series::data_type() const {
     const std::int64_t n = num_children();
     for (std::int64_t i = 0; i < n; ++i) {
         Series c = child(i);
-        const char* name =
-            dftu_series_field_name(handle_, static_cast<std::int32_t>(i));
+        // A struct field name is read whole, as it may hold a NUL byte.
+        if (dt.id == TypeId::Struct) {
+            dt.fields.push_back(
+                Field{handle_->nested[static_cast<std::size_t>(i)].name,
+                      c.data_type(), true});
+            continue;
+        }
         bool default_named =
             dt.id == TypeId::List || dt.id == TypeId::LargeList ||
             dt.id == TypeId::FixedSizeList || dt.id == TypeId::Map;
-        dt.fields.push_back(Field{name ? name : (default_named ? "item" : ""),
-                                  c.data_type(), true});
+        dt.fields.push_back(
+            Field{default_named ? "item" : "", c.data_type(), true});
     }
     return dt;
 }

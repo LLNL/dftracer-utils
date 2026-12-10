@@ -48,7 +48,8 @@ namespace {
 // `batch` in the layout of `fixed`; the batch itself when it has it already.
 dstd::Result<Series> conform_batch(Series batch, const ArrowSchema& fixed) {
     ArrowSchema own{};
-    detail::column_schema(batch, &own);
+    dstd::Result<void> named = detail::column_schema(batch, &own);
+    if (!named) return dstd::Unexpected(std::move(named.error()));
     const bool same = detail::same_schema(fixed, own);
     own.release(&own);
     if (same) return batch;
@@ -106,12 +107,14 @@ class PartsBody final : public StreamBody {
     explicit PartsBody(dstd::Vector<Part> parts) : parts_(std::move(parts)) {}
 
     int get_schema(ArrowSchema* out) override {
-        build_schema();
+        const int rc = build_schema();
+        if (rc != 0) return rc;
         return copy_schema(schema_.get(), out);
     }
 
     int get_next(ArrowArray* out) override {
-        build_schema();
+        const int rc = build_schema();
+        if (rc != 0) return rc;
         if (index_ >= parts_.size()) {
             out->release = nullptr;
             return 0;
@@ -135,21 +138,26 @@ class PartsBody final : public StreamBody {
     }
 
    private:
-    void build_schema() {
-        if (have_schema_) return;
+    int build_schema() {
+        if (have_schema_) return 0;
         nanoarrow::UniqueSchema built;
         if (parts_.empty()) {
-            detail::column_schema(Series{}, built.get());
+            dstd::Result<void> named =
+                detail::column_schema(Series{}, built.get());
+            if (!named) return fail(named.error().c_str(), EINVAL);
         } else {
             // The first part is joined once and kept for its get_next, so its
             // schema and its array come from one object.
             first_ = detail::for_export(column_of(parts_.front()));
-            detail::column_schema(first_, built.get());
+            dstd::Result<void> named =
+                detail::column_schema(first_, built.get());
+            if (!named) return fail(named.error().c_str(), EINVAL);
             if constexpr (std::is_same_v<Part, DataFrame>)
                 detail::set_frame_metadata(parts_.front(), built.get());
         }
         schema_ = std::move(built);
         have_schema_ = true;
+        return 0;
     }
 
     static Series column_of(const Part& part) {
@@ -213,6 +221,9 @@ class LazyBody final : public StreamBody {
         joined_first_ = Series{};
         ArrowSchema batch_schema{};
         ArrowArray batch{};
+        // A NUL name is bad input, not a layout the conformance below can fix.
+        dstd::Result<void> named_ok = detail::check_field_names(st);
+        if (!named_ok) return fail(named_ok.error().c_str(), EINVAL);
         if (!open_) {
             // Every batch has the schema of the first one; a batch of another
             // layout is converted to it, which copies the text it changes.
@@ -234,7 +245,8 @@ class LazyBody final : public StreamBody {
             if (!shaped) return fail(shaped.error().c_str(), EIO);
             st = std::move(*shaped);
         }
-        detail::column_schema(st, &batch_schema);
+        dstd::Result<void> named = detail::column_schema(st, &batch_schema);
+        if (!named) return fail(named.error().c_str(), EINVAL);
         detail::column_array(st, &batch);
         rc = reconciler_.reconcile(&batch_schema, &batch, out);
         batch_schema.release(&batch_schema);
@@ -300,7 +312,9 @@ int LazyBody::prepare() {
     if (!open_) {
         if (step == Step::Frame) {
             joined_first_ = detail::for_export(detail::struct_column(first));
-            detail::column_schema(joined_first_, fixed_.get());
+            dstd::Result<void> named =
+                detail::column_schema(joined_first_, fixed_.get());
+            if (!named) return fail(named.error().c_str(), EINVAL);
             detail::set_frame_metadata(first, fixed_.get());
             pending_.emplace(std::move(first));
         } else {
@@ -312,7 +326,9 @@ int LazyBody::prepare() {
                 empty.names.push_back(dstd::SharedString{field.name});
                 empty.columns.push_back(std::move(*column));
             }
-            detail::column_schema(detail::struct_column(empty), fixed_.get());
+            dstd::Result<void> named = detail::column_schema(
+                detail::struct_column(empty), fixed_.get());
+            if (!named) return fail(named.error().c_str(), EINVAL);
         }
         prepared_ = true;
         return 0;
@@ -320,7 +336,9 @@ int LazyBody::prepare() {
     if (step == Step::Frame) {
         joined_first_ = detail::for_export(detail::struct_column(first));
         ArrowSchema batch_schema{};
-        detail::column_schema(joined_first_, &batch_schema);
+        dstd::Result<void> named =
+            detail::column_schema(joined_first_, &batch_schema);
+        if (!named) return fail(named.error().c_str(), EINVAL);
         reconciler_.merge(&batch_schema);
         batch_schema.release(&batch_schema);
         if (!reconciler_.last_error().empty())

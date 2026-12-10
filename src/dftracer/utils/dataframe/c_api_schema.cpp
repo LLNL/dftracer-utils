@@ -38,12 +38,12 @@ bool accepts_another_child(const DataType& dt) {
     return dt.id == TypeId::Struct || dt.fields.empty();
 }
 
-Field to_field(const char* name, ::dftu_dtype type, std::int32_t nullable,
+Field to_field(dstd::String name, ::dftu_dtype type, std::int32_t nullable,
                ::dftu_time_unit time_unit, const char* tz,
                std::int32_t decimal_precision, std::int32_t decimal_scale,
                std::int32_t fixed_size) {
     Field f;
-    f.name = name ? name : "";
+    f.name = std::move(name);
     f.nullable = nullable != 0;
     f.type.id = static_cast<TypeId>(type);
     f.type.set_time_unit(static_cast<TimeUnit>(time_unit));
@@ -117,8 +117,8 @@ std::int32_t dftu_schema_add_field(dftu_schema* schema, const char* name,
     if (!schema || !name) return -1;
     if (type < DFTU_TYPE_UNKNOWN || type > DFTU_TYPE_MAP) return -1;
     schema->top.push_back(dftracer::utils::dataframe::to_field(
-        name, type, nullable, time_unit, tz, decimal_precision, decimal_scale,
-        fixed_size));
+        dftracer::utils::dstd::String(name), type, nullable, time_unit, tz,
+        decimal_precision, decimal_scale, fixed_size));
     const std::int32_t idx = static_cast<std::int32_t>(schema->paths.size());
     schema->paths.push_back(
         {static_cast<std::int32_t>(schema->top.size() - 1)});
@@ -127,9 +127,9 @@ std::int32_t dftu_schema_add_field(dftu_schema* schema, const char* name,
 
 std::int32_t dftu_schema_add_child_field(
     dftu_schema* schema, std::int32_t parent_index, const char* name,
-    dftu_dtype type, std::int32_t nullable, dftu_time_unit time_unit,
-    const char* tz, std::int32_t decimal_precision, std::int32_t decimal_scale,
-    std::int32_t fixed_size) {
+    std::size_t name_len, dftu_dtype type, std::int32_t nullable,
+    dftu_time_unit time_unit, const char* tz, std::int32_t decimal_precision,
+    std::int32_t decimal_scale, std::int32_t fixed_size) {
     if (!schema || !name) return -1;
     if (type < DFTU_TYPE_UNKNOWN || type > DFTU_TYPE_MAP) return -1;
     dftracer::utils::dataframe::Field* parent =
@@ -142,8 +142,8 @@ std::int32_t dftu_schema_add_child_field(
         return -1;
 
     parent->type.fields.push_back(dftracer::utils::dataframe::to_field(
-        name, type, nullable, time_unit, tz, decimal_precision, decimal_scale,
-        fixed_size));
+        dftracer::utils::dstd::String(name, name_len), type, nullable,
+        time_unit, tz, decimal_precision, decimal_scale, fixed_size));
 
     dftracer::utils::dstd::Vector<std::int32_t> path =
         schema->paths[static_cast<std::size_t>(parent_index)];

@@ -366,6 +366,70 @@ def test_from_list_nested():
     assert frame["t"].to_list() == [["a"], ["b", "c"]]
 
 
+def test_from_list_struct_keeps_a_field_name_with_a_nul_byte():
+    recs = dftu.Series.from_list([{"a\0b": 1, "a": 2}])
+    assert recs.to_list() == [{"a\0b": 1, "a": 2}]
+    rows = dftu.Series.from_list([[{"a\0b": 1, "a": 2}]])
+    with pytest.raises(ValueError, match="NUL byte"):
+        dftu.DataFrame({"t": rows}).lazy().unnest("t").collect()
+
+
+def test_to_arrow_refuses_a_struct_field_name_with_a_nul_byte():
+    pytest.importorskip("pyarrow")
+    recs = dftu.Series.from_list([{"a\0b": 1}])
+    with pytest.raises(ValueError, match="NUL byte"):
+        recs.to_arrow()
+
+
+def test_from_list_struct_raises_a_key_lookup_error():
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise RuntimeError("no compare")
+
+    with pytest.raises(RuntimeError, match="no compare"):
+        dftu.Series.from_list([{"a": 1}, {Key("a"): 2}])
+
+
+def test_from_list_struct_keeps_a_value_a_key_compare_drops():
+    first = {"a": "".join(["x"] * 60)}
+    keep = []
+
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            first.clear()
+            keep.extend("".join(["z"] * 60) for _ in range(64))
+            return str.__eq__(self, other)
+
+    recs = dftu.Series.from_list([first, {Key("a"): "y"}])
+    assert recs.to_list() == [{"a": "x" * 60}, {"a": "y"}]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_from_list_keeps_a_row_a_key_compare_drops(nested):
+    rows = [{"a": "".join(["x"] * 60)}, None]
+    keep = []
+
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            rows.clear()
+            keep.extend({"a": "".join(["z"] * 60)} for _ in range(64))
+            return str.__eq__(self, other)
+
+    rows[1] = {Key("a"): "y"}
+    if nested:
+        got = dftu.Series.from_list([rows]).to_list()
+        assert got == [[{"a": "x" * 60}, {"a": "y"}]]
+    else:
+        got = _ext._series_from_list(rows).to_list()
+        assert got == [{"a": "x" * 60}, {"a": "y"}]
+
+
 def _mixed_frame():
     return dftu.DataFrame(
         {

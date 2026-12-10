@@ -2353,6 +2353,15 @@ TEST_SUITE("View duql expand") {
                                 " | select x.op"))) == "w");
     }
 
+    TEST_CASE("a field name with a NUL byte is refused") {
+        TestEnvironment env;
+        const View v = view_of_lines(
+            env, {line("io", 1, R"("io":[{"a\u0000b":1,"c":2}])")});
+        const dstd::String why =
+            failure_of([&] { return v.duql("expand io as x"); });
+        CHECK(why.find("NUL byte") != dstd::String::npos);
+    }
+
     TEST_CASE("a missing field gives one null row") {
         TestEnvironment env;
         const View v = view_of_lines(env, HOSTS);

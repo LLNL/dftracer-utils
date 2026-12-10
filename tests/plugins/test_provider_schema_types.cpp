@@ -90,15 +90,17 @@ dftu_status parameterized(dftu_ctx*, void*, dftu_schema* s) {
 dftu_status nested(dftu_ctx*, void*, dftu_schema* s) {
     std::int32_t list_idx = dftu_schema_add_field(
         s, "tags", DFTU_TYPE_LIST, 1, DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
-    dftu_schema_add_child_field(s, list_idx, "item", DFTU_TYPE_INT64, 1,
+    dftu_schema_add_child_field(s, list_idx, "item", 4, DFTU_TYPE_INT64, 1,
                                 DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
 
     std::int32_t struct_idx =
         dftu_schema_add_field(s, "point", DFTU_TYPE_STRUCT, 1,
                               DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
-    dftu_schema_add_child_field(s, struct_idx, "x", DFTU_TYPE_INT64, 1,
+    dftu_schema_add_child_field(s, struct_idx, "x", 1, DFTU_TYPE_INT64, 1,
                                 DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
-    dftu_schema_add_child_field(s, struct_idx, "y", DFTU_TYPE_STRING, 1,
+    dftu_schema_add_child_field(s, struct_idx, "y", 1, DFTU_TYPE_STRING, 1,
+                                DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
+    dftu_schema_add_child_field(s, struct_idx, "a\0b", 3, DFTU_TYPE_INT64, 1,
                                 DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
     return DFTU_OK;
 }
@@ -111,10 +113,10 @@ std::int32_t g_second_child_result = 0;
 dftu_status malformed_list(dftu_ctx*, void*, dftu_schema* s) {
     std::int32_t list_idx = dftu_schema_add_field(
         s, "tags", DFTU_TYPE_LIST, 1, DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
-    dftu_schema_add_child_field(s, list_idx, "a", DFTU_TYPE_INT64, 1,
+    dftu_schema_add_child_field(s, list_idx, "a", 1, DFTU_TYPE_INT64, 1,
                                 DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
     g_second_child_result =
-        dftu_schema_add_child_field(s, list_idx, "b", DFTU_TYPE_INT64, 1,
+        dftu_schema_add_child_field(s, list_idx, "b", 1, DFTU_TYPE_INT64, 1,
                                     DFTU_TIME_UNIT_MICRO, nullptr, 0, 0, 0);
     return DFTU_OK;
 }
@@ -172,9 +174,11 @@ TEST_SUITE("provider schema types") {
 
         const dataframe::DataType& point = s.fields[1].type;
         CHECK(point.id == dataframe::TypeId::Struct);
-        REQUIRE(point.fields.size() == 2);
+        REQUIRE(point.fields.size() == 3);
         check_field(point.fields[0], "x", dataframe::TypeId::Int64);
         check_field(point.fields[1], "y", dataframe::TypeId::String);
+        check_field(point.fields[2], dstd::StringView("a\0b", 3),
+                    dataframe::TypeId::Int64);
     }
 
     TEST_CASE("a second element under a List is refused at the call") {

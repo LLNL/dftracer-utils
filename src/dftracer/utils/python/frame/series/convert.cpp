@@ -419,13 +419,17 @@ PyObject* cell(const Node& n, std::int64_t i) {
             PyObject* out = PyDict_New();
             if (!out) return nullptr;
             for (std::size_t f = 0; f < n.kids.size(); ++f) {
-                PyObject* v = cell(n.kids[f], i);
-                if (!v ||
-                    PyDict_SetItemString(out, n.fields[f].c_str(), v) < 0) {
+                const dftracer::utils::dstd::String& name = n.fields[f];
+                PyObject* key = PyUnicode_FromStringAndSize(
+                    name.data(), static_cast<Py_ssize_t>(name.size()));
+                PyObject* v = key ? cell(n.kids[f], i) : nullptr;
+                if (!v || PyDict_SetItem(out, key, v) < 0) {
+                    Py_XDECREF(key);
                     Py_XDECREF(v);
                     Py_DECREF(out);
                     return nullptr;
                 }
+                Py_DECREF(key);
                 Py_DECREF(v);
             }
             return out;
@@ -1477,9 +1481,21 @@ PyObject* with_validity(Series series, const Bits& bits, Py_ssize_t n) {
     return make_series(Series{h});
 }
 
+// Owned references to the items a build reads, because a dict key's __eq__
+// can run Python that drops an item read before it.
+struct OwnedRefs {
+    dftracer::utils::dstd::Vector<PyObject*> refs;
+    OwnedRefs() = default;
+    OwnedRefs(const OwnedRefs&) = delete;
+    OwnedRefs& operator=(const OwnedRefs&) = delete;
+    ~OwnedRefs() {
+        for (PyObject* o : refs) Py_DECREF(o);
+    }
+};
+
 // The elements of every list (or tuple) as one child column.
 PyObject* build_lists(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<PyObject*> flat;
+    OwnedRefs flat;
     dftracer::utils::dstd::Vector<std::int32_t> offsets(
         static_cast<std::size_t>(n) + 1, 0);
     for (Py_ssize_t i = 0; i < n; ++i) {
@@ -1491,14 +1507,17 @@ PyObject* build_lists(PyObject** items, Py_ssize_t n, Bits& bits) {
                                                : &PyTuple_GET_ITEM(v, 0);
             const Py_ssize_t len =
                 PyList_Check(v) ? PyList_GET_SIZE(v) : PyTuple_GET_SIZE(v);
-            for (Py_ssize_t k = 0; k < len; ++k) flat.push_back(first[k]);
+            for (Py_ssize_t k = 0; k < len; ++k) {
+                Py_INCREF(first[k]);
+                flat.refs.push_back(first[k]);
+            }
         }
         offsets[static_cast<std::size_t>(i) + 1] =
-            static_cast<std::int32_t>(flat.size());
+            static_cast<std::int32_t>(flat.refs.size());
     }
     PyObject* child =
-        from_items(flat.data(), static_cast<Py_ssize_t>(flat.size()), 0,
-                   static_cast<int>(TypeId::String));
+        from_items(flat.refs.data(), static_cast<Py_ssize_t>(flat.refs.size()),
+                   0, static_cast<int>(TypeId::String));
     if (!child) return nullptr;
     Series* c = as_native<Series>(child);
     Series list = Series::list(offsets, c->share());
@@ -1517,24 +1536,37 @@ PyObject* build_structs(PyObject** items, Py_ssize_t n, Bits& bits) {
         while (PyDict_Next(d, &pos, &key, &value)) {
             if (!PyUnicode_Check(key))
                 return bad_value("dict keys must be str");
-            const char* k = as_utf8(key);
+            Py_ssize_t len = 0;
+            const char* k = PyUnicode_AsUTF8AndSize(key, &len);
             if (!k) return nullptr;
-            if (std::find(names.begin(), names.end(), k) == names.end())
-                names.emplace_back(k);
+            dftracer::utils::dstd::String name(k,
+                                               static_cast<std::size_t>(len));
+            if (std::find(names.begin(), names.end(), name) == names.end())
+                names.push_back(std::move(name));
         }
     }
     dftracer::utils::dstd::Vector<Series> fields;
     for (const dftracer::utils::dstd::String& name : names) {
-        dftracer::utils::dstd::Vector<PyObject*> column;
+        PyObject* key = PyUnicode_FromStringAndSize(
+            name.data(), static_cast<Py_ssize_t>(name.size()));
+        if (!key) return nullptr;
+        OwnedRefs column;
         for (Py_ssize_t i = 0; i < n; ++i) {
-            PyObject* value = items[i] == Py_None ? nullptr
-                                                  : PyDict_GetItemString(
-                                                        items[i], name.c_str());
-            column.push_back(value ? value : Py_None);
+            PyObject* value = items[i] == Py_None
+                                  ? nullptr
+                                  : PyDict_GetItemWithError(items[i], key);
+            if (!value && PyErr_Occurred()) {
+                Py_DECREF(key);
+                return nullptr;
+            }
+            if (!value) value = Py_None;
+            Py_INCREF(value);
+            column.refs.push_back(value);
         }
-        PyObject* built =
-            from_items(column.data(), static_cast<Py_ssize_t>(column.size()), 0,
-                       static_cast<int>(TypeId::String));
+        Py_DECREF(key);
+        PyObject* built = from_items(
+            column.refs.data(), static_cast<Py_ssize_t>(column.refs.size()), 0,
+            static_cast<int>(TypeId::String));
         if (!built) return nullptr;
         fields.push_back(as_native<Series>(built)->share());
         Py_DECREF(built);
@@ -1725,7 +1757,8 @@ PyObject* vec_from_list(PyObject* /*self*/, PyObject* call_args) {
     int want = 0;
     if (!PyArg_ParseTuple(call_args, "O|i", &obj, &want)) return nullptr;
     if (!datetime_ready()) return nullptr;
-    PyObject* seq = PySequence_Fast(obj, "expected a sequence");
+    // A copy, so a dict key's __eq__ that changes `obj` drops no row we read.
+    PyObject* seq = PySequence_List(obj);
     if (!seq) return nullptr;
     PyObject* out = from_items(PySequence_Fast_ITEMS(seq),
                                PySequence_Fast_GET_SIZE(seq), want, want);

@@ -15,6 +15,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Count the nested columns that an in-memory scan copies under the hard memory limit, so a lazy plan over a list or struct column refuses instead of stopping the process.
 - Count repeated list values in spill writes and missing fixed-size list cells and row keys in lazy pivots under the hard memory limit.
 - Free the in-memory prefix before a spilled duplicate check sorts its rows and preserve their input order.
+- Add a name length to `dftu_series_new_struct`, `dftu_series_field_name` and `dftu_schema_add_child_field`, so a struct field name with a NUL byte crosses the C API whole.
+  Pass the lengths, or NULL to read each name up to its NUL, to `dftu_series_new_struct`, a `size_t*` (or NULL) to `dftu_series_field_name` and the name's byte count to `dftu_schema_add_child_field`.
+- Make an Arrow export of a struct field name with a NUL byte fail with an error, because an Arrow schema cannot store that name.
+  Before, the export cut the name at that byte.
+  An `unnest` or a DUQL `expand` that would make such a name a column name fails the same way.
 - Make a frame filter that keeps at least a quarter of the rows of a frame of 65536 rows or more hand each fixed-width column out as a view of the kept rows, so a column the caller never reads is never copied; a frame over NumPy memory still copies its rows.
 - Make a group by on integer keys over a filtered frame read the kept rows of its columns in place for a sum, mean or quantile, with no copy of the rows.
 - Make a large frame filter hand a text column in the view layout out as a view of the kept rows too; it still exports to Arrow in its own type.
@@ -358,6 +363,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 - Fix a group-by on a text key and another key that could stop the process under the hard memory limit when it should refuse.
 - Fix a group-by with a user-defined aggregate that did not count the state of each group under the hard memory limit, also when a spill reads it back.
+- Fix a struct field name that holds a NUL byte, which `Series.data_type()`, `Series.field_name()`, `Series.structs()`, `Series.from_list()`, `Series.to_list()` and an empty lazy result cut at that byte.
 - Fix a group-by that read a dictionary of Decimal values as their codes.
 - Fix a streamed `group_by_dynamic` that gave its window column as text when its last batch added no window.
 - Fix a percentile, histogram or sketch quantile of values that span a wide range counting a low value in a bin above it, which gave some groups a result too high, most often in a group-by of many rows.

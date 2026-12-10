@@ -202,8 +202,8 @@ struct dftracer::utils::python::core::NativeTraits<DataFrameObject> {
 namespace {
 
 PyObject* make_dataframe(DataFrame&& b) {
-    // The struct of the columns names its fields by C string, which ends a
-    // name at a NUL.
+    // A column name is read back as a C string, such as by the C API and an
+    // Arrow schema, which ends a name at a NUL.
     for (const dftracer::utils::dstd::SharedString& name : b.names)
         if (name.view().find('\0') != dftracer::utils::dstd::StringView::npos) {
             PyErr_SetString(PyExc_ValueError,

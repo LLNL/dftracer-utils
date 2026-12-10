@@ -520,8 +520,8 @@ class LazyFrame {
     /// flattens into one column per field. schema() names the fields when the
     /// column's type is known at build time; otherwise it is empty until
     /// collect(). A NotFound error (kept as @ref status()) for an absent
-    /// column and an InvalidArgument one for a non-List one, when the schema
-    /// can tell.
+    /// column and an InvalidArgument one for a non-List one or a field name
+    /// with a NUL byte, when the schema can tell.
     LazyFrame unnest(dstd::String column, bool keep_empty = false) const;
     /// Reshape wide -> long: keep `id_vars`, stack `value_vars` into a
     /// variable/value column pair.

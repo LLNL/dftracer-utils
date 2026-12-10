@@ -877,8 +877,15 @@ PyObject* LazyFrame_output_schema(PyObject* self, PyObject*) {
             Py_DECREF(out);
             return nullptr;
         }
+        PyObject* name = PyUnicode_FromStringAndSize(
+            f.name.data(), static_cast<Py_ssize_t>(f.name.size()));
+        if (!name) {
+            Py_DECREF(zone_name);
+            Py_DECREF(out);
+            return nullptr;
+        }
         PyObject* item =
-            Py_BuildValue("(siiN)", f.name.c_str(), static_cast<int>(f.type.id),
+            Py_BuildValue("(NiiN)", name, static_cast<int>(f.type.id),
                           static_cast<int>(f.type.time_unit()), zone_name);
         if (!item) {
             Py_DECREF(out);

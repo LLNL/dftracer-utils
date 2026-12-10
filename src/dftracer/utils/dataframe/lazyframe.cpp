@@ -268,6 +268,10 @@ dstd::Result<void> unpack_rest(DataFrame& f, NameCache& cache) {
     f.columns.erase(f.columns.begin() + at);
     DataFrame fields = rest_fields(rest, &cache);
     for (std::size_t i = 0; i < fields.names.size(); ++i) {
+        if (fields.names[i].view().find('\0') != dstd::StringView::npos)
+            return invalid_argument<
+                "a column the scan returned holds a NUL byte in its name, "
+                "which a column name cannot hold">();
         if (column_index_of(f.names, fields.names[i]) >= 0)
             return invalid_argument<
                 "column '{}' is both a plan column and a column the scan "
@@ -5941,8 +5945,17 @@ LazyFrame LazyFrame::unnest(dstd::String column, bool keep_empty) const {
                     .error());
         } else if (!f.type.fields.empty() &&
                    f.type.fields.front().type.id == TypeId::Struct) {
-            for (const Field& sf : f.type.fields.front().type.fields)
+            for (const Field& sf : f.type.fields.front().type.fields) {
+                // A column name is read back as a C string, which ends at a
+                // NUL.
+                if (std::memchr(sf.name.data(), 0, sf.name.size()) != nullptr)
+                    return failed(
+                        invalid_argument<
+                            "unnest: a field of {} holds a NUL byte in its "
+                            "name, which a column name cannot hold">(column)
+                            .error());
                 names.push_back(sf.name);
+            }
         } else if (f.type.fields.empty()) {
             known = false;
         } else {

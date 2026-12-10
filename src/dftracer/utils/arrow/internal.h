@@ -17,8 +17,10 @@
 namespace dftracer::utils::arrow::detail {
 
 /// Fills `schema` and `array` from `col`, zero copy; the caller releases both.
-void to_arrow(const dataframe::Series& col, ArrowSchema* schema,
-              ArrowArray* array);
+/// An error, with neither filled, for a struct field name that holds a NUL
+/// byte.
+dstd::Result<void> to_arrow(const dataframe::Series& col, ArrowSchema* schema,
+                            ArrowArray* array);
 
 /// `col` with every CHUNKED nested or text column joined (a copy of its rows,
 /// as an Arrow array has no chunks); `col` itself shared when it has none. The
@@ -49,7 +51,14 @@ bool same_layout(const dataframe::Series& a, const dataframe::Series& b);
 /// Fills `schema` with the Arrow type of `col`, without exporting a buffer.
 /// Joins the chunked columns that @ref for_export joins, so a caller that also
 /// exports `col` passes it the result of @ref for_export to join them once.
-void column_schema(const dataframe::Series& col, ArrowSchema* schema);
+/// An error, with `schema` not filled, for a struct field name that holds a NUL
+/// byte.
+dstd::Result<void> column_schema(const dataframe::Series& col,
+                                 ArrowSchema* schema);
+
+/// An error when a struct field name in `col` holds a NUL byte, which an Arrow
+/// schema cannot store.
+dstd::Result<void> check_field_names(const dataframe::Series& col);
 
 /// Fills `array` with the buffers of `col`, zero copy; the caller releases it.
 void column_array(const dataframe::Series& col, ArrowArray* array);
@@ -60,8 +69,8 @@ dataframe::Series struct_column(const dataframe::DataFrame& frame);
 /// One exported array per chunk of `st`, and in `schema` one export of the
 /// column's schema that all of them follow. The caller releases the schema and
 /// every array.
-dstd::Vector<ArrowArray> to_arrow_batches(const dataframe::Series& st,
-                                          ArrowSchema* schema);
+dstd::Result<dstd::Vector<ArrowArray>> to_arrow_batches(
+    const dataframe::Series& st, ArrowSchema* schema);
 
 /// Wraps `array`, which it takes ownership of, as a Series; `keep` is co-owned
 /// by every wrapped buffer and outlives the last of them. An invalid Series for
@@ -86,7 +95,8 @@ void import_frame_metadata(const ArrowSchema* schema,
 
 /// Fills `schema` with the Arrow type of `frame` as a struct column, row index
 /// included.
-void frame_schema(const dataframe::DataFrame& frame, ArrowSchema* schema);
+dstd::Result<void> frame_schema(const dataframe::DataFrame& frame,
+                                ArrowSchema* schema);
 
 /// The same for a struct `array`: one column per child.
 dataframe::DataFrame import_frame(const ArrowSchema* schema, ArrowArray* array,

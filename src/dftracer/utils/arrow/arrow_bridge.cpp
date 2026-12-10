@@ -728,6 +728,23 @@ bool same_nested_columns(const ArrowSchema& target, const ArrowSchema& got) {
     return true;
 }
 
+// An Arrow schema name ends at its first NUL byte, so a struct field name
+// that holds one cannot cross.
+dstd::Result<void> check_names(const dftu_series& col) {
+    for (const dftu_nested& n : col.nested) {
+        if (col.type == TypeId::Struct &&
+            std::memchr(n.name.data(), 0, n.name.size()) != nullptr)
+            return common::make_error<
+                "to_arrow: a struct field name holds a NUL byte, which an "
+                "Arrow schema cannot store">(
+                common::ErrorCode::InvalidArgument);
+        if (!n.series) continue;
+        dstd::Result<void> ok = check_names(*n.series);
+        if (!ok) return ok;
+    }
+    return {};
+}
+
 }  // namespace
 
 namespace detail {
@@ -742,7 +759,8 @@ dstd::Result<Series> conform_to_schema(const Series& col,
     dstd::Result<Series> out = conform_column(col, schema, by_name);
     if (!out) return out;
     ArrowSchema got{};
-    column_schema(*out, &got);
+    dstd::Result<void> named = column_schema(*out, &got);
+    if (!named) return dstd::Unexpected(std::move(named.error()));
     const bool same =
         by_name ? same_nested_columns(schema, got) : same_schema(schema, got);
     got.release(&got);
@@ -765,20 +783,32 @@ bool same_layout(const Series& a, const Series& b) {
     return same_layout_of(*a.handle(), *b.handle());
 }
 
-void to_arrow(const Series& col, ArrowSchema* schema, ArrowArray* array) {
+dstd::Result<void> to_arrow(const Series& col, ArrowSchema* schema,
+                            ArrowArray* array) {
     const Series ready = for_export(col);
-    column_schema(ready, schema);
+    dstd::Result<void> named = column_schema(ready, schema);
+    if (!named) return named;
     column_array(ready, array);
+    return {};
 }
 
-void column_schema(const Series& col, ArrowSchema* schema) {
+dstd::Result<void> column_schema(const Series& col, ArrowSchema* schema) {
     const Series ready = for_export(col);
     const dftu_series* c = ready.handle();
     if (c == nullptr) {
         ArrowSchemaInitFromType(schema, NANOARROW_TYPE_STRUCT);
-        return;
+        return {};
     }
+    dstd::Result<void> named = check_names(*c);
+    if (!named) return named;
     build_schema(*c, schema);
+    return {};
+}
+
+dstd::Result<void> check_field_names(const Series& col) {
+    const dftu_series* c = col.handle();
+    if (c == nullptr) return {};
+    return check_names(*c);
 }
 
 void column_array(const Series& col, ArrowArray* array) {
@@ -796,8 +826,8 @@ void column_array(const Series& col, ArrowArray* array) {
     array->release = release_exported;
 }
 
-dstd::Vector<ArrowArray> to_arrow_batches(const Series& st,
-                                          ArrowSchema* schema) {
+dstd::Result<dstd::Vector<ArrowArray>> to_arrow_batches(const Series& st,
+                                                        ArrowSchema* schema) {
     const dftu_series* c = st.handle();
     dstd::Vector<ArrowArray> out;
     bool per_chunk = c != nullptr && c->type == TypeId::Struct &&
@@ -822,7 +852,8 @@ dstd::Vector<ArrowArray> to_arrow_batches(const Series& st,
     }
     if (!per_chunk) {
         out.emplace_back();
-        to_arrow(st, schema, &out.back());
+        dstd::Result<void> named = to_arrow(st, schema, &out.back());
+        if (!named) return dstd::Unexpected(std::move(named.error()));
         return out;
     }
     auto fill_batch = [&](std::size_t k, dftu_series& batch) {
@@ -834,6 +865,8 @@ dstd::Vector<ArrowArray> to_arrow_batches(const Series& st,
     };
     dftu_series first_batch;
     fill_batch(0, first_batch);
+    dstd::Result<void> named = check_names(first_batch);
+    if (!named) return dstd::Unexpected(std::move(named.error()));
     build_schema(first_batch, schema);
     out.reserve(nchunks);
     for (std::size_t k = 0; k < nchunks; ++k) {

@@ -14,7 +14,9 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -2358,6 +2360,65 @@ TEST_SUITE("lazyframe") {
         REQUIRE(all.has_value());
         REQUIRE(all->size() == 1);
         CHECK((*all)[0].names.size() == 2);
+    }
+
+    TEST_CASE("an empty result keeps a struct field name with a NUL byte") {
+        const dstd::Vector<std::int64_t> v = {1, 2};
+        dstd::Vector<Series> fields;
+        fields.push_back(Series::flat_i64(v.data(), 2));
+        Series s = Series::structs({"ab"}, std::move(fields));
+        const dstd::String name("a\0b", 3);
+        s.handle()->nested[0].name = name;
+        DataFrame df;
+        df.names = dstd::make_shared_strings({"k", "s"});
+        df.columns.push_back(Series::flat_i64(v.data(), 2));
+        df.columns.push_back(std::move(s));
+        const DataFrame got = dftu_utils_test::ok(
+            run_result(df.lazy().filter(col(0) > std::int64_t{100}).collect()));
+        CHECK(got.num_rows() == 0);
+        REQUIRE(got.columns.size() == 2);
+        const DataType t = got.columns[1].data_type();
+        REQUIRE(t.id == TypeId::Struct);
+        REQUIRE(t.fields.size() == 1);
+        CHECK(t.fields[0].name == name);
+        // The empty column of a plan that sent no frame keeps the name too.
+        const Field field{"s", t, true};
+        for (const std::int64_t rows : {0, 2}) {
+            INFO("rows " << rows);
+            const Series built = dftu_utils_test::ok(
+                lazy_internal::null_column_of(field, rows, "test", "no rows"));
+            CHECK(built.length() == rows);
+            REQUIRE(built.handle()->nested.size() == 1);
+            CHECK(built.handle()->nested[0].name == name);
+        }
+    }
+
+    TEST_CASE("a struct field name with a NUL byte never becomes a column") {
+        const dstd::Vector<std::int64_t> v = {1};
+        dstd::Vector<Series> fields;
+        fields.push_back(Series::flat_i64(v.data(), 1));
+        const dstd::String name("a\0b", 3);
+        Series elems = Series::structs(dstd::Span<const dstd::String>(&name, 1),
+                                       std::move(fields));
+        DataFrame df;
+        df.names = dstd::make_shared_strings({"k", "tk"});
+        df.columns.push_back(Series::flat_i64(v.data(), 1));
+        df.columns.push_back(Series::list(
+            dftu_utils_test::span_of<std::int32_t>({0, 1}), std::move(elems)));
+        // No row reaches the unnest, so only the plan can refuse the name.
+        dftu_utils_test::expect_error(
+            run_result(df.lazy()
+                           .filter(col(0) > std::int64_t{100})
+                           .unnest("tk")
+                           .collect()),
+            dftracer::utils::common::ErrorCode::InvalidArgument);
+        // A streamed rest struct refuses the name as it unpacks to columns.
+        DataFrame rest;
+        rest.names = dstd::make_shared_strings({"__rest"});
+        rest.columns.push_back(df.columns[1].child(0));
+        dftu_utils_test::expect_error(
+            run_result(rest.lazy().collect(1)),
+            dftracer::utils::common::ErrorCode::InvalidArgument);
     }
 
     TEST_CASE("native group transforms: empty, one row, float keys, overflow") {
