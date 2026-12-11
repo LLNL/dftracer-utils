@@ -921,6 +921,9 @@ class _Lowering:
                 raise TypeError("a number `in` a column: pandas tests the index labels")
             raise DFTUtilsTranspileError("`in` needs a value on the left")
         if self.pandas and isinstance(self.constant(right), str):
+            if isinstance(left, (ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare)):
+                # pandas passes an operator's result to isin with the string.
+                self.refuse_scalar_isin(".isin", self.constant(right))
             # pandas eval reads `s in @v` with a string `v` as `s.isin([v])`.
             members: list[_Member] = [cast(str, self.constant(right))]
         else:

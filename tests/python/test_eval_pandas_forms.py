@@ -705,6 +705,9 @@ def test_a_constant_condition_as_a_call_argument_stays_refused(expr):
         ('s.isin("ab")', "only list-like"),
         ("s.isin(@v)", "only list-like"),
         ("x.isin(@n)", "NoneType"),
+        ('(x + 1) not in "a"', "only list-like"),
+        ("-x in @v", "only list-like"),
+        ('(x > 1) in "a"', "only list-like"),
         ("x.isin(None)", "NoneType"),
     ],
 )

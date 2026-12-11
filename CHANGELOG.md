@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   The engine forms stay for a name that `local_dict` does not give or gives as the built-in.
 - Make an eval condition that is a constant alone, such as `1 == 1`, `True` or `1 in [1, 2]`, give that Bool on every row instead of an error.
 - Make `isin` of one value in `DataFrame.eval` raise `TypeError`, as pandas does.
+  An operator result such as `(x + 1)` `in` a string raises it too, as pandas does.
   A number `in` a column raises `TypeError` too, where pandas tests the index labels.
 - Count the read buffers, sort keys and gathered rows of an external merge under the hard memory limit.
   Each spill read asks for its own room, so an external merge no longer refuses work that fits.

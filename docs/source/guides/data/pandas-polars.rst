@@ -452,6 +452,7 @@ These forms are supported.
   ``==`` and ``!=`` of two string constants raise, as pandas gives False for ``"a" == "a"``.
 - A condition that is a constant alone, such as ``1 == 1``, ``True`` or ``1 in [1, 2]``, is that Bool on every row of a frame with at least one column.
 - A number ``in`` a column and ``isin`` of one value raise ``TypeError``, as pandas tests the index labels for the first.
+  An operator result such as ``(x + 1)`` ``in`` a string raises ``TypeError`` too, as pandas does.
 - A NumPy ufunc such as ``@np.equal(x, 3)`` runs on the exact values and gives null where an argument is null.
   As in pandas, ``@np.power(x, 0)`` is 1 and ``@np.bitwise_or(b, True)`` is True on a null row.
   A NaN result is null, as pandas reads it on a nullable column, except from ``negative``, ``positive`` and ``absolute``.

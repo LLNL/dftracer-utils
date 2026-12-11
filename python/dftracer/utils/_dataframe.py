@@ -2591,7 +2591,8 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         two text values. A condition that is a constant alone, such as ``1 ==
         1``, ``True`` or ``1 in [1, 2]``, is that Bool on every row of a frame
         with at least one column. A number
-        ``in`` a column (pandas tests the index labels) and ``isin`` of one value
+        ``in`` a column (pandas tests the index labels), an operator result such
+        as ``(x + 1)`` ``in`` a string and ``isin`` of one value
         raise ``TypeError``.
         Every answer is the answer of pandas ``eval`` on the nullable dtypes
         ``Int64``, ``Float64``, ``boolean`` and ``string`` with python storage:
