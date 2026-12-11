@@ -316,8 +316,7 @@ def test_bool_expressions_compare_with_true_and_false():
     ]:
         want = theirs.eval(expr, local_dict={"b": True})
         assert _values(ours.eval(expr, local_dict={"b": True})) == [bool(v) for v in want], expr
-    with pytest.raises(DFTUtilsTranspileError, match="two constants"):
-        ours.eval("1 == True")
+    assert ours.eval("1 == True").to_list() == [bool(theirs.eval("1 == True"))] * 3
 
 
 def test_apply_falls_back_on_bool_and_list_forms():
@@ -569,6 +568,27 @@ def test_bare_builtins_in_local_dict_keep_their_engine_forms():
     assert got == [max(a, 0) + min(b, 2) + abs(a) + (n or 0.0) for a, b, n in rows]
 
 
+@pytest.mark.parametrize(
+    ("expr", "want"),
+    [
+        ("max(a, b)", [12.0, None, 12.0]),
+        ("max(a)", [11.0, None, 11.0]),
+        ("min(a, b) + 1", [-11.0, None, -11.0]),
+        ("max(a) / max(min(a), 1e-9)", [11.0 / 12.0, None, 11.0 / 12.0]),
+    ],
+)
+def test_a_local_function_named_like_a_builtin_wins(expr, want):
+    # Values that tell the local functions from the built-ins they shadow.
+    names = {
+        "max": lambda *xs: xs[0] * 0 + 10 + len(xs),
+        "min": lambda *xs: xs[0] * 0 - 10 - len(xs),
+    }
+    ours = DataFrame.from_dict({"a": [1.0, None, 3.0], "b": [0.5, 2.0, None]})
+    spelled = expr.replace("max(", "@max(").replace("min(", "@min(")
+    assert _values(ours.eval(spelled, local_dict=names)) == want
+    assert _values(ours.eval(expr, local_dict=names)) == want
+
+
 def test_a_bare_math_call_of_local_dict_lowers_to_the_engine():
     ours = DataFrame.from_dict({"a": [0.5, -1.0, 2.0], "b": [1, 2, 3]})
     got = _values(ours.eval("math.log1p(b) + math.sqrt(clip01(a))", local_dict=_HELPERS))
@@ -623,7 +643,7 @@ def test_isin_of_a_string_variable_raises_as_pandas():
     data = {"s": ["a", "b"]}
     with pytest.raises(TypeError):
         pd.DataFrame(data).eval("s.isin(@v)", local_dict={"v": "a"})
-    with pytest.raises(DFTUtilsTranspileError, match="needs a list"):
+    with pytest.raises(TypeError, match="only list-like"):
         DataFrame.from_dict(data).eval("s.isin(@v)", local_dict={"v": "a"})
 
 
@@ -644,10 +664,54 @@ def test_a_string_constant_in_a_constant_raises(expr, names):
         ours.eval(expr, local_dict=names)
 
 
-@pytest.mark.parametrize(("expr", "names"), [("1 in [1, 2]", {}), ("1 in @w", {"w": [1]})])
-def test_an_in_of_two_constants_alone_raises(expr, names):
-    with pytest.raises(DFTUtilsTranspileError, match="`in` of two constants"):
-        DataFrame.from_dict({"x": [1, 2]}).eval(expr, local_dict=names)
+@pytest.mark.parametrize(
+    ("expr", "names"),
+    [
+        ("1 in [1, 2]", {}),
+        ("1 in @w", {"w": [1]}),
+        ("3 in [1, 2]", {}),
+        ("1 == 1", {}),
+        ("1 > 2", {}),
+        ("True", {}),
+        ("False", {}),
+        ("1 == 1 and 2 < 3", {}),
+        ("@t", {"t": True}),
+    ],
+)
+def test_a_constant_condition_alone_is_that_bool_on_every_row(expr, names):
+    # pandas gives one bool; a frame takes it as a column.
+    want = pd.DataFrame({"x": [1, 2]}).eval(expr, engine="python", local_dict=names)
+    ours = DataFrame.from_dict({"x": [1, None, 3]})
+    got = ours.eval(expr, local_dict=names)
+    assert got.dtype == DType.BOOL
+    assert got.to_list() == [bool(want)] * 3
+    assert ours.eval(f"m = {expr}", local_dict=names)["m"].to_list() == [bool(want)] * 3
+    assert len(ours.query(expr, local_dict=names)) == (3 if want else 0)
+
+
+@pytest.mark.parametrize("expr", ["@f(1 in [1])", "@f(1 == 1, x)"])
+def test_a_constant_condition_as_a_call_argument_stays_refused(expr):
+    # pandas passes one bool here; a column in its place would change the call.
+    ours = DataFrame.from_dict({"x": [1, 2]})
+    with pytest.raises(DFTUtilsTranspileError):
+        ours.eval(expr, local_dict={"f": lambda *a: 5})
+
+
+@pytest.mark.parametrize(
+    ("expr", "match"),
+    [
+        ("0 in x", "index labels"),
+        ("x.isin(1)", "only list-like"),
+        ('s.isin("ab")', "only list-like"),
+        ("s.isin(@v)", "only list-like"),
+        ("x.isin(@n)", "NoneType"),
+        ("x.isin(None)", "NoneType"),
+    ],
+)
+def test_a_wrong_type_in_a_membership_test_raises_type_error(expr, match):
+    ours = DataFrame.from_dict({"x": [1, 2], "s": ["ab", "a"]})
+    with pytest.raises(TypeError, match=match):
+        ours.eval(expr, local_dict={"v": "ab", "n": None})
 
 
 @pytest.mark.parametrize(

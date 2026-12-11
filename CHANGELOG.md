@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Changed
 
 - Make each query's spill directory end in six random characters and give the temporary spill file no name where Linux supports O_TMPFILE, so a crash cannot leave that file behind.
+- Make a bare `max(...)`, `min(...)` or `abs(...)` in `DataFrame.eval` and `query` call the function of that name in `local_dict`, so a one-argument `max(x)` works too.
+  The engine forms stay for a name that `local_dict` does not give or gives as the built-in.
+- Make an eval condition that is a constant alone, such as `1 == 1`, `True` or `1 in [1, 2]`, give that Bool on every row instead of an error.
+- Make `isin` of one value in `DataFrame.eval` raise `TypeError`, as pandas does.
+  A number `in` a column raises `TypeError` too, where pandas tests the index labels.
 - Count the read buffers, sort keys and gathered rows of an external merge under the hard memory limit.
   Each spill read asks for its own room, so an external merge no longer refuses work that fits.
 - Count the nested columns that an in-memory scan copies under the hard memory limit, so a lazy plan over a list or struct column refuses instead of stopping the process.

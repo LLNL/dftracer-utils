@@ -19,6 +19,7 @@ construct, so the caller can fall back and say why.
 from __future__ import annotations
 
 import ast
+import builtins
 import enum
 import io
 import keyword
@@ -186,6 +187,7 @@ class _Lowering:
                 )
             self.bound = dict(bound)
         self.locals: dict[str, Expr] = {}
+        self.whole_line = False  # a whole eval line, not a call argument
         if func is None:  # a source string (transpile_expr): only the names it is given
             self.consts: dict[str, Any] = _Consts(consts or {})
         else:
@@ -197,6 +199,11 @@ class _Lowering:
     # -- entry -----------------------------------------------------------------
     def lower(self) -> Expr:
         if isinstance(self.node, ast.Lambda):
+            first = self.columns[0] if self.whole_line and self.columns else None
+            flag = self.bool_value(self.node.body) if first is not None else None
+            if first is not None and flag is not None:
+                # pandas gives one bool; a frame takes it as a column.
+                return _constant_mask(self.column(first), flag)
             return self.expr(self.node.body)
         if not isinstance(self.node, ast.FunctionDef):
             raise DFTUtilsTranspileError("not a function")
@@ -910,6 +917,8 @@ class _Lowering:
             # "sub" in value: a substring test
             return ~self.expr(right).contains(lv) if negate else self.expr(right).contains(lv)
         if not isinstance(lv, Expr):
+            if self.pandas and self.field_name(right) is not None:
+                raise TypeError("a number `in` a column: pandas tests the index labels")
             raise DFTUtilsTranspileError("`in` needs a value on the left")
         if self.pandas and isinstance(self.constant(right), str):
             # pandas eval reads `s in @v` with a string `v` as `s.isin([v])`.
@@ -961,6 +970,7 @@ class _Lowering:
         elif isinstance(node, ast.Name) and node.id in self.consts:
             given = self.consts[node.id]
             if isinstance(given, (str, bytes, bytearray)) or not isinstance(given, Iterable):
+                self.refuse_scalar_isin(what, given)
                 shown = self.shown.get(node.id, node.id)
                 raise DFTUtilsTranspileError(
                     f"{what} needs a list, but {shown} is a {type(given).__name__}"
@@ -976,10 +986,22 @@ class _Lowering:
                 # by the dtypes of both sides, which the engine does not keep.
                 raise DFTUtilsTranspileError(f"{what} a pandas container with a missing value")
         else:
+            flag = self.bool_value(node)
+            value = flag if flag is not None else self.constant(node)
+            if value is not None or isinstance(node, ast.Constant):  # None is a scalar too
+                self.refuse_scalar_isin(what, value)
             raise DFTUtilsTranspileError(f"{what} needs a literal list or a list variable")
         if any(not isinstance(v, (_Missing, str, int, float)) for v in values):
             raise DFTUtilsTranspileError(f"{what} needs a list of constants")
         return cast("list[_Member]", values)
+
+    def refuse_scalar_isin(self, what: str, value: object) -> None:
+        """Raise pandas' ``TypeError`` for ``.isin`` of one scalar in eval text."""
+        if self.pandas and what == ".isin":
+            raise TypeError(
+                "only list-like objects are allowed to be passed to isin(),"
+                f" you passed a `{type(value).__name__}`"
+            )
 
     def bool_flag(self, value: ast.expr, owner: ast.expr, method: str) -> bool | None:
         """The ``True`` / ``False`` that ``value`` fills a Bool column with, None for a
@@ -1642,8 +1664,8 @@ def bare_calls(source: str, names: Mapping[str, Any], columns: Collection[str]) 
     """``source`` with an ``@`` before each bare call ``f(...)`` or
     ``mod.f(...)`` of a function or a module in ``names``, so it runs as the
     ``@`` call does; ``@math.f`` keeps its engine form. A column, a name an
-    earlier line assigns and a call the lowering maps (``abs``, ``max``, ...) are
-    left as they are."""
+    earlier line assigns and a call the lowering maps (``abs``, ``max``, ...)
+    are left as they are, unless ``names`` gives that call another function."""
     if not names:
         return source
     starts = [0]
@@ -1674,7 +1696,10 @@ def bare_calls(source: str, names: Mapping[str, Any], columns: Collection[str]) 
         if (
             tok.type != tokenize.NAME
             or keyword.iskeyword(tok.string)
-            or tok.string in _ENGINE_CALLS
+            or (
+                tok.string in _ENGINE_CALLS
+                and names.get(tok.string) is getattr(builtins, tok.string)
+            )
             or tok.string in columns
             or unicodedata.normalize("NFKC", tok.string) in assigned
             or op(i - 1, "@")
@@ -1797,6 +1822,7 @@ def transpile_expr(
     shown: dict[str, str] | None = None,
     wide_text: Sequence[str] = (),
     unsigned: Sequence[str] = (),
+    whole_line: bool = False,
 ) -> tuple[str | None, Expr]:
     """``(target, expr)`` for ``DataFrame.eval``: a Python expression over column names
     (``"a / b"``) or one assignment (``"m = a / b"``, target ``"m"``) lowered by the same
@@ -1806,7 +1832,8 @@ def transpile_expr(
     ``variables`` holds the values of the names :func:`resolve_at` made and
     ``shown`` their ``@name`` spelling; ``kinds`` maps a column to ``"num"``,
     ``"text"`` or ``"bool"``, so two columns of one kind compare directly;
-    ``wide_text`` names the LargeString columns."""
+    ``wide_text`` names the LargeString columns. With ``whole_line`` a constant
+    condition alone is that Bool on every row."""
     body = ast.parse(_boolean_precedence(source.strip()), mode="exec").body
     if len(body) != 1:
         raise DFTUtilsTranspileError("expected one expression or one `name = expression`")
@@ -1832,7 +1859,7 @@ def transpile_expr(
     )
     found = dict(variables or {})
     node = ast.Lambda(args=params, body=_Columns(columns, list(found)).visit(value))
-    return target, _Lowering(
+    lowering = _Lowering(
         None,
         node,
         columns,
@@ -1844,4 +1871,6 @@ def transpile_expr(
         shown=shown,
         wide_text=wide_text,
         unsigned=unsigned,
-    ).lower()
+    )
+    lowering.whole_line = whole_line
+    return target, lowering.lower()

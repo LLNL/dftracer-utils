@@ -444,12 +444,14 @@ These forms are supported.
   It can be a number, a string, a bool, a list, a NumPy array or a Series.
 - ``@f(...)`` and ``@np.sqrt(...)`` call a Python function on the Series of their arguments.
   The function gives a Series or a 1-D NumPy array of the frame's length, or a scalar.
-- A bare ``f(...)`` or ``np.sqrt(...)`` of a function or a module in ``local_dict`` is the same call.
-  ``abs``, ``min``, ``max``, ``int``, ``float``, ``len``, ``round`` and ``math`` keep their engine forms.
+- A bare ``f(...)`` or ``np.sqrt(...)`` of a function or a module in ``local_dict`` is the same call, where pandas raises.
+  ``abs``, ``min``, ``max``, ``int``, ``float``, ``len``, ``round`` and ``math`` keep their engine forms, unless ``local_dict`` gives that name another function.
 - A number constant ``in`` a list, such as ``x > 1 and 1 in [1, 2]``, inside a larger expression.
   A string constant ``in`` a constant raises, as pandas gives an answer that depends on the container.
 - A compare of two number, Bool or string constants, such as ``b and "a" < "b"``, is a Bool constant inside a larger expression.
   ``==`` and ``!=`` of two string constants raise, as pandas gives False for ``"a" == "a"``.
+- A condition that is a constant alone, such as ``1 == 1``, ``True`` or ``1 in [1, 2]``, is that Bool on every row of a frame with at least one column.
+- A number ``in`` a column and ``isin`` of one value raise ``TypeError``, as pandas tests the index labels for the first.
 - A NumPy ufunc such as ``@np.equal(x, 3)`` runs on the exact values and gives null where an argument is null.
   As in pandas, ``@np.power(x, 0)`` is 1 and ``@np.bitwise_or(b, True)`` is True on a null row.
   A NaN result is null, as pandas reads it on a nullable column, except from ``negative``, ``positive`` and ``absolute``.

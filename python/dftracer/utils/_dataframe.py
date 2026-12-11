@@ -287,10 +287,15 @@ def _value_kind(dtype: DType) -> str | None:
 
 
 def _lower_line(
-    frame: DataFrame, line: str, variables: dict[str, Any], shown: dict[str, str]
+    frame: DataFrame,
+    line: str,
+    variables: dict[str, Any],
+    shown: dict[str, str],
+    whole_line: bool = False,
 ) -> tuple[str | None, Expr, DataFrame]:
-    """The target and the column expression of one eval line, and the frame to
-    apply it to: ``frame`` plus an all-null column when the expression reads one."""
+    """The target and the column expression of one eval line, or of a call
+    argument when not ``whole_line``, and the frame to apply it to: ``frame``
+    plus an all-null column when the expression reads one."""
     from ._transpile import NULL_COLUMN, transpile_expr
 
     names = frame._names()
@@ -301,7 +306,7 @@ def _lower_line(
     # A narrower unsigned column fits an Int64 null, as a signed one does.
     unsigned = [c for c, t in dtypes.items() if t == DType.UINT64]
     target, column_expr = transpile_expr(
-        line, names, int_inputs, variables, kinds, shown, wide, unsigned
+        line, names, int_inputs, variables, kinds, shown, wide, unsigned, whole_line
     )
     # `where` / `mask` without a replacement read an all-null column (the
     # expression language has no null literal).
@@ -2562,9 +2567,10 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         Series or a 1-D NumPy array of the frame's length, or a scalar.
         ``@mod.f(...)`` calls a function of a module, such as ``@np.sqrt(x)``.
         A bare ``f(...)`` or ``mod.f(...)`` of a function or a module in
-        ``local_dict`` is the same call, except that
+        ``local_dict`` is the same call (pandas raises there), except that
         ``abs``, ``min``, ``max``, ``int``, ``float``, ``len``, ``round`` and
-        ``math`` keep their engine forms. A NumPy ufunc such as ``np.equal``
+        ``math`` keep their engine forms where ``local_dict`` holds no other
+        function of that name. A NumPy ufunc such as ``np.equal``
         runs on the exact values and gives null where an argument is null, as
         pandas (``x ** 0`` is 1 and ``True | NA`` is True there too, and a
         NaN result is null except from ``negative``, ``positive`` and
@@ -2582,7 +2588,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         two number, Bool or string constants is a Bool constant inside a larger
         expression, but ``==``
         and ``!=`` of two string constants raise. ``+`` joins
-        two text values.
+        two text values. A condition that is a constant alone, such as ``1 ==
+        1``, ``True`` or ``1 in [1, 2]``, is that Bool on every row of a frame
+        with at least one column. A number
+        ``in`` a column (pandas tests the index labels) and ``isin`` of one value
+        raise ``TypeError``.
         Every answer is the answer of pandas ``eval`` on the nullable dtypes
         ``Int64``, ``Float64``, ``boolean`` and ``string`` with python storage:
         a null propagates, except that a null text cell is unequal under ``==``
@@ -2640,7 +2650,9 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             lifted, with_calls, names, lifted_shown = _lift_calls(
                 frame, line, variables, shown, originals
             )
-            target, column_expr, work = _lower_line(with_calls, lifted, names, lifted_shown)
+            target, column_expr, work = _lower_line(
+                with_calls, lifted, names, lifted_shown, whole_line=True
+            )
             if target is None:
                 if i != len(statements) - 1:
                     raise DFTUtilsTranspileError("only the last line of eval can be an expression")
