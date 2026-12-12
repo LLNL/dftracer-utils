@@ -273,7 +273,7 @@ class _Lowering:
         if isinstance(n, ast.UnaryOp):
             v = self.constant(n)
             if v is not None:
-                return lit(v)
+                return lit(_int64(v))
             if isinstance(n.op, ast.USub):
                 inner = self.scalar_or_expr(n.operand)
                 if isinstance(inner, Expr):
@@ -1026,7 +1026,7 @@ class _Lowering:
                     v = self.scalar_of_constants(e)
                 if v is None:
                     raise DFTUtilsTranspileError(f"{what} needs a list of constants")
-                values.append(v)
+                values.append(_int64(v, top=2**64))  # is_in takes uint64 values too
         elif isinstance(node, ast.Name) and node.id in self.consts:
             given = self.consts[node.id]
             if isinstance(given, (str, bytes, bytearray)) or not isinstance(given, Iterable):
@@ -1127,7 +1127,7 @@ class _Lowering:
         v = self.constant(node)
         if not isinstance(v, (int, float)):
             raise DFTUtilsTranspileError(f"{what} needs a number")
-        return v
+        return cast("int | float", _int64(v))
 
     def _null(self) -> Expr:
         self.uses_null = True
@@ -1397,10 +1397,10 @@ def _fold(
     return v if isinstance(v, float) else None
 
 
-def _int64(v: int | float | str) -> int | float | str:
-    """``v``, refused when a folded integer does not fit in int64."""
-    if isinstance(v, int) and not -(2**63) <= v < 2**63:
-        raise DFTUtilsTranspileError(f"the constant {v} does not fit in int64")
+def _int64(v: int | float | str, top: int = 2**63) -> int | float | str:
+    """``v``, refused when a folded integer is below int64 or not below ``top``."""
+    if isinstance(v, int) and not -(2**63) <= v < top:
+        raise DFTUtilsTranspileError(f"the constant {v} is out of the integer range")
     return v
 
 
@@ -1413,6 +1413,9 @@ def fold_constant(node: ast.expr, values: Mapping[str, object]) -> int | float |
         return given if isinstance(given, (int, float)) else None
     if isinstance(node, ast.Name):
         held = values.get(node.id)
+        item = getattr(held, "item", None)
+        if type(held).__module__ == "numpy" and callable(item):
+            held = item()  # a NumPy scalar as its Python number
         return held if isinstance(held, (int, float)) else None
     if isinstance(node, ast.UnaryOp):
         v = fold_constant(node.operand, values)
@@ -1422,9 +1425,9 @@ def fold_constant(node: ast.expr, values: Mapping[str, object]) -> int | float |
             return -v
         if isinstance(node.op, ast.UAdd):
             return +v
-        if isinstance(node.op, ast.Not) and isinstance(v, bool):
-            return not v  # a Bool stays a logical not, as in bool_value
-        if isinstance(v, int) and not isinstance(v, bool):
+        if isinstance(v, bool):
+            return None  # pandas gives ~True (-2) here; the caller refuses a Bool
+        if isinstance(v, int):
             return ~v  # pandas reads `not` as `~`
         return None
     if isinstance(node, ast.BinOp) and type(node.op) in _FOLD:

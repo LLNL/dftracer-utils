@@ -841,8 +841,43 @@ def test_a_folded_constant_may_pass_int64_on_the_way():
     data = {"x": [1, 2]}
     want = pd.DataFrame(data).eval("x + -2**63", engine="python").tolist()
     assert _values(DataFrame.from_dict(data).eval("x + -2**63")) == want
-    with pytest.raises(DFTUtilsTranspileError, match="does not fit in int64"):
+    with pytest.raises(DFTUtilsTranspileError, match="out of the integer range"):
         DataFrame.from_dict(data).eval("x + 2**63")
+
+
+@pytest.mark.parametrize("n", [np.int64(3), np.int32(3), np.float32(3.0)])
+def test_a_call_argument_of_a_numpy_scalar_is_one_number(n):
+    got = []
+
+    def f(a):
+        got.append(a)
+        return 0
+
+    DataFrame.from_dict({"x": [1, 2]}).eval("x + @f(@n * 2)", local_dict={"f": f, "n": n})
+    assert got == [6]
+
+
+@pytest.mark.parametrize("expr", ["x + @h(not @t)", "x + @h(not True)"])
+def test_not_of_a_bool_in_a_call_argument_is_refused(expr):
+    # pandas passes ~True (-2); a logical not would pass False without an error.
+    ours = DataFrame.from_dict({"x": [1, 2]})
+    with pytest.raises(DFTUtilsTranspileError, match="not a number"):
+        ours.eval(expr, local_dict={"h": int, "t": True})
+
+
+@pytest.mark.parametrize(
+    "expr", ["y = -2**64", "x + -(2**64)", "x.isin([2**64])", "x.clip(0, 2**64)"]
+)
+def test_a_constant_past_int64_is_refused(expr):
+    with pytest.raises(DFTUtilsTranspileError, match="out of the integer range"):
+        DataFrame.from_dict({"x": [1, 2]}).eval(expr)
+
+
+def test_an_isin_item_up_to_the_uint64_limit_is_a_value():
+    data = {"x": [1, 2]}
+    for expr in ("x.isin([2**63])", "x in [2**64 - 1]"):
+        want = pd.DataFrame(data).eval(expr, engine="python").tolist()
+        assert _values(DataFrame.from_dict(data).eval(expr)) == want
 
 
 def test_not_of_a_null_int_is_null():
