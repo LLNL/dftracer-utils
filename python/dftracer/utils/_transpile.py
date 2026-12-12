@@ -354,6 +354,17 @@ class _Lowering:
             and self.is_int(n.left)
         ):
             return left * 0  # pandas gives 0 for an integer // 0 or % 0, null stays null
+        if (
+            self.pandas
+            and isinstance(n.op, (ast.FloorDiv, ast.Mod))
+            and isinstance(left, Expr)
+            and isinstance(right, Expr)
+            and self.is_int(n.left)
+            and self.is_int(n.right)
+        ):
+            # Int64 columns give 0 by a zero row. A constant left goes float in pandas.
+            ratio = left // right if isinstance(n.op, ast.FloorDiv) else left % right
+            return Select(_cmp(right, "eq", 0), left * 0, ratio)
         if isinstance(n.op, ast.FloorDiv):
             # The engine floors as Python does: toward -inf, 1.0 // 0.1 is 9.0.
             return cast("Expr", left // right)

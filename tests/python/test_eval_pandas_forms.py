@@ -827,6 +827,14 @@ def test_an_integer_by_a_constant_zero_is_zero_as_pandas(expr):
     assert _values(DataFrame.from_dict(data).eval(expr)) == want
 
 
+@pytest.mark.parametrize("expr", ["x // y", "x % y", "x // (y * 1)", "(x + 1) % (y - 0)"])
+def test_an_integer_by_a_column_zero_is_zero_as_pandas(expr):
+    data = {"x": [5, -5, 0, None, 7, 9], "y": [0, 0, 0, 0, None, 4]}
+    theirs = pd.DataFrame({k: pd.array(v, dtype="Int64") for k, v in data.items()})
+    want = [None if v is pd.NA else v for v in theirs.eval(expr, engine="python").tolist()]
+    assert _values(DataFrame.from_dict(data).eval(expr)) == want
+
+
 def test_not_of_a_number_in_a_python_function_is_refused():
     # Python reads `not 5` as False, not as pandas' bitwise not.
     from dftracer.utils._transpile import transpile
