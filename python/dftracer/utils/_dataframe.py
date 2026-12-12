@@ -2593,7 +2593,9 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         with at least one column. A number
         ``in`` a column (pandas tests the index labels), an operator result such
         as ``(x + 1)`` ``in`` a string and ``isin`` of one value
-        raise ``TypeError``.
+        raise ``TypeError``. ``not`` and ``~`` of an integer are its bitwise
+        not, as pandas reads them (``not 1`` is -2), and arithmetic on constants
+        such as ``x * (2 + 3)`` folds with Python's rules.
         Every answer is the answer of pandas ``eval`` on the nullable dtypes
         ``Int64``, ``Float64``, ``boolean`` and ``string`` with python storage:
         a null propagates, except that a null text cell is unequal under ``==``

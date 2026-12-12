@@ -290,8 +290,6 @@ def test_unsupported_text_names_the_cause():
         d.eval("a.dtype")
     with pytest.raises(DFTUtilsTranspileError, match="indexed"):
         d.eval("a[0]")
-    with pytest.raises(DFTUtilsTranspileError, match="constants"):
-        d.eval("2 * 3")
     with pytest.raises(DFTUtilsTranspileError, match="== and !="):
         d.eval("a < None")
     with pytest.raises(DFTUtilsTranspileError, match="eval needs"):

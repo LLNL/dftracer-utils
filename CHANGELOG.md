@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make `isin` of one value in `DataFrame.eval` raise `TypeError`, as pandas does.
   An operator result such as `(x + 1)` `in` a string raises it too, as pandas does.
   A number `in` a column raises `TypeError` too, where pandas tests the index labels.
+  So does `isin` of a computed value such as `x.isin(1 + 1)`.
+- Make `not` and `~` of an integer in `DataFrame.eval` give its bitwise not, as pandas does, so `not 1` is -2 and `not x` works on an integer column.
+  `not` of a float raises `TypeError`, as pandas does.
+- Make arithmetic on constants in `DataFrame.eval`, such as `x * (2 + 3)` or `x + @n * 2`, give the pandas answer instead of an error.
 - Count the read buffers, sort keys and gathered rows of an external merge under the hard memory limit.
   Each spill read asks for its own room, so an external merge no longer refuses work that fits.
 - Count the nested columns that an in-memory scan copies under the hard memory limit, so a lazy plan over a list or struct column refuses instead of stopping the process.

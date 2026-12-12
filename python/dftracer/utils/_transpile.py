@@ -68,6 +68,16 @@ def _missing(method: str) -> ast.expr:
 # without a replacement (the expression language has no null literal).
 NULL_COLUMN = "__eval_null__"
 
+# Arithmetic that a constant subtree folds with Python's rules, as pandas eval does.
+_FOLD: dict[type, Callable[[Any, Any], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
 _FLIP = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
 _MATH = {
     **{
@@ -258,7 +268,8 @@ class _Lowering:
                 return self.column(n.attr)
             raise DFTUtilsTranspileError(f"attribute .{n.attr} is not a row field")
         if isinstance(n, ast.BinOp):
-            return self.binop(n)
+            v = self.constant(n)
+            return lit(v) if v is not None else self.binop(n)
         if isinstance(n, ast.UnaryOp):
             v = self.constant(n)
             if v is not None:
@@ -273,6 +284,8 @@ class _Lowering:
                     raise DFTUtilsTranspileError("unary + has no meaning for text")
                 inner = self.scalar_or_expr(n.operand)
                 return inner if isinstance(inner, Expr) else lit(inner)
+            if isinstance(n.op, (ast.Not, ast.Invert)) and self.kind(n.operand) == "num":
+                return self.int_invert(n.operand, isinstance(n.op, ast.Not))
             if isinstance(n.op, (ast.Not, ast.Invert)):  # the mask negation
                 return ~self.expr(n.operand)
             raise DFTUtilsTranspileError(f"unary {type(n.op).__name__} has no engine form")
@@ -423,6 +436,8 @@ class _Lowering:
             v = int(flag) if flag is not None else self.constant(n.operand)
             if isinstance(v, (int, float)):
                 return -v if isinstance(n.op, ast.USub) else v
+        if isinstance(n, ast.BinOp) and type(n.op) in _FOLD:
+            return _fold(_FOLD[type(n.op)], self.constant(n.left), self.constant(n.right))
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Invert):
             flag = self.bool_value(n.operand)
             if flag is not None and any(isinstance(m, ast.Name) for m in ast.walk(n.operand)):
@@ -431,7 +446,31 @@ class _Lowering:
             v = int(flag) if flag is not None else self.constant(n.operand)
             if isinstance(v, int):
                 return ~v
+            self.refuse_float_invert(v)
+        if self.pandas and isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            # pandas reads `not` as `~`; a Bool stays a logical not (see bool_value).
+            v = self.constant(n.operand) if self.bool_value(n.operand) is None else None
+            if isinstance(v, int):
+                return ~v
+            self.refuse_float_invert(v)
         return None
+
+    def int_invert(self, operand: ast.expr, is_not: bool) -> Expr:
+        """``~v`` of a signed integer value; pandas reads ``not`` as ``~`` too."""
+        if is_not and not self.pandas:
+            raise DFTUtilsTranspileError("not of a number has no engine form")
+        if not self.is_int(operand):
+            raise TypeError("ufunc 'invert' not supported for a float")
+        name = self.field_name(operand)
+        if name is not None and name in self.unsigned:
+            raise DFTUtilsTranspileError("~ of an unsigned column has no engine form")
+        # -1 - v is ~v and never overflows a signed 64-bit value.
+        return -1 - self.expr(operand)
+
+    def refuse_float_invert(self, value: object) -> None:
+        """Raise pandas' ``TypeError`` for ``~`` or ``not`` of a float in eval text."""
+        if self.pandas and isinstance(value, float):
+            raise TypeError("bad operand type for unary ~: 'float'")
 
     def name(self, ident: str) -> Expr:
         if ident == self.row_param:
@@ -968,6 +1007,8 @@ class _Lowering:
                     continue
                 v = self.constant(e)
                 if v is None:
+                    v = self.scalar_of_constants(e)
+                if v is None:
                     raise DFTUtilsTranspileError(f"{what} needs a list of constants")
                 values.append(v)
         elif isinstance(node, ast.Name) and node.id in self.consts:
@@ -991,12 +1032,22 @@ class _Lowering:
         else:
             flag = self.bool_value(node)
             value = flag if flag is not None else self.constant(node)
+            if value is None and not isinstance(node, ast.Constant):
+                value = self.scalar_of_constants(node)
             if value is not None or isinstance(node, ast.Constant):  # None is a scalar too
                 self.refuse_scalar_isin(what, value)
             raise DFTUtilsTranspileError(f"{what} needs a literal list or a list variable")
         if any(not isinstance(v, (_Missing, str, int, float)) for v in values):
             raise DFTUtilsTranspileError(f"{what} needs a list of constants")
         return cast("list[_Member]", values)
+
+    def scalar_of_constants(self, node: ast.expr) -> int | float | str | None:
+        """The value of operators on constants, such as ``1 + 1`` or ``@v + "c"``."""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            a, b = self.scalar_of_constants(node.left), self.scalar_of_constants(node.right)
+            if isinstance(a, str) and isinstance(b, str):
+                return a + b
+        return self.constant(node)
 
     def refuse_scalar_isin(self, what: str, value: object) -> None:
         """Raise pandas' ``TypeError`` for ``.isin`` of one scalar in eval text."""
@@ -1311,6 +1362,24 @@ class _Missing(enum.Enum):
 
 
 _Member = Union[str, int, float, bool, _Missing]
+
+
+def _fold(
+    op: Callable[[Any, Any], Any], a: int | float | str | None, b: int | float | str | None
+) -> int | float | None:
+    """``a op b`` for two numbers, None when it has no int64 or float answer.
+    A zero divisor raises ``ZeroDivisionError``, as pandas eval does."""
+    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+        return None
+    try:
+        v = op(a, b)
+    except OverflowError:
+        return None
+    if isinstance(v, int) and -(2**63) <= v < 2**63:
+        return v
+    return v if isinstance(v, float) else None
+
+
 _KIND_NAME = {"num": "number", "bool": "Bool", "text": "text"}
 
 

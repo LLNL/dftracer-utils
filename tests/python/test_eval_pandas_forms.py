@@ -709,12 +709,86 @@ def test_a_constant_condition_as_a_call_argument_stays_refused(expr):
         ("-x in @v", "only list-like"),
         ('(x > 1) in "a"', "only list-like"),
         ("x.isin(None)", "NoneType"),
+        ("x.isin(1 + 1)", "`int`"),
+        ("x.isin(-@m * 2)", "`int`"),
+        ("x.isin(@m + 0.5)", "`float`"),
+        ('s.isin(@v + "c")', "`str`"),
+        ("not 1.5", "unary ~"),
+        ("~f", "invert"),
+        ("not f", "invert"),
+        ("not (x / 2)", "invert"),
     ],
 )
 def test_a_wrong_type_in_a_membership_test_raises_type_error(expr, match):
-    ours = DataFrame.from_dict({"x": [1, 2], "s": ["ab", "a"]})
+    data = {"x": [1, 2], "s": ["ab", "a"], "f": [1.5, 2.0]}
+    names = {"v": "ab", "n": None, "m": 1}
+    if expr != "0 in x":  # pandas gives one bool from the index labels
+        with pytest.raises(TypeError, match=match):
+            pd.DataFrame(data).eval(expr, engine="python", local_dict=names)
     with pytest.raises(TypeError, match=match):
-        ours.eval(expr, local_dict={"v": "ab", "n": None})
+        DataFrame.from_dict(data).eval(expr, local_dict=names)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.isin([1 + 1, 6 // 2])",
+        "x in [-@m + 2, 2 * 3]",
+        "not 1",
+        "not 0",
+        "not -1",
+        "not (1 + 1)",
+        "not x",
+        "~x",
+        "not (x + 1)",
+        "~(x * 2)",
+        "not b",
+    ],
+)
+def test_not_and_isin_of_numbers_follow_pandas(expr):
+    # pandas reads `not` as `~`, the bitwise not of an integer.
+    data = {"x": [1, -2, 0], "b": [True, False, True]}
+    ours, theirs = DataFrame.from_dict(data), pd.DataFrame(data)
+    want = theirs.eval(expr, engine="python", local_dict={"m": 1})
+    got = _values(ours.eval(expr, local_dict={"m": 1}))
+    rows = len(data["x"])
+    assert got == (want.tolist() if hasattr(want, "tolist") else [want] * rows)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x * (2 + 3)",
+        "x + @n * 2",
+        "x + 2 ** 3",
+        "x + 2 ** -1",
+        "x + 7 // 2",
+        "x + @n % 2",
+        "x / (1 - 1)",
+        "x > 2 * 1",
+        "2 * 3",
+        "-(1 + 1)",
+    ],
+)
+def test_arithmetic_on_constants_folds_as_pandas(expr):
+    data = {"x": [1, 2, 4]}
+    want = pd.DataFrame(data).eval(expr, engine="python", local_dict={"n": 3})
+    got = _values(DataFrame.from_dict(data).eval(expr, local_dict={"n": 3}))
+    assert got == (want.tolist() if hasattr(want, "tolist") else [want] * 3)
+
+
+@pytest.mark.parametrize("expr", ["x + 1 / 0", "x + 7 % 0", "x + 7 // 0"])
+def test_a_constant_zero_divisor_raises_as_pandas(expr):
+    data = {"x": [1, 2]}
+    with pytest.raises(ZeroDivisionError):
+        pd.DataFrame(data).eval(expr, engine="python")
+    with pytest.raises(ZeroDivisionError):
+        DataFrame.from_dict(data).eval(expr)
+
+
+def test_not_of_a_null_int_is_null():
+    ours = DataFrame.from_dict({"x": [1, None]})
+    assert _values(ours.eval("not x")) == [-2, None]
 
 
 @pytest.mark.parametrize(

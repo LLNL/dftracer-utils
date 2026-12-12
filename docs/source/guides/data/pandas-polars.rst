@@ -430,6 +430,10 @@ These forms are supported.
 - Unary ``- +``.
 - ``< <= > >= == !=``, chains too.
 - ``and``, ``or``, ``not`` and ``x if c else y``.
+  As in pandas, ``not`` and ``~`` of an integer are its bitwise not, so ``not 1`` is -2.
+  ``not`` of a Bool constant stays the logical not, as Python 3.16 drops ``~`` on a bool.
+- Arithmetic on constants, such as ``x * (2 + 3)`` or ``x + @n * 2``, folds with Python's rules, as pandas does.
+  A constant zero divisor raises ``ZeroDivisionError``.
 - ``in`` and ``not in`` a list of constants, and ``x.isin([...])``.
   The list holds numbers, bools or strings, and an empty list matches nothing.
 - ``True`` and ``False`` in a comparison, as a Bool value or as 1 and 0 against a number.
@@ -453,6 +457,7 @@ These forms are supported.
 - A condition that is a constant alone, such as ``1 == 1``, ``True`` or ``1 in [1, 2]``, is that Bool on every row of a frame with at least one column.
 - A number ``in`` a column and ``isin`` of one value raise ``TypeError``, as pandas tests the index labels for the first.
   An operator result such as ``(x + 1)`` ``in`` a string raises ``TypeError`` too, as pandas does.
+  So does ``isin`` of a computed value such as ``x.isin(1 + 1)``, and ``not`` or ``~`` of a float.
 - A NumPy ufunc such as ``@np.equal(x, 3)`` runs on the exact values and gives null where an argument is null.
   As in pandas, ``@np.power(x, 0)`` is 1 and ``@np.bitwise_or(b, True)`` is True on a null row.
   A NaN result is null, as pandas reads it on a nullable column, except from ``negative``, ``positive`` and ``absolute``.
