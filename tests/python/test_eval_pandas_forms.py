@@ -710,10 +710,10 @@ def test_a_constant_condition_as_a_call_argument_stays_refused(expr):
         ("-x in @v", "only list-like"),
         ('(x > 1) in "a"', "only list-like"),
         ("x.isin(None)", "NoneType"),
-        ("x.isin(1 + 1)", "`int`"),
-        ("x.isin(-@m * 2)", "`int`"),
-        ("x.isin(@m + 0.5)", "`float`"),
-        ('s.isin(@v + "c")', "`str`"),
+        ("x.isin(1 + 1)", r"[`\[]int[`\]]"),
+        ("x.isin(-@m * 2)", r"[`\[]int[`\]]"),
+        ("x.isin(@m + 0.5)", r"[`\[]float[`\]]"),
+        ('s.isin(@v + "c")', r"[`\[]str[`\]]"),
         ("not 1.5", "unary ~"),
         ("~f", "invert"),
         ("not f", "invert"),
@@ -781,8 +781,9 @@ def test_arithmetic_on_constants_folds_as_pandas(expr):
 @pytest.mark.parametrize("expr", ["x + 1 / 0", "x + 7 % 0", "x + 7 // 0"])
 def test_a_constant_zero_divisor_raises_as_pandas(expr):
     data = {"x": [1, 2]}
-    with pytest.raises(ZeroDivisionError):
-        pd.DataFrame(data).eval(expr, engine="python")
+    if _IS_PANDAS_3 or expr != "x + 1 / 0":  # pandas 2 folds 1 / 0 to inf
+        with pytest.raises(ZeroDivisionError):
+            pd.DataFrame(data).eval(expr, engine="python")
     with pytest.raises(ZeroDivisionError):
         DataFrame.from_dict(data).eval(expr)
 
