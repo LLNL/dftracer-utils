@@ -305,8 +305,9 @@ def _lower_line(
     wide = [c for c, t in dtypes.items() if t == DType.LARGE_STRING]
     # A narrower unsigned column fits an Int64 null, as a signed one does.
     unsigned = [c for c, t in dtypes.items() if t == DType.UINT64]
+    int64 = [c for c, t in dtypes.items() if t == DType.INT64]
     target, column_expr = transpile_expr(
-        line, names, int_inputs, variables, kinds, shown, wide, unsigned, whole_line
+        line, names, int_inputs, variables, kinds, shown, wide, unsigned, whole_line, int64
     )
     # `where` / `mask` without a replacement read an all-null column (the
     # expression language has no null literal).

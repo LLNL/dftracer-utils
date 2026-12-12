@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make arithmetic on constants in `DataFrame.eval`, such as `x * (2 + 3)` or `x + @n * 2`, give the pandas answer instead of an error.
   A call argument of constants, such as `@f(2 * 3)`, reaches the function as one number, as in pandas.
   An integer column `//` or `%` a constant 0 gives 0, as pandas does on `Int64`.
-- Make an integer column `//` or `%` an integer column in `DataFrame.eval` give 0 on a row where the divisor is 0, as pandas does on `Int64`, instead of null.
+- Make an `Int64` column `//` or `%` an `Int64` column in `DataFrame.eval` give 0 on a row where the divisor is 0, as pandas does, instead of null.
 - Count the read buffers, sort keys and gathered rows of an external merge under the hard memory limit.
   Each spill read asks for its own room, so an external merge no longer refuses work that fits.
 - Count the nested columns that an in-memory scan copies under the hard memory limit, so a lazy plan over a list or struct column refuses instead of stopping the process.

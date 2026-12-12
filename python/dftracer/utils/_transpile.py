@@ -162,10 +162,12 @@ class _Lowering:
         shown: dict[str, str] | None = None,
         wide_text: Sequence[str] = (),
         unsigned: Sequence[str] = (),
+        int64: Sequence[str] = (),
     ) -> None:
         self.func = func
         self.wide_text = frozenset(wide_text)
         self.unsigned = frozenset(unsigned)
+        self.int64 = frozenset(int64)
         # A source string is pandas eval text and follows pandas on nullable dtypes;
         # a Python function keeps Python's meaning (`"a" in s` is a substring test).
         self.pandas = func is None
@@ -359,10 +361,11 @@ class _Lowering:
             and isinstance(n.op, (ast.FloorDiv, ast.Mod))
             and isinstance(left, Expr)
             and isinstance(right, Expr)
-            and self.is_int(n.left)
-            and self.is_int(n.right)
+            and self.field_name(n.left) in self.int64
+            and self.field_name(n.right) in self.int64
         ):
-            # Int64 columns give 0 by a zero row. A constant left goes float in pandas.
+            # Two Int64 columns give 0 by a zero row; other int pairs go float or
+            # narrow in pandas.
             ratio = left // right if isinstance(n.op, ast.FloorDiv) else left % right
             return Select(_cmp(right, "eq", 0), left * 0, ratio)
         if isinstance(n.op, ast.FloorDiv):
@@ -1969,6 +1972,7 @@ def transpile_expr(
     wide_text: Sequence[str] = (),
     unsigned: Sequence[str] = (),
     whole_line: bool = False,
+    int64: Sequence[str] = (),
 ) -> tuple[str | None, Expr]:
     """``(target, expr)`` for ``DataFrame.eval``: a Python expression over column names
     (``"a / b"``) or one assignment (``"m = a / b"``, target ``"m"``) lowered by the same
@@ -2017,6 +2021,7 @@ def transpile_expr(
         shown=shown,
         wide_text=wide_text,
         unsigned=unsigned,
+        int64=int64,
     )
     lowering.whole_line = whole_line
     return target, lowering.lower()

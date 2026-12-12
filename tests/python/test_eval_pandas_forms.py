@@ -827,12 +827,32 @@ def test_an_integer_by_a_constant_zero_is_zero_as_pandas(expr):
     assert _values(DataFrame.from_dict(data).eval(expr)) == want
 
 
-@pytest.mark.parametrize("expr", ["x // y", "x % y", "x // (y * 1)", "(x + 1) % (y - 0)"])
-def test_an_integer_by_a_column_zero_is_zero_as_pandas(expr):
-    data = {"x": [5, -5, 0, None, 7, 9], "y": [0, 0, 0, 0, None, 4]}
+@pytest.mark.parametrize("expr", ["x // y", "x % y", "y % x"])
+def test_an_int64_column_by_a_column_zero_is_zero_as_pandas(expr):
+    lo = int(np.iinfo(np.int64).min)
+    data = {"x": [5, -5, 0, None, 7, 9, lo], "y": [0, 0, 0, 0, None, -4, -1]}
     theirs = pd.DataFrame({k: pd.array(v, dtype="Int64") for k, v in data.items()})
     want = [None if v is pd.NA else v for v in theirs.eval(expr, engine="python").tolist()]
-    assert _values(DataFrame.from_dict(data).eval(expr)) == want
+    got = DataFrame.from_dict(data).eval(expr)
+    assert got.dtype == DType.INT64
+    assert _values(got) == want
+
+
+def test_a_chain_of_floor_divisions_stays_small():
+    frame = DataFrame.from_dict({"x": [5, 6, 7], "y": [1, 1, 1]})
+    assert _values(frame.eval("x" + " // y" * 40)) == [5, 6, 7]
+
+
+@pytest.mark.parametrize("expr", ["x // y", "x % y"])
+def test_an_int64_by_a_uint64_zero_goes_float_as_pandas(expr):
+    frame = DataFrame.from_dict({"x": [5, 2], "y": np.array([0, 1], dtype=np.uint64)})
+    assert frame["y"].dtype == DType.UINT64
+    theirs = pd.DataFrame(
+        {"x": pd.array([5, 2], dtype="Int64"), "y": pd.array([0, 1], dtype="UInt64")}
+    )
+    want = [None if v is pd.NA or v != v else v for v in theirs.eval(expr).tolist()]
+    got = [None if v is None or v != v else v for v in _values(frame.eval(expr))]
+    assert got == want
 
 
 def test_not_of_a_number_in_a_python_function_is_refused():
