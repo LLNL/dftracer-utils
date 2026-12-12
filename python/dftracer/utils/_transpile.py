@@ -364,8 +364,9 @@ class _Lowering:
             and self.field_name(n.left) in self.int64
             and self.field_name(n.right) in self.int64
         ):
-            # Two Int64 columns give 0 by a zero row; other int pairs go float or
-            # narrow in pandas.
+            # Two Int64 columns give 0 by a zero row, as pandas Int64 does. Other
+            # pairs keep null until the engine has a zero-safe op: a Select here
+            # copies an operand and changes the result width.
             ratio = left // right if isinstance(n.op, ast.FloorDiv) else left % right
             return Select(_cmp(right, "eq", 0), left * 0, ratio)
         if isinstance(n.op, ast.FloorDiv):
@@ -1972,6 +1973,7 @@ def transpile_expr(
     wide_text: Sequence[str] = (),
     unsigned: Sequence[str] = (),
     whole_line: bool = False,
+    *,
     int64: Sequence[str] = (),
 ) -> tuple[str | None, Expr]:
     """``(target, expr)`` for ``DataFrame.eval``: a Python expression over column names
