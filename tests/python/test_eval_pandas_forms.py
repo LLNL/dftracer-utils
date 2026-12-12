@@ -15,6 +15,8 @@ from dftracer.utils.errors import DFTUtilsTranspileError
 
 # pandas 2 reads np.ndim as a size on @np and keeps NaN where pandas 3 gives NA.
 _IS_PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
+# pandas before 2.2 folds a constant 1 / 0 to inf instead of raising.
+_PANDAS_FOLDS_ONE_BY_ZERO = tuple(int(p) for p in pd.__version__.split(".")[:2]) < (2, 2)
 _PANDAS_3 = pytest.mark.skipif(not _IS_PANDAS_3, reason="the reference needs pandas 3")
 
 DATA = {
@@ -781,7 +783,7 @@ def test_arithmetic_on_constants_folds_as_pandas(expr):
 @pytest.mark.parametrize("expr", ["x + 1 / 0", "x + 7 % 0", "x + 7 // 0"])
 def test_a_constant_zero_divisor_raises_as_pandas(expr):
     data = {"x": [1, 2]}
-    if _IS_PANDAS_3 or expr != "x + 1 / 0":  # pandas 2 folds 1 / 0 to inf
+    if not _PANDAS_FOLDS_ONE_BY_ZERO or expr != "x + 1 / 0":
         with pytest.raises(ZeroDivisionError):
             pd.DataFrame(data).eval(expr, engine="python")
     with pytest.raises(ZeroDivisionError):
