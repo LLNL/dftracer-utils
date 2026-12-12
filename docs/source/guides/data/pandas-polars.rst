@@ -430,11 +430,15 @@ These forms are supported.
 - Unary ``- +``.
 - ``< <= > >= == !=``, chains too.
 - ``and``, ``or``, ``not`` and ``x if c else y``.
-  As in pandas, ``not`` and ``~`` of an integer are its bitwise not, so ``not 1`` is -2.
+  As in pandas, ``not`` and ``~`` of a signed integer are its bitwise not, so ``not 1`` is -2.
+  An unsigned column raises.
   ``not`` of a Bool constant stays the logical not, as Python 3.16 drops ``~`` on a bool.
 - Arithmetic on constants, such as ``x * (2 + 3)`` or ``x + @n * 2``, folds with Python's rules, as pandas does.
-  A constant zero divisor raises ``ZeroDivisionError``.
+  A zero divisor of two constants, such as ``1 / 0``, raises ``ZeroDivisionError``.
+  An integer column ``//`` or ``%`` a constant 0 gives 0, as pandas does.
+  An argument of constants, such as ``@f(2 * 3)``, reaches the function as one number.
 - ``in`` and ``not in`` a list of constants, and ``x.isin([...])``.
+  An item may be arithmetic on constants, such as ``x.isin([1 + 1])``.
   The list holds numbers, bools or strings, and an empty list matches nothing.
 - ``True`` and ``False`` in a comparison, as a Bool value or as 1 and 0 against a number.
 - ``x is None``.

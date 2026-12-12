@@ -490,7 +490,7 @@ def _lift_calls(
     text, and the result is a Series of the frame's length or a scalar. A Series
     result becomes a column of the returned frame and a scalar a variable, named
     in the returned text in place of the call."""
-    from ._transpile import _scalar, _Unread, python_calls
+    from ._transpile import _scalar, _Unread, fold_constant, python_calls
 
     calls = python_calls(line, variables)
     if not calls:
@@ -514,6 +514,10 @@ def _lift_calls(
                 return ast.literal_eval(node)
             except ValueError:
                 pass
+            # pandas computes an argument of constants before the call.
+            folded = fold_constant(node, {k: originals.get(k, v) for k, v in variables.items()})
+            if folded is not None:
+                return folded
             numpy = sys.modules.get("numpy")
             if numpy is None or not isinstance(func, numpy.ufunc):
                 inner, with_calls, names, inner_shown = _lift_calls(

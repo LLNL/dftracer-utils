@@ -6,6 +6,7 @@
 import math
 import os
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -784,6 +785,64 @@ def test_a_constant_zero_divisor_raises_as_pandas(expr):
         pd.DataFrame(data).eval(expr, engine="python")
     with pytest.raises(ZeroDivisionError):
         DataFrame.from_dict(data).eval(expr)
+
+
+@pytest.mark.parametrize(
+    "expr", ["x + @h(2 * 3)", "x + @h(@n * 2)", "x + @g(2 * 3)", "x + @g(not 1)"]
+)
+def test_a_call_argument_of_constants_is_one_number_as_pandas(expr):
+    names = {"h": lambda a: len(str(a)), "g": lambda a: a if a > 3 else 0, "n": 3}
+    data = {"x": [1, 2]}
+    want = pd.DataFrame(data).eval(expr, engine="python", local_dict=names).tolist()
+    assert _values(DataFrame.from_dict(data).eval(expr, local_dict=names)) == want
+
+
+def test_a_zero_divisor_in_a_branch_of_a_function_that_never_runs_is_no_error():
+    def f(r):
+        return 1 / 0 if r["x"] > 100 else r["x"]
+
+    ours = DataFrame.from_dict({"x": [1, 0, 3]})
+    assert _values(ours.apply(f, axis=1)) == [1, 0, 3]
+
+
+@pytest.mark.parametrize("expr", ["~u", "not u", "not (u + 1)", "~(u * 2)", "not (x + u)"])
+def test_not_of_an_unsigned_value_is_refused(expr):
+    ours = DataFrame.from_dict({"x": [1, 2], "u": np.array([1, 2], dtype=np.uint64)})
+    with pytest.raises(DFTUtilsTranspileError, match="unsigned"):
+        ours.eval(expr)
+
+
+def test_not_of_the_int64_limits_is_exact():
+    data = {"x": [np.iinfo(np.int64).min, np.iinfo(np.int64).max, 0]}
+    want = pd.DataFrame(data).eval("not x", engine="python").tolist()
+    assert _values(DataFrame.from_dict(data).eval("not x")) == want
+
+
+@pytest.mark.parametrize("expr", ["x // 0", "x % 0", "x // (2 - 2)", "x % (3 - 3)"])
+def test_an_integer_by_a_constant_zero_is_zero_as_pandas(expr):
+    data = {"x": [5, -5, 0, None]}
+    theirs = pd.DataFrame({"x": pd.array(data["x"], dtype="Int64")})
+    want = [None if v is pd.NA else v for v in theirs.eval(expr, engine="python").tolist()]
+    assert _values(DataFrame.from_dict(data).eval(expr)) == want
+
+
+def test_not_of_a_number_in_a_python_function_is_refused():
+    # Python reads `not 5` as False, not as pandas' bitwise not.
+    from dftracer.utils._transpile import transpile
+
+    def f(r):
+        return not 5
+
+    with pytest.raises(DFTUtilsTranspileError, match="not of a number"):
+        transpile(f, ["x"])
+
+
+def test_a_folded_constant_may_pass_int64_on_the_way():
+    data = {"x": [1, 2]}
+    want = pd.DataFrame(data).eval("x + -2**63", engine="python").tolist()
+    assert _values(DataFrame.from_dict(data).eval("x + -2**63")) == want
+    with pytest.raises(DFTUtilsTranspileError, match="does not fit in int64"):
+        DataFrame.from_dict(data).eval("x + 2**63")
 
 
 def test_not_of_a_null_int_is_null():

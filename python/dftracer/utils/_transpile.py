@@ -269,7 +269,7 @@ class _Lowering:
             raise DFTUtilsTranspileError(f"attribute .{n.attr} is not a row field")
         if isinstance(n, ast.BinOp):
             v = self.constant(n)
-            return lit(v) if v is not None else self.binop(n)
+            return lit(_int64(v)) if v is not None else self.binop(n)
         if isinstance(n, ast.UnaryOp):
             v = self.constant(n)
             if v is not None:
@@ -344,6 +344,15 @@ class _Lowering:
                     "/": operator.truediv,
                 }[op](left, right),
             )
+        if (
+            self.pandas
+            and isinstance(n.op, (ast.FloorDiv, ast.Mod))
+            and isinstance(left, Expr)
+            and isinstance(right, int)
+            and right == 0
+            and self.is_int(n.left)
+        ):
+            return left * 0  # pandas gives 0 for an integer // 0 or % 0, null stays null
         if isinstance(n.op, ast.FloorDiv):
             # The engine floors as Python does: toward -inf, 1.0 // 0.1 is 9.0.
             return cast("Expr", left // right)
@@ -417,7 +426,7 @@ class _Lowering:
         """A Python number for a constant subtree, else an Expr."""
         v = self.constant(n)
         if v is not None:
-            return v
+            return _int64(v) if isinstance(n, (ast.BinOp, ast.UnaryOp)) else v
         return self.expr(n)
 
     def constant(self, n: ast.expr) -> int | float | str | None:
@@ -437,7 +446,14 @@ class _Lowering:
             if isinstance(v, (int, float)):
                 return -v if isinstance(n.op, ast.USub) else v
         if isinstance(n, ast.BinOp) and type(n.op) in _FOLD:
-            return _fold(_FOLD[type(n.op)], self.constant(n.left), self.constant(n.right))
+            a = self.constant(n.left)
+            b = self.constant(n.right) if isinstance(a, (int, float)) else None
+            try:
+                return _fold(_FOLD[type(n.op)], a, b)
+            except ZeroDivisionError:
+                if self.pandas:
+                    raise
+                return None  # a Python function may never run this branch
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Invert):
             flag = self.bool_value(n.operand)
             if flag is not None and any(isinstance(m, ast.Name) for m in ast.walk(n.operand)):
@@ -459,11 +475,11 @@ class _Lowering:
         """``~v`` of a signed integer value; pandas reads ``not`` as ``~`` too."""
         if is_not and not self.pandas:
             raise DFTUtilsTranspileError("not of a number has no engine form")
-        if not self.is_int(operand):
-            raise TypeError("ufunc 'invert' not supported for a float")
-        name = self.field_name(operand)
-        if name is not None and name in self.unsigned:
+        names = [self.field_name(m) for m in ast.walk(operand) if isinstance(m, ast.expr)]
+        if any(name in self.unsigned for name in names if name is not None):
             raise DFTUtilsTranspileError("~ of an unsigned column has no engine form")
+        if not self.is_int(operand):
+            raise TypeError("ufunc 'invert' not supported for the input types")
         # -1 - v is ~v and never overflows a signed 64-bit value.
         return -1 - self.expr(operand)
 
@@ -1375,9 +1391,49 @@ def _fold(
         v = op(a, b)
     except OverflowError:
         return None
-    if isinstance(v, int) and -(2**63) <= v < 2**63:
+    # A step may pass int64, as 2**63 does in -2**63; _int64 checks the end value.
+    if isinstance(v, int) and -(2**64) <= v <= 2**64:
         return v
     return v if isinstance(v, float) else None
+
+
+def _int64(v: int | float | str) -> int | float | str:
+    """``v``, refused when a folded integer does not fit in int64."""
+    if isinstance(v, int) and not -(2**63) <= v < 2**63:
+        raise DFTUtilsTranspileError(f"the constant {v} does not fit in int64")
+    return v
+
+
+def fold_constant(node: ast.expr, values: Mapping[str, object]) -> int | float | bool | None:
+    """The number that eval text ``node`` of constants and number ``values``
+    gives, as pandas computes it before a call (``2 * 3``, ``-@n``, ``not 1``),
+    else None."""
+    if isinstance(node, ast.Constant):
+        given = node.value
+        return given if isinstance(given, (int, float)) else None
+    if isinstance(node, ast.Name):
+        held = values.get(node.id)
+        return held if isinstance(held, (int, float)) else None
+    if isinstance(node, ast.UnaryOp):
+        v = fold_constant(node.operand, values)
+        if v is None:
+            return None
+        if isinstance(node.op, ast.USub):
+            return -v
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        if isinstance(node.op, ast.Not) and isinstance(v, bool):
+            return not v  # a Bool stays a logical not, as in bool_value
+        if isinstance(v, int) and not isinstance(v, bool):
+            return ~v  # pandas reads `not` as `~`
+        return None
+    if isinstance(node, ast.BinOp) and type(node.op) in _FOLD:
+        a = fold_constant(node.left, values)
+        b = fold_constant(node.right, values) if a is not None else None
+        if isinstance(a, bool) or isinstance(b, bool):
+            return None
+        return _fold(_FOLD[type(node.op)], a, b)
+    return None
 
 
 _KIND_NAME = {"num": "number", "bool": "Bool", "text": "text"}
