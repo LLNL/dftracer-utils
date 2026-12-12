@@ -40,6 +40,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Sequence,
+    TypeVar,
     Union,
     cast,
 )
@@ -1037,7 +1038,7 @@ class _Lowering:
                 )
             for v in given:
                 gap = _missing_kind(v)
-                values.append(v if gap is None else gap)
+                values.append(_int64(v, top=2**64) if gap is None else gap)
             pandas_held = isinstance(given, _Held) and type(given.original).__module__.startswith(
                 "pandas"
             )
@@ -1127,7 +1128,7 @@ class _Lowering:
         v = self.constant(node)
         if not isinstance(v, (int, float)):
             raise DFTUtilsTranspileError(f"{what} needs a number")
-        return cast("int | float", _int64(v))
+        return _int64(v)
 
     def _null(self) -> Expr:
         self.uses_null = True
@@ -1397,7 +1398,10 @@ def _fold(
     return v if isinstance(v, float) else None
 
 
-def _int64(v: int | float | str, top: int = 2**63) -> int | float | str:
+_V = TypeVar("_V")
+
+
+def _int64(v: _V, top: int = 2**63) -> _V:
     """``v``, refused when a folded integer is below int64 or not below ``top``."""
     if isinstance(v, int) and not -(2**63) <= v < top:
         raise DFTUtilsTranspileError(f"the constant {v} is out of the integer range")
@@ -1414,8 +1418,8 @@ def fold_constant(node: ast.expr, values: Mapping[str, object]) -> int | float |
     if isinstance(node, ast.Name):
         held = values.get(node.id)
         item = getattr(held, "item", None)
-        if type(held).__module__ == "numpy" and callable(item):
-            held = item()  # a NumPy scalar as its Python number
+        if getattr(held, "shape", None) == () and callable(item):
+            held = item()  # a NumPy scalar as its Python number; an array stays
         return held if isinstance(held, (int, float)) else None
     if isinstance(node, ast.UnaryOp):
         v = fold_constant(node.operand, values)

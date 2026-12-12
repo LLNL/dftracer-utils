@@ -880,6 +880,20 @@ def test_an_isin_item_up_to_the_uint64_limit_is_a_value():
         assert _values(DataFrame.from_dict(data).eval(expr)) == want
 
 
+@pytest.mark.parametrize("n", [np.array([1, 2]), np.array([3])])
+def test_arithmetic_on_a_numpy_array_in_a_call_argument_is_refused(n):
+    ours = DataFrame.from_dict({"x": [1, 2]})
+    for expr in ("x + @h(@n * 2)", "x + @h(-@n)"):
+        with pytest.raises(DFTUtilsTranspileError):
+            ours.eval(expr, local_dict={"h": lambda a: 0, "n": n})
+
+
+def test_an_isin_list_variable_past_uint64_is_refused():
+    ours = DataFrame.from_dict({"x": [1, 2]})
+    with pytest.raises(DFTUtilsTranspileError, match="out of the integer range"):
+        ours.eval("x.isin(@l)", local_dict={"l": [2**64]})
+
+
 def test_not_of_a_null_int_is_null():
     ours = DataFrame.from_dict({"x": [1, None]})
     assert _values(ours.eval("not x")) == [-2, None]
