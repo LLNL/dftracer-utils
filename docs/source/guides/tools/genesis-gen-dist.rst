@@ -48,6 +48,10 @@ When the executions of one list differ in other counters, such as
 the name without ``:device=N``.
 An execution has the other counters of all its processes, so a process whose
 GPU counters did not record stays in its run.
+The counters of dftracer's ``GPU_COUNTER`` events (HIP counter mode) are other
+counters too, such as ``SQ_WAVES``.
+So each GPU counter pass is a set of its own, such as
+``SQ_INSTS_VALU+SQ_WAVES``, and a run with no counters keeps the name ``none``.
 A counter name gets a ``\`` before each ``+`` or ``\`` in it, and before the
 whole name when it is ``none``, the name of a list with no counters.
 In every layout, a set whose run times do not form one unbroken span mixes
@@ -366,6 +370,27 @@ per call:
   counters are left out; the node-wide ``cpu`` counter is kept.
 - Matrix CUDA API events carry a clock that is not aligned with the trace,
   so they appear as depth-0 records with durations only.
+
+GPU counters of dftracer's HIP counter mode are measured per kernel launch,
+so they are not attributed:
+
+- Each ``GPU_COUNTER`` event is one launch, with the value of each counter
+  for that launch.
+  The launch is a ``func`` record with ``"cat":"GPU_COUNTER"`` under the host
+  call open at its start, so the ``count`` of the record is its launches.
+- Each counter of the launches of one call path is a ``counter`` record with
+  ``"scope":"pid"`` and ``"kind":"delta"``, whose ``metric`` is the counter
+  name, such as ``SQ_WAVES``.
+  ``v.sum`` is the exact sum over the launches, and ``v.n``, the percentiles
+  and the sketch are over the value of each launch.
+- Level counters (``SQ_*LEVEL*`` and ``SQ_ACCUM_PREV*``) read how much is in
+  flight, so their sum is not a count.
+  They have ``"kind":"gauge"`` and no ``sum``.
+  ``v.avg`` times ``v.n`` gives the sum when a formula needs it.
+- The launches run one at a time in this mode, so their ``ts`` and ``dur``
+  are not the kernel's real times.
+  So no PAPI or host counter is credited to them, and the kernel time comes
+  from the ``KERNEL_DISPATCH`` records of a run without GPU counters.
 
 Percentiles come from a mergeable sketch with 1% relative accuracy, stated
 as ``sketch_accuracy`` in each ``run`` line.

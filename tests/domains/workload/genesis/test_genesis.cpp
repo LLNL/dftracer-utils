@@ -136,12 +136,11 @@ dstd::Vector<dstd::String> lines_of(dstd::StringView text) {
     return out;
 }
 
-// The first line of `gtype` holding every needle, or "" when absent.
-dstd::String find_line(const GroupResult& r, dstd::String type,
-                       dstd::Vector<dstd::String> needles) {
-    REQUIRE(r.runs.size() == 1);
-    const dstd::String prefix = R"({"gtype":")" + type + R"(",)";
-    for (const auto& l : lines_of(r.runs[0].lines())) {
+// The first line of `text` with `gtype` holding every needle, or "".
+dstd::String line_in(dstd::StringView text, dstd::StringView type,
+                     dstd::Vector<dstd::String> needles) {
+    const dstd::String prefix = dstd::fmt<"{\"gtype\":\"{}\",">(type);
+    for (const auto& l : lines_of(text)) {
         if (l.rfind(prefix, 0) != 0) continue;
         if (std::all_of(needles.begin(), needles.end(), [&](const auto& n) {
                 return l.find(n) != dstd::String::npos;
@@ -149,6 +148,21 @@ dstd::String find_line(const GroupResult& r, dstd::String type,
             return l;
     }
     return "";
+}
+
+// The counter line of `path` and `metric` in `text`, or "".
+dstd::String counter_in(dstd::StringView text, dstd::StringView path,
+                        dstd::StringView metric) {
+    return line_in(text, "counter",
+                   {dstd::fmt<"\"path\":\"{}\",">(path),
+                    dstd::fmt<"\"metric\":\"{}\",">(metric)});
+}
+
+// The first line of `gtype` holding every needle, or "" when absent.
+dstd::String find_line(const GroupResult& r, dstd::String type,
+                       dstd::Vector<dstd::String> needles) {
+    REQUIRE(r.runs.size() == 1);
+    return line_in(r.runs[0].lines(), type, std::move(needles));
 }
 
 // The func record of `path`, or "" when absent.
@@ -159,9 +173,8 @@ dstd::String record(const GroupResult& r, dstd::String path) {
 // The counter record of `path` and `metric`, or "" when absent.
 dstd::String counter(const GroupResult& r, dstd::String path,
                      dstd::String metric) {
-    return find_line(
-        r, "counter",
-        {R"("path":")" + path + R"(",)", R"("metric":")" + metric + R"(",)"});
+    REQUIRE(r.runs.size() == 1);
+    return counter_in(r.runs[0].lines(), path, metric);
 }
 
 simdjson::dom::element at(simdjson::dom::parser& p, dstd::StringView line,
@@ -645,6 +658,212 @@ TEST_CASE("a native counter does not rename a path-only PAPI set") {
           dstd::String::npos);
     CHECK(r.runs[1].lines().find(R"("papi_set":"PAPI_B")") !=
           dstd::String::npos);
+}
+
+namespace {
+
+// One GPU_COUNTER launch of `kernel` on rocprofiler's thread 9, with the
+// launch fields dftracer writes and `counters` (such as "\"SQ_WAVES\":4").
+dstd::String launch(std::int64_t pid, std::int64_t dispatch,
+                    dstd::StringView kernel, std::int64_t ts,
+                    dstd::StringView counters) {
+    return call(pid, 9, kernel, ts, 1, "GPU_COUNTER",
+                dstd::fmt<",\"dispatch_id\":{},\"node_id\":4,\"kernel_id\":7,"
+                          "\"queue_id\":2,\"correlation_id\":{},\"grid_x\":256,"
+                          "\"grid_y\":1,\"grid_z\":1,\"workgroup_x\":256,"
+                          "\"workgroup_y\":1,\"workgroup_z\":1,{}">(
+                    dispatch, dispatch, counters));
+}
+
+// The lines of the run whose papi_set is `set`, or "" when there is none.
+dstd::String run_lines(const GroupResult& r, dstd::StringView set) {
+    const dstd::String key = dstd::fmt<"\"papi_set\":\"{}\",">(set);
+    for (const auto& run : r.runs) {
+        dstd::String all = run.lines();
+        if (lines_of(all).at(0).find(key) != dstd::String::npos) return all;
+    }
+    return "";
+}
+
+// A toy app run 4 times: a timing run with no counters, a PAPI run and two
+// GPU counter passes. Every run has main and the kernels kern (twice) and
+// kern2, and the host reads GPU power.
+dstd::String toy_app_runs() {
+    auto timing = [](std::int64_t pid, std::int64_t t) {
+        return call(pid, pid, "main", t, 100) +
+               call(pid, 50, "kern", t + 10, 5, "KERNEL_DISPATCH",
+                    dstd::fmt<",\"tid\":{}">(pid)) +
+               call(pid, 50, "kern", t + 20, 5, "KERNEL_DISPATCH",
+                    dstd::fmt<",\"tid\":{}">(pid)) +
+               call(pid, 50, "kern2", t + 30, 5, "KERNEL_DISPATCH",
+                    dstd::fmt<",\"tid\":{}">(pid));
+    };
+    dstd::String out;
+    for (std::int64_t t = 0; t <= 800; t += 100)
+        out += host("gpu", "power.socket_0", t, R"("GPU_0":100)");
+    out += rank(1, 0, 100) + timing(1, 0);
+    out += rank(2, 200, 300) + papi(2, 200, "PAPI_A", 0) +
+           papi(2, 300, "PAPI_A", 50) + timing(2, 200);
+    out += rank(3, 400, 500) + call(3, 3, "main", 400, 100) +
+           launch(3, 1, "kern", 410, R"("SQ_WAVES":4,"SQ_INSTS_VALU":100)") +
+           launch(3, 2, "kern", 420, R"("SQ_WAVES":6,"SQ_INSTS_VALU":50)") +
+           launch(3, 3, "kern2", 430, R"("SQ_WAVES":1,"SQ_INSTS_VALU":7)");
+    out +=
+        rank(4, 600, 700) + call(4, 4, "main", 600, 100) +
+        launch(4, 1, "kern", 610,
+               R"("GRBM_GUI_ACTIVE":10,"SQ_LEVEL_WAVES":2)") +
+        launch(4, 2, "kern", 620,
+               R"("GRBM_GUI_ACTIVE":30,"SQ_LEVEL_WAVES":4)") +
+        launch(4, 3, "kern2", 630, R"("GRBM_GUI_ACTIVE":5,"SQ_LEVEL_WAVES":0)");
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("timing, PAPI and GPU counter runs of one app are all written") {
+    dftu_utils_test::ScopedTestDir d("genesis_gpu_counter_runs");
+    const dstd::Path c = d.path() / "laghos" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz", toy_app_runs());
+    auto r = process_only(d);
+    for (const auto& s : r.skips) MESSAGE(s.reason);
+    CHECK(r.skips.empty());
+    REQUIRE(r.runs.size() == 4);
+    const dstd::String timing = run_lines(r, "none");
+    const dstd::String cpu = run_lines(r, "PAPI_A");
+    const dstd::String gpu1 = run_lines(r, "SQ_INSTS_VALU+SQ_WAVES");
+    const dstd::String gpu2 = run_lines(r, "GRBM_GUI_ACTIVE+SQ_LEVEL_WAVES");
+    REQUIRE_FALSE(timing.empty());
+    REQUIRE_FALSE(cpu.empty());
+    REQUIRE_FALSE(gpu1.empty());
+    REQUIRE_FALSE(gpu2.empty());
+
+    // The timing runs keep their kernel times and their power.
+    const auto kern = line_in(timing, "func", {R"("path":"main;kern",)"});
+    CHECK(str(kern, "/cat") == "KERNEL_DISPATCH");
+    CHECK(num(kern, "/count") == 2);
+    CHECK_FALSE(
+        counter_in(timing, "main;kern", "gpu.power.socket_0.GPU_0").empty());
+    CHECK_FALSE(counter_in(cpu, "main;kern", "PAPI_A").empty());
+
+    // Exact sums per kernel and stats per launch.
+    const auto waves = counter_in(gpu1, "main;kern", "SQ_WAVES");
+    REQUIRE_FALSE(waves.empty());
+    CHECK(str(waves, "/scope") == "pid");
+    CHECK(str(waves, "/kind") == "delta");
+    CHECK(str(waves, "/name") == "kern");
+    CHECK(num(waves, "/v/n") == 2);
+    CHECK(num(waves, "/v/sum") == 10);
+    CHECK(num(waves, "/v/min") == 4);
+    CHECK(num(waves, "/v/max") == 6);
+    CHECK(num(waves, "/v/avg") == 5);
+    CHECK(num(counter_in(gpu1, "main;kern", "SQ_INSTS_VALU"), "/v/sum") == 150);
+    CHECK(num(counter_in(gpu1, "main;kern2", "SQ_WAVES"), "/v/sum") == 1);
+    CHECK(num(counter_in(gpu2, "main;kern", "GRBM_GUI_ACTIVE"), "/v/sum") ==
+          40);
+
+    // A level counter is kept per launch but has no sum.
+    const auto level = counter_in(gpu2, "main;kern", "SQ_LEVEL_WAVES");
+    REQUIRE_FALSE(level.empty());
+    CHECK(str(level, "/kind") == "gauge");
+    CHECK_FALSE(has(level, "/v/sum"));
+    CHECK(num(level, "/v/avg") == 3);
+
+    // The launches are func records of their own cat, with no counters but
+    // their own: their times are not the kernel's real time.
+    const auto launches = line_in(gpu1, "func", {R"("path":"main;kern",)"});
+    CHECK(str(launches, "/cat") == "GPU_COUNTER");
+    CHECK(num(launches, "/count") == 2);
+    CHECK(counter_in(gpu1, "main;kern", "gpu.power.socket_0.GPU_0").empty());
+    CHECK_FALSE(counter_in(gpu1, "main", "gpu.power.socket_0.GPU_0").empty());
+    for (const auto* meta : {"dispatch_id", "node_id", "kernel_id", "queue_id",
+                             "correlation_id", "grid_x", "workgroup_z"})
+        CHECK(counter_in(gpu1, "main;kern", meta).empty());
+}
+
+TEST_CASE("a run with no counters is not skipped beside GPU counter runs") {
+    // GPU counter runs have no PAPI counters, so their processes were counted
+    // with the timing run's: "expected 1 processes, found 3".
+    dftu_utils_test::ScopedTestDir d("genesis_gpu_counter_none");
+    const dstd::Path c = d.path() / "laghos" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             rank(1, 0, 100) + call(1, 1, "main", 0, 100) + rank(2, 200, 300) +
+                 launch(2, 1, "kern", 210, R"("SQ_WAVES":4)") +
+                 rank(3, 400, 500) +
+                 launch(3, 1, "kern", 410, R"("GRBM_GUI_ACTIVE":4)"));
+    auto r = process_only(d);
+    CHECK_FALSE(skipped_with(r, "processes"));
+    CHECK(r.skips.empty());
+    REQUIRE(r.runs.size() == 3);
+    CHECK_FALSE(run_lines(r, "none").empty());
+    CHECK(num(counter_in(run_lines(r, "SQ_WAVES"), "kern", "SQ_WAVES"),
+              "/v/sum") == 4);
+}
+
+TEST_CASE("a GPU counter launch outside its process keeps its counters") {
+    dftu_utils_test::ScopedTestDir d("genesis_gpu_counter_outside");
+    matrix_run(d, 1,
+               rank(1, 100, 200) + call(1, 1, "main", 100, 100) +
+                   launch(1, 1, "kern", 10, R"("SQ_WAVES":3)") +
+                   launch(1, 2, "kern", 150, R"("SQ_WAVES":5)"));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    CHECK(num(counter(r, "kern", "SQ_WAVES"), "/v/sum") == 3);
+    CHECK(num(counter(r, "main;kern", "SQ_WAVES"), "/v/sum") == 5);
+}
+
+TEST_CASE("a lone GPU counter pass is named by its counters, not none") {
+    // Named none, it would get the run id of a timing run of the same app.
+    dftu_utils_test::ScopedTestDir d("genesis_gpu_counter_alone");
+    const dstd::Path c = d.path() / "laghos" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             rank(1, 0, 100) + launch(1, 1, "kern", 10, R"("SQ_WAVES":4)"));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 1);
+    CHECK_FALSE(run_lines(r, "SQ_WAVES").empty());
+}
+
+TEST_CASE("GPU counters of ranks in two files add up per kernel") {
+    // Two ranks per run and two files, so launches are remapped from each
+    // file and merged from the parts the ranks are walked in.
+    dftu_utils_test::ScopedTestDir d("genesis_gpu_counter_files");
+    const dstd::Path c = d.path() / "laghos" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_2" / "compacted";
+    auto timing = [](std::int64_t pid, std::int64_t t) {
+        return rank(pid, t, t + 100) + call(pid, pid, "main", t, 100) +
+               call(pid, pid, dstd::fmt<"io{}">(pid), t + 1, 1, "POSIX");
+    };
+    auto pass = [](std::int64_t pid, std::int64_t t, std::int64_t waves) {
+        return rank(pid, t, t + 100) + call(pid, pid, "main", t, 100) +
+               launch(pid, 1, "kern", t + 10,
+                      dstd::fmt<R"("SQ_WAVES":{},"SQ_LEVEL_WAVES":{})">(
+                          waves, 2 * waves)) +
+               launch(pid, 2, "kern", t + 20,
+                      dstd::fmt<R"("SQ_LEVEL_WAVES":{},"SQ_WAVES":{})">(
+                          2 * (waves + 1), waves + 1));
+    };
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             timing(1, 0) + timing(2, 0) + pass(3, 1000, 10));
+    write_gz(c / "app-2_chunk0.pfw.gz", pass(4, 1000, 100));
+    auto r = process_only(d);
+    for (const auto& s : r.skips) MESSAGE(s.reason);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 2);
+    CHECK_FALSE(run_lines(r, "none").empty());
+    const dstd::String gpu = run_lines(r, "SQ_LEVEL_WAVES+SQ_WAVES");
+    const auto waves = counter_in(gpu, "main;kern", "SQ_WAVES");
+    CHECK(num(waves, "/v/n") == 4);
+    CHECK(num(waves, "/v/sum") == 10 + 11 + 100 + 101);
+    CHECK(num(waves, "/v/max") == 101);
+    const auto level = counter_in(gpu, "main;kern", "SQ_LEVEL_WAVES");
+    CHECK(str(level, "/kind") == "gauge");
+    CHECK(num(level, "/v/n") == 4);
+    CHECK(num(level, "/v/max") == 202);
+    CHECK(num(level, "/v/avg") == doctest::Approx(2 * 222 / 4.0));
+    CHECK_FALSE(has(level, "/v/sum"));
 }
 
 TEST_CASE("a matrix summary without app and system takes them from the path") {

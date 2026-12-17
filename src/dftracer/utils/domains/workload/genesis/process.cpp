@@ -84,7 +84,7 @@ struct Call {
     std::uint32_t proc;
     std::uint32_t name;
     std::uint32_t cat;
-    bool gpu;  // carries args.tid or args.correlation_id
+    bool gpu;  // carries args.tid or args.correlation_id, or is a launch
     std::uint8_t pad[3]{};
 };
 static_assert(std::has_unique_object_representations_v<Call>);
@@ -387,6 +387,33 @@ dstd::StringView get_sv(simdjson::dom::object o, dstd::StringView key) {
     return v;
 }
 
+// dftracer's HIP counter mode writes one event of this cat per kernel launch,
+// with each counter's value for the launch in args.
+constexpr dstd::StringView GPU_COUNTER_CAT = "GPU_COUNTER";
+
+// The args of a GPU_COUNTER event that describe the launch, not a counter.
+bool is_launch_field(dstd::StringView key) {
+    static constexpr dstd::StringView FIELDS[] = {
+        "hhash",      "tid",      "dispatch_id",    "node_id",
+        "kernel_id",  "queue_id", "correlation_id", "grid_x",
+        "grid_y",     "grid_z",   "workgroup_x",    "workgroup_y",
+        "workgroup_z"};
+    // Every field starts with a lower-case letter, so an upper-case counter
+    // name such as SQ_WAVES skips the scan.
+    if (key.empty() || key.front() < 'a' || key.front() > 'z') return false;
+    return std::find(std::begin(FIELDS), std::end(FIELDS), key) !=
+           std::end(FIELDS);
+}
+
+// rocprofiler level counters read how much is in flight, and
+// SQ_ACCUM_PREV_HIRES sums one of them, so their sum over launches is not a
+// count.
+bool is_level_counter(dstd::StringView name) {
+    return name.starts_with("SQ_") &&
+           (name.find("LEVEL") != dstd::StringView::npos ||
+            name.starts_with("SQ_ACCUM_PREV"));
+}
+
 bool is_per_core_cpu(dstd::StringView name) {
     return name.size() > 4 && name.starts_with("cpu-");
 }
@@ -536,6 +563,13 @@ void append_stats(string_builder& sb, const Stats& s, bool with_n,
     sb.end_object();
 }
 
+struct GpuLaunch {
+    std::uint64_t call;
+    std::uint64_t first;
+    std::uint32_t keys;
+    std::uint32_t pad = 0;
+};
+
 class GroupReader {
    public:
     struct Chunk {
@@ -599,8 +633,35 @@ class GroupReader {
         host_hash.merge(o.host_hash);
         for (const auto& [p, tid] : o.gpu_threads)
             gpu_threads.emplace(m.pid[p], tid);
+        absorb_launches(o, m);
         return m;
     }
+
+    // The launch of the call with group sequence number `seq`, or null when
+    // that call is not a GPU_COUNTER launch with counters.
+    const GpuLaunch* gpu_launch(std::uint64_t seq) const {
+        const auto it = std::lower_bound(
+            gpu_launches.begin(), gpu_launches.end(), seq,
+            [](const GpuLaunch& l, std::uint64_t s) { return l.call < s; });
+        if (it == gpu_launches.end() || it->call != seq) return nullptr;
+        return &*it;
+    }
+
+    // Frees the launches once the walk has read them; the output does not
+    // need them, and their charge ends with the file readers.
+    void drop_launches() {
+        dstd::Vector<GpuLaunch>().swap(gpu_launches);
+        dstd::Vector<double>().swap(gpu_values);
+    }
+
+    // The id of `s` in `strings`, or NO_STRING.
+    std::uint32_t find_string(dstd::StringView s) const {
+        const auto it = string_ids_.find(s);
+        return it == string_ids_.end() ? NO_STRING : it->second;
+    }
+
+    static constexpr std::uint32_t NO_STRING =
+        std::numeric_limits<std::uint32_t>::max();
 
     void finish() {
         for (auto& [_, h] : hosts)
@@ -671,19 +732,92 @@ class GroupReader {
     dstd::Map<dstd::String, dstd::String> host_hash;
     dstd::Vector<Chunk> chunks;
     dstd::Set<dstd::Pair<std::uint32_t, std::int64_t>> gpu_threads;
+    // GPU_COUNTER launches in call order. `call` counts the calls of the
+    // reader, and after absorb() the calls of the group, as SortRec::seq.
+    // The values of a launch are gpu_values[first, first + its key count).
+    dstd::Vector<GpuLaunch> gpu_launches;
+    dstd::Vector<double> gpu_values;
+    // Counter name ids of each distinct key list.
+    dstd::Vector<dstd::Vector<std::uint32_t>> gpu_keys;
 
    private:
-    // The samples stay charged to the reader they were read by, which lives
-    // until the group is done, so moving them counts them once.
-    static void append(Series& dst, Series& src) {
-        dst.kind = src.kind;
-        if (dst.samples.empty()) {
-            dst.samples = std::move(src.samples);
+    std::uint32_t key_list(dstd::Span<const std::uint32_t> keys) {
+        if (last_keys_ < gpu_keys.size() &&
+            std::equal(keys.begin(), keys.end(), gpu_keys[last_keys_].begin(),
+                       gpu_keys[last_keys_].end()))
+            return last_keys_;
+        dstd::Vector<std::uint32_t> list(keys.begin(), keys.end());
+        auto [it, fresh] = gpu_key_ids_.try_emplace(
+            list, static_cast<std::uint32_t>(gpu_keys.size()));
+        if (fresh) gpu_keys.push_back(std::move(list));
+        last_keys_ = it->second;
+        return it->second;
+    }
+
+    // Keeps the counter values of one launch of process `p`, and names its
+    // counters among the process's other counters, so the run that measured
+    // them is a set of its own.
+    GResult<void> add_launch(std::uint32_t p, simdjson::dom::object args) {
+        launch_keys_.clear();
+        const std::size_t first = gpu_values.size();
+        for (auto [k, v] : args) {
+            if (is_launch_field(k)) continue;
+            const auto num = get_number(v);
+            if (!num) continue;
+            launch_keys_.push_back(intern(k));
+            gpu_values.push_back(*num);
+        }
+        if (launch_keys_.empty()) return {};
+        if (auto st = charge_.take(
+                sizeof(GpuLaunch) + launch_keys_.size() * sizeof(double),
+                "GPU counter values");
+            !st)
+            return st;
+        const std::uint32_t keys = key_list(launch_keys_);
+        gpu_launches.push_back({calls_, first, keys});
+        if (gpu_named_.emplace(p, keys).second)
+            for (const std::uint32_t k : gpu_keys[keys])
+                add_name(procs[p].other_names, strings[k]);
+        return {};
+    }
+
+    void absorb_launches(GroupReader& o, const IdMap& m) {
+        dstd::Vector<std::uint32_t> keys(o.gpu_keys.size());
+        dstd::Vector<std::uint32_t> ids;
+        for (std::size_t i = 0; i < o.gpu_keys.size(); ++i) {
+            ids.clear();
+            for (const std::uint32_t k : o.gpu_keys[i]) ids.push_back(m.sid[k]);
+            keys[i] = key_list(ids);
+        }
+        const std::uint64_t first = gpu_values.size();
+        const std::uint64_t base = absorbed_calls_;
+        absorbed_calls_ += o.calls_;
+        if (o.gpu_launches.empty()) return;
+        append_drain(gpu_values, o.gpu_values);
+        for (GpuLaunch& l : o.gpu_launches) {
+            l.call += base;
+            l.first += first;
+            l.keys = keys[l.keys];
+        }
+        append_drain(gpu_launches, o.gpu_launches);
+    }
+
+    // Moves `src` to the end of `dst` and frees it. The items stay charged
+    // to the reader they were read by, which lives until the group is done,
+    // so moving them counts them once.
+    template <class T>
+    static void append_drain(dstd::Vector<T>& dst, dstd::Vector<T>& src) {
+        if (dst.empty()) {
+            dst = std::move(src);
             return;
         }
-        dst.samples.insert(dst.samples.end(), src.samples.begin(),
-                           src.samples.end());
-        dstd::Vector<dstd::Pair<std::int64_t, double>>().swap(src.samples);
+        dst.insert(dst.end(), src.begin(), src.end());
+        dstd::Vector<T>().swap(src);
+    }
+
+    static void append(Series& dst, Series& src) {
+        dst.kind = src.kind;
+        append_drain(dst.samples, src.samples);
     }
 
     static void sort_series(Series& s) {
@@ -822,13 +956,19 @@ class GroupReader {
                 const std::int64_t tid = f.tid ? get_i64(*f.tid) : 0;
                 const std::int64_t host_tid =
                     f.arg_tid ? get_i64(*f.arg_tid) : -1;
-                const bool gpu = host_tid >= 0 || f.correlation_id;
+                // A launch never opens a scope, because its times are not the
+                // kernel's real ones.
+                const bool launch = cat == GPU_COUNTER_CAT;
+                const bool gpu = host_tid >= 0 || f.correlation_id || launch;
                 const std::int64_t dur = f.dur ? get_i64(*f.dur) : 0;
                 procs[p].active = true;
                 if (gpu) gpu_threads.emplace(p, tid);
+                if (launch && has_args)
+                    if (auto st = add_launch(p, args); !st) return st;
                 if (cur_.capacity() == 0) cur_.reserve(CHUNK_CALLS);
                 cur_.push_back({tid, host_tid, ts, dur, p, intern(name),
                                 intern(cat), gpu});
+                ++calls_;
                 if (cur_.size() >= CHUNK_CALLS) return seal();
                 return {};
             }
@@ -912,6 +1052,13 @@ class GroupReader {
     simdjson::dom::parser parser_;
     dstd::StringViewMap<std::uint32_t> string_ids_;
     dstd::StringViewMap<dstd::HashMap<std::int64_t, std::uint32_t>> proc_ids_;
+    // Calls read, and calls of the readers absorbed so far.
+    std::uint64_t calls_ = 0;
+    std::uint64_t absorbed_calls_ = 0;
+    dstd::Map<dstd::Vector<std::uint32_t>, std::uint32_t> gpu_key_ids_;
+    std::uint32_t last_keys_ = NO_STRING;
+    dstd::Set<dstd::Pair<std::uint32_t, std::uint32_t>> gpu_named_;
+    dstd::Vector<std::uint32_t> launch_keys_;
 };
 
 void append_run_keys(string_builder& sb, dstd::StringView id,
@@ -944,7 +1091,8 @@ class SetAcc {
           set_(set),
           charge_(mem),
           spec_(&g.sets[static_cast<std::size_t>(set)]),
-          ppn_(static_cast<double>(spec_->keys.ppn)) {
+          ppn_(static_cast<double>(spec_->keys.ppn)),
+          launch_cat_(r.find_string(GPU_COUNTER_CAT)) {
         if (!check_procs) return;
         auto st = check();
         if (!st) failed_ = st.error();
@@ -1118,8 +1266,10 @@ class SetAcc {
             if (!id) return;
             PathRec& rec = *recs_[*id];
             rec.first_ts = std::min(rec.first_ts, s.ts);
-            charge_growth(rec.dur.add(static_cast<double>(s.dur)),
-                          "duration statistics");
+            if (charge_growth(rec.dur.add(static_cast<double>(s.dur)),
+                              "duration statistics") &&
+                s.cat == launch_cat_)
+                add_launch(rec, s.seq);
             return;
         }
         if (!lane_open_ || s.proc != lane_proc_ || s.lane != lane_id_)
@@ -1253,32 +1403,65 @@ class SetAcc {
         if (!charge_growth(rec.dur.add(static_cast<double>(s.dur)),
                            "duration statistics"))
             return dstd::nullopt;
+        // A launch takes only its own counters. Its times are not the
+        // kernel's real ones, so no series is credited to it by time.
+        if (s.cat == launch_cat_) {
+            if (!add_launch(rec, s.seq)) return dstd::nullopt;
+            return id;
+        }
         for (Source& src : sources_) {
             const SeriesView& series = src.series;
             const auto v = series.kind == Kind::Delta
                                ? prorate(series, s.ts, end, src.cursor)
                                : weighted_mean(series, s.ts, end, src.cursor);
             if (!v) continue;
-            if (rec.counters.size() <= src.id) rec.counters.resize(src.id + 1);
-            auto& acc = rec.counters[src.id];
-            if (!acc) {
-                if (auto st = charge_.take(sizeof(CounterAcc) + sizeof(void*),
-                                           "counter statistics");
-                    !st) {
-                    fail_with(st.error());
-                    return dstd::nullopt;
-                }
-                acc = dstd::make_unique<CounterAcc>(
-                    CounterAcc{src.scope, series.kind, {}});
-            }
-            if (!charge_growth(acc->stats.add(src.scope == Scope::Host &&
-                                                      series.kind == Kind::Delta
-                                                  ? *v / ppn_
-                                                  : *v),
-                               "counter statistics"))
+            if (!add_value(
+                    rec, src.id, src.scope, series.kind,
+                    src.scope == Scope::Host && series.kind == Kind::Delta
+                        ? *v / ppn_
+                        : *v))
                 return dstd::nullopt;
         }
         return id;
+    }
+
+    // Adds `v` to counter `id` of `rec`, whose accumulator is made on first
+    // use; false once over the share.
+    bool add_value(PathRec& rec, std::uint32_t id, Scope scope, Kind kind,
+                   double v) {
+        if (rec.counters.size() <= id) rec.counters.resize(id + 1);
+        auto& acc = rec.counters[id];
+        if (!acc) {
+            if (auto st = charge_.take(sizeof(CounterAcc) + sizeof(void*),
+                                       "counter statistics");
+                !st) {
+                fail_with(st.error());
+                return false;
+            }
+            acc = dstd::make_unique<CounterAcc>(CounterAcc{scope, kind, {}});
+        }
+        return charge_growth(acc->stats.add(v), "counter statistics");
+    }
+
+    // Adds the counter values of the launch with sequence number `seq` to
+    // `rec`, each exact. A level counter is a gauge, so it has no sum.
+    bool add_launch(PathRec& rec, std::uint64_t seq) {
+        const GpuLaunch* l = r_->gpu_launch(seq);
+        if (!l) return true;
+        const auto& keys = r_->gpu_keys[l->keys];
+        if (launch_cids_.size() <= l->keys) launch_cids_.resize(l->keys + 1);
+        auto& cids = launch_cids_[l->keys];
+        if (cids.empty())
+            for (const std::uint32_t k : keys)
+                cids.emplace_back(counter_id(r_->strings[k]),
+                                  is_level_counter(r_->strings[k])
+                                      ? Kind::Gauge
+                                      : Kind::Delta);
+        for (std::size_t k = 0; k < keys.size(); ++k)
+            if (!add_value(rec, cids[k].first, Scope::Pid, cids[k].second,
+                           r_->gpu_values[l->first + k]))
+                return false;
+        return true;
     }
 
     static constexpr std::uint64_t PATH_NODE_BYTES = 64;
@@ -1299,6 +1482,10 @@ class SetAcc {
     Charge charge_;
     const SetSpec* spec_;
     double ppn_;
+    std::uint32_t launch_cat_;
+    // The counter id and kind of each key of each GPU counter key list,
+    // filled on first use.
+    dstd::Vector<dstd::Vector<dstd::Pair<std::uint32_t, Kind>>> launch_cids_;
     dstd::Optional<GroupError> failed_;
     dstd::Optional<SortRec> fail_at_;
 
@@ -1447,11 +1634,22 @@ void derive_sets(GroupReader& r, RunGroup& g) {
     dstd::Map<Names, dstd::Set<Names>> lists;
     for (const auto& p : r.procs)
         if (p.active) lists[p.papi_names].insert(p.other_names);
+    dstd::Set<dstd::StringView> gpu_counters;
+    for (const auto& keys : r.gpu_keys)
+        for (const std::uint32_t k : keys) gpu_counters.insert(r.strings[k]);
+    const auto has_gpu_counter = [&](const dstd::Set<Names>& lists_of) {
+        for (const auto& names : lists_of)
+            for (const auto& n : names)
+                if (gpu_counters.count(n)) return true;
+        return false;
+    };
     g.sets.clear();
     for (const auto& [papi, others] : lists) {
         // Other counters split a PAPI list only when its executions differ in
         // them, so the names and run ids of CPU-only sets stay as they were.
-        const bool split = others.size() > 1;
+        // GPU_COUNTER names always name their set, so a lone GPU pass is
+        // never named as a run with no counters.
+        const bool split = others.size() > 1 || has_gpu_counter(others);
         for (const auto& other : others) {
             SetSpec spec = tmpl;
             spec.papi_counters = papi;
@@ -1858,6 +2056,7 @@ coro::CoroTask<GroupResult> process_group(coro::Scope& ctx, RunGroup group,
             co_return result;
         }
     }
+    r.drop_launches();
     dstd::Deque<SetAcc>& sets = state->sets;
     sets = std::move(partials[0]);
     for (std::size_t w = 1; w < ways; ++w) {
