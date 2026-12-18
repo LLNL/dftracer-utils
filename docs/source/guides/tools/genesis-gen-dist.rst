@@ -48,6 +48,10 @@ When the executions of one list differ in other counters, such as
 the name without ``:device=N``.
 An execution has the other counters of all its processes, so a process whose
 GPU counters did not record stays in its run.
+The counters of dftracer's ``GPU_COUNTER`` events (HIP counter mode) are other
+counters too, such as ``SQ_WAVES``.
+So each GPU counter pass is a set of its own, such as
+``SQ_INSTS_VALU+SQ_WAVES``, and a run with no counters keeps the name ``none``.
 A counter name gets a ``\`` before each ``+`` or ``\`` in it, and before the
 whole name when it is ``none``, the name of a list with no counters.
 In every layout, a set whose run times do not form one unbroken span mixes
@@ -270,7 +274,7 @@ the frame it returns takes pandas spellings such as masks, ``merge`` and
 
    # The counters of one run, one column per counter.
    ctr = tv.filter((col("gtype") == "counter") & (col("run") == runs["run"][0])).collect()
-   per_path = ctr.pivot_table(index="path", columns="metric", values="v.sum", aggfunc="sum")
+   per_path = ctr.pivot_table(index=["path", "cat"], columns="metric", values="v.sum", aggfunc="sum")
 
 The output is a long format.
 Every line has a ``gtype``, the genesis record type, and a ``run`` id.
@@ -295,16 +299,20 @@ There are three kinds of line:
      - Fields
    * - ``run``
      - run
-     - ``version`` (the format version, 1), ``run``, ``app``, ``system``, ``unique_input``, ``nodes``, ``ppn``, ``papi_set``, ``method``, ``sketch_accuracy``, ``leaf``.
+     - ``version`` (the format version, 0), ``run``, ``app``, ``system``, ``unique_input``, ``nodes``, ``ppn``, ``papi_set``, ``method``, ``sketch_accuracy``, ``leaf``.
        ``summary``, the run's ``summary.json`` when it has one.
    * - ``func``
-     - call path
+     - call path and cat
      - ``run``, ``path`` (call names joined by ``;``), ``parent`` (absent at the root), ``name``, ``cat``, ``depth``.
        ``ts`` (the earliest call start), ``count``, ``dur``.
    * - ``counter``
-     - call path and counter
-     - ``run``, ``path``, ``name`` (the call name), ``metric`` (the counter name).
+     - call path, cat and counter
+     - ``run``, ``path``, ``name`` (the call name), ``cat``, ``metric`` (the counter name).
        ``scope`` (``pid`` or ``host``), ``kind`` (``delta`` or ``gauge``), ``v``.
+
+``path`` and ``cat`` together name a record.
+So a host call and a kernel of the same name under the same parent have a record each.
+Match ``counter`` records to their ``func`` record on both fields.
 
 A metric name is a value in ``metric``, never a JSON key.
 So the number of JSON paths does not grow with the number of counters.
@@ -366,6 +374,38 @@ per call:
   counters are left out; the node-wide ``cpu`` counter is kept.
 - Matrix CUDA API events carry a clock that is not aligned with the trace,
   so they appear as depth-0 records with durations only.
+
+GPU activity is placed by its ``cat``.
+The GPU activity cats are ``KERNEL_DISPATCH``, ``MEMORY_COPY``, ``SCRATCH_MEMORY``, ``PAGE_MIGRATION``, every ``KFD_*``, ``GPU_COUNTER`` and the CUDA activity cats ``CUDA_KERNEL``, ``CUDA_MEMCPY``, ``CUDA_MEMCPY_P2P``, ``CUDA_MEMSET``, ``CUDA_MEMORY``, ``CUDA_SYNC``, ``CUDA_OVERHEAD``, ``CUDA_UNIFIED_MEMORY``, ``CUDA_GRAPH`` and ``CUDA_MARKER``.
+Such a call never opens a scope.
+It goes under the host call open at its start, on the first of these threads that has host calls:
+
+- ``args.tid``, else its own ``tid``, which dftracer sets to the thread that launched it.
+- The rank's main thread, as for a GPU tracer thread with no host calls.
+- Thread 0, the only thread when dftracer writes no thread ids.
+
+Every other call, such as a HIP, HSA, RCCL or CUDA API call, is a host call.
+
+GPU counters of dftracer's HIP counter mode are measured per kernel launch,
+so they are not attributed:
+
+- Each ``GPU_COUNTER`` event is one launch, with the value of each counter
+  for that launch.
+  The launch is a ``func`` record with ``"cat":"GPU_COUNTER"`` under the host
+  call open at its start, so the ``count`` of the record is its launches.
+- Each counter of the launches of one call path is a ``counter`` record with
+  ``"scope":"pid"`` and ``"kind":"delta"``, whose ``metric`` is the counter
+  name, such as ``SQ_WAVES``.
+  ``v.sum`` is the exact sum over the launches, and ``v.n``, the percentiles
+  and the sketch are over the value of each launch.
+- Level counters (``SQ_*LEVEL*`` and ``SQ_ACCUM_PREV*``) read how much is in
+  flight, so their sum is not a count.
+  They have ``"kind":"gauge"`` and no ``sum``.
+  ``v.avg`` times ``v.n`` gives the sum when a formula needs it.
+- The launches run one at a time in this mode, so their ``ts`` and ``dur``
+  are not the kernel's real times.
+  So no PAPI or host counter is credited to them, and the kernel time comes
+  from the ``KERNEL_DISPATCH`` records of a run without GPU counters.
 
 Percentiles come from a mergeable sketch with 1% relative accuracy, stated
 as ``sketch_accuracy`` in each ``run`` line.

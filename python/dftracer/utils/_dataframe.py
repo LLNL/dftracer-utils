@@ -1187,7 +1187,6 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         uses the native conversion. A dictionary column becomes
         ``Categorical``."""
         polars = _require_polars()
-        out: pl.DataFrame
         if self.num_rows == 0:
             out = polars.DataFrame()
         elif hasattr(self, "__arrow_c_stream__") and all(
@@ -1196,7 +1195,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             out = polars.DataFrame(self)
         else:
             out = polars.DataFrame({name: self[name].to_polars() for name in self._names()})
-        return out
+        return cast("pl.DataFrame", out)
 
     def __len__(self) -> int:
         return self.num_rows
