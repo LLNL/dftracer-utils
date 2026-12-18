@@ -491,6 +491,8 @@ TEST_CASE("a rank without GPU counters stays in its run's set") {
           dstd::String::npos);
 }
 
+namespace {
+
 // One rank of an execution with PAPI_A, its GPU counters and one call inside
 // [t, t + 50].
 dstd::String gpu_rank(std::int64_t pid, std::int64_t t,
@@ -505,6 +507,8 @@ dstd::String all_lines(const GroupResult& r) {
     for (const auto& run : r.runs) all += run.lines();
     return all;
 }
+
+}  // namespace
 
 TEST_CASE("multi-rank executions split by GPU counters, by time") {
     dftu_utils_test::ScopedTestDir d("genesis_derive_ppn2");
