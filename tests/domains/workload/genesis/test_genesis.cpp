@@ -1068,6 +1068,202 @@ TEST_CASE("a GPU tracer thread attaches to the rank's main thread") {
     CHECK_FALSE(record(r, "main;OverheadUnknown").empty());
 }
 
+TEST_CASE("a kernel on the launching thread keeps that thread's calls nested") {
+    // dftracer writes a HIP kernel on the tid of the thread that launched it,
+    // here the main thread, so the thread must not turn into a GPU lane.
+    dftu_utils_test::ScopedTestDir d("genesis_kernel_on_main");
+    matrix_run(d, 1,
+               rank(1, 0, 1000) + call(1, 1, "main", 0, 1000) +
+                   call(1, 1, "step", 100, 300) +
+                   call(1, 1, "read", 110, 20, "POSIX") +
+                   call(1, 1, "kern", 150, 30, "KERNEL_DISPATCH",
+                        R"(,"correlation_id":7)") +
+                   call(1, 1, "allreduce", 200, 50, "RCCL_API",
+                        R"(,"correlation_id":8)") +
+                   call(1, 1, "copy", 210, 10, "POSIX"));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    CHECK(num(record(r, "main;step"), "/depth") == 1);
+    CHECK(num(record(r, "main;step;read"), "/depth") == 2);
+    CHECK(str(record(r, "main;step;kern"), "/cat") == "KERNEL_DISPATCH");
+    // An RCCL API call has a correlation_id but is a host call.
+    CHECK(num(record(r, "main;step;allreduce;copy"), "/depth") == 3);
+}
+
+TEST_CASE("with thread ids off, host calls nest and GPU calls attach") {
+    // dftracer writes tid 0 for every call and the launching thread in
+    // args.tid of a GPU call. A CUDA overhead has neither.
+    dftu_utils_test::ScopedTestDir d("genesis_tids_off");
+    matrix_run(d, 1,
+               rank(1, 0, 1000) + call(1, 0, "main", 0, 1000) +
+                   call(1, 0, "step", 100, 300) +
+                   call(1, 0, "kern", 150, 30, "KERNEL_DISPATCH",
+                        R"(,"tid":4242,"correlation_id":5)") +
+                   call(1, 0, "Overhead", 120, 400, "CUDA_OVERHEAD") +
+                   call(1, 0, "read", 200, 10, "POSIX"));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    CHECK(num(record(r, "main;step"), "/depth") == 1);
+    CHECK(num(record(r, "main;step;kern"), "/depth") == 2);
+    CHECK(num(record(r, "main;step;read"), "/depth") == 2);
+    CHECK(num(record(r, "main;step;Overhead"), "/depth") == 2);
+}
+
+TEST_CASE("a host call and a kernel of one name get a record each") {
+    dftu_utils_test::ScopedTestDir d("genesis_same_name");
+    matrix_run(d, 1,
+               rank(1, 0, 1000) + papi(1, 0, "PAPI_TOT_CYC", 0) +
+                   papi(1, 1000, "PAPI_TOT_CYC", 1000) +
+                   call(1, 1, "main", 0, 1000) + call(1, 1, "foo", 100, 200) +
+                   call(1, 1, "foo", 400, 200) +
+                   call(1, 1, "foo", 330, 30, "KERNEL_DISPATCH",
+                        R"(,"correlation_id":1)"));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    const auto host =
+        find_line(r, "func", {R"("path":"main;foo",)", R"("cat":"CPP_APP",)"});
+    const auto kern = find_line(
+        r, "func", {R"("path":"main;foo",)", R"("cat":"KERNEL_DISPATCH",)"});
+    CHECK(num(host, "/count") == 2);
+    CHECK(num(kern, "/count") == 1);
+    CHECK(num(host, "/dur/max") == 200);
+    CHECK(num(kern, "/dur/max") == 30);
+    const auto hc = find_line(r, "counter",
+                              {R"("path":"main;foo",)", R"("cat":"CPP_APP",)",
+                               R"("metric":"PAPI_TOT_CYC",)"});
+    const auto kc =
+        find_line(r, "counter",
+                  {R"("path":"main;foo",)", R"("cat":"KERNEL_DISPATCH",)",
+                   R"("metric":"PAPI_TOT_CYC",)"});
+    CHECK(num(hc, "/v/sum") == doctest::Approx(400));
+    CHECK(num(kc, "/v/sum") == doctest::Approx(30));
+}
+
+TEST_CASE("records of one path and two cats merge per cat across ranks") {
+    // Two ranks in two files, walked in parts and merged by path and cat.
+    dftu_utils_test::ScopedTestDir d("genesis_same_name_files");
+    const dstd::Path c =
+        d.path() / "app" / "sys" / "in" / "nodes_1" / "ppn_2" / "compacted";
+    auto rank_calls = [](std::int64_t pid) {
+        return rank(pid, 0, 1000) + call(pid, pid, "main", 0, 1000) +
+               call(pid, pid, "foo", 100, 200) +
+               call(pid, pid, "foo", 330, 30, "KERNEL_DISPATCH",
+                    R"(,"correlation_id":1)") +
+               call(pid, pid, "bar", 120, 10, "POSIX");
+    };
+    write_gz(c / "app-1_chunk0.pfw.gz", rank_calls(1));
+    write_gz(c / "app-2_chunk0.pfw.gz", rank_calls(2));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 1);
+    const dstd::String lines = r.runs[0].lines();
+    CHECK(num(line_in(lines, "func",
+                      {R"("path":"main;foo",)", R"("cat":"CPP_APP",)"}),
+              "/count") == 2);
+    CHECK(num(line_in(lines, "func",
+                      {R"("path":"main;foo",)", R"("cat":"KERNEL_DISPATCH",)"}),
+              "/count") == 2);
+    CHECK(num(line_in(lines, "func", {R"("path":"main;foo;bar",)"}),
+              "/count") == 2);
+    CHECK(lines_of(lines).size() == 1 + 4);
+}
+
+TEST_CASE("a CUDA peer copy on a host thread does not open a scope") {
+    dftu_utils_test::ScopedTestDir d("genesis_p2p");
+    matrix_run(d, 1,
+               rank(1, 0, 1000) + call(1, 1, "main", 0, 1000) +
+                   call(1, 1, "MemcpyPtoP", 100, 200, "CUDA_MEMCPY_P2P",
+                        R"(,"correlation_id":3)") +
+                   call(1, 1, "read", 150, 10, "POSIX"));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    CHECK(num(record(r, "main;MemcpyPtoP"), "/depth") == 1);
+    CHECK(num(record(r, "main;read"), "/depth") == 1);
+}
+
+TEST_CASE("a GPU tracer thread attaches to the main thread, not to tid 0") {
+    // One host call with no tid (read as 0) must not move GPU calls of a
+    // callback thread off the main thread when thread ids are on.
+    dftu_utils_test::ScopedTestDir d("genesis_stray_tid0");
+    matrix_run(d, 1,
+               rank(1, 0, 1000) + call(1, 1, "main", 0, 1000) +
+                   call(1, 1, "step", 100, 300) + call(1, 0, "stray", 600, 10) +
+                   launch(1, 1, "kern", 150, R"("SQ_WAVES":4)"));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    CHECK(num(record(r, "main;step;kern"), "/depth") == 2);
+    CHECK(num(counter(r, "main;step;kern", "SQ_WAVES"), "/v/sum") == 4);
+}
+
+TEST_CASE("two host cats of one path share their child in one rank") {
+    // One rank is walked in one part, so no merge can join the children.
+    dftu_utils_test::ScopedTestDir d("genesis_shared_child");
+    matrix_run(d, 1,
+               rank(1, 0, 1000) + call(1, 1, "main", 0, 1000) +
+                   call(1, 1, "foo", 100, 100) + call(1, 1, "x", 110, 10) +
+                   call(1, 1, "foo", 400, 100, "POSIX") +
+                   call(1, 1, "x", 410, 10) +
+                   call(1, 1, "kfd", 600, 100, "KFD_PAGE_FAULT") +
+                   call(1, 1, "y", 650, 10));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 1);
+    const dstd::String lines = r.runs[0].lines();
+    CHECK(num(record(r, "main;foo;x"), "/count") == 2);
+    dstd::StringView rest(lines);
+    std::size_t children = 0;
+    for (auto at = rest.find(R"("path":"main;foo;x",)"); at != rest.npos;
+         at = rest.find(R"("path":"main;foo;x",)", at + 1))
+        ++children;
+    CHECK(children == 1);
+    // A KFD_ event is GPU activity, so it opens no scope.
+    CHECK(str(record(r, "main;kfd"), "/cat") == "KFD_PAGE_FAULT");
+    CHECK(num(record(r, "main;y"), "/depth") == 1);
+}
+
+TEST_CASE("records gain a cat from later ranks and share children by path") {
+    // Rank 1 has one cat at main;foo. Rank 2 adds two more cats there and a
+    // new path with two cats. Rank 3 has all of them, so the merge appends to
+    // a chain and matches records along it. Two host cats of one path share
+    // their child.
+    dftu_utils_test::ScopedTestDir d("genesis_merge_chain");
+    const dstd::Path c =
+        d.path() / "app" / "sys" / "in" / "nodes_1" / "ppn_3" / "compacted";
+    auto host_foo = [](std::int64_t pid) {
+        return rank(pid, 0, 1000) + call(pid, pid, "main", 0, 1000) +
+               call(pid, pid, "foo", 100, 100) + call(pid, pid, "x", 110, 10);
+    };
+    auto more = [](std::int64_t pid) {
+        return call(pid, pid, "foo", 330, 30, "KERNEL_DISPATCH",
+                    R"(,"correlation_id":1)") +
+               call(pid, pid, "foo", 400, 100, "POSIX") +
+               call(pid, pid, "x", 410, 10) + call(pid, pid, "bar", 600, 50) +
+               call(pid, pid, "bar", 700, 10, "KERNEL_DISPATCH",
+                    R"(,"correlation_id":2)");
+    };
+    write_gz(c / "app-1_chunk0.pfw.gz", host_foo(1));
+    write_gz(c / "app-2_chunk0.pfw.gz", host_foo(2) + more(2));
+    write_gz(c / "app-3_chunk0.pfw.gz", host_foo(3) + more(3));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 1);
+    const dstd::String lines = r.runs[0].lines();
+    auto count = [&](dstd::StringView path, dstd::StringView cat) {
+        return num(line_in(lines, "func",
+                           {dstd::fmt<"\"path\":\"{}\",">(path),
+                            dstd::fmt<"\"cat\":\"{}\",">(cat)}),
+                   "/count");
+    };
+    CHECK(count("main;foo", "CPP_APP") == 3);
+    CHECK(count("main;foo", "KERNEL_DISPATCH") == 2);
+    CHECK(count("main;foo", "POSIX") == 2);
+    CHECK(count("main;foo;x", "CPP_APP") == 5);
+    CHECK(count("main;bar", "CPP_APP") == 2);
+    CHECK(count("main;bar", "KERNEL_DISPATCH") == 2);
+    // run, main and the six records above
+    CHECK(lines_of(lines).size() == 1 + 7);
+}
+
 TEST_CASE("events outside the process window are depth-0 duration records") {
     dftu_utils_test::ScopedTestDir d("genesis_window");
     matrix_run(d, 1,

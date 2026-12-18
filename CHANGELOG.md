@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Changed
 
+- Make `dftracer_genesis_gen_dist` write one `func` record per call path and `cat`, and add `cat` to `counter` records, so a host call and a kernel of the same name under the same parent no longer share their statistics. Match `counter` records to `func` records on `path` and `cat`.
 - Make each query's spill directory end in six random characters and give the temporary spill file no name where Linux supports O_TMPFILE, so a crash cannot leave that file behind.
 - Make a bare `max(...)`, `min(...)` or `abs(...)` in `DataFrame.eval` and `query` call the function of that name in `local_dict`, so a one-argument `max(x)` works too.
   The engine forms stay for a name that `local_dict` does not give or gives as the built-in.
@@ -389,6 +390,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   The power records of each family (`cpu`, `gpu`, `node`, `memory`, `network` and `other`) are now host gauges such as `cpu.power.socket_0` and `node.power.total`.
 - Fix `dftracer_genesis_gen_dist` on a run with no `summary.json` whose PAPI sets differ only in non-PAPI counters such as `rocp_sdk:::SQ_WAVES:device=0`, which it merged into one set and skipped.
   Such sets are now split and named by those counters without the device number, and sets with distinct `PAPI_*` names keep their names and run ids.
+- Fix `dftracer_genesis_gen_dist` on a trace whose kernels are on the thread that launched them, such as a HIP trace, where every host call of that thread lost its parent. A call is now a GPU call by its `cat`, not by its thread, `args.tid` or `correlation_id`.
 - Fix `dftracer_genesis_gen_dist` on a run with no `summary.json` that holds a run with no counters and dftracer GPU counter passes (`GPU_COUNTER` events), which it skipped with `expected 1 processes, found 6`.
   Each GPU counter pass is now a set of its own, named by its counters, and the run with no counters keeps the name `none`.
 - Fix `Series.to_arrow()` and `DataFrame.to_arrow()` of a filtered or taken column, which gave an Arrow dictionary type, to give the plain type of the column; an Arrow dictionary with int64 indices still exports as that dictionary.

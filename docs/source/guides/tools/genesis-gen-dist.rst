@@ -274,7 +274,7 @@ the frame it returns takes pandas spellings such as masks, ``merge`` and
 
    # The counters of one run, one column per counter.
    ctr = tv.filter((col("gtype") == "counter") & (col("run") == runs["run"][0])).collect()
-   per_path = ctr.pivot_table(index="path", columns="metric", values="v.sum", aggfunc="sum")
+   per_path = ctr.pivot_table(index=["path", "cat"], columns="metric", values="v.sum", aggfunc="sum")
 
 The output is a long format.
 Every line has a ``gtype``, the genesis record type, and a ``run`` id.
@@ -299,16 +299,20 @@ There are three kinds of line:
      - Fields
    * - ``run``
      - run
-     - ``version`` (the format version, 1), ``run``, ``app``, ``system``, ``unique_input``, ``nodes``, ``ppn``, ``papi_set``, ``method``, ``sketch_accuracy``, ``leaf``.
+     - ``version`` (the format version, 0), ``run``, ``app``, ``system``, ``unique_input``, ``nodes``, ``ppn``, ``papi_set``, ``method``, ``sketch_accuracy``, ``leaf``.
        ``summary``, the run's ``summary.json`` when it has one.
    * - ``func``
-     - call path
+     - call path and cat
      - ``run``, ``path`` (call names joined by ``;``), ``parent`` (absent at the root), ``name``, ``cat``, ``depth``.
        ``ts`` (the earliest call start), ``count``, ``dur``.
    * - ``counter``
-     - call path and counter
-     - ``run``, ``path``, ``name`` (the call name), ``metric`` (the counter name).
+     - call path, cat and counter
+     - ``run``, ``path``, ``name`` (the call name), ``cat``, ``metric`` (the counter name).
        ``scope`` (``pid`` or ``host``), ``kind`` (``delta`` or ``gauge``), ``v``.
+
+``path`` and ``cat`` together name a record.
+So a host call and a kernel of the same name under the same parent have a record each.
+Match ``counter`` records to their ``func`` record on both fields.
 
 A metric name is a value in ``metric``, never a JSON key.
 So the number of JSON paths does not grow with the number of counters.
@@ -370,6 +374,17 @@ per call:
   counters are left out; the node-wide ``cpu`` counter is kept.
 - Matrix CUDA API events carry a clock that is not aligned with the trace,
   so they appear as depth-0 records with durations only.
+
+GPU activity is placed by its ``cat``.
+The GPU activity cats are ``KERNEL_DISPATCH``, ``MEMORY_COPY``, ``SCRATCH_MEMORY``, ``PAGE_MIGRATION``, every ``KFD_*``, ``GPU_COUNTER`` and the CUDA activity cats ``CUDA_KERNEL``, ``CUDA_MEMCPY``, ``CUDA_MEMCPY_P2P``, ``CUDA_MEMSET``, ``CUDA_MEMORY``, ``CUDA_SYNC``, ``CUDA_OVERHEAD``, ``CUDA_UNIFIED_MEMORY``, ``CUDA_GRAPH`` and ``CUDA_MARKER``.
+Such a call never opens a scope.
+It goes under the host call open at its start, on the first of these threads that has host calls:
+
+- ``args.tid``, else its own ``tid``, which dftracer sets to the thread that launched it.
+- The rank's main thread, as for a GPU tracer thread with no host calls.
+- Thread 0, the only thread when dftracer writes no thread ids.
+
+Every other call, such as a HIP, HSA, RCCL or CUDA API call, is a host call.
 
 GPU counters of dftracer's HIP counter mode are measured per kernel launch,
 so they are not attributed:

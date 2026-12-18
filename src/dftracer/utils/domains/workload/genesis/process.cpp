@@ -73,6 +73,20 @@ struct Proc {
     // ranks bound to different GPUs see different device numbers.
     dstd::Vector<dstd::String> other_names;
     dstd::Map<dstd::String, Series> papi;
+    // The threads with host calls, so a GPU call goes to the lane of its host
+    // thread. A rank has few threads, so a scan beats a hash.
+    dstd::Vector<std::int64_t> host_tids;
+    std::int64_t last_host_tid = -1;
+
+    void add_host_tid(std::int64_t tid) {
+        if (tid == last_host_tid) return;
+        last_host_tid = tid;
+        if (!has_host_tid(tid)) host_tids.push_back(tid);
+    }
+    bool has_host_tid(std::int64_t tid) const {
+        return std::find(host_tids.begin(), host_tids.end(), tid) !=
+               host_tids.end();
+    }
 };
 
 // One call as read from a file; names are ids into the reader's own strings.
@@ -84,7 +98,7 @@ struct Call {
     std::uint32_t proc;
     std::uint32_t name;
     std::uint32_t cat;
-    bool gpu;  // carries args.tid or args.correlation_id, or is a launch
+    bool gpu;  // a GPU activity cat, see is_gpu_cat
     std::uint8_t pad[3]{};
 };
 static_assert(std::has_unique_object_representations_v<Call>);
@@ -161,10 +175,16 @@ struct CounterAcc {
     Stats stats;
 };
 
+// One record per call path and cat, so a host call and a kernel of the same
+// name under the same parent keep their own stats.
 struct PathRec {
+    static constexpr std::uint32_t NONE = ~std::uint32_t{0};
     dstd::String path;
     std::uint32_t name;
     std::uint32_t cat;
+    // The first record of this path, and the next one with another cat.
+    std::uint32_t head = NONE;
+    std::uint32_t next = NONE;
     std::int64_t depth;
     std::int64_t first_ts = std::numeric_limits<std::int64_t>::max();
     Stats dur;
@@ -337,7 +357,6 @@ struct Fields {
     dstd::StringView cat, name, hhash;
     simdjson::dom::object args;
     bool has_args = false;
-    bool correlation_id = false;
     std::uint16_t seen = 0;
 
     // Whether `bit` is new, marking it seen.
@@ -375,8 +394,6 @@ struct Fields {
             if (first(256)) hhash = str(v);
         } else if (k == "tid") {
             if (first(512)) arg_tid = v;
-        } else if (k == "correlation_id") {
-            correlation_id = true;
         }
     }
 };
@@ -390,6 +407,23 @@ dstd::StringView get_sv(simdjson::dom::object o, dstd::StringView key) {
 // dftracer's HIP counter mode writes one event of this cat per kernel launch,
 // with each counter's value for the launch in args.
 constexpr dstd::StringView GPU_COUNTER_CAT = "GPU_COUNTER";
+
+// The cats of GPU activity that dftracer writes from rocprofiler and CUPTI,
+// as its trace format lists them. Such a call never opens a scope. Each other
+// call, such as a HIP, HSA, RCCL or CUDA API call, is a host call.
+bool is_gpu_cat(dstd::StringView cat) {
+    static constexpr dstd::StringView CATS[] = {
+        "KERNEL_DISPATCH",     "MEMORY_COPY",     "SCRATCH_MEMORY",
+        "PAGE_MIGRATION",      GPU_COUNTER_CAT,   "CUDA_KERNEL",
+        "CUDA_MEMCPY",         "CUDA_MEMCPY_P2P", "CUDA_MEMSET",
+        "CUDA_MEMORY",         "CUDA_SYNC",       "CUDA_OVERHEAD",
+        "CUDA_UNIFIED_MEMORY", "CUDA_GRAPH",      "CUDA_MARKER"};
+    // Every GPU cat starts with an upper-case letter, so most call names, which
+    // are interned here too, skip the scan.
+    if (cat.empty() || cat.front() < 'A' || cat.front() > 'Z') return false;
+    return cat.starts_with("KFD_") ||
+           std::find(std::begin(CATS), std::end(CATS), cat) != std::end(CATS);
+}
 
 // The args of a GPU_COUNTER event that describe the launch, not a counter.
 bool is_launch_field(dstd::StringView key) {
@@ -627,12 +661,11 @@ class GroupReader {
             for (const dstd::String& name : src.other_names)
                 add_name(dst.other_names, name);
             for (auto& [k, series] : src.papi) append(dst.papi[k], series);
+            for (const std::int64_t tid : src.host_tids) dst.add_host_tid(tid);
         }
         for (auto& [hh, h] : o.hosts)
             for (auto& [k, series] : h) append(host_series(hh)[k], series);
         host_hash.merge(o.host_hash);
-        for (const auto& [p, tid] : o.gpu_threads)
-            gpu_threads.emplace(m.pid[p], tid);
         absorb_launches(o, m);
         return m;
     }
@@ -731,7 +764,8 @@ class GroupReader {
     dstd::StringViewMap<dstd::Map<dstd::String, Series>> hosts;
     dstd::Map<dstd::String, dstd::String> host_hash;
     dstd::Vector<Chunk> chunks;
-    dstd::Set<dstd::Pair<std::uint32_t, std::int64_t>> gpu_threads;
+    // 1 where strings[i] is a GPU activity cat, as is_gpu_cat says.
+    dstd::Vector<std::uint8_t> gpu_cats;
     // GPU_COUNTER launches in call order. `call` counts the calls of the
     // reader, and after absorb() the calls of the group, as SortRec::seq.
     // The values of a launch are gpu_values[first, first + its key count).
@@ -838,6 +872,7 @@ class GroupReader {
         if (it != string_ids_.end()) return it->second;
         const auto id = static_cast<std::uint32_t>(strings.size());
         strings.emplace_back(s);
+        gpu_cats.push_back(is_gpu_cat(s) ? 1 : 0);
         string_ids_.emplace(dstd::String(s), id);
         return id;
     }
@@ -956,18 +991,16 @@ class GroupReader {
                 const std::int64_t tid = f.tid ? get_i64(*f.tid) : 0;
                 const std::int64_t host_tid =
                     f.arg_tid ? get_i64(*f.arg_tid) : -1;
-                // A launch never opens a scope, because its times are not the
-                // kernel's real ones.
-                const bool launch = cat == GPU_COUNTER_CAT;
-                const bool gpu = host_tid >= 0 || f.correlation_id || launch;
+                const std::uint32_t cat_id = intern(cat);
+                const bool gpu = gpu_cats[cat_id] != 0;
                 const std::int64_t dur = f.dur ? get_i64(*f.dur) : 0;
                 procs[p].active = true;
-                if (gpu) gpu_threads.emplace(p, tid);
-                if (launch && has_args)
+                if (!gpu) procs[p].add_host_tid(tid);
+                if (gpu && has_args && cat == GPU_COUNTER_CAT)
                     if (auto st = add_launch(p, args); !st) return st;
                 if (cur_.capacity() == 0) cur_.reserve(CHUNK_CALLS);
-                cur_.push_back({tid, host_tid, ts, dur, p, intern(name),
-                                intern(cat), gpu});
+                cur_.push_back(
+                    {tid, host_tid, ts, dur, p, intern(name), cat_id, gpu});
                 ++calls_;
                 if (cur_.size() >= CHUNK_CALLS) return seal();
                 return {};
@@ -1117,27 +1150,47 @@ class SetAcc {
             fail_at_ = o.fail_at_;
         }
         if (failed_) return;
-        // Views into recs_, whose paths outlive the map.
+        // Views into recs_, whose paths outlive the map. Each path maps to its
+        // head record, and the chain of the head holds its other cats.
         dstd::InternedStringViewMap<std::uint32_t> by_path;
         by_path.reserve(recs_.size());
         for (std::uint32_t i = 0; i < recs_.size(); ++i)
-            by_path.emplace(recs_[i]->path, i);
+            if (recs_[i]->head == i) by_path.emplace(recs_[i]->path, i);
         for (auto& orec : o.recs_) {
             dstd::Vector<dstd::UniquePtr<CounterAcc>> theirs =
                 std::move(orec->counters);
             orec->counters.clear();
-            const auto found = by_path.find(orec->path);
+            std::uint32_t match = PathRec::NONE;
+            std::uint32_t tail = PathRec::NONE;
+            if (const auto found = by_path.find(orec->path);
+                found != by_path.end()) {
+                for (std::uint32_t i = found->second; i != PathRec::NONE;
+                     i = recs_[i]->next) {
+                    if (recs_[i]->cat == orec->cat) {
+                        match = i;
+                        break;
+                    }
+                    tail = i;
+                }
+            }
             PathRec* rec = nullptr;
-            if (found == by_path.end()) {
+            if (match == PathRec::NONE) {
                 charge_.take_from(
                     o.charge_, sizeof(PathRec) + orec->path.size() +
                                    PATH_NODE_BYTES + orec->dur.store_bytes());
+                const auto id = static_cast<std::uint32_t>(recs_.size());
+                orec->next = PathRec::NONE;
+                if (tail == PathRec::NONE) {
+                    orec->head = id;
+                } else {
+                    orec->head = recs_[tail]->head;
+                    recs_[tail]->next = id;
+                }
                 recs_.push_back(std::move(orec));
                 rec = recs_.back().get();
-                by_path.emplace(rec->path,
-                                static_cast<std::uint32_t>(recs_.size() - 1));
+                if (rec->head == id) by_path.emplace(rec->path, id);
             } else {
-                rec = recs_[found->second].get();
+                rec = recs_[match].get();
                 rec->first_ts = std::min(rec->first_ts, orec->first_ts);
                 if (!charge_growth(rec->dur.merge(orec->dur),
                                    "duration statistics"))
@@ -1171,9 +1224,11 @@ class SetAcc {
                   [&](std::uint32_t a, std::uint32_t b) {
                       return counter_keys_[a] < counter_keys_[b];
                   });
-        std::sort(recs_.begin(), recs_.end(), [](const auto& a, const auto& b) {
-            return a->path < b->path;
-        });
+        std::sort(recs_.begin(), recs_.end(),
+                  [this](const auto& a, const auto& b) {
+                      if (a->path != b->path) return a->path < b->path;
+                      return r_->strings[a->cat] < r_->strings[b->cat];
+                  });
     }
 
     // The run record, then one item per call path with its counters.
@@ -1222,6 +1277,8 @@ class SetAcc {
             cb.append_key_value("path", dstd::StringView(rec.path));
             cb.append_comma();
             cb.append_key_value("name", name);
+            cb.append_comma();
+            cb.append_key_value("cat", dstd::StringView(r_->strings[rec.cat]));
             cb.append_comma();
             cb.append_key_value("metric", dstd::StringView(counter_keys_[cid]));
             cb.append_raw(acc.scope == Scope::Pid ? R"(,"scope":"pid")"
@@ -1361,14 +1418,23 @@ class SetAcc {
                     {view_of(series), {}, counter_id(k), Scope::Host});
     }
 
-    // Parent index + 1 (0 at the root) and the name id identify a path.
+    // The head record of the parent's path + 1 (0 at the root) and the name
+    // id identify a path. The record of `cat` is on the chain of that path.
     dstd::Optional<std::uint32_t> record(std::uint32_t parent_plus_one,
                                          std::uint32_t name,
                                          std::uint32_t cat) {
+        if (parent_plus_one)
+            parent_plus_one = recs_[parent_plus_one - 1]->head + 1;
         const std::uint64_t key =
             (static_cast<std::uint64_t>(parent_plus_one) << 32) | name;
-        const auto found = children_.find(key);
-        if (found != children_.end()) return found->second;
+        std::uint32_t tail = PathRec::NONE;
+        if (const auto found = children_.find(key); found != children_.end()) {
+            for (std::uint32_t i = found->second; i != PathRec::NONE;
+                 i = recs_[i]->next) {
+                if (recs_[i]->cat == cat) return i;
+                tail = i;
+            }
+        }
         auto rec = dstd::make_unique<PathRec>();
         if (parent_plus_one) {
             rec->path = dstd::fmt<"{};">(recs_[parent_plus_one - 1]->path);
@@ -1387,8 +1453,14 @@ class SetAcc {
             return dstd::nullopt;
         }
         const auto id = static_cast<std::uint32_t>(recs_.size());
+        if (tail == PathRec::NONE) {
+            rec->head = id;
+            children_.emplace(key, id);
+        } else {
+            rec->head = recs_[tail]->head;
+            recs_[tail]->next = id;
+        }
         recs_.push_back(std::move(rec));
-        children_.emplace(key, id);
         return id;
     }
 
@@ -1773,6 +1845,17 @@ dstd::Vector<ChunkRef> chunk_refs(dstd::Span<const FilePart> parts,
     return out;
 }
 
+// The lane of a GPU call: its host thread (args.tid, else its own tid) when
+// that thread has host calls. Else the main thread, as for a callback thread.
+// Else thread 0, the only host thread when thread ids are off.
+std::int64_t gpu_lane(const Proc& p, const Call& c) {
+    const std::int64_t t = c.host_tid >= 0 ? c.host_tid : c.tid;
+    if (p.has_host_tid(t)) return t;
+    if (p.has_host_tid(p.pid)) return p.pid;
+    if (p.has_host_tid(0)) return 0;
+    return p.pid;
+}
+
 // Gives each call of `refs` its group-wide ids, its sequence number and its
 // place in a lane, and hands it to `emit`. Calls of a set that already failed
 // are dropped. Each chunk's memory is freed once replayed.
@@ -1809,12 +1892,9 @@ GResult<void> replay_chunks(dstd::Vector<FilePart>& parts,
             SortRec s{0, c.ts, c.dur, sq, proc, m.sid[c.name], m.sid[c.cat],
                       0, 0};
             if (c.ts >= p.start && c.ts + c.dur <= p.end) {
-                const bool attached =
-                    c.host_tid >= 0 || r.gpu_threads.count({proc, c.tid}) != 0;
                 s.group = 1;
-                s.kind = attached ? 1 : 0;
-                s.lane =
-                    attached ? (c.host_tid >= 0 ? c.host_tid : p.pid) : c.tid;
+                s.kind = c.gpu ? 1 : 0;
+                s.lane = c.gpu ? gpu_lane(p, c) : c.tid;
             }
             if (auto st = emit(s); !st) return st;
         }
