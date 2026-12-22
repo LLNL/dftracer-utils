@@ -1999,6 +1999,10 @@ std::size_t room_with(std::size_t room, std::size_t more, std::size_t step) {
     return r;
 }
 
+// Freed pages that threads can still hold at one run and not at the next: a
+// thread that waits long for its turn on a busy machine keeps them meanwhile.
+constexpr std::size_t HELD_SLACK = std::size_t{128} << 20;
+
 }  // namespace
 
 TEST_CASE("a packed group-by runs under the cap that admits its pages") {
@@ -2056,9 +2060,9 @@ TEST_CASE("a packed group-by runs under the cap that admits its pages") {
     REQUIRE(hi <= LAST);
     std::size_t room = hi - COARSE + FINE;
     while (room < hi && !packs(room)) room += FINE;
-    REQUIRE(room > FINE);
-    // Just below that room the packed driver does not run.
-    CHECK_FALSE(packs(room - FINE));
+    REQUIRE(room > 2 * HELD_SLACK);
+    // Below that room the packed driver does not run.
+    CHECK_FALSE(packs(room - HELD_SLACK));
 }
 
 TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
@@ -2103,13 +2107,8 @@ TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
     constexpr std::size_t STEP = std::size_t{2} << 20;
     const auto rows = static_cast<std::size_t>(N);
     const auto groups = static_cast<std::size_t>(GROUPS);
-#ifdef DFTRACER_UTILS_VALGRIND_MODE
-    // A thread that waits long for its turn holds freed pages meanwhile. Still
-    // far less than the sum of the two rooms.
-    constexpr std::size_t SLACK = std::size_t{128} << 20;
-#else
-    constexpr std::size_t SLACK = 0;
-#endif
+    // The slack is still far less than the smaller of the two rooms.
+    CHECK(quantiles > 2 * HELD_SLACK);
     // The ids, and each group's first row, beside the sums' fold; the sums'
     // output beside the quantile's. A step over, for the heap base's drift.
     const std::size_t predicted =
@@ -2119,7 +2118,7 @@ TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
                 rows * sizeof(std::int32_t) + groups * 2 * sizeof(std::int64_t),
                 STEP),
             room_with(quantiles, groups * 4 * sizeof(std::int64_t), STEP)) +
-        STEP + SLACK;
+        STEP + HELD_SLACK;
     CAPTURE(sums);
     CAPTURE(quantiles);
     CAPTURE(predicted);

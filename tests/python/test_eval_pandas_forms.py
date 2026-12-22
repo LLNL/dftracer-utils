@@ -2333,13 +2333,14 @@ def _int_frame():
 def test_a_fill_an_integer_column_cannot_hold_raises_as_pandas(expr):
     # Each column holds a null, so pandas holds it as a nullable type. Each one
     # replaces a row here; pandas raises only then, the engine on any such
-    # column it can replace a row of.
+    # column it can replace a row of. The C type in the text of an overflow
+    # depends on the Python version.
     theirs = _int_frame()
     with pytest.raises(Exception) as want:
         theirs.eval(expr, engine="python")
     with pytest.raises(type(want.value)) as got:
         DataFrame.from_pandas(theirs).eval(expr)
-    assert str(got.value) == str(want.value)
+    assert str(got.value) == str(want.value).replace("to C int", "to C long")
 
 
 @pytest.mark.parametrize(

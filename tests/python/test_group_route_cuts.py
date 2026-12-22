@@ -326,7 +326,16 @@ def _blocked_case(kind: str) -> tuple[DataFrame, list, np.ndarray, np.ndarray]:
 def _check_blocked(kind: str, mode: str) -> None:
     frame, keys, counts, sums = _blocked_case(kind)
     got = _run(frame, mode, ("sum:v", "mean:v"))
-    assert list(got["k"]) == keys
+    if mode != "eager" and got["k"] != keys:
+        # A plan that spills gives its groups in part order. It spills when
+        # little memory is free.
+        at = {k: i for i, k in enumerate(keys)}
+        assert len(got["k"]) == len(keys)
+        assert set(got["k"]) == set(keys)
+        rows = [at[k] for k in got["k"]]
+        counts, sums = counts[rows], sums[rows]
+    else:
+        assert got["k"] == keys
     assert np.allclose(got["sum_v"], sums, rtol=1e-9, atol=0)
     assert np.allclose(got["mean_v"], sums / counts, rtol=1e-9, atol=0)
 
