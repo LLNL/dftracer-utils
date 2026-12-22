@@ -42,10 +42,14 @@ dstd::Error cancel_group(GroupState& group, std::uint32_t rank) noexcept;
 void cancel_group(GroupState& group, const PendingOp* op,
                   std::uint32_t rank) noexcept;
 
-/// Aborts @p group because the awaiting rank @p rank was cancelled, through
-/// @p executor, so the peers end too even when the waiter is never resumed.
+/// Aborts @p group because the awaiting rank @p rank was cancelled, and then
+/// ends its wait as @ref coro::detail::stop_or_resume does, in one job on
+/// @p executor. The abort comes first, so no call of a peer succeeds after the
+/// scope of the stopped task joined it. @p park lives in the frame of @p
+/// handle.
 void abandon_group(const dstd::SharedPtr<GroupState>& group, std::uint32_t rank,
-                   coro::Executor* executor) noexcept;
+                   coro::Executor& executor, coro::detail::ParkNode*& park,
+                   std::coroutine_handle<> handle) noexcept;
 
 /// One coroutine suspended on a @ref PendingOp.
 struct OpWaiter {
@@ -381,11 +385,12 @@ class Op {
         if (!state_->withdraw(await_.handle)) return;
         await_.cancelled = true;
         if (group_) {
-            detail::abandon_group(group_, rank_, await_.executor);
-        } else {
-            state_->cancel_alone(
-                dstd::Error{dstd::Condition::Cancelled, "canceled a call"});
+            detail::abandon_group(group_, rank_, *await_.executor, await_.park,
+                                  await_.handle);
+            return;
         }
+        state_->cancel_alone(
+            dstd::Error{dstd::Condition::Cancelled, "canceled a call"});
         coro::detail::stop_or_resume(await_.executor, await_.park,
                                      await_.handle);
     }

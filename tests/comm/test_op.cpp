@@ -71,6 +71,17 @@ struct StopInParkExecutor : dftu_comm_test::QueueExecutor {
     int stopped = 0;
 };
 
+/// Once armed, runs the handle posted last first, as a pool can with two jobs
+/// of one stop.
+struct NewestFirstExecutor : dftu_comm_test::QueueExecutor {
+    void post(std::coroutine_handle<> handle) noexcept override {
+        std::lock_guard<std::mutex> lock(mutex);
+        ready.insert(armed ? ready.begin() : ready.end(), handle);
+    }
+
+    bool armed = false;
+};
+
 }  // namespace
 
 TEST_SUITE("CommOp") {
@@ -307,11 +318,45 @@ TEST_SUITE("CommOp") {
         }
     }
 
+    TEST_CASE("a peer's call fails once the stopped scope has joined") {
+        NewestFirstExecutor exec;
+        comm::Communicator communicator = make_communicator(2, exec);
+        comm::Group world0 = communicator.world(0);
+        comm::Group world1 = communicator.world(1);
+        std::atomic<bool> driver_done{false};
+        dstd::Optional<dstd::Error> driver_error;
+        std::atomic<bool> parked{false};
+        dstd::Optional<comm::OpStatus> later;
+
+        auto body = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+            scope.spawn([&]() -> coro::CoroTask<void> {
+                comm::Op<void> call = world0.barrier();
+                ParkedWait wait{call, parked};
+                auto outcome = co_await wait;
+                (void)outcome;
+            });
+            co_await dftu_comm_test::wait_flag(parked);
+            exec.armed = true;
+            scope.request_stop();
+        };
+        auto outer = [&]() -> coro::CoroTask<void> {
+            auto joined = coro::with_scope(body);
+            co_await joined;
+            later = world1.barrier().status();
+        };
+        auto driver = drive(outer(), driver_done, driver_error);
+        exec.post(driver.release());
+        exec.run();
+
+        CHECK(driver_done.load());
+        CHECK_FALSE(driver_error.has_value());
+        CHECK(later == comm::OpStatus::Canceled);
+        CHECK(exec.parked() == 0);
+    }
+
     TEST_CASE("a stopped scope leaves a barrier that will never complete") {
         Runtime rt(2);
-        // Rank 2 never calls: with only the two ranks below, a call of rank 1
-        // that comes before the abort lands would complete the barrier.
-        comm::Communicator communicator = make_communicator(3, *rt.executor());
+        comm::Communicator communicator = make_communicator(2, *rt.executor());
         std::atomic<bool> parked{false};
         std::atomic<bool> child_end{false};
 
