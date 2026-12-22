@@ -44,9 +44,9 @@ void cancel_group(GroupState& group, const PendingOp* op,
 
 /// Aborts @p group because the awaiting rank @p rank was cancelled, and then
 /// ends its wait as @ref coro::detail::stop_or_resume does, in one job on
-/// @p executor. The abort comes first, so a call that a peer in this process
-/// starts after the scope of the stopped task joined never succeeds. A peer in
-/// another process fails its calls once the notice arrives. @p park is part of
+/// @p executor. The abort comes first, so a collective that a peer in this
+/// process starts after the scope of the stopped task joined never succeeds. A
+/// peer in another process learns of the abort by a message. @p park is part of
 /// the awaited @ref Op, which lives until the wait ends.
 void abandon_group(const dstd::SharedPtr<GroupState>& group, std::uint32_t rank,
                    coro::Executor& executor, coro::detail::ParkNode*& park,

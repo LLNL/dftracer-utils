@@ -85,8 +85,6 @@ wheel.exclude = [
   "*/lib/libdftracer_utils_*[a-z].dylib",
   "*/lib/libnanoarrow.so",
   "*/lib/libnanoarrow.dylib",
-  "*/lib/libnanoarrow.0.0.*.dylib",
-  "*/lib/libnanoarrow.so.0.*",
   "share/**",
 ]
 sdist.include = [

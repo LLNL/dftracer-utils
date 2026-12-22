@@ -644,6 +644,12 @@ function(need_nanoarrow)
                    OUTPUT_NAME nanoarrow
                    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib
                    ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+      # A wheel holds copies, not links, so its one file takes the name that
+      # loads.
+      if(SKBUILD)
+        set_target_properties(nanoarrow_shared
+                              PROPERTIES VERSION ${NANOARROW_SOVERSION})
+      endif()
       add_library(nanoarrow::nanoarrow ALIAS nanoarrow_shared)
       list(APPEND NANOARROW_TARGETS nanoarrow_shared)
       dftracer_utils_ok("Added nanoarrow shared library")
