@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Assigning several columns from a frame or a list of Series
-(openspec change dataframe-setitem-columns)."""
+"""Assigning several columns from a frame or a list of Series."""
 
 import pytest
 

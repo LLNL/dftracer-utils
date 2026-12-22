@@ -123,6 +123,13 @@ runs:
         mv dist/dftracer_utils_native-*.whl dist/native/
         mv dist/*.whl dist/main/
 
+    - name: Install GCC 12, the oldest compiler that plugins support (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        command -v g++-12 >/dev/null || { sudo apt-get update; sudo apt-get install -y gcc-12 g++-12; }
+        printf 'CC=gcc-12\nCXX=g++-12\n' >> "$GITHUB_ENV"
+
     - name: Check the two wheels
       shell: bash
       run: |

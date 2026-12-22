@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Run dftracer-utils CLI tools on large trace sets and write one TSV row per run.
 
-Run it with: uv run --no-project --python '>=3.8' scripts/bench/scale_ladder.py ...
+Run it with: uv run --no-project --python '>=3.10' scripts/bench/scale_ladder.py ...
 
   scale_ladder.py --build build/build-tests --set big=/data/traces \
       --scratch /scratch/ladder --out ladder.tsv --threads 1,2,4,8

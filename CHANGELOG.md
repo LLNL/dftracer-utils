@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Changed
 
+- Require Python 3.10 or later, and publish wheels for Python 3.15.
+  Python 3.8 and 3.9 stay on 0.0.14.
+- Ship the libraries, tools and headers of the wheels in a second package, `dftracer-utils-native`, which pip installs with `dftracer-utils`.
+  They are in `dftracer_utils_native/` and no longer in `dftracer/`, and each library ships once.
+- Name development builds after the next version, such as `0.0.15.dev2612230700`, and publish one after a night in which all tests pass.
+- Leave the example programs and plugins out of the wheels and the C++ packages, and build them only with the tests.
 - Make each query's spill directory end in six random characters and give the temporary spill file no name where Linux supports O_TMPFILE, so a crash cannot leave that file behind.
 - Make a bare `max(...)`, `min(...)` or `abs(...)` in `DataFrame.eval` and `query` call the function of that name in `local_dict`, so a one-argument `max(x)` works too.
   The engine forms stay for a name that `local_dict` does not give or gives as the built-in.
@@ -264,6 +270,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Added
 
+- Add signed provenance to each file on PyPI and in the GitHub releases, which `gh attestation verify` checks.
+- Add `dftracer_plugin check` to the command that pip installs, which had only `new`, `build`, `ops` and `cflags`.
 - Add a `NoSpace` error condition for a full disk or an exceeded quota, the `ErrorCode::NoSpace` code that maps to it, and `DFTU_E_NO_SPACE` for the C API and plugins.
 - Add temporary files and folders, buffered reads and writes, vectored writes and file space controls to dstd.
 - Add `dftu_series_new_string_uninit`, which makes a String or Binary column whose offsets and bytes the caller writes in place.
@@ -375,6 +383,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Put all source files in the source package, so pip can build it on a platform with no wheel.
+  The 0.0.14 package lacks some of them.
 - Fix a group-by on a text key and another key that could stop the process under the hard memory limit when it should refuse.
 - Fix a group-by with a user-defined aggregate that did not count the state of each group under the hard memory limit, also when a spill reads it back.
 - Fix a struct field name that holds a NUL byte, which `Series.data_type()`, `Series.field_name()`, `Series.structs()`, `Series.from_list()`, `Series.to_list()` and an empty lazy result cut at that byte.

@@ -219,13 +219,12 @@ test_store_codec	60.5
 test_store_typing	60.1
 test_frame_name_lookup	59.4
 test_typed_rows	58.6
-test_docs_examples_py38	57.6
+test_docs_examples_py310	57.6
 test_api_typing	55.8
 test_polars_parity	55.4
 test_series_name_race	52.8
 test_windows	51.4
 test_nan_missing_polars	47.7
-test_python38_annotations	47.4
 test_trace_lazy_generated	47.2
 test_math_bitwise	46.6
 test_ops_typing	46.2

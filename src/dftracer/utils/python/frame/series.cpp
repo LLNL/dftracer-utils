@@ -542,15 +542,9 @@ int Series_set_name(PyObject* self, PyObject* value, void*) {
     return 0;
 }
 
-// Series[T] on the native base and every subclass: a generic alias where
-// Python has one, else the class itself.
-PyObject* Series_class_getitem(PyObject* cls, [[maybe_unused]] PyObject* args) {
-#if PY_VERSION_HEX >= 0x03090000
+// Series[T] on the native base and every subclass.
+PyObject* Series_class_getitem(PyObject* cls, PyObject* args) {
     return Py_GenericAlias(cls, args);
-#else
-    Py_INCREF(cls);
-    return cls;
-#endif
 }
 
 PyMethodDef Series_methods[] = {

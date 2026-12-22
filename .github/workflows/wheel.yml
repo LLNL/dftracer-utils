@@ -118,6 +118,11 @@ jobs:
         with:
           name: cibw-native-${{ env.PLATFORM }}
           path: shipped
+      - name: Install GCC 12, the oldest compiler that plugins support (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          command -v g++-12 >/dev/null || { sudo apt-get update; sudo apt-get install -y gcc-12 g++-12; }
+          printf 'CC=gcc-12\nCXX=g++-12\n' >> "$GITHUB_ENV"
       - name: Run the Python tests
         run: |
           scripts/ci/check_wheel_pair.sh "${{ matrix.python }}" shipped/*.whl

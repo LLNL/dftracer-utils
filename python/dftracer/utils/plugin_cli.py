@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import subprocess
 import sys
 from pathlib import Path
 
@@ -306,6 +307,17 @@ def main(argv: list[str] | None = None) -> int:
     p_cflags = sub.add_parser("cflags", help="print the plugin compile flags")
     p_cflags.set_defaults(func=_cmd_cflags)
 
+    sub.add_parser("check", help="load a built plugin, run its golden tests and report leaks")
+
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["check"]:
+        # The C++ tool owns the check and parses its own options.
+        try:
+            checker = _build.tool("dftracer_plugin")
+        except _build.BuildError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return subprocess.run([checker, *argv]).returncode
     args = parser.parse_args(argv)
     return int(args.func(args))
 

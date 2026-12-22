@@ -3,15 +3,14 @@ name = "dftracer-utils"
 dynamic = ["version"]
 description = "Python binding for dftracer-utils"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
   { name = "Ray Andrew Sinurat", email = "raydreww@gmail.com" },
   { name = "Hariharan Devarajan (Hari)", email = "hariharandev1@llnl.gov" },
 ]
 dependencies = [
-  # ParamSpec / TypeVarTuple used in the typed wrappers land in typing only at
-  # 3.10 / 3.11; typing_extensions backports them for older interpreters.
+  # TypeVarTuple is in typing only from 3.11.
   "typing_extensions; python_version < '3.11'",
 ]
 classifiers = [
@@ -19,13 +18,12 @@ classifiers = [
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.8",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Programming Language :: C++",
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
@@ -35,7 +33,8 @@ dftracer_plugin = "dftracer.utils.plugin_cli:main"
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=6.0",
+  "pytest>=7.4",
+  "pytest-xdist>=3.0",
   "hypothesis>=6.0",
   "ruff",
   "pyarrow>=16",
@@ -44,8 +43,8 @@ dev = [
   "pandas",
   # pandas needs pytz; pin away from the broken 2026.3.post1 empty release.
   "pytz>=2024.1,<2026",
-  "dask[bag,dataframe,distributed]>=2024.1.0; python_version >= '3.9'",
-  "dask_jobqueue~=0.8.0; python_version >= '3.9'",
+  "dask[bag,dataframe,distributed]>=2024.1.0",
+  "dask_jobqueue~=0.8.0",
   "polars==2.2.0 ; python_full_version >= '3.11'",
 ]
 
@@ -78,9 +77,16 @@ build-dir = "build/{wheel_tag}"
 wheel.packages = ["python/dftracer"]
 
 wheel.exclude = [
-  "dftracer/lib/cmake/**",
-  "dftracer/lib/pkgconfig/**",
-  "dftracer/lib/*.a",
+  "*/lib/cmake/**",
+  "*/lib/pkgconfig/**",
+  "*/lib/*.a",
+  # Linker names: a wheel holds a copy, not a link, and nothing loads them.
+  "*/lib/libdftracer_utils_*.so",
+  "*/lib/libdftracer_utils_*[a-z].dylib",
+  "*/lib/libnanoarrow.so",
+  "*/lib/libnanoarrow.dylib",
+  "*/lib/libnanoarrow.0.0.*.dylib",
+  "*/lib/libnanoarrow.so.0.*",
   "share/**",
 ]
 sdist.include = [
@@ -90,20 +96,18 @@ sdist.include = [
   "web/dist/index.html",
   "web/dist/api.html",
 ]
+# Anchor each folder and avoid name globs: "temp*" once dropped temporal.cpp.
 sdist.exclude = [
-  "tests/**",
+  "/tests",
+  "/examples",
+  "/benchmarks",
   "*.DS_Store",
-  "*.sh",
-  "*.gz",
-  "*.tar.gz",
   ".github",
   ".gitignore",
   "*.nix",
   ".envrc",
   "Makefile",
   "MANIFEST.in",
-  "*test*",
-  "temp*",
   ".clang-*",
   "*.lock",
   "*.venv*",
@@ -112,7 +116,7 @@ sdist.exclude = [
   "*.egg-info",
   "DEVELOPERS_GUIDE.md",
   "DOCUMENTATION_SETUP.md",
-  "docs",
+  "/docs",
   "Doxygen",
   ".readthedocs.yaml",
 ]
@@ -140,7 +144,7 @@ before-test = [
   "pip install tomli",
   "python -c 'import tomli, subprocess, sys; subprocess.check_call([sys.executable, \"-m\", \"pip\", \"install\"] + tomli.load(open(\"pyproject.toml\", \"rb\"))[\"project\"][\"optional-dependencies\"][\"dev\"])'",
 ]
-test-command = "pytest {project}/tests"
+test-command = "pytest -n auto --maxprocesses 4 --dist loadfile {project}/tests"
 test-requires = "pytest numpy pandas pyarrow pytz>=2024.1,<2026"
 
 # @note: enable this if you are using nix, see issue https://github.com/matthew-brett/delocate/issues/247
@@ -151,13 +155,14 @@ test-requires = "pytest numpy pandas pyarrow pytz>=2024.1,<2026"
 MACOSX_DEPLOYMENT_TARGET = "11.3"
 
 [tool.ruff]
-target-version = "py38"
+target-version = "py310"
 line-length = 100
 src = ["python", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "ANN"]
-ignore = ["E501"]
+# UP006, UP007, UP035, UP045: the typing forms are from the Python 3.8 floor.
+ignore = ["B905", "E501", "UP006", "UP007", "UP035", "UP045"]
 
 [tool.ruff.lint.per-file-ignores]
 # These set and read attributes on classes and objects by a computed or
@@ -168,22 +173,6 @@ ignore = ["E501"]
 "python/dftracer/utils/_pandas_series.py" = ["B009"]
 "python/dftracer/utils/jit/*.py" = ["B009", "B010"]
 "python/dftracer/utils/store/_codec.py" = ["B009"]
-# Class-level annotations that typing.get_type_hints reads on Python 3.8, where
-# `list[str]` and `X | None` fail when evaluated: the typing forms stay there.
-"python/dftracer/utils/_build.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/_eval.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/_jit_errors.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/_pandas_frame.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/_polars_frame.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/dask/_index.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/dask/_viewer.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/_groupby.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/jit/_compiler.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/plugins.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/runtime.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/schemas.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/_series.py" = ["UP006", "UP007", "UP045"]
-"python/dftracer/utils/store/_store.py" = ["UP006", "UP007", "UP045"]
 # Annotations are required for the shipped package only. Tests build trace text
 # with percent formats, probe lazy errors with bare expressions and loop for
 # side effects, and assert on the broad Exception class where the native error
