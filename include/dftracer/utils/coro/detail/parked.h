@@ -289,6 +289,9 @@ class ParkRegistry {
         s.size.store(s.size.load(std::memory_order_relaxed) + 1,
                      std::memory_order_release);
         n->owner = current_park_owner();
+        // Pairs with the fence in cancel_requested_waiters(): that sweep sees
+        // this waiter, or the check below sees the cancel.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         if (n->owner.promise &&
             n->owner.ops->cancel_requested(n->owner.promise)) {
             note_park_after_cancel();
@@ -332,6 +335,8 @@ class ParkRegistry {
     /// leave. A callback that ignores cancels keeps its waiter, so the passes
     /// are bounded.
     void cancel_requested_waiters() noexcept {
+        // Pairs with the fence in park().
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         for (int pass = 0; pass < 64; ++pass) {
             if (!cancel_requested_pass()) return;
             std::this_thread::yield();
