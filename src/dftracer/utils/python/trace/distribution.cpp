@@ -36,7 +36,6 @@
 #include <cstdint>
 #include <new>
 
-using dftracer::utils::python::core::guard;
 using dftracer::utils::python::core::parse_kw;
 using dftracer::utils::python::core::parse_seq;
 
@@ -340,32 +339,30 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
         };
     }
 
-    {
-        auto agg_index = dftracer::utils::trace::index::Index::open(
-            dftracer::utils::trace::index::normalize_index_root(build_dir));
-        if (!agg_index) {
-            dftracer::utils::python::core::set_py_error(agg_index.error());
-            return NULL;
-        }
-        auto agg_generation = agg_index->generation();
-        if (!agg_generation) {
-            dftracer::utils::python::core::set_py_error(agg_generation.error());
-            return NULL;
-        }
-        auto agg_intern =
-            dftracer::utils::trace::index::schemas::dft::agg::intern_for_index(
-                build_dir, *agg_generation);
-        batch_config->agg_fold_factory =
-            [agg_config_ptr,
-             agg_intern](dftracer::utils::dstd::StringIntern &build_intern)
-            -> dftracer::utils::dstd::UniquePtr<
-                dftracer::utils::trace::index::schemas::dft::agg::
-                    AggregationFold> {
-            return dftracer::utils::dstd::make_unique<
-                dftracer::utils::trace::index::schemas::dft::agg::
-                    AggregationFold>(build_intern, agg_intern, *agg_config_ptr);
-        };
-    }
+    // Opening or closing a store waits for the pool, and a pool worker can wait
+    // for the GIL to report progress.
+    if (!run_blocking([&] {
+            const auto agg_index = dftracer::utils::python::core::py_unwrap(
+                dftracer::utils::trace::index::Index::open(
+                    dftracer::utils::trace::index::normalize_index_root(
+                        build_dir)));
+            auto agg_intern = dftracer::utils::trace::index::schemas::dft::agg::
+                intern_for_index(build_dir,
+                                 dftracer::utils::python::core::py_unwrap(
+                                     agg_index.generation()));
+            batch_config->agg_fold_factory =
+                [agg_config_ptr,
+                 agg_intern](dftracer::utils::dstd::StringIntern &build_intern)
+                -> dftracer::utils::dstd::UniquePtr<
+                    dftracer::utils::trace::index::schemas::dft::agg::
+                        AggregationFold> {
+                return dftracer::utils::dstd::make_unique<
+                    dftracer::utils::trace::index::schemas::dft::agg::
+                        AggregationFold>(build_intern, agg_intern,
+                                         *agg_config_ptr);
+            };
+        }))
+        return NULL;
 
     IndexBuildBatchResult result;
     if (!run_blocking([&] {
@@ -395,19 +392,17 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
 
     // Publish once every handle to the staged store is closed, so a later open
     // reads the destination.
-    if (scratch) {
-        dftracer::utils::trace::index::release_root(
-            dftracer::utils::trace::index::normalize_index_root(build_dir));
-        dftracer::utils::trace::index::release_root(final_root);
-        const auto published = dftracer::utils::common::publish_path(
-            dftracer::utils::trace::index::store_dir(
-                dftracer::utils::trace::index::normalize_index_root(build_dir)),
-            dftracer::utils::trace::index::store_dir(final_root));
-        if (!published) {
-            dftracer::utils::python::core::set_py_error(published.error());
-            return NULL;
-        }
-    }
+    if (scratch && !run_blocking([&] {
+            const auto staged_root =
+                dftracer::utils::trace::index::normalize_index_root(build_dir);
+            dftracer::utils::trace::index::release_root(staged_root);
+            dftracer::utils::trace::index::release_root(final_root);
+            dftracer::utils::python::core::py_unwrap(
+                dftracer::utils::common::publish_path(
+                    dftracer::utils::trace::index::store_dir(staged_root),
+                    dftracer::utils::trace::index::store_dir(final_root)));
+        }))
+        return NULL;
 
     Py_RETURN_NONE;
 }
@@ -420,27 +415,30 @@ static PyObject *write_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     if (!dftracer::utils::python::core::parse_path_seq(
             shard_dirs_obj, "shard_dirs must be a sequence", shard_dirs))
         return NULL;
-    return guard([&]() -> PyObject * {
-        const auto normalized_root =
-            dftracer::utils::trace::index::normalize_index_root(root);
-        dftracer::utils::python::core::py_unwrap(
-            dftracer::utils::trace::views::write_shard_set(normalized_root,
-                                                           shard_dirs));
-        Py_RETURN_NONE;
-    });
+    if (!run_blocking([&] {
+            dftracer::utils::python::core::py_unwrap(
+                dftracer::utils::trace::views::write_shard_set(
+                    dftracer::utils::trace::index::normalize_index_root(root),
+                    shard_dirs));
+        }))
+        return NULL;
+    Py_RETURN_NONE;
 }
 
 static PyObject *consolidate_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     const char *root;
     if (!PyArg_ParseTuple(args, "s", &root)) return NULL;
-    return guard([&]() -> PyObject * {
-        const auto normalized_root =
-            dftracer::utils::trace::index::normalize_index_root(root);
-        const std::size_t files = dftracer::utils::python::core::py_unwrap(
-            dftracer::utils::trace::views::consolidate_shard_set(
-                normalized_root));
-        return PyLong_FromSize_t(files);
-    });
+    std::size_t files = 0;
+    if (!run_blocking_r(
+            [&] {
+                return dftracer::utils::python::core::py_unwrap(
+                    dftracer::utils::trace::views::consolidate_shard_set(
+                        dftracer::utils::trace::index::normalize_index_root(
+                            root)));
+            },
+            files))
+        return NULL;
+    return PyLong_FromSize_t(files);
 }
 
 static PyObject *enable_aggregation_deterministic_ids_fn(PyObject * /*self*/,
