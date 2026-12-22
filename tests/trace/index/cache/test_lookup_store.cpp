@@ -269,6 +269,9 @@ TEST_SUITE("LookupStore") {
         tick();
         dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 2, value));
         tick();
+        // A slow commit asks for a record in the background, whose fence would
+        // count too.
+        store::internal::hold_record_tasks(true);
         // A put under the budget counts the fences of a put alone.
         g_held_passes = 0;
         g_touch_at = 0;
@@ -283,6 +286,7 @@ TEST_SUITE("LookupStore") {
         g_touch_at = put_passes + 1;
         dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 3, value));
         store::internal::set_fence_probe(nullptr);
+        store::internal::hold_record_tasks(false);
         g_touched = nullptr;
         ::unsetenv("DFTRACER_UTILS_CACHE_MAX_BYTES");
         CHECK(g_held_passes.load() > put_passes);
