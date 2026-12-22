@@ -2281,6 +2281,7 @@ def _int_frame():
             "u": pd.array([5, None, 7, 0], dtype="UInt64"),
             "i": pd.array([5, None, -7, 0], dtype="Int32"),
             "b": pd.array([5, None, 7, 0], dtype="UInt8"),
+            "s": pd.array([5, None, -7, 0], dtype="Int8"),
         }
     )
 
@@ -2328,19 +2329,27 @@ def _int_frame():
         "i.where(i > 0, 2**40)",
         "b.where(b > 0, 300)",
         "b.mask(b > 0, 256)",
+        # Where the text of the error changes from Python 3.13 on.
+        "i.fillna(2**60)",
+        "i.fillna(2**60 - 1)",
+        "i.fillna(-(2**60))",
+        "i.fillna(1 - 2**60)",
+        "s.fillna(2**31)",
+        "s.fillna(2**31 - 1)",
+        "s.fillna(-(2**31) - 1)",
+        "s.fillna(-(2**31))",
     ],
 )
 def test_a_fill_an_integer_column_cannot_hold_raises_as_pandas(expr):
     # Each column holds a null, so pandas holds it as a nullable type. Each one
     # replaces a row here; pandas raises only then, the engine on any such
-    # column it can replace a row of. The C type in the text of an overflow
-    # depends on the Python version.
+    # column it can replace a row of.
     theirs = _int_frame()
     with pytest.raises(Exception) as want:
         theirs.eval(expr, engine="python")
     with pytest.raises(type(want.value)) as got:
         DataFrame.from_pandas(theirs).eval(expr)
-    assert str(got.value) == str(want.value).replace("to C int", "to C long")
+    assert str(got.value) == str(want.value)
 
 
 @pytest.mark.parametrize(

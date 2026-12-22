@@ -328,9 +328,10 @@ def _blocked_case(kind: str) -> tuple[DataFrame, list, np.ndarray, np.ndarray]:
 def _check_blocked(kind: str, mode: str) -> None:
     frame, keys, counts, sums = _blocked_case(kind)
     got = _run(frame, mode, ("sum:v", "mean:v"))
-    if mode != "eager" and got["k"] != keys:
-        # A plan that spills gives its groups in part order. It spills when
-        # little memory is free.
+    # A plan that spills gives its groups in part order. It spills when little
+    # memory is free, unless the budget is set.
+    may_spill = mode != "eager" and "DFTRACER_UTILS_MEM_BUDGET" not in os.environ
+    if may_spill and got["k"] != keys:
         at = {k: i for i, k in enumerate(keys)}
         assert len(got["k"]) == len(keys)
         assert set(got["k"]) == set(keys)
@@ -377,7 +378,7 @@ def test_every_route_matches_a_plain_fold_on_each_pool_size():
     runs = {
         threads: subprocess.Popen(
             [sys.executable, "-c", _ALL_ROUTES.format(here=here)],
-            env=dict(os.environ, DFTRACER_UTILS_THREADS=threads),
+            env=dict(os.environ, DFTRACER_UTILS_THREADS=threads, DFTRACER_UTILS_MEM_BUDGET="4GB"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

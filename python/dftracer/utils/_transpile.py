@@ -25,6 +25,7 @@ import io
 import keyword
 import math
 import operator
+import sys
 import textwrap
 import tokenize
 import types
@@ -694,8 +695,16 @@ class _Lowering:
         if how == "fillna":
             if lo == 0 and v < 0:
                 raise OverflowError(f"can't convert negative value to npy_{name}")
-            if not -(2**63) <= v < (2**64 if lo == 0 else 2**63):
-                c = "C unsigned long" if lo == 0 else "C long"
+            least, most, c = -(2**63), 2**63 - 1, "C long"
+            if lo == 0:
+                most, c = 2**64 - 1, "C unsigned long"
+            elif sys.version_info >= (3, 13) and name != "int64":
+                # The pandas wheels read a C int here from Python 3.13 on.
+                c = "C int"
+                least, most = -(2**31), 2**31 - 1
+                if name == "int32":
+                    least, most = 1 - 2**60, 2**60 - 1
+            if not least <= v <= most:
                 raise OverflowError(f"Python int too large to convert to {c}")
             if not lo <= v <= hi:
                 raise OverflowError(f"value too large to convert to npy_{name}")

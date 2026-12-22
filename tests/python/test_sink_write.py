@@ -23,6 +23,7 @@ import dftracer.utils as dft  # noqa: E402
 from dftracer.utils import DataFrame, SinkSummary, TraceWriteOptions, col  # noqa: E402
 from dftracer.utils import dftracer_utils_ext as ext  # noqa: E402
 from dftracer.utils.index import Indexer  # noqa: E402
+from dftracer.utils.runtime import get_default_runtime  # noqa: E402
 from dftracer.utils.trace import TraceViewer  # noqa: E402
 
 
@@ -737,12 +738,10 @@ def _collect_peak(src: str, how: str) -> tuple[int, int]:
 #
 # The child has 24 threads. On fewer CPUs a thread that waits for its turn keeps
 # the pages it freed.
-if sys.platform != "linux":
-    _SMALL_UNIT_PEAK_FACTOR = 2.0
-elif len(os.sched_getaffinity(0)) >= 24:
-    _SMALL_UNIT_PEAK_FACTOR = 0.75
-else:
-    _SMALL_UNIT_PEAK_FACTOR = 1.5
+def _small_unit_peak_factor() -> float:
+    if sys.platform != "linux":
+        return 2
+    return 0.75 if get_default_runtime().threads >= 24 else 1.5
 
 
 @pytest.mark.serial
@@ -758,7 +757,7 @@ def test_a_scan_of_small_units_stays_bounded_by_the_budget(how, tmp_path):
     assert count == 0
     assert 4_000 * line_size < _SINK_BUDGET // 32
     assert rows * line_size > 8 * _SINK_BUDGET
-    assert grown < _SMALL_UNIT_PEAK_FACTOR * _SINK_BUDGET
+    assert grown < _small_unit_peak_factor() * _SINK_BUDGET
 
 
 def test_a_plan_with_no_schema_before_it_runs_streams_without_collecting(tmp_path):
