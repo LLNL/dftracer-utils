@@ -162,7 +162,8 @@ struct QueueExecutor : dftracer::utils::coro::Executor {
     }
 
     void wake_cancelled() noexcept override {
-        registry.cancel_requested_waiters();
+        if (registry.cancel_requested_waiters())
+            dftracer::utils::coro::detail::sweep_later(this);
     }
 
     /// Wakes every parked waiter, as a shutdown does.

@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <mutex>
 #include <new>
-#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -184,6 +183,9 @@ void stop_or_continue(Executor* executor, ParkOwner owner,
 void stop_or_resume(Executor* executor, ParkNode*& park,
                     std::coroutine_handle<> handle) noexcept;
 
+/// Posts a job to `executor` that calls its wake_cancelled() again.
+void sweep_later(Executor* executor) noexcept;
+
 /// Ends the process: a wait was cancelled in a frame that cannot stop, such
 /// as one that is not a task. `what` names the wait.
 [[noreturn]] void cancelled_unstoppable(dstd::StringView what) noexcept;
@@ -332,28 +334,12 @@ class ParkRegistry {
         }
     }
 
-    /// Wakes the waiters of cancelled tasks. Goes over them until no callback
-    /// asks for another call, so a cancel set before this is not lost. The
-    /// caller holds no lock of an awaitable.
-    void cancel_requested_waiters() noexcept {
+    /// Wakes the waiters of cancelled tasks. True when a callback asks for
+    /// another call: the caller then posts @ref sweep_later and does not wait,
+    /// since its own thread can be the one that keeps the waiter busy.
+    [[nodiscard]] bool cancel_requested_waiters() noexcept {
         // Pairs with the fence in park().
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        while (cancel_requested_pass()) std::this_thread::yield();
-    }
-
-    /// Waiters registered now. Takes no lock.
-    std::size_t size() const noexcept {
-        std::size_t n = 0;
-        for (const Shard& s : shards_) {
-            n += s.size.load(std::memory_order_acquire);
-        }
-        return n;
-    }
-
-   private:
-    static constexpr std::size_t SHARDS = 16;
-
-    bool cancel_requested_pass() noexcept {
         bool again = false;
         for (Shard& s : shards_) {
             if (s.size.load(std::memory_order_acquire) == 0) continue;
@@ -368,6 +354,18 @@ class ParkRegistry {
         }
         return again;
     }
+
+    /// Waiters registered now. Takes no lock.
+    std::size_t size() const noexcept {
+        std::size_t n = 0;
+        for (const Shard& s : shards_) {
+            n += s.size.load(std::memory_order_acquire);
+        }
+        return n;
+    }
+
+   private:
+    static constexpr std::size_t SHARDS = 16;
 
     struct alignas(64) Shard {
         std::mutex mutex;
