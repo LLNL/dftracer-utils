@@ -178,6 +178,7 @@ What a failure does depends on the call:
 - A deadline, a cancel or a stop on a collective aborts the whole group.
   Every pending and later call of the group, on every rank, ends with one error.
   The error names the rank that caused it.
+  A rank in another process learns of the abort by a message, so a call that it already shares with the stopped rank can still succeed until the message arrives.
   The peers already matched the call, so the group cannot go on without it.
 - A deadline, a cancel or a stop on a channel call or a bulk transfer ends that call alone.
   The group stays usable.
