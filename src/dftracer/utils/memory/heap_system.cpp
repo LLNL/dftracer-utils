@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -31,8 +32,10 @@ void set_fatal_fd(int fd) noexcept {
 void abort_with(std::string_view message) noexcept {
     const char* data = message.data();
     std::size_t left = message.size();
+    const int fd = fatal_fd();
     while (left > 0) {
-        ssize_t n = ::write(fatal_fd(), data, left);
+        ssize_t n = ::write(fd, data, left);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         data += n;
         left -= static_cast<std::size_t>(n);

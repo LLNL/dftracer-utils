@@ -19,7 +19,6 @@ constexpr int FRAME_LIMIT = 64;
 
 void fatal(StringView what, StringView detail) noexcept {
     const int fd = memory::detail::fatal_fd();
-    std::fflush(stderr);
     const int what_size = static_cast<int>(what.size());
     if (!detail.empty()) {
         ::dprintf(fd, "dftracer-utils fatal: %.*s: %.*s\n", what_size,

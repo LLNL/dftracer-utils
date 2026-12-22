@@ -14,12 +14,14 @@ pytest.importorskip("dftracer.utils.dftracer_utils_ext")
 
 _INNER = """
 import os
+import resource
 from dftracer.utils import dftracer_utils_ext as ext
 
 def test_writes():
     os.write(2, b"native noise")
 
 def test_dies():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     ext.scan_file("x" * (64 << 20))
 """
 
