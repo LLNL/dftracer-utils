@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/dir.h>
+#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -28,6 +29,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/tuple.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/spawn_detached.h>
@@ -76,13 +78,6 @@ const std::array<std::uint8_t, 8> COUNT_VALUE = {1, 0, 0, 0, 0, 0, 0, 0};
 /// Counts the forks this process came through. Each store call reads it, and
 /// getpid would be one more system call for every snapshot.
 std::atomic<std::uint64_t> g_forks{0};
-
-void count_fork_in_child() noexcept {
-    g_forks.fetch_add(1, std::memory_order_relaxed);
-}
-
-[[maybe_unused]] const bool FORK_COUNTER_REGISTERED =
-    ::pthread_atfork(nullptr, nullptr, count_fork_in_child) == 0;
 
 dstd::Error forked_handle_error() {
     return dstd::Error(dstd::Condition::ForkedHandle,
@@ -474,7 +469,7 @@ dstd::Expected<void, dstd::Error> count_change(const dstd::File& lock) {
 /// process that names the root, under any alias, waits on the same one.
 struct LocalFence {
     coro::AsyncMutex mutex;
-    /// True while a fence holds the mutex. Read only by a test probe.
+    /// True while a fence holds the mutex, also in the child of a fork.
     std::atomic<bool> held{false};
 };
 
@@ -506,6 +501,19 @@ class SharedTable {
         auto found = entries_.find(key);
         if (found != entries_.end() && found->second.expired())
             entries_.erase(found);
+    }
+
+    DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void lock_for_fork() {
+        mutex_.lock();
+    }
+    DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void unlock_in_parent() {
+        mutex_.unlock();
+    }
+    /// Forgets the objects of the parent: a thread that is gone may hold one.
+    /// The old map is left as it is, as a fork handler frees nothing.
+    DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void renew_in_child() {
+        std::construct_at(&entries_);
+        mutex_.unlock();
     }
 
    private:
@@ -1379,6 +1387,10 @@ struct internal::StoreAccess {
 
     static void close_all_at_exit();
 
+    /// Forgets the states of the parent in the child of a fork. The caller
+    /// holds the registry mutex.
+    static void renew_registry_in_child();
+
     /// Store::adopt(), and with `retire_source` the retire of the source
     /// root under the same locks.
     static dstd::Expected<std::size_t, dstd::Error> adopt(
@@ -1405,6 +1417,40 @@ std::mutex& registry_mutex() {
     static dstd::NoDestructor<std::mutex> value;
     return *value;
 }
+
+// The registry comes first, as State::get_or_open() takes the fence table
+// under it.
+DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void lock_tables_for_fork() {
+    registry_mutex().lock();
+    local_fences().lock_for_fork();
+    lifecycle_mutexes().lock_for_fork();
+}
+
+DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void unlock_tables_in_parent() {
+    lifecycle_mutexes().unlock_in_parent();
+    local_fences().unlock_in_parent();
+    registry_mutex().unlock();
+}
+
+DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void renew_tables_in_child() {
+    g_forks.fetch_add(1, std::memory_order_relaxed);
+    lifecycle_mutexes().renew_in_child();
+    local_fences().renew_in_child();
+    internal::StoreAccess::renew_registry_in_child();
+    registry_mutex().unlock();
+}
+
+// A holder of a table allocates, so a fork takes the tables before the heap's
+// locks: the heap registers first, and prepare handlers run last registered
+// first. At load, so no fork meets a half-made registration.
+[[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
+    memory::detail::install_fork_hooks();
+    if (::pthread_atfork(lock_tables_for_fork, unlock_tables_in_parent,
+                         renew_tables_in_child) != 0) {
+        dstd::fatal("store: cannot register the fork handler");
+    }
+    return true;
+}();
 
 void close_all_at_shutdown() noexcept {
     internal::StoreAccess::close_all_at_exit();
@@ -1792,6 +1838,8 @@ struct Store::State {
         static dstd::NoDestructor<Registry> value;
         return *value;
     }
+
+    struct DropState;
 
     explicit State(dstd::Path directory);
     /// True while the root path names the physical root this state opened
@@ -2517,25 +2565,6 @@ bool Store::State::is_current() const {
 
 Store::State::~State() {
     if (!pool) return;
-    if (forked()) {
-        // The threads these wait for are gone, and the writer's file is the
-        // parent's to close.
-        struct Inherited {
-            memory::PoolHandle pool;
-            dstd::SharedPtr<Runtime> runtime;
-            dstd::SharedPtr<engine::Writer> writer;
-            dstd::SharedPtr<const engine::Snapshot> held;
-            dstd::SharedPtr<const engine::Snapshot> published;
-        };
-        static dstd::NoDestructor<std::mutex> inherited_mutex;
-        static dstd::NoDestructor<dstd::Vector<Inherited>> inherited;
-        memory::detail::Scope general(memory::detail::Manager::get().general());
-        std::lock_guard<std::mutex> lock(*inherited_mutex);
-        inherited->push_back(Inherited{std::move(pool), std::move(runtime),
-                                       std::move(writer), std::move(held),
-                                       std::move(published)});
-        return;
-    }
     {
         memory::detail::Scope in_pool(*pool);
         drop_published();
@@ -2550,6 +2579,23 @@ Store::State::~State() {
     auto found = states.find(dir.str());
     if (found != states.end() && found->second.expired()) states.erase(found);
 }
+
+/// Ends a state, except in the child of a fork: a thread that is gone may have
+/// been changing any part of it, and the writer's file is the parent's to
+/// close. The child closes only its copies of two descriptors: the directory,
+/// which never changes, and the lock file when no thread held the fence.
+struct Store::State::DropState {
+    void operator()(State* state) const noexcept {
+        if (!state->forked()) {
+            dstd::Delete<State>{}(state);
+            return;
+        }
+        state->dir_hold.close().discard();
+        if (!state->local_fence->held.load(std::memory_order_acquire)) {
+            state->lock_file.close().discard();
+        }
+    }
+};
 
 dstd::Expected<dstd::SharedPtr<Store::State>, dstd::Error>
 Store::State::get_or_open(dstd::PathView dir) {
@@ -2625,7 +2671,9 @@ Store::State::get_or_open(dstd::PathView dir) {
         // A state outlives the call that opened it, so it is not charged to
         // that call's pool.
         memory::detail::Scope general(memory::detail::Manager::get().general());
-        created = dstd::make_shared<State>(key);
+        created =
+            dstd::SharedPtr<State>(dstd::make_unique<State>(key).release(),
+                                   DropState{}, memory::Allocator<std::byte>{});
         if (!created->pool) {
             return dstd::Unexpected<dstd::Error>(dstd::Error(
                 dstd::Condition::Internal, "store: the pool table is full"));
@@ -4300,6 +4348,10 @@ dstd::Expected<void, dstd::Error> Store::close_all() {
 
 void internal::StoreAccess::close_all_at_exit() {
     Store::State::close_all_at_exit();
+}
+
+void internal::StoreAccess::renew_registry_in_child() {
+    std::construct_at(&Store::State::registry());
 }
 
 void Store::State::close_all_at_exit() {

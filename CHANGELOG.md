@@ -420,6 +420,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix process aborts under a small hard memory cap; an allocation that does not fit now fails with `MemoryError` first.
 - Fix a burst of parallel tasks that woke sleeping workers one after another.
 - Fix a hang of `fork` while another thread starts or stops the process runtime.
+- Fix a hang in the child of a `fork` that opens a store while the parent was writing to it.
+- Fix a signed overflow in the rolling operations for a very large window.
 - Fix two hangs in comm: a shutdown that meets a wait on an unfinished operation, and a bulk transfer whose end starts the next one.
 - Fix the read of a Lustre stripe layout from two threads at once, which could mix the defaults of two file systems.
 - Fix a closed Python UDF that its own function can reach, which was never freed.
