@@ -275,15 +275,17 @@ DataFrame to_dataframe(const DataFrameObject* self) {
 
 // Wrap a batch_ops call over the frame `b` that returns a frame or a frame
 // result, turning its error and any C++ exception into a typed Python error.
-// `fn` runs with the GIL released for a large frame, so it touches no Python
-// object. It reads a view of the frame taken under the GIL, as `_replace`
-// rebinds a DataFrame object's columns in place, and a Series argument is
-// shared under the GIL first, as `s.name = x` renames a Series object in place.
+// `fn` runs with the GIL released for a large frame, or for any frame when
+// `min_rows` says to count it as large, so it touches no Python object. It
+// reads a view of the frame taken under the GIL, as `_replace` rebinds a
+// DataFrame object's columns in place, and a Series argument is shared under
+// the GIL first, as `s.name = x` renames a Series object in place.
 template <class Fn>
-PyObject* run_batch_op(const DataFrameObject* b, Fn&& fn) {
+PyObject* run_batch_op(const DataFrameObject* b, Fn&& fn,
+                       std::int64_t min_rows = 0) {
     return guard([&]() -> PyObject* {
         const DataFrame frame = to_dataframe(b);
-        auto out = without_gil(frame.num_rows(), [&] {
+        auto out = without_gil(std::max(frame.num_rows(), min_rows), [&] {
             if constexpr (std::is_invocable_v<Fn&, const DataFrame&>)
                 return fn(frame);
             else
@@ -974,12 +976,17 @@ PyObject* DataFrame_group_transform(PyObject* self, PyObject* args,
     if (!dftracer::utils::python::frame::parse_groupwise_args(
             args, kwds, names_from_obj, a))
         return nullptr;
-    return run_batch_op(b, [&](const DataFrame& frame) {
-        return dataframe::GroupBy(frame, a.keys)
-            .transform(static_cast<dataframe::GroupwiseOp>(a.kind), a.n,
-                       static_cast<dataframe::RankMethod>(a.method),
-                       a.ascending != 0);
-    });
+    // Always without the GIL: it waits for a plan on the pool, where a task
+    // ahead of it can need the GIL.
+    return run_batch_op(
+        b,
+        [&](const DataFrame& frame) {
+            return dataframe::GroupBy(frame, a.keys)
+                .transform(static_cast<dataframe::GroupwiseOp>(a.kind), a.n,
+                           static_cast<dataframe::RankMethod>(a.method),
+                           a.ascending != 0);
+        },
+        dftracer::utils::python::core::GIL_RELEASE_ROWS);
 }
 
 // reduce_specs(agg, keys) -> list[str]: the "op:column:out" specs that

@@ -569,7 +569,8 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
 
     ReceiveAwaitable receive() { return ReceiveAwaitable(this); }
 
-    /// Blocks this thread. Never call it from an executor worker.
+    /// Blocks this thread. An executor worker hands off its run slot for the
+    /// wait; a coroutine uses receive().
     dstd::Optional<T> blocking_receive() {
         dstd::Optional<T> out;
         if (queue_.try_pop(out) == detail::PopStatus::Ok) {
@@ -579,6 +580,7 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
 
         detail::WakeBatch wakes;
         {
+            BlockingRegion block;
             std::unique_lock<std::mutex> lock(state_mutex_);
             ++blocking_waiters_;
             recv_waiting_.fetch_add(1, std::memory_order_seq_cst);

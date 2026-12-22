@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/python/core/method.h>
@@ -70,6 +71,7 @@ AsyncState::~AsyncState() {
 }
 
 void AsyncState::wait() {
+    coro::BlockingRegion block;
     std::unique_lock<std::mutex> lock(mutex_);
     ended_.wait(lock, [this] { return done(); });
 }
@@ -98,6 +100,7 @@ void AsyncState::finish() {
     ended_.notify_all();
     if (pending.empty()) return;
     if (!enter_python()) return;
+    coro::BlockingRegion block;
     PyGILState_STATE gil = PyGILState_Ensure();
     for (PyObject *fn : pending) {
         call_callback(fn, owner);

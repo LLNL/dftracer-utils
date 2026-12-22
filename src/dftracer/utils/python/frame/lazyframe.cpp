@@ -8,6 +8,7 @@
 #include <dftracer/utils/arrow/stream.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/memory_budget.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
@@ -721,6 +722,9 @@ dftracer::utils::dstd::Result<T> call_python(PyBuilder& b, const char* what,
             dftracer::utils::dstd::Condition::Cancelled,
             dftracer::utils::dstd::fmt<"{} was not run: the interpreter is "
                                        "exiting">(what));
+    // `fn` can wait for work of this pool on a thread this worker cannot see,
+    // such as a Python thread pool that runs a plan.
+    dftracer::utils::coro::BlockingRegion block;
     PyGILState_STATE gil = PyGILState_Ensure();
     PyObject* arg = make_arg();
     PyObject* got = arg != nullptr ? PyObject_CallOneArg(b.fn, arg) : nullptr;

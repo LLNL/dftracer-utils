@@ -7,6 +7,7 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/combinators.h>
 #include <dftracer/utils/coro/detail/coro.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -21,6 +22,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
+#include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <dftracer/utils/runtime/scheduler/watchdog.h>
 #include <dftracer/utils/runtime/spawn_detached.h>
 #include <pthread.h>
@@ -198,6 +200,8 @@ void Runtime::wait_all() {
         futures = std::move(outstanding_futures_);
         outstanding_futures_.clear();
     }
+    // Waits only: a task that a shutdown dropped left its future with no value.
+    coro::BlockingRegion block;
     for (auto& f : futures) {
         f.wait();
     }
@@ -319,6 +323,9 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void drop_inherited_default() {
             reinterpret_cast<dstd::SharedPtr<Runtime>*>(inherited),
             std::move(g_default_runtime));
     }
+    // The child of a worker is no worker: nothing runs the pool it names.
+    coro::Executor::set_current(nullptr);
+    set_current_worker_context(nullptr);
     g_default_mtx.unlock();
 }
 

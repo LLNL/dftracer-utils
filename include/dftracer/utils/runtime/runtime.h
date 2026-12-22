@@ -184,8 +184,6 @@ class Runtime {
     /// worker's run slot for the wait, so the pool keeps its capacity.
     template <typename T>
     coro::TaskResult<T> block_on(coro::Named<coro::CoroTask<T>> task) {
-        const bool reentrant = coro::Executor::current() == executor_.get();
-        coro::BlockingRegion block(reentrant ? executor_.get() : nullptr);
         return submit(std::move(task.value), task.name).get();
     }
 

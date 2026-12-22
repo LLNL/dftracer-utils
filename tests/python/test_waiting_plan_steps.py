@@ -5,7 +5,10 @@ there gives what the eager op gives on that frame: the error of a builder, the
 index a ``loc`` or ``iloc`` step leaves, the keys and values the step was
 given, and what ``explain(analyze=True)`` reports."""
 
+import os
 import re
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -324,3 +327,116 @@ def test_a_read_keeps_the_numpy_key_it_was_given():
     taken = plan.loc[key]
     key[0] = 3
     assert [row["k"] for row in taken.collect().to_dicts()] == [1, 2]
+
+
+_INNER_PLAN_SCRIPT = """
+import os
+import signal
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+
+import dftracer.utils as dft
+from dftracer.utils import DataFrame, LazyFrame, col, collect_all
+
+frame = DataFrame({"a": [3, 1, 2] * 3, "b": [1.0, 2.0, 3.0] * 3})
+runtime = dft.runtime.Runtime(threads=1)
+LazyFrame(frame.lazy(), runtime).collect()
+
+
+def inner(f):
+    return f.lazy().filter(col("a") > 1)
+
+
+def run_twice(f):
+    handles = [inner(f).collect_async() for _ in range(2)]
+    return [h.get() for h in handles][0]
+
+
+def arrow(f):
+    import pyarrow as pa
+
+    return DataFrame.from_arrow(pa.RecordBatchReader.from_stream(inner(f)).read_all())
+
+
+def fork(f):
+    child = os.fork()
+    if child == 0:
+        signal.alarm(30)  # a hung child ends before the test gives up
+        os._exit(0 if inner(frame).collect().height == 6 else 1)
+    _, status = os.waitpid(child, 0)
+    if status != 0:
+        raise RuntimeError(f"the child ended with status {status}")
+    return f
+
+
+def transform_behind_a_step(f):
+    waiting = f.lazy()._new(f.lazy()._defer_frame("ahead", lambda g: g)).collect_async()
+    out = f.group_by("a").cummax()
+    waiting.get()
+    return out
+
+
+def on_thread(f):
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(lambda: inner(f).collect()).result()
+
+
+@dft.udf(batch=True, returns=np.float64)
+def total(b):
+    return b * inner(frame).collect().height
+
+
+steps = {
+    "collect": lambda f: inner(f).collect(),
+    "stream": lambda f: next(iter(inner(f).stream())),
+    "collect_all": lambda f: collect_all([inner(f), f.lazy().head(2)])[0],
+    "collect_async": run_twice,
+    "explain": lambda f: (inner(f).explain(analyze=True), inner(f).collect())[1],
+    "transform": lambda f: f.group_by("a").cummax(),
+    "arrow": arrow,
+    "runtime_submit": lambda f: runtime.submit(lambda: inner(f).collect()).get(),
+    "thread_pool": on_thread,
+    "fork": fork,
+    "transform_behind_a_step": transform_behind_a_step,
+}
+mode = sys.argv[1]
+plan = frame.lazy()
+if mode == "udf":
+    plan = plan.with_columns(n=total(col("b")))
+else:
+    plan = plan._new(plan._defer_frame("step", steps[mode]))
+print(plan.collect().height)
+"""
+
+
+@pytest.mark.parametrize(
+    ("mode", "rows"),
+    [
+        ("collect", 6),
+        ("stream", 6),
+        ("collect_all", 6),
+        ("collect_async", 6),
+        ("explain", 6),
+        ("transform", 9),
+        ("arrow", 6),
+        ("udf", 9),
+        ("runtime_submit", 6),
+        ("thread_pool", 6),
+        ("fork", 9),
+        ("transform_behind_a_step", 9),
+    ],
+)
+def test_a_step_that_runs_a_plan_ends_on_a_pool_of_one_thread(mode, rows):
+    if mode == "arrow":
+        pytest.importorskip("pyarrow")
+    result = subprocess.run(
+        [sys.executable, "-c", _INNER_PLAN_SCRIPT, mode],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "DFTRACER_UTILS_THREADS": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(rows)

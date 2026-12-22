@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/scratch.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -327,6 +328,7 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
         if (progress_cb) {
             batch_config->progress = [cb = progress_cb](std::size_t done,
                                                         std::size_t total) {
+                dftracer::utils::coro::BlockingRegion block;
                 PyGILState_STATE g = PyGILState_Ensure();
                 PyObject *r = PyObject_CallFunction(
                     cb.get(), "nn", static_cast<Py_ssize_t>(done),

@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/str_format.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -164,7 +165,7 @@ PyObject* stats_dict(const ExportStats& s) {
 }
 
 // A Python (done, total) callback as a ProgressFn. It fires on a runtime
-// worker, so each call takes the GIL.
+// worker, so each call hands off the run slot and takes the GIL.
 trace::views::ProgressFn progress_from(PyObject* obj) {
     if (!obj || obj == Py_None) return {};
     Py_INCREF(obj);
@@ -174,6 +175,7 @@ trace::views::ProgressFn progress_from(PyObject* obj) {
         PyGILState_Release(g);
     });
     return [cb](std::size_t done, std::size_t total) {
+        dftracer::utils::coro::BlockingRegion block;
         PyGILState_STATE g = PyGILState_Ensure();
         PyObject* r =
             PyObject_CallFunction(cb.get(), "nn", static_cast<Py_ssize_t>(done),
