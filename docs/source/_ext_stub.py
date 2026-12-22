@@ -2686,6 +2686,11 @@ def _process_memory_budget() -> int:
     ...
 
 
+def _group_by_spills() -> int:
+    """How many group-bys of this process wrote their states to disk."""
+    ...
+
+
 _EXPORTS = (
     "_T",
     "T_co",
@@ -2834,6 +2839,7 @@ _EXPORTS = (
     "_worker_share",
     "_apply_worker_share",
     "_process_memory_budget",
+    "_group_by_spills",
 )
 
 
