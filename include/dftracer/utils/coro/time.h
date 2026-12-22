@@ -48,8 +48,9 @@ CoroTask<dstd::Result<T>> with_timeout(
     }
 }
 
-/// @ref with_timeout with a point in time. With a time in the past the task
-/// ends before it starts or at its first wait.
+/// @ref with_timeout with a point in time. A time in the past sets a timer that
+/// is due at once when the task runs, and the one that ends first decides the
+/// result.
 template <typename T, typename Duration>
 CoroTask<dstd::Result<T>> with_deadline(
     CoroTask<T> task,

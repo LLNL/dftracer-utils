@@ -25,9 +25,11 @@ namespace dftracer::utils::coro::detail {
 /// Wakes one parked waiter with a cancelled status. Called with a registry
 /// shard lock held, possibly concurrently with the awaitable's own wake path,
 /// so it must wake the waiter exactly once, and not call park()/unpark(). It
-/// must only try-lock the awaitable's lock and return if busy (shutdown calls
-/// again), unless no holder of that lock ever calls park()/unpark().
-using ParkCancelFn = void (*)(void* waiter) noexcept;
+/// must only try-lock the awaitable's lock, unless no holder of that lock ever
+/// calls park()/unpark(). Returns true to be called again soon: the lock is
+/// busy, or the waiter has registered and not published its wait yet. False
+/// once the waiter wakes, by this or by another party, or ignores cancels.
+using ParkCancelFn = bool (*)(void* waiter) noexcept;
 
 /// The task that is suspending now, so a registry can tell later that it was
 /// cancelled. Valid while its node is registered.
@@ -211,8 +213,8 @@ struct ParkNode : dstd::HeapObject {
 
 /// Cancel callback for a waiter that has a `cancel_parked()` member.
 template <typename Waiter>
-void cancel_parked_thunk(void* self) noexcept {
-    static_cast<Waiter*>(self)->cancel_parked();
+bool cancel_parked_thunk(void* self) noexcept {
+    return static_cast<Waiter*>(self)->cancel_parked();
 }
 
 /// A first-in first-out list threaded through the `Next` member of its nodes.
@@ -330,17 +332,13 @@ class ParkRegistry {
         }
     }
 
-    /// Wakes the waiters of cancelled tasks. The cancel callback only
-    /// try-locks, so it can miss one, and this goes over them again until they
-    /// leave. A callback that ignores cancels keeps its waiter, so the passes
-    /// are bounded.
+    /// Wakes the waiters of cancelled tasks. Goes over them until no callback
+    /// asks for another call, so a cancel set before this is not lost. The
+    /// caller holds no lock of an awaitable.
     void cancel_requested_waiters() noexcept {
         // Pairs with the fence in park().
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        for (int pass = 0; pass < 64; ++pass) {
-            if (!cancel_requested_pass()) return;
-            std::this_thread::yield();
-        }
+        while (cancel_requested_pass()) std::this_thread::yield();
     }
 
     /// Waiters registered now. Takes no lock.
@@ -356,7 +354,7 @@ class ParkRegistry {
     static constexpr std::size_t SHARDS = 16;
 
     bool cancel_requested_pass() noexcept {
-        bool found = false;
+        bool again = false;
         for (Shard& s : shards_) {
             if (s.size.load(std::memory_order_acquire) == 0) continue;
             std::lock_guard<std::mutex> lock(s.mutex);
@@ -365,11 +363,10 @@ class ParkRegistry {
                     !n->owner.ops->cancel_requested(n->owner.promise)) {
                     continue;
                 }
-                n->cancel(n->waiter);
-                found = true;
+                again |= n->cancel(n->waiter);
             }
         }
-        return found;
+        return again;
     }
 
     struct alignas(64) Shard {

@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/async_latch.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/combinators.h>
+#include <dftracer/utils/coro/detail/resumption_helper.h>
 #include <dftracer/utils/coro/retry.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/stop_token.h>
@@ -21,8 +22,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -170,6 +173,7 @@ TEST_CASE("with_timeout wakes a parked wait in a nested task") {
 
 TEST_CASE("with_timeout cancels a task that holds the only worker") {
     Runtime runtime(1);
+    std::atomic<bool> started{false};
     std::atomic<bool> saw_cancel{false};
     // It computes on the worker and only polls the cancel. A query whose first
     // wait is over at once does the same.
@@ -178,6 +182,7 @@ TEST_CASE("with_timeout cancels a task that holds the only worker") {
     SUBCASE("from its start") {}
     auto busy = [&]() -> CoroTask<int> {
         if (waits) co_await yield();
+        started.store(true);
         const CancelView view = co_await this_coro::cancel_view;
         const auto until = dstd::steady_now() + 5s;
         while (!view.requested() && dstd::steady_now() < until)
@@ -189,7 +194,8 @@ TEST_CASE("with_timeout cancels a task that holds the only worker") {
     auto result = runtime.block_on(with_timeout(busy(), 20ms));
     REQUIRE_FALSE(result);
     CHECK(result.error().condition() == dstd::Condition::Timeout);
-    CHECK(saw_cancel.load());
+    // On a busy machine the time can pass before the task starts.
+    CHECK(saw_cancel.load() == started.load());
     CHECK(dstd::steady_now() - start < 2s);
 }
 
@@ -230,6 +236,101 @@ TEST_CASE("a cancel that lands before the wait parks is not lost") {
         CHECK(timed_out(
             runtime.block_on(with_timeout(std::move(tasks[0]), 1us))));
     }
+}
+
+namespace {
+
+// A wait whose lock is busy when the cancel comes: the holder keeps it until
+// the cancel callback was refused once.
+struct BusyWait {
+    std::mutex mutex;
+    std::atomic<bool> parked{false};
+    std::atomic<bool> held{false};
+    std::atomic<bool> refused{false};
+    std::atomic<bool> woken{false};
+    Executor* executor{nullptr};
+    coro::detail::ParkNode* park{nullptr};
+    std::coroutine_handle<> handle;
+
+    static bool cancel(void* self) noexcept {
+        auto& w = *static_cast<BusyWait*>(self);
+        {
+            std::unique_lock<std::mutex> lock(w.mutex, std::try_to_lock);
+            if (!lock) {
+                w.refused.store(true);
+                return true;
+            }
+            if (w.woken.exchange(true)) return false;
+        }
+        coro::detail::stop_or_resume(w.executor, w.park, w.handle);
+        return false;
+    }
+
+    // The caller holds the lock.
+    void hold_until_refused() {
+        held.store(true);
+        const auto until = dstd::steady_now() + 5s;
+        while (!refused.load() && dstd::steady_now() < until)
+            std::this_thread::yield();
+    }
+};
+
+struct BusyWaitAwaiter {
+    BusyWait& w;
+    bool in_park;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) {
+        BusyWait& wait = w;
+        const bool hold = in_park;
+        std::lock_guard<std::mutex> lock(wait.mutex);
+        wait.handle = h;
+        wait.executor = Executor::current();
+        wait.park = wait.executor->park(&wait, &BusyWait::cancel);
+        wait.parked.store(true);
+        if (hold) wait.hold_until_refused();
+    }
+    void await_resume() {
+        coro::detail::end_parked_wait(w.executor, w.park, "busy wait");
+    }
+};
+
+}  // namespace
+
+TEST_CASE("a cancel that finds a waiter's lock busy is not lost") {
+    bool in_park = false;
+    SUBCASE("the parking worker holds it") { in_park = true; }
+    SUBCASE("another thread holds it") {}
+    Runtime runtime(4);
+    BusyWait wait;
+    bool lost = false;
+    auto waiter = [&]() -> CoroTask<void> {
+        BusyWaitAwaiter awaiter{wait, in_park};
+        co_await awaiter;
+    };
+    auto holder = [&]() -> CoroTask<void> {
+        std::lock_guard<std::mutex> lock(wait.mutex);
+        wait.hold_until_refused();
+        co_return;
+    };
+    dftu_utils_test::ok(runtime.block_on([&]() -> CoroTask<void> {
+        Scope scope;
+        auto waiting = scope.spawn_future(waiter());
+        while (!wait.parked.load()) co_await sleep(1ms);
+        if (!in_park) scope.spawn(holder());
+        while (!wait.held.load()) co_await sleep(1ms);
+        waiting.cancel();
+        const auto until = dstd::steady_now() + 2s;
+        while (!wait.woken.load() && dstd::steady_now() < until)
+            co_await sleep(1ms);
+        lost = !wait.woken.exchange(true);
+        // The wake of a lost cancel, so the test fails and does not hang.
+        if (lost) coro::detail::post_resumption(wait.executor, wait.handle);
+        auto settled = co_await settle_in_place(waiting);
+        CHECK(!settled.error);
+        co_await scope.join();
+    }()));
+    CHECK(wait.refused.load());
+    CHECK_FALSE(lost);
 }
 
 TEST_CASE("a cancelled timeout leaves no wait that names its freed frame") {

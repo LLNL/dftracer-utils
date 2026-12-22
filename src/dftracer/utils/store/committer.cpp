@@ -171,7 +171,7 @@ struct Committer::StopWait {
     }
 
     // The committer loop ends on its own and resumes the waiter.
-    static void ignore_cancel(void*) noexcept {}
+    static bool ignore_cancel(void*) noexcept { return false; }
 
     void await_resume() {
         if (park != nullptr) {
