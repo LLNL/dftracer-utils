@@ -23,6 +23,7 @@ index. Registered schemas last for the process.
 from __future__ import annotations
 
 import builtins
+import inspect
 import json
 import os
 import sys
@@ -113,19 +114,12 @@ def field(
 
 
 def _own_annotations(cls: type) -> dict[str, Any]:
-    if sys.version_info >= (3, 10):
-        import inspect
-
-        return dict(inspect.get_annotations(cls))
-    return dict(cls.__dict__.get("__annotations__", {}))
+    return dict(inspect.get_annotations(cls))
 
 
 def _field_type(cls: type, name: str, hint: object) -> tuple[str, bool]:
     origin = typing.get_origin(hint)
-    union_types: tuple[object, ...] = (Union,)
-    if sys.version_info >= (3, 10):
-        union_types = (Union, types.UnionType)
-    if origin in union_types:
+    if origin in (Union, types.UnionType):
         args = [a for a in typing.get_args(hint) if a is not type(None)]
         if len(args) == 1 and len(typing.get_args(hint)) == 2 and args[0] in _TYPES:
             return _TYPES[args[0]], True

@@ -7,6 +7,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### Changed
+
+- Require Python 3.10 or later, and publish wheels for Python 3.15.
+  Python 3.8 and 3.9 stay on 0.1.0.
+- Ship the libraries, tools and headers of the wheels in a second package, `dftracer-utils-native`, which pip installs with `dftracer-utils`.
+  They are in `dftracer_utils_native/` and no longer in `dftracer/`, and each library ships once.
+- Name development builds after the next version, such as `0.1.1.dev2612230700`, and publish one after a night in which all tests pass.
+- Leave the example programs and plugins out of the wheels and the C++ packages, and build them only with the tests.
+
+### Added
+
+- Add signed provenance to each file on PyPI and in the GitHub releases, which `gh attestation verify` checks.
+- Add `dftracer_plugin check` to the command that pip installs, which had only `new`, `build`, `ops` and `cflags`.
+
+### Fixed
+
+- Put all source files in the source package, so pip can build it on a platform with no wheel.
+  Earlier source packages lack some of them.
+
 ## [0.1.0] - 2026-12-22
 
 ### Changed

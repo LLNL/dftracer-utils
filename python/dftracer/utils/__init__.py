@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+from . import _native  # noqa: F401  # isort: skip
 from . import (  # noqa: F401
     errors,
     index,

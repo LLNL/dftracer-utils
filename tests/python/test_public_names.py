@@ -500,8 +500,6 @@ def test_every_public_function_reports_its_home_and_a_class_its_own_module(name)
 
 
 def test_every_native_type_reports_an_imported_module():
-    # typing.get_type_hints on Python 3.8 and 3.9 looks up each base class's
-    # __module__ in sys.modules and raises KeyError when it is missing.
     from dftracer.utils import dftracer_utils_ext as ext
 
     bad = sorted(

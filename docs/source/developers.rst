@@ -165,8 +165,9 @@ Pass with ``-D`` at configure time, for example
      - ``OFF``
      - Build the CPython extension.
    * - ``DFTRACER_UTILS_BUILD_EXAMPLES``
-     - ``ON``
+     - ``ON`` with the tests
      - Build the containment and plugin examples under ``examples/``.
+       They are never installed.
    * - ``DFTRACER_UTILS_BUILD_BENCHMARKS``
      - ``OFF``
      - Build the standalone benchmarks.

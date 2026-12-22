@@ -25,7 +25,6 @@ import io
 import keyword
 import math
 import operator
-import sys
 import textwrap
 import tokenize
 import types
@@ -49,16 +48,6 @@ from ._convert import missing as is_missing_value
 from ._eval import COMPARE_NAME, ENGINE_ARITH_SYMBOL
 from ._expr import Expr, Select, col, lit
 from .errors import DFTUtilsTranspileError
-
-# Python 3.8 wraps a subscript's slice in ast.Index; 3.9+ stores the value
-# directly.
-_AST_INDEX = getattr(ast, "Index", None)
-
-
-def _unwrap_index(node: ast.AST) -> ast.expr:
-    if _AST_INDEX is not None and isinstance(node, _AST_INDEX):
-        node = getattr(node, "value", node)
-    return cast("ast.expr", node)
 
 
 def _missing(method: str) -> ast.expr:
@@ -265,7 +254,7 @@ class _Lowering:
         if isinstance(n, ast.Name):
             return self.name(n.id)
         if isinstance(n, ast.Subscript):
-            return self.field(n.value, _unwrap_index(n.slice))
+            return self.field(n.value, n.slice)
         if isinstance(n, ast.Attribute):
             if isinstance(n.value, ast.Name) and n.value.id == self.row_param:
                 return self.column(n.attr)
@@ -433,7 +422,7 @@ class _Lowering:
             return None
         if isinstance(n, ast.Subscript):
             if isinstance(n.value, ast.Name) and n.value.id == self.row_param:
-                sl = _unwrap_index(n.slice)
+                sl = n.slice
                 k = sl.value if isinstance(sl, ast.Constant) else None
                 return k if isinstance(k, str) else None
         return None
@@ -1560,15 +1549,7 @@ class _Columns(ast.NodeTransformer):
         if node.id not in self.columns:
             raise KeyError(f"no column named {node.id!r}")
         key = ast.Constant(value=node.id)
-        if sys.version_info >= (3, 9):
-            field = ast.Subscript(
-                value=ast.Name(id=_ROW, ctx=ast.Load()), slice=key, ctx=ast.Load()
-            )
-        else:
-            assert _AST_INDEX is not None
-            field = ast.Subscript(
-                value=ast.Name(id=_ROW, ctx=ast.Load()), slice=_AST_INDEX(value=key), ctx=ast.Load()
-            )
+        field = ast.Subscript(value=ast.Name(id=_ROW, ctx=ast.Load()), slice=key, ctx=ast.Load())
         return ast.copy_location(field, node)
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -1587,7 +1568,7 @@ class _Columns(ast.NodeTransformer):
                 func=ast.Attribute(
                     value=self.visit(node.value.value), attr=_STR_PART, ctx=ast.Load()
                 ),
-                args=[_unwrap_index(node.slice)],
+                args=[node.slice],
                 keywords=[],
             )
             return ast.copy_location(part, node)

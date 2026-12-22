@@ -187,9 +187,12 @@ def test_dask_workers_in_the_callers_process_are_left_alone() -> None:
 
     from dftracer.utils.dask._workers import _require_workers
 
-    with LocalCluster(
-        n_workers=2, threads_per_worker=1, processes=False, silence_logs=40
-    ) as cluster, Client(cluster) as client:
+    with (
+        LocalCluster(
+            n_workers=2, threads_per_worker=1, processes=False, silence_logs=40
+        ) as cluster,
+        Client(cluster) as client,
+    ):
         _require_workers(client)
         assert os.environ["DFTRACER_UTILS_MEM_BUDGET"] == str(HOST_BUDGET)
         assert "DFTRACER_UTILS_THREADS" not in os.environ
