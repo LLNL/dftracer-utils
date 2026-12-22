@@ -176,9 +176,9 @@ A token that is already stopped cancels the call before it starts.
 What a failure does depends on the call:
 
 - A deadline, a cancel or a stop on a collective aborts the whole group.
-  Every pending and later call of the group, on every rank, ends with one error.
-  The error names the rank that caused it.
-  A rank in another process learns of the abort by a message, so a call that it already shares with the stopped rank can still succeed until the message arrives.
+  Every pending and later call of the group ends with one error, which names the rank that caused it.
+  The ranks of the same process see the abort before the stopped task ends.
+  The ranks of other processes learn of it by a message, and their calls can still succeed until it arrives.
   The peers already matched the call, so the group cannot go on without it.
 - A deadline, a cancel or a stop on a channel call or a bulk transfer ends that call alone.
   The group stays usable.
