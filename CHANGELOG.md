@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Changed
 
-- Make a hard memory cap the default: this library's heap now stops at 90 per cent of the process limit (the cgroup limit, else the available memory), also when nothing calls `memory::configure()`.
+- Make a hard memory cap the default: this library's heap now stops at 90 per cent of the process limit (the cgroup limit, else the memory of the machine), also when nothing calls `memory::configure()`.
   Set `DFTRACER_UTILS_MEM_HARD_LIMIT` or `hard_cap` to choose the cap, and `hard_cap` to `memory::NO_HARD_CAP` to turn it off.
   The cap covers only this library's heap, so use an operating system limit for a ceiling on a whole job.
 - Count the buffers of a JIT plugin batch and the rings of the io_uring backend under the hard memory cap.

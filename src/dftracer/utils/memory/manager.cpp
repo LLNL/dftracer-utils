@@ -202,15 +202,9 @@ void for_each_entry(AttribCache& cache, Fn&& fn) noexcept {
     for (AttribEntry& e : cache.entries) fn(e);
 }
 
-// Allocates nothing through this library, so the first hard_cap() read can
-// resolve the default from any allocation.
 std::size_t read_limit() noexcept {
     const std::size_t limit = read_process_limit();
     return limit != 0 ? limit : read_free_memory();
-}
-
-std::size_t default_cap_of(std::size_t limit) noexcept {
-    return limit / 100 * constants::DEFAULT_HARD_CAP_PERCENT;
 }
 
 // True when the backed bytes, @p open admitted bytes and @p bytes more fit
@@ -1012,7 +1006,16 @@ std::size_t ManagerAccess::limit(Manager& m) noexcept {
     return limit;
 }
 
-std::size_t default_hard_cap() noexcept { return default_cap_of(read_limit()); }
+// Allocates nothing through this library, so the first hard_cap() read can
+// resolve the default from any allocation. The memory of the machine, not the
+// free part: what is free at one moment says little about what the process may
+// need, and the cap ends a process that passes it.
+std::size_t default_hard_cap() noexcept {
+    std::size_t limit = read_process_limit();
+    if (limit == 0) limit = read_physical_memory();
+    if (limit == 0) limit = read_free_memory();
+    return limit / 100 * constants::DEFAULT_HARD_CAP_PERCENT;
+}
 
 // A sum past the range counts as the whole range.
 std::size_t ManagerAccess::counted_total(const Manager& m) noexcept {
@@ -1131,12 +1134,13 @@ void ManagerAccess::apply(Manager& m, const Config& config) noexcept {
     const std::size_t budget =
         config.budget != 0 ? config.budget : resolved_budget();
     m.limit_.store(0, std::memory_order_relaxed);
+    limit(m);
     if (config.hard_cap == NO_HARD_CAP) {
         set_hard_cap(0);
     } else if (config.hard_cap != 0) {
         set_hard_cap(config.hard_cap);
     } else {
-        set_default_hard_cap(default_cap_of(limit(m)));
+        set_default_hard_cap(default_hard_cap());
     }
     set_configured_hard_cap(config.hard_cap);
     const std::uint64_t seq = begin_settings();

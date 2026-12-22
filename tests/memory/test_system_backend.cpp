@@ -86,28 +86,34 @@ bool wait_for(const std::atomic<bool>& flag) {
 std::size_t real_backed() { return backed_total() - system_credit_total(); }
 
 // A live thread that made and freed a block with no cap, so it holds credit
-// until it exits.
+// until it exits. Not a std::thread: a forked child would leak its state, which
+// Valgrind turns into a failed exit.
 class CreditHolder {
    public:
-    CreditHolder()
-        : thread_([this] {
-              deallocate(allocate(48, 16));
-              ready_.store(true, std::memory_order_release);
-              static_cast<void>(wait_for(done_));
-          }) {
+    CreditHolder() {
+        REQUIRE(::pthread_create(&thread_, nullptr, &CreditHolder::hold,
+                                 this) == 0);
         REQUIRE(wait_for(ready_));
     }
     ~CreditHolder() {
         done_.store(true, std::memory_order_release);
-        thread_.join();
+        ::pthread_join(thread_, nullptr);
     }
     CreditHolder(const CreditHolder&) = delete;
     CreditHolder& operator=(const CreditHolder&) = delete;
 
    private:
+    static void* hold(void* self) {
+        auto* holder = static_cast<CreditHolder*>(self);
+        deallocate(allocate(48, 16));
+        holder->ready_.store(true, std::memory_order_release);
+        static_cast<void>(wait_for(holder->done_));
+        return nullptr;
+    }
+
     std::atomic<bool> ready_{false};
     std::atomic<bool> done_{false};
-    std::thread thread_;
+    pthread_t thread_{};
 };
 
 }  // namespace
@@ -753,14 +759,11 @@ TEST_CASE("a reallocate to zero on a cold system thread names 0") {
     CHECK(result.aborted_with("out of memory allocating 0 bytes"));
 }
 
-TEST_CASE("the default cap is a share of the process limit") {
+TEST_CASE("a config of zero gives the default cap") {
     Config c;
     c.hard_cap = 0;
     configure(c);
-    const std::size_t limit = Manager::get().stats().limit;
-    CHECK(hard_cap() == limit / 100 *
-                            dftracer::utils::memory::detail::constants::
-                                DEFAULT_HARD_CAP_PERCENT);
+    CHECK(hard_cap() == default_hard_cap());
     CHECK(hard_cap() != 0);
     CHECK(config().hard_cap == 0);
     CHECK(explicit_hard_cap() == 0);

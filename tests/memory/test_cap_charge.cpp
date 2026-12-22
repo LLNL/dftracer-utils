@@ -13,6 +13,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/pressure.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
@@ -915,9 +916,13 @@ TEST_CASE("counted external bytes past the address space refuse every byte") {
 TEST_CASE("default cap before configure" * doctest::skip()) {
     fresh_process::announce();
     const std::size_t cap = default_hard_cap();
-    // A machine whose memory limit cannot be read has no default cap.
-    if (cap == 0) return;
+    REQUIRE(cap > 0);
     CHECK(hard_cap() == cap);
+    // Taken from the machine, not from what is free while a test runs.
+    CHECK(read_physical_memory() > read_free_memory());
+    if (read_process_limit() == 0)
+        CHECK(cap == read_physical_memory() / 100 *
+                         constants::DEFAULT_HARD_CAP_PERCENT);
     // The thread's heap is in place before anything is measured.
     deallocate(allocate(64, 16));
     CHECK(config().hard_cap == 0);

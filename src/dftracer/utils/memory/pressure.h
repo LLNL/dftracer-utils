@@ -26,6 +26,10 @@ std::size_t read_process_limit() noexcept;
 /// so two reads close in time agree.
 std::size_t read_free_memory() noexcept;
 
+/// The memory of the machine, zero when unreadable. It does not move with the
+/// load, so a cap taken from it is the same for every process.
+std::size_t read_physical_memory() noexcept;
+
 }  // namespace dftracer::utils::memory::detail
 
 #endif  // DFTRACER_UTILS_MEMORY_PRESSURE_H

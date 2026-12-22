@@ -11,8 +11,9 @@ namespace dftracer::utils::common {
 /**
  * Fills the budget, hard_cap and headroom fields from the *_ENV variables of
  * constants::memory_settings. An unset or empty one leaves the field zero,
- * which selects the default (a third of available memory for the budget, no
- * cap). A bad value is an ErrorCode::InvalidArgument naming the variable.
+ * which selects the default (a third of available memory for the budget, 90%
+ * of the process limit for the cap). A bad value is an
+ * ErrorCode::InvalidArgument naming the variable.
  */
 dstd::Result<memory::Config> memory_config_from_env();
 

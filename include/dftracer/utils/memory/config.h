@@ -30,8 +30,8 @@ struct Config {
     /**
      * Bytes of heap the process may hold from the operating system. Zero is
      * the default, detail::constants::DEFAULT_HARD_CAP_PERCENT of the process
-     * limit (the cgroup limit, else the available memory), in force from the
-     * first allocation with no configure() call. @ref NO_HARD_CAP turns the
+     * limit (the cgroup limit, else the memory of the machine), in force from
+     * the first allocation with no configure() call. @ref NO_HARD_CAP turns the
      * cap off. config() reports the value the caller passed.
      *
      * The cap covers this library's heap: every block of both backends, the

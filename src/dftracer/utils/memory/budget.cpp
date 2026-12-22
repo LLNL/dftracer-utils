@@ -5,6 +5,7 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/pressure.h>
 #include <dftracer/utils/memory/reading_cache.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <bit>
@@ -139,7 +140,7 @@ namespace {
 // more slowly than a run of a small plan.
 constexpr std::uint64_t READING_AGE_NS = 50ULL * 1000 * 1000;
 detail::ReadingCache g_reading{READING_AGE_NS};
-// Free memory alone, for the default cap: two reads close in time agree.
+// Free memory alone: two reads close in time agree.
 detail::ReadingCache g_free_reading{READING_AGE_NS};
 
 }  // namespace
@@ -148,6 +149,13 @@ namespace detail {
 
 std::size_t read_free_memory() noexcept {
     return g_free_reading.get(dstd::coarse_now_ns(), read_free_memory_now);
+}
+
+std::size_t read_physical_memory() noexcept {
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page <= 0) return 0;
+    return static_cast<std::size_t>(pages) * static_cast<std::size_t>(page);
 }
 
 }  // namespace detail
