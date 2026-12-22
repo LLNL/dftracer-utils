@@ -2,6 +2,11 @@ name: UBSan
 
 on:
   workflow_call:
+    inputs:
+      long:
+        description: Also run the capped group-by sweeps, about 110 minutes.
+        type: boolean
+        default: false
 
 jobs:
   # The dataframe kernels and the coroutine runtime under the undefined
@@ -13,9 +18,7 @@ jobs:
       actions: read
     name: UBSan (dataframe and coro tests)
     runs-on: ubuntu-24.04
-    # The capped group-by tests share one lock and run one at a time, about
-    # 110 minutes under the sanitizer, so the build needs room on top.
-    timeout-minutes: 180
+    timeout-minutes: ${{ inputs.long && 180 || 60 }}
     env:
       CMAKE_POLICY_VERSION_MINIMUM: 3.5
       CMAKE_C_COMPILER_LAUNCHER: sccache
@@ -30,10 +33,10 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
 
       - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: web-dist
           path: web/dist
@@ -46,7 +49,7 @@ jobs:
       # retry; a server that is already up answers --show-stats.
       - name: Start sccache
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if sccache --start-server || sccache --show-stats >/dev/null; then
               exit 0
             fi
@@ -58,7 +61,7 @@ jobs:
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Cache CPM dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.cpmsource
           key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
@@ -75,18 +78,21 @@ jobs:
           cmake --preset ubsan \
             -DCMAKE_C_FLAGS=-fno-sanitize-recover=all \
             -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all
-          targets=$(ninja -C build/build-ubsan -t targets all \
-            | grep -oE '^tests/(dataframe|coro)/test_[a-z0-9_]+:' | tr -d ':' | sort -u)
-          ninja -C build/build-ubsan $targets
+          all=$(ninja -C build/build-ubsan -t targets all)
+          names=$(grep -oE '^tests/(dataframe|coro)/test_[a-z0-9_]+:' <<<"$all" | tr -d ':' | sort -u)
+          [ -n "$names" ] || { echo "::error::no dataframe or coro test target"; exit 1; }
+          mapfile -t targets <<<"$names"
+          ninja -C build/build-ubsan "${targets[@]}"
 
       - name: Run the tests
         env:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-          MEMORY_EXIT_CHECK: "1"
+          DFTRACER_UTILS_MEMORY_EXIT_CHECK: "1"
+          EXCLUDE: test_op_peak_memory${{ !inputs.long && '|test_group_kept|test_cap_gaps' || '' }}
         # The peak-memory bounds hold for an optimized build, not this one.
         run: |
           ctest --test-dir build/build-ubsan -R '^(dataframe|coro)/' \
-            -E test_op_peak_memory -j 4 --output-on-failure --timeout 900
+            -E "$EXCLUDE" -j 4 --output-on-failure --timeout 900
 
       - name: sccache stats
         if: always()

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Delete the PyPI prereleases <version>.postN.devX of one release but the newest.
+"""Delete the PyPI dev builds of a package but the newest ones.
 
 PyPI has no API to delete a release, so this logs in to the website through
 pypi-cleanup (https://github.com/arcivanov/pypi-cleanup). The account must own
@@ -21,24 +21,34 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 
-def plan(versions, version):
-    """Return (keep, delete) among the <version>.postN.devX of versions.
+DEV_BUILD = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:\.post(\d+))?\.dev(\d+)")
 
-    keep is the one with the highest (N, X), or None when there is none.
+
+def plan(versions, keep, pinned=()):
+    """Return (kept, deleted), oldest first, among the dev builds of versions.
+
+    A build in pinned stays and does not count toward keep.
     """
-    pattern = re.compile(rf"{re.escape(version)}\.post(\d+)\.dev(\d+)")
+    if keep < 1:
+        raise ValueError(f"keep must be at least 1, got {keep}")
     found = []
     for v in versions:
-        m = pattern.fullmatch(v)
-        if m:
-            found.append(((int(m.group(1)), int(m.group(2))), v))
+        m = DEV_BUILD.fullmatch(v)
+        if m and v not in pinned:
+            found.append((tuple(int(part or 0) for part in m.groups()), v))
     ordered = [v for _, v in sorted(found)]
-    if not ordered:
-        return None, []
-    return ordered[-1], ordered[:-1]
+    return ordered[-keep:], ordered[:-keep]
+
+
+def pins(requires, package):
+    """The versions of package that the Requires-Dist lines pin with ==."""
+    name = re.sub(r"[-_.]+", "[-_.]+", package)
+    pattern = re.compile(rf"{name}\s*\(?\s*==\s*([^\s;,)]+)", re.IGNORECASE)
+    return {m.group(1) for line in requires for m in [pattern.match(line)] if m}
 
 
 def delete_regex(delete):
@@ -50,16 +60,29 @@ def pypi_versions(host, package):
         f"{host}/simple/{package}/",
         headers={"Accept": "application/vnd.pypi.simple.v1+json"},
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return json.load(response)["versions"]
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.load(response)["versions"]
+    except urllib.error.HTTPError as error:
+        # The project has no upload yet.
+        if error.code == 404:
+            return []
+        raise
+
+
+def pins_on_pypi(host, dependent, package):
+    found = set()
+    for version in pypi_versions(host, dependent):
+        with urllib.request.urlopen(f"{host}/pypi/{dependent}/{version}/json", timeout=60) as r:
+            found |= pins(json.load(r)["info"]["requires_dist"] or [], package)
+    return found
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--package", required=True)
-    parser.add_argument(
-        "--version", required=True, help="release whose prereleases go, e.g. 0.0.14"
-    )
+    parser.add_argument("--keep", type=int, default=10, help="how many dev builds stay")
+    parser.add_argument("--pinned-by", help="keep each build that a version of this package pins")
     parser.add_argument("--host", default="https://pypi.org")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--query-only", action="store_true")
@@ -67,11 +90,12 @@ def main():
     args = parser.parse_args()
     host = args.host.rstrip("/")
 
-    keep, delete = plan(pypi_versions(host, args.package), args.version)
-    if keep is None:
-        print(f"no {args.version}.postN.devX prereleases on {host}")
-        return 0
-    print(f"keep {keep}")
+    pinned = pins_on_pypi(host, args.pinned_by, args.package) if args.pinned_by else set()
+    for v in sorted(pinned):
+        print(f"keep {v}, pinned by {args.pinned_by}")
+    kept, delete = plan(pypi_versions(host, args.package), args.keep, pinned)
+    for v in kept:
+        print(f"keep {v}")
     for v in delete:
         print(f"delete {v}")
     if not delete or args.query_only:
@@ -107,11 +131,11 @@ def main():
 
     # The simple index sits behind a CDN, so give a delete time to show.
     for _ in range(10):
-        left, gone = plan(pypi_versions(host, args.package), args.version)
-        if left == keep and not gone:
+        left = set(delete) & set(pypi_versions(host, args.package))
+        if not left:
             return 0
         time.sleep(30)
-    sys.exit(f"after the delete {host} still lists {gone + [left]}, expected only {keep}")
+    sys.exit(f"after the delete {host} still lists {sorted(left)}")
 
 
 if __name__ == "__main__":

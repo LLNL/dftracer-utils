@@ -1,0 +1,93 @@
+name: Full CI
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+# Must differ from the group of ci.yml, or the call cancels its caller.
+concurrency:
+  group: full-${{ github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+
+jobs:
+  gate:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci:full'
+    name: Check for new commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Skip a night with only docs changes since a green run
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && scripts/ci/full_ci_green.sh; then run=false; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+    with:
+      full: true
+
+  report:
+    needs: [gate, ci]
+    # A job past its time limit counts as cancelled, so report that too.
+    if: always() && github.ref == 'refs/heads/develop' && (needs.gate.result != 'success' || needs.ci.result != 'skipped')
+    name: Report on the develop issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RESULT: ${{ needs.gate.result == 'success' && needs.ci.result || needs.gate.result }}
+      TITLE: Full CI fails on develop
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open, update or close the issue
+        run: |
+          issue=$(gh issue list --state open --limit 200 --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
+          if [ "$RESULT" = success ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --comment "Green at $GITHUB_SHA: $RUN_URL"
+            fi
+            exit 0
+          fi
+          green=$(gh api "repos/$GH_REPO/actions/workflows/full.yml/runs?branch=develop&status=success&per_page=100" \
+            --jq '[.workflow_runs[] | select(.event != "pull_request")][0].head_sha // "none"')
+          {
+            echo "Commit $GITHUB_SHA, result $RESULT: $RUN_URL"
+            echo "Last green commit: $green"
+            echo
+            gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "- [\(.name)](\(.html_url)): \(.conclusion)"'
+          } > body.md
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body-file body.md
+          else
+            gh issue create --title "$TITLE" --body-file body.md
+          fi

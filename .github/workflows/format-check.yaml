@@ -7,15 +7,20 @@ on:
     branches: [ develop, stage-in ]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.fork && github.ref || github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       cpp: ${{ steps.filter.outputs.cpp }}
       python: ${{ steps.filter.outputs.python }}
     steps:
-    - uses: actions/checkout@v6
-    - uses: dorny/paths-filter@v4
+    - uses: actions/checkout@v7.0.1
+    - uses: dorny/paths-filter@v4.0.3
       id: filter
       with:
         filters: |
@@ -34,9 +39,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
 
     - name: Install clang-format
       run: |
@@ -49,19 +55,38 @@ jobs:
       run: |
         ./scripts/formatting/check-formatting.sh /usr/bin/clang-format-19
 
+  sdist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS: 0.0.0
+    steps:
+    - uses: actions/checkout@v7.0.1
+    - uses: astral-sh/setup-uv@v10.4.2
+    - name: Check that the source distribution holds every source file
+      run: |
+        uv build --sdist
+        python3 scripts/ci/packaging.py check-sdist dist/*.tar.gz
+
   python-lint:
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v8.0.0
+      uses: astral-sh/setup-uv@v10.4.2
 
     - name: Ruff check
       run: uvx ruff check python/ tests/python/
 
     - name: Ruff format check
       run: uvx ruff format --check python/ tests/python/
+
+    - name: Type check
+      run: |
+        echo '__version__ = "0"' > python/dftracer/utils/_version.py
+        uvx ty check python/

@@ -3,43 +3,73 @@ name: Upload Python Package
 on:
   release:
     types: [published]
-  # Every merge into develop publishes a <tag>.postN.dev0 prerelease.
-  push:
+  # A green night publishes a dev build (scripts/ci/version.sh).
+  workflow_run:
+    workflows: [Full CI]
+    types: [completed]
     branches: [develop]
-    paths:
-      - 'CMakeLists.txt'
-      - 'pyproject.toml'
-      - 'cmake/**'
-      - 'src/**'
-      - 'include/**'
-      - 'python/**'
-      - 'web/**'
-      - 'VERSION'
-  # A manual run skips the path filter above, so a CI-only fix can be run. From
-  # develop it also publishes; from another branch it only builds.
+  # From develop it publishes; from another branch it only builds.
   workflow_dispatch:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  # A develop push that lands exactly on a tag is a release: python-publish
-  # runs for it through the release event, so the push run must not upload it.
   check:
-    name: Check the commit is not a tagged release
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'success')
+    name: Check the commit may be published
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       publish: ${{ steps.check.outputs.publish }}
+      version: ${{ steps.check.outputs.version }}
+      native-version: ${{ steps.check.outputs.native-version }}
+      native-published: ${{ steps.check.outputs.native-published }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${{ github.event_name }}" != "push" ] || ! git describe --tags --exact-match --match 'v*' >/dev/null 2>&1; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish=false" >> "$GITHUB_OUTPUT"
+          publish=true
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            last=$(git describe --tags --abbrev=0 --match 'nightly-*' 2>/dev/null || true)
+            if git describe --tags --exact-match --match 'v*' >/dev/null 2>&1; then
+              echo "This commit is a release."
+              publish=false
+            elif [ -n "$last" ] && git diff --quiet "$last" HEAD -- CMakeLists.txt pyproject.toml cmake src include python web VERSION README.md LICENSE NOTICE THIRD-PARTY-NOTICES.md scripts/ci .github/actions/wheel-build; then
+              echo "No shipped file changed since $last."
+              publish=false
+            elif ! scripts/ci/full_ci_green.sh; then
+              echo "develop moved after the green run; the next night publishes it."
+              publish=false
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = release ] || [ "$GITHUB_REF" = refs/heads/develop ]; then
+            if ! scripts/ci/full_ci_green.sh; then
+              echo "::error::Full CI is not green for $GITHUB_SHA. Run: gh workflow run full.yml --ref $GITHUB_REF_NAME, then rerun this job."
+              exit 1
+            fi
           fi
+          if [ "$publish" = false ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          native=$(scripts/ci/version.sh native)
+          state=$(python3 scripts/ci/packaging.py published "$native")
+          {
+            echo "publish=$publish"
+            echo "version=$(scripts/ci/version.sh)"
+            echo "native-version=$native"
+            echo "native-published=$([ "$state" = complete ] && echo true || echo false)"
+          } | tee -a "$GITHUB_OUTPUT"
 
   # One web UI build, embedded in every wheel and package.
   web:
@@ -47,9 +77,10 @@ jobs:
     if: needs.check.outputs.publish == 'true'
     name: Web UI
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "20"
           cache: npm
@@ -60,7 +91,7 @@ jobs:
           npm ci
           npm run build
       - name: Upload web bundle
-        uses: actions/upload-artifact@v6.0.0
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: web-dist
           path: web/dist/*.html
@@ -78,6 +109,9 @@ jobs:
     with:
       os: ubuntu-22.04
       publish: true
+      version: ${{ needs.check.outputs.version }}
+      native-version: ${{ needs.check.outputs.native-version }}
+      native-published: ${{ needs.check.outputs.native-published == 'true' }}
 
   wheel-linux-arm:
     needs: [check, web]
@@ -89,6 +123,9 @@ jobs:
     with:
       os: ubuntu-22.04-arm
       publish: true
+      version: ${{ needs.check.outputs.version }}
+      native-version: ${{ needs.check.outputs.native-version }}
+      native-published: ${{ needs.check.outputs.native-published == 'true' }}
 
   wheel-macos:
     needs: [check, web]
@@ -100,6 +137,9 @@ jobs:
     with:
       os: macos-15
       publish: true
+      version: ${{ needs.check.outputs.version }}
+      native-version: ${{ needs.check.outputs.native-version }}
+      native-published: ${{ needs.check.outputs.native-published == 'true' }}
 
   # The C and C++ install layout per platform, for the GitHub pre-release.
   package-linux:
@@ -112,6 +152,7 @@ jobs:
     with:
       os: ubuntu-22.04
       name: linux-x86_64
+      version: ${{ needs.check.outputs.version }}
 
   package-linux-arm:
     needs: [check, web]
@@ -123,6 +164,7 @@ jobs:
     with:
       os: ubuntu-22.04-arm
       name: linux-aarch64
+      version: ${{ needs.check.outputs.version }}
 
   package-macos:
     needs: [check, web]
@@ -134,111 +176,137 @@ jobs:
     with:
       os: macos-15
       name: macos-arm64
+      version: ${{ needs.check.outputs.version }}
 
-  build_sdist:
-    name: Build source distribution
-    needs: check
+  sdist:
+    name: Source distribution (${{ matrix.project }})
+    needs: [check, web]
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        project: [main, native]
+    env:
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS: ${{ needs.check.outputs.version }}
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS_NATIVE: ${{ needs.check.outputs.native-version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      # sdist.include takes the built page, so a source install embeds it.
+      - uses: actions/download-artifact@v8.0.2
         with:
-          fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v6.1.0
-        with:
-          python-version: "3.12"
-
-      # Ship the built UI in the sdist too, so source installs embed the real
-      # page (sdist.include forces web/dist/index.html in).
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build web UI
-        working-directory: web
+          name: web-dist
+          path: web/dist
+      - name: Build
         run: |
-          npm ci
-          npm run build
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install build
-
-      - name: Resolve the pre-release version
-        run: |
-          described=$(git describe --tags --long --match 'v*')
-          tag=${described%-*-g*}
-          distance=${described#"$tag"-}
-          distance=${distance%-g*}
-          tag=${tag#v}
-          if [ "$distance" = "0" ]; then v="$tag"; else v="$tag.post$distance.dev0"; fi
-          echo "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS=$v" >> "$GITHUB_ENV"
-          echo "building version $v"
-
-      - name: Build sdist
-        run: python -m build --sdist
-
-      - uses: actions/upload-artifact@v6.0.0
+          python3 scripts/ci/packaging.py sdist ${{ matrix.project }} --native-version ${{ needs.check.outputs.native-version }}
+          uv build --sdist
+          python3 scripts/ci/packaging.py check-sdist dist/*.tar.gz
+      - uses: actions/upload-artifact@v7.0.2
+        if: matrix.project == 'main' || needs.check.outputs.native-published != 'true'
         with:
-          name: cibw-sdist
+          name: cibw-${{ matrix.project }}-sdist
           path: dist/*.tar.gz
-          retention-days: 1
+          retention-days: 7
 
-  deploy:
-    name: Publish to PyPI
-    needs: [wheel-linux, wheel-linux-arm, wheel-macos, build_sdist]
+  # Every file is attested before any upload, so the PyPI and GitHub copies verify.
+  attest:
+    name: Check and attest the files
+    needs: [check, wheel-linux, wheel-linux-arm, wheel-macos, sdist, package-linux, package-linux-arm, package-macos]
     runs-on: ubuntu-latest
-    if: github.event_name == 'release' || github.ref == 'refs/heads/develop'
-
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: cibw-*
+          pattern: cibw-main-*
+          path: dist/main
+          merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        if: needs.check.outputs.native-published != 'true'
+        with:
+          pattern: cibw-native-*
+          path: dist/native
+          merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: package-*
+          path: dist/package
+          merge-multiple: true
+      - name: Check that each package is complete
+        run: for folder in dist/main dist/native; do [ ! -d "$folder" ] || python3 scripts/ci/packaging.py check "$folder"; done
+      - uses: actions/attest@v4.2.2
+        if: github.event_name == 'release' || github.ref == 'refs/heads/develop'
+        with:
+          subject-path: dist/*/*
+
+  # pypi-publish may run once per job.
+  deploy-native:
+    name: Publish dftracer-utils-native to PyPI
+    needs: [check, attest]
+    if: needs.check.outputs.native-published != 'true' && (github.event_name == 'release' || github.ref == 'refs/heads/develop')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-native-*
           path: dist
           merge-multiple: true
-
-      - name: Publish package
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
-          user: __token__
-          password: ${{ secrets.PYPI_TOKEN }}
-          # A re-run of the same commit would otherwise fail on an existing file.
           skip-existing: true
 
-  # A develop push publishes a GitHub pre-release for its commit, and moves the
-  # "develop-latest" pre-release to it. GitHub needs a tag per release, so only
-  # the ten newest "pre-" releases are kept and their tags go with them. No tag
-  # starts with "v": the version scheme runs git describe on v* tags. GITHUB_TOKEN events do not start other workflows, so
-  # this does not trigger the release event.
+  deploy:
+    name: Publish dftracer-utils to PyPI
+    needs: [attest, deploy-native]
+    if: ${{ !cancelled() && needs.attest.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.deploy-native.result) && (github.event_name == 'release' || github.ref == 'refs/heads/develop') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-main-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          skip-existing: true
+
+  # No tag here may start with "v": version.sh reads v* tags.
   github-prerelease:
     name: Publish a GitHub pre-release
-    needs: [deploy, package-linux, package-linux-arm, package-macos]
+    needs: [check, deploy]
+    if: ${{ !cancelled() && needs.deploy.result == 'success' && github.event_name != 'release' }}
     runs-on: ubuntu-latest
-    if: github.event_name != 'release' && github.ref == 'refs/heads/develop'
+    timeout-minutes: 30
     permissions:
       contents: write
-    concurrency:
-      group: github-prerelease
-      cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+      NATIVE_VERSION: ${{ needs.check.outputs.native-version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: cibw-*
           path: dist
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: package-*
           path: package
@@ -246,40 +314,29 @@ jobs:
 
       - name: Create the pre-release
         run: |
-          described=$(git describe --tags --long --match 'v*')
-          tag=${described%-*-g*}
-          distance=${described#"$tag"-}
-          distance=${distance%-g*}
-          version="${tag#v}.post$distance.dev0"
-          (cd package && sha256sum *.tar.gz > SHA256SUMS)
-          gh release create "pre-$version" dist/* package/* \
+          (cd package && sha256sum -- *.tar.gz > SHA256SUMS)
+          gh release create "nightly-$VERSION" dist/* package/* \
             --target "$GITHUB_SHA" --prerelease \
-            --title "$version (${GITHUB_SHA::8})" \
-            --notes "Built from $GITHUB_SHA on develop. PyPI version: $version."
+            --title "$VERSION (${GITHUB_SHA::8})" \
+            --notes "Built from $GITHUB_SHA on develop. PyPI: dftracer-utils $VERSION with dftracer-utils-native $NATIVE_VERSION. Verify a file: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
 
       - name: Move develop-latest to this commit
         run: |
-          described=$(git describe --tags --long --match 'v*')
-          tag=${described%-*-g*}
-          distance=${described#"$tag"-}
-          distance=${distance%-g*}
-          version="${tag#v}.post$distance.dev0"
           gh release delete develop-latest --cleanup-tag --yes || true
           gh release create develop-latest dist/* package/* \
             --target "$GITHUB_SHA" --prerelease \
-            --title "develop-latest: $version (${GITHUB_SHA::8})" \
-            --notes "Latest build of develop, from $GITHUB_SHA. PyPI version: $version."
+            --title "develop-latest: $VERSION (${GITHUB_SHA::8})" \
+            --notes "Latest build of develop, from $GITHUB_SHA. PyPI: dftracer-utils $VERSION with dftracer-utils-native $NATIVE_VERSION. Verify a file: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
 
       - name: Delete pre-releases beyond the ten newest
         run: |
           gh release list --limit 200 --json tagName,isPrerelease,createdAt \
-            --jq '[.[] | select(.isPrerelease and (.tagName | startswith("pre-")))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+            --jq '[.[] | select(.isPrerelease and (.tagName | test("^(nightly|pre)-")))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
             while read -r old; do gh release delete "$old" --cleanup-tag --yes; done
 
-  # A published release keeps only the newest <previous tag>.postN.devX on PyPI.
   pypi-cleanup:
     needs: deploy
-    if: github.event_name == 'release'
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
     permissions:
       contents: read
     uses: ./.github/workflows/pypi-cleanup.yml
@@ -289,15 +346,17 @@ jobs:
   # VS Code extension verify its download.
   release-assets:
     name: Attach the C/C++ packages to the release
-    needs: [package-linux, package-linux-arm, package-macos]
-    runs-on: ubuntu-latest
+    needs: attest
     if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: package-*
           path: package
@@ -305,6 +364,6 @@ jobs:
 
       - name: Upload to the release
         run: |
-          (cd package && sha256sum *.tar.gz > SHA256SUMS)
-          gh release upload "${{ github.event.release.tag_name }}" package/* --clobber \
+          (cd package && sha256sum -- *.tar.gz > SHA256SUMS)
+          gh release upload "$TAG" package/* --clobber \
             --repo "$GITHUB_REPOSITORY"

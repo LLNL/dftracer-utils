@@ -20,6 +20,7 @@ jobs:
       contents: read
     name: Dependencies
     runs-on: ${{ inputs.os }}
+    timeout-minutes: 60
     env:
       CMAKE_POLICY_VERSION_MINIMUM: 3.5
       CMAKE_C_COMPILER_LAUNCHER: sccache
@@ -36,7 +37,7 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
@@ -44,7 +45,7 @@ jobs:
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Cache CPM dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.cpmsource
           key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
@@ -73,7 +74,8 @@ jobs:
         run: |
           cmake --preset tests -B build/deps -DDFTRACER_UTILS_TESTS=OFF -DDFTRACER_UTILS_BUILD_PYTHON=OFF \
             -DDFTRACER_UTILS_DEPS_BUILD_TYPE=${{ inputs.build_type }}
-          if ninja -C build/deps -t targets all | grep -q dftracer_utils_vectorscan_ep; then
+          targets=$(ninja -C build/deps -t targets all)
+          if grep -q dftracer_utils_vectorscan_ep <<<"$targets"; then
             cmake --build build/deps --target dftracer_utils_vectorscan_ep
           fi
 
