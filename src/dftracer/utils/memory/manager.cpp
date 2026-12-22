@@ -202,6 +202,15 @@ void for_each_entry(AttribCache& cache, Fn&& fn) noexcept {
     for (AttribEntry& e : cache.entries) fn(e);
 }
 
+// A sum past the range counts as the whole range.
+template <class Get>
+std::size_t sum_slots(Get&& get) noexcept {
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < EXTERNAL_SLOTS; ++i)
+        total = add_sat(total, get(i));
+    return total;
+}
+
 std::size_t read_limit() noexcept {
     const std::size_t limit = read_process_limit();
     return limit != 0 ? limit : read_free_memory();
@@ -1017,23 +1026,16 @@ std::size_t default_hard_cap() noexcept {
     return limit / 100 * constants::DEFAULT_HARD_CAP_PERCENT;
 }
 
-// A sum past the range counts as the whole range.
 std::size_t ManagerAccess::counted_total(const Manager& m) noexcept {
-    std::size_t total = 0;
-    for (std::size_t i = 0; i < EXTERNAL_SLOTS; ++i) {
-        total = add_sat(
-            total, m.externals_[i].counted.load(std::memory_order_relaxed));
-    }
-    return total;
+    return sum_slots([&](std::size_t i) {
+        return m.externals_[i].counted.load(std::memory_order_relaxed);
+    });
 }
 
 std::size_t ManagerAccess::reported_total(const Manager& m) noexcept {
-    std::size_t total = 0;
-    for (std::size_t i = 0; i < EXTERNAL_SLOTS; ++i) {
-        total = add_sat(
-            total, m.externals_[i].reported.load(std::memory_order_relaxed));
-    }
-    return total;
+    return sum_slots([&](std::size_t i) {
+        return m.externals_[i].reported.load(std::memory_order_relaxed);
+    });
 }
 
 // What the counted external bytes and @p extra, the root's own total, pass
