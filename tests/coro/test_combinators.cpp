@@ -171,10 +171,13 @@ TEST_CASE("with_timeout wakes a parked wait in a nested task") {
 TEST_CASE("with_timeout cancels a task that holds the only worker") {
     Runtime runtime(1);
     std::atomic<bool> saw_cancel{false};
-    // It waits once, as a query does before its first batch, then computes
-    // on the worker and only polls the cancel.
+    // It computes on the worker and only polls the cancel. A query whose first
+    // wait is over at once does the same.
+    bool waits = false;
+    SUBCASE("after one wait") { waits = true; }
+    SUBCASE("from its start") {}
     auto busy = [&]() -> CoroTask<int> {
-        co_await yield();
+        if (waits) co_await yield();
         const CancelView view = co_await this_coro::cancel_view;
         const auto until = dstd::steady_now() + 5s;
         while (!view.requested() && dstd::steady_now() < until)
@@ -250,6 +253,21 @@ TEST_CASE("a cancelled timeout leaves no wait that names its freed frame") {
         CHECK(!settled.error);
         co_await scope.join();
     }()));
+}
+
+TEST_CASE("a timeout that ends as its task starts is a timeout") {
+    Runtime runtime(4);
+    std::atomic<int> ended{0};
+    auto task = [&]() -> CoroTask<int> {
+        co_await sleep(30s);
+        ended.fetch_add(1);
+        co_return 1;
+    };
+    for (int round = 0; round < 2000; ++round) {
+        const auto wait = std::chrono::nanoseconds(round % 50 * 200);
+        REQUIRE(timed_out(runtime.block_on(with_timeout(task(), wait))));
+    }
+    CHECK(ended.load() == 0);
 }
 
 TEST_CASE("with_deadline in the past times out a waiting task") {

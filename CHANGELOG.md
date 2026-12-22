@@ -389,6 +389,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix `coro::with_timeout` giving a value after the time passed when the task never waits, such as a query that runs a slow UDF.
+- Fix a cancel that was lost when it came as a task began to wait, so the task waited its full time.
 - Give the overflow message of pandas for an integer too large for a nullable column on Python 3.13 and later.
 - Fix lost, stale or mixed data when several processes change one store at once.
   Each change now takes an advisory lock in the store folder, so all writers of one store must run this version or a later one.
