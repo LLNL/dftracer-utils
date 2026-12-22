@@ -309,7 +309,9 @@ TEST_SUITE("CommOp") {
 
     TEST_CASE("a stopped scope leaves a barrier that will never complete") {
         Runtime rt(2);
-        comm::Communicator communicator = make_communicator(2, *rt.executor());
+        // Rank 2 never calls: with only the two ranks below, a call of rank 1
+        // that comes before the abort lands would complete the barrier.
+        comm::Communicator communicator = make_communicator(3, *rt.executor());
         std::atomic<bool> parked{false};
         std::atomic<bool> child_end{false};
 
