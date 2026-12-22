@@ -260,6 +260,9 @@ TEST_SUITE("LookupStore") {
 #if DFTRACER_UTILS_TEST_PROBES
     TEST_CASE("an eviction can drop a side touched after its choice") {
         TestEnvironment env(200);
+        // A slow commit asks for a record in the background, whose fence would
+        // count too.
+        store::internal::hold_record_tasks(true);
         auto db = store_in(env);
         REQUIRE(db);
         const dstd::String value(1000, 'v');
@@ -269,9 +272,6 @@ TEST_SUITE("LookupStore") {
         tick();
         dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 2, value));
         tick();
-        // A slow commit asks for a record in the background, whose fence would
-        // count too.
-        store::internal::hold_record_tasks(true);
         // A put under the budget counts the fences of a put alone.
         g_held_passes = 0;
         g_touch_at = 0;
