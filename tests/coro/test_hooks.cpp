@@ -135,7 +135,10 @@ TEST_SUITE("CoroutineHooks") {
     }
 
     TEST_CASE("the event log gives each worker's events in order") {
-        coro::CoroutineEventLog log;
+        // A worker hands over a chunk each time it goes idle and nobody reads
+        // before the end, so there is a chunk for each event it can write.
+        coro::CoroutineEventLog log(
+            {.chunk_events = 16, .chunks_per_worker = 4096});
         log.start();
         {
             Runtime rt(4);
