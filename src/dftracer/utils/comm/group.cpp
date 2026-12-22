@@ -975,8 +975,9 @@ void finish_data(Slot& slot, const backend::SlotEnd& end) {
     finish_abort(group->backend, group->id, group->parent, after);
 }
 
-/// Runs one abort on the executor. The frame holds the group until it runs, so
-/// a cancelled call still aborts the peers on this rank.
+/// Runs one abort on the executor and then ends the cancelled wait. The frame
+/// holds the group until it runs, so a cancelled call still aborts the peers on
+/// this rank.
 class AbortJob {
    public:
     struct promise_type {
@@ -991,8 +992,11 @@ class AbortJob {
     std::coroutine_handle<promise_type> handle;
 };
 
-AbortJob run_abort(dstd::SharedPtr<GroupState> group, std::uint32_t rank) {
+AbortJob run_abort(dstd::SharedPtr<GroupState> group, std::uint32_t rank,
+                   coro::Executor& executor, coro::detail::ParkNode*& park,
+                   std::coroutine_handle<> handle) {
     (void)cancel_group(*group, rank);
+    coro::detail::stop_or_resume(&executor, park, handle);
     co_return;
 }
 
@@ -1053,14 +1057,10 @@ void peer_abort(const dstd::SharedPtr<Backend>& backend, std::uint64_t id,
 }
 
 void abandon_group(const dstd::SharedPtr<GroupState>& group, std::uint32_t rank,
-                   coro::Executor* executor) noexcept {
-    if (!group) return;
-    if (executor == nullptr) {
-        (void)cancel_group(*group, rank);
-        return;
-    }
-    AbortJob job = run_abort(group, rank);
-    executor->post(job.handle);
+                   coro::Executor& executor, coro::detail::ParkNode*& park,
+                   std::coroutine_handle<> handle) noexcept {
+    AbortJob job = run_abort(group, rank, executor, park, handle);
+    executor.post(job.handle);
 }
 
 }  // namespace detail
