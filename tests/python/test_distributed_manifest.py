@@ -103,6 +103,7 @@ class TestDistributedIndexUnified:
             )
             assert uni_count > 0
 
+    @pytest.mark.serial
     def test_ensure_is_noop_after_distributed_build(self):
         import time as _time
 

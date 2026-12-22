@@ -370,6 +370,7 @@ class TestTwoFoldersOneIndexRoot:
 
 
 class TestPathParsing:
+    @pytest.mark.serial
     @pytest.mark.skipif(
         bool(os.environ.get("DFTRACER_UTILS_VALGRIND")),
         reason="a time limit cannot hold under valgrind",

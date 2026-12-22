@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Changed
 
+- Require Python 3.10 or later, and publish wheels for Python 3.15.
+  Python 3.8 and 3.9 stay on 0.1.0.
+- Ship the libraries, tools and headers of the wheels in a second package, `dftracer-utils-native`, which pip installs with `dftracer-utils`.
+  They are in `dftracer_utils_native/` and no longer in `dftracer/`, and each library ships once.
+- Name development builds after the next version, such as `0.1.1.dev2612230700`, and publish one after a night in which all tests pass.
+- Leave the example programs and plugins out of the wheels and the C++ packages, and build them only with the tests.
 - Make a hard memory cap the default: this library's heap now stops at 90 per cent of the process limit (the cgroup limit, else the memory of the machine), also when nothing calls `memory::configure()`.
   Set `DFTRACER_UTILS_MEM_HARD_LIMIT` or `hard_cap` to choose the cap, and `hard_cap` to `memory::NO_HARD_CAP` to turn it off.
   The cap covers only this library's heap, so use an operating system limit for a ceiling on a whole job.
@@ -22,96 +28,116 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make small plans and plans of many steps build and run in less time.
 - Make `group_by_dynamic` with tumbling windows check the time order in parallel.
 - Make an index built with no bloom tier record its args columns, so the schema calls of a trace viewer list every args column without a scan.
-- Require Python 3.10 or later, and publish wheels for Python 3.15.
-  Python 3.8 and 3.9 stay on 0.0.14.
-- Ship the libraries, tools and headers of the wheels in a second package, `dftracer-utils-native`, which pip installs with `dftracer-utils`.
-  They are in `dftracer_utils_native/` and no longer in `dftracer/`, and each library ships once.
-- Name development builds after the next version, such as `0.0.15.dev2612230700`, and publish one after a night in which all tests pass.
-- Leave the example programs and plugins out of the wheels and the C++ packages, and build them only with the tests.
-- Make each query's spill directory end in six random characters and give the temporary spill file no name where Linux supports O_TMPFILE, so a crash cannot leave that file behind.
-- Make a bare `max(...)`, `min(...)` or `abs(...)` in `DataFrame.eval` and `query` call the function of that name in `local_dict`, so a one-argument `max(x)` works too.
-  The engine forms stay for a name that `local_dict` does not give or gives as the built-in.
-- Make an eval condition that is a constant alone, such as `1 == 1`, `True` or `1 in [1, 2]`, give that Bool on every row instead of an error.
-- Make `isin` of one value in `DataFrame.eval` raise `TypeError`, as pandas does.
-  An operator result such as `(x + 1)` `in` a string raises it too, as pandas does.
-  A number `in` a column raises `TypeError` too, where pandas tests the index labels.
-  So does `isin` of a computed value such as `x.isin(1 + 1)`.
-- Make `not` and `~` of a signed integer in `DataFrame.eval` give its bitwise not, as pandas does, so `not 1` is -2 and `not x` works on a signed integer column.
-  `not` and `~` of a float raise `TypeError`, as pandas does.
-- Make arithmetic on constants in `DataFrame.eval`, such as `x * (2 + 3)` or `x + @n * 2`, give the pandas answer instead of an error.
-  A call argument of constants, such as `@f(2 * 3)`, reaches the function as one number, as in pandas.
-  An integer column `//` or `%` a constant 0 gives 0, as pandas does on `Int64`.
-- Make an `Int64` column `//` or `%` an `Int64` column in `DataFrame.eval` give 0 on a row where the divisor is 0, as pandas does, instead of null.
-  The result follows pandas `Int64` also for a column with no nulls, where pandas on NumPy `int64` gives a float.
-- Count the read buffers, sort keys and gathered rows of an external merge under the hard memory limit.
-  Each spill read asks for its own room, so an external merge no longer refuses work that fits.
-- Count the nested columns that an in-memory scan copies under the hard memory limit, so a lazy plan over a list or struct column refuses instead of stopping the process.
-- Count repeated list values in spill writes and missing fixed-size list cells and row keys in lazy pivots under the hard memory limit.
-- Free the in-memory prefix before a spilled duplicate check sorts its rows and preserve their input order.
+
+### Added
+
+- Add signed provenance to each file on PyPI and in the GitHub releases, which `gh attestation verify` checks.
+- Add `dftracer_plugin check` to the command that pip installs, which had only `new`, `build`, `ops` and `cflags`.
+- Add `DFTRACER_UTILS_STORE_SINGLE_WRITER=1`, which lets a store on a file system without advisory locks publish when only one process writes it.
+- Add typed null literals: `lit(None)` in `when(...).then(...).otherwise(...)` and `if_else` takes the type of the other arm, and `lit(None).cast(dtype)` is a null of that type.
+- Accept computed values in a lazy `group_by(...).agg(...)`, such as `(col("a") * col("b")).sum()`.
+- Add the C++ plan steps `defer_frame` and `LazyFrame::to_front(names)`, and `Source::has_columns`.
+
+### Removed
+
+- Remove `enable_aggregation_deterministic_ids`, `StringIntern::enable_deterministic_ids` and `StringIntern::try_get_or_insert`.
+  The shards of one index need no equal string ids, so drop the call.
+
+### Fixed
+
+- Put all source files in the source package, so pip can build it on a platform with no wheel.
+  Earlier source packages lack some of them.
+- Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.
+  `distributed_index` with threaded Dask workers could stop this way.
+- Give the overflow message of pandas for an integer too large for a nullable column on Python 3.13 and later.
+- Fix lost, stale or mixed data when several processes change one store at once.
+  Each change now takes an advisory lock in the store folder, so all writers of one store must run this version or a later one.
+  A file system without advisory locks makes a change fail with `Unsupported`, and writers on several hosts need `flock` that holds across the cluster.
+  The guide "Write one store from several processes" lists the locks and the errors.
+- Fix index builds that ran at once on one file or one new index folder, which could mix or lose their data.
+- Fix `Store::adopt` of two folders that hold one scope with different data, which merged them in no fixed order; it now fails with `InvalidArgument` and moves nothing.
+  Two folders with different keys of one shared scope still merge.
+- Fix `distributed_index` with Dask workers in their own processes and `dftracer_view` over MPI, where the merge refused the shards because their builders still held them open.
+  A builder of your own calls `dftracer.utils.index.close_index_root` before another process merges its shard.
+- Fix `distributed_index` and `consolidate_shard_set` into an index that already holds a file or an aggregation with other settings, which failed; the shard now replaces it.
+- Fix an aggregated build into an index of merged shards, which could fail with "the id holds another string".
+- Fix `distributed_index` after a merge that failed: the next call finishes that merge before it reads its input files, keeps the aggregation config of those shards and needs no worker for it.
+  With `force=True` it removes those shards first.
+- Fix `distributed_index` calls that run at once on one `index_dir`, which used the same shard folders.
+  Each call now builds in a folder of its own.
+- Fix `distributed_index` after a task that failed: it now waits for the other tasks and removes its shards, so no later call merges them.
+- Fix `consolidate_shard_set`, which deleted the trace files of a shard whose index lies next to its traces.
+- Fix `consolidate_shard_set` into the index of one of its own shards, which deleted the merged index.
+- Fix `consolidate_shard_set` with a relative path or a link to a shard, which could report success without the shard.
+- Fix `distributed_index` with a Dask client that is not the default one.
+- Fix an append to a file whose aggregation or pruning data was missing or had other settings, which left the old chunks without it; such a file is now indexed whole.
+- Fix two index builds of one file at once, where rows of the slower build stayed next to those of the last one.
+- Fix a crash or a wrong name when a new string met an id that an index from disk already used.
+- Fix a cache store open of a removed or replaced folder, which could keep the old writer or hang a process with one worker thread.
+- Fix `DFTRACER_UTILS_INDEX_STAGE=always`, which did not stage when the scratch folder was on the mount of the index.
+- Fix a `ViewFile` whose `uncompressed_size` is below the size of the file, where the scan read past the size and could mark the index current.
+- Fix an `any()` filter that skipped chunks holding a match at an array position an older args record did not list.
+- Fix the args record that an export wrote for members an append replaced while the export ran.
+- Fix process aborts under a small hard memory cap; an allocation that does not fit now fails with `MemoryError` first.
+- Fix a burst of parallel tasks that woke sleeping workers one after another.
+- Fix a hang of `fork` while another thread starts or stops the process runtime.
+- Fix a hang in the child of a `fork` that opens a store while the parent was writing to it.
+- Fix a signed overflow in the rolling operations for a very large window.
+- Fix two hangs in comm: a shutdown that meets a wait on an unfinished operation, and a bulk transfer whose end starts the next one.
+- Fix the read of a Lustre stripe layout from two threads at once, which could mix the defaults of two file systems.
+- Fix a closed Python UDF that its own function can reach, which was never freed.
+- Fix the sum, mean, min and max of negative `decimal128` and `decimal256` values, and their cast to `float64`, which gave a value near zero or near 2^128.
+- Fix a float group sum or mean that gave `inf` when a partial sum passed the largest double and the full sum does not, in every group-by, `group_by_dynamic`, query and plugin fold.
+- Fix a `Float32` mean that was `inf` where the mean fits a `Float32`, and keep the sum, mean, min, max, first and last of a `Float32` column `Float32`.
+- Fix the mean of an integer column whose sum passes `2**53`, which was rounded twice.
+- Fix a group minimum or maximum of `-0.0` and `+0.0`, or of NaNs, that changed with the order of the rows; the minimum is now `-0.0` and the maximum `+0.0`.
+- Fix `set_union` over a chunked list column, which raised, and a merge of typed and untyped `set_union` partials, which mixed values with their text and now raises.
+- Fix lazy plans over `pivot`, `to_dummies` and `describe`, whose columns are known only when the plan runs: `loc`, `iloc`, `join`, `concat`, `rename`, `set_index`, `reset_index`, `drop_duplicates`, `group_by`, `rolling`, `resample`, `agg`, `asof`, `interval` and `compare_agg` after them now give the rows, index, types and errors of the eager frame.
+  These steps copy their arguments at the call, so a later change does not reach the plan.
+  An argument that is not a plain value, such as a callable or a numpy scalar, raises `TypeError` at the call.
+- Fix lazy steps on a frame with an index, such as `shift`, `sum`, `mean`, `agg`, `gather_every` and `drop_duplicates`, which read the index columns as data or dropped them.
+- Fix `cumsum`, `rank` and the other group-by transforms of a frame with an index, which ended the process, and their temporary columns, which could replace a data column of the same name.
+- Fix lazy plans over a trace scan that dropped the columns the scan finds beyond its schema in `set_index`, `reset_index` and `drop_duplicates`.
+- Fix a group-by with no key over a plan, which gave the wrong counts, no row for an empty input or `Float64` for every column.
+- Fix lazy plans with no rows, such as `head(0)`, `slice(0, 0)` or `to_dummies` of an empty frame, which lost their columns or ended the process.
+- Fix the types that `dtypes` and `output_schema()` give a column computed by a column op, which were the types of its input; a type that is known only when the plan runs shows as unknown.
+- Fix an option of a column op with the wrong type or out of range, which was read as another number; it now raises an error that names the option.
+- Fix a rolling op with a very large window, which ended the process.
+- Fix a Bool mask of another length than the frame, or a mask that is not Bool, which ended the process or returned wrong rows; it now raises, and `dftu_dataframe_filter` returns NULL and logs the reason.
+- Fix lazy plans of nested `concat` and `join` calls, whose time doubled with each level.
+- Fix `explain(analyze=True)` of a plan that waits for its data, which gave other row counts than `collect()` or raised.
+- Fix a Python process that did not exit when `collect_async()` or `stream()` was started and not read to the end.
+- Fix a failed `collect_async()` or `build_async()` handle, which lost its Python exception after the first `get()` or kept the caller's frame alive.
+- Fix a join of a plain plan with a lazy `pivot`, which ignored the memory budget.
+- Fix the first read of the columns of a trace with an index but no list of its fields, which ignored the memory budget of the plan.
+- Fix the right plan of a lazy `concat`, which ignored the memory budget of the whole plan.
+- Fix a possible crash when two threads collect the same trace plan for the first time at once.
+- Fix a hang when a Python step of a plan runs another plan after the process used a runtime of one thread.
+- Fix a trace key that holds a NUL byte, `[` or `]`, which a scan, a select or a DUQL quoted key read as null or did not find.
+  The column name writes a NUL as `\u0000` and a bracket as `\[` or `\]`.
+- Fix `cast("list<decimal128>")` and `cast("list<timestamp>")` with no parameters, which raised or lost the unit and zone.
+- Fix a `Decimal` with an exponent past 38 either way, which ran for a long time or gave a wrong value; it now raises `ValueError`.
+- Fix a `datetime` or `Decimal` subclass whose methods return the wrong type, which crashed or gave a wrong value; it now raises `TypeError`.
+- Fix a lazy `clip` with a NaN bound on an integer column, which was refused; a NaN bound is a missing bound.
+
+## [0.1.0] - 2026-12-22
+
+### Changed
+
+- Answer `DataFrame.eval` and `query` as pandas does for `isin`, `not` and `~` of integers and floats, constant arithmetic, constant conditions, and `//` or `%` by zero.
+  `isin` of one value and `~` of a float raise `TypeError`, and an `Int64` column `//` or `%` an `Int64` column gives 0 where the divisor is 0.
+  A bare `max(...)`, `min(...)` or `abs(...)` calls the function of that name in `local_dict` when there is one.
+- Make `Series`, `DataFrame` and expression arithmetic take numpy's result type, such as Int8 for `int8 // 3` and Float32 for a Float32 and an Int16 column, where it widened to Int64 or Float64.
+  An int outside a narrow integer column's range raises `OverflowError`, an integer to a negative integer power raises `ValueError`, and a bool column or scalar takes part in arithmetic.
+- Count column buffers, sorts, pivots, group-bys, filters and spill writes under `DFTRACER_UTILS_MEM_HARD_LIMIT`.
+  Many lazy plans that do not fit now stream or write to disk, or fail with an out-of-memory error, where they could end the process.
+- Run group-bys, filters, reductions, joins, concats and column arithmetic on more threads and with fewer copies.
+  A lazy Float64 group sum or mean has the same bits for any thread count, but can differ from the eager one in the last place.
+- Hold `string` and `binary` text that `from_arrow` reads as views into the Arrow buffers, so a filter, take or sort copies no text.
+  `to_arrow` still gives `string` or `binary`.
 - Add a name length to `dftu_series_new_struct`, `dftu_series_field_name` and `dftu_schema_add_child_field`, so a struct field name with a NUL byte crosses the C API whole.
   Pass the lengths, or NULL to read each name up to its NUL, to `dftu_series_new_struct`, a `size_t*` (or NULL) to `dftu_series_field_name` and the name's byte count to `dftu_schema_add_child_field`.
-- Make an Arrow export of a struct field name with a NUL byte fail with an error, because an Arrow schema cannot store that name.
-  Before, the export cut the name at that byte.
-  An `unnest` or a DUQL `expand` that would make such a name a column name fails the same way.
-- Make a frame filter that keeps at least a quarter of the rows of a frame of 65536 rows or more hand each fixed-width column out as a view of the kept rows, so a column the caller never reads is never copied; a frame over NumPy memory still copies its rows.
-- Make a group by on integer keys over a filtered frame read the kept rows of its columns in place for a sum, mean or quantile, with no copy of the rows.
-- Make a large frame filter hand a text column in the view layout out as a view of the kept rows too; it still exports to Arrow in its own type.
-- Make the row list of a large Bool mask build on every thread; a frame filter of millions of rows used only a few.
-- Make `nunique` of a long text column of few short values count them without a number for each row, and make a group-by `nunique` count each group's distinct values in one native pass in place of four group-bys.
-- Make the null count of a filtered column count on every thread.
-- Make a filter that keeps under a quarter of a frame hand out views of the columns another frame still holds, so it copies only the columns no one else keeps alive.
-- Make a lazy filter over an in-memory frame hand out views of the kept rows on the same terms, so a lazy plan no longer copies the columns the filter keeps.
-- Make a lazy filter that a Float64 group sum or mean by one short-range integer key reads next skip the dropped rows in the fold, so the kept rows are not copied first.
-- Make a lazy filter that a group-by reads next admit its mask, its kept rows and the group-by's ids and tables under the hard limit before it makes them.
-  When they do not fit, the group-by streams instead, with sums that can differ in the last place, or fails with an out-of-memory error, where it ended the process.
-- Make a group-by under the hard limit admit the text it keeps and writes (first, last, set unions of text and of lists, computed keys and values and each step of their expressions) before it makes it, so it fails with an out-of-memory error where it ended the process.
-- Make a lazy group-by under the hard limit write its groups to disk when the room left cannot merge them, where it failed with an out-of-memory error.
-- Make a lazy `group_by_dynamic` that does not fit under the hard limit as one frame stream with only its open windows, where it ended the process.
-- Make a group-by with quantiles, sketches, sets, sorted lists, distinct counts or top values under the hard limit write its groups to disk or fail with an out-of-memory error, where it could end the process.
-- Make an eager `group_by_dynamic` with gaps or null times admit its window pairs and the values it copies under the hard limit, so it fails with an out-of-memory error where it ended the process.
-- Make a lazy group-by under the hard limit admit the groups it finishes, the spilled parts it reads back and each fold of its morsels at a new group a row and each merge of its partial states, with a growing sketch at its full size, and split a part or a morsel further when the room is short, where it could end the process.
-- Make a streamed lazy filter under the hard limit admit the rows it keeps before it copies them, so it fails with an out-of-memory error where it could end the process.
-- Make a streamed lazy filter under the hard limit ask room only for the rows it keeps and pull fewer morsels at once, so a group-by after it folds under a far lower limit.
-- Make a lazy `is_duplicated` or `is_unique` under the hard limit sort its rows on disk when the room cannot count them, where it failed with an out-of-memory error.
-- Make an external sort, a lazy pivot, a spill write and a UDAF that reads text from a dictionary admit their copies under the hard limit, so they fail with an out-of-memory error where they could end the process.
-- Make a group-by under the hard limit count a full quantile sketch a group, the Float64 copy of a Decimal value and the slices of struct and list columns before it makes them, where it could end the process.
-- Make reservations under the hard limit leave room for a page span per thread heap, so many threads cannot pass the limit together.
-- Make a lazy plan under the hard limit keep a dictionary or view column of a morsel as it is when the room cannot hold its flat copy, where it could end the process.
-- Make a lazy filter, a lazy pivot, a spill write and a group-by that keeps whole columns count the child index of a list or struct column under the hard limit, so they fail with an out-of-memory error where they could end the process.
-- Make a slice under the hard limit count the bit-packed values and the null bitmap that it copies.
-- Make a lazy `is_duplicated` or `is_unique` that sorts on disk free its counts and move its rows to disk first, so its sorts get the room.
-- Make an external sort under the hard limit keep the room it asked for its merge until the merge ends.
-- Make a group-by in row order count its full range table and states under the hard limit.
-- Make a join of list columns whose items are text views keep the views, where it copied the text once for each view.
-- Make `Series::strings` write each value once into the new column, with no buffer before it.
-- Fix first and last of a LargeString or LargeBinary column giving a String column.
-- Make the sum, difference or product of two filtered Int64 or Float64 columns read the kept rows once, with no copy of either column first.
-- Make `Series` and `DataFrame` arithmetic take numpy's result type, such as Int8 for `int8 // 3`, Int16 for an Int8 and a UInt8 column, Float32 for a Float32 and an Int16 column and Float16 for Float16 arithmetic, where it widened to Int64, Float64 or Float32.
-  An int outside a narrow integer column's range raises `OverflowError`, and an integer to a negative integer power raises `ValueError`, as in numpy, where they wrapped or gave a missing value.
-- Make an expression refuse an int literal outside a narrow integer column, such as `col("u8") + -1`, where it wrapped.
-- Take part in arithmetic with a bool column or a bool scalar, such as `s + True` or `5 - bool_series`, as numpy, where it raised `TypeError`.
-- Make expression arithmetic in `DataFrame.eval`, `with_columns` and lazy plans take numpy's result type, such as Int16 for an Int8 and an Int16 column and Float64 for a UInt64 and an Int64 column, where it gave Int64 and could wrap.
-- Take part in a `DataFrame` arithmetic op with a Float16 column, which the op left out.
-- Take column buffers from the library heap, not the C library, so a lazy `filter` then `group_by` on glibc keeps no more memory at its peak than the eager steps, and the memory hard limit covers column buffers.
-- Hold `string` and `binary` text that `from_arrow` reads as 16-byte views into the Arrow buffers, as polars does, so a filter, take or sort moves one view a row and copies no text.
-  `to_arrow` still gives `string` or `binary`, and `large_string` stays as it is.
-- Make a join whose left rows each meet at most one right row share the left columns when every row stays, and filter them by a mask when some leave, in place of a gather of every left column.
-- Read flat text group keys of up to 16 bytes as two whole words when they sit inside the byte buffer, in place of two copies of their length.
-- Reduce a whole flat column with no keys (sum, mean, var, std, min and max of floats and integers) in one parallel pass, in place of the per-row aggregate state, so lazy `sum` and `std` run as fast as the eager ones. A float sum, mean, var or std adds in a fixed pairwise order and can differ in its last bits.
-- Count the distinct values of a whole integer or text column with no keys exactly, as `nunique` does, when there are fewer than the sketch keeps; the sketch is exact there too.
-- Join the windows of a lazy expression that each give flat text into one flat column, one task per window, in place of 16-byte views built row by row on one thread; the joined column exports as `string`, as a one-window result does.
-- Write the windows of a lazy expression with a fixed-width result into one column as each window finishes, in place of keeping every window part and copying them together; the parts no longer all live at once, so Linux reuses their pages instead of faulting them in again on each call.
-- Copy the fixed-width parts of a concat by ranges of output rows, so one long part, such as the kept rows of a lazy `shift`, copies on many threads.
-- Push the source projection of a lazy plan past `with_column`, so a filter and a group-by after it read only the columns the plan uses, in place of every column of the frame.
-- Find the first row of each key of `drop_duplicates` and `unique` over up to four flat integer columns with small value ranges in a table per row chunk, in place of a group id for every row.
-- Run the group-wise `cumsum`, `cumprod`, `cummax`, `cummin`, `diff` and `ffill` of a long frame in parallel.
-  A float `cumsum` and `cumprod` keep the row loop, so their bits do not change.
-- Run column arithmetic of a long column in parallel, and convert an `Int64` or `Int32` column that meets a float block by block in the output, so `col * 1e-6` or `col / 1e6` makes no float copy first.
-- Keep a freed column buffer whose page heap run is larger than 1 MiB and smaller than 128 MiB backed in the page heap for the next op of its size, up to 256 MiB in all or a quarter of a job's memory budget, so an op on a long column does not fault its pages in again.
-- Refuse a memory reservation or a fallible block that would take the heap past the hard limit less an eighth of it, at most 64 MiB, and give idle cached runs back before a block is refused at the limit, so work that reserves its memory first fails with an out-of-memory error, not an abort.
-- Filter a frame's flat 4- and 8-byte columns straight from the mask bits, and find the kept positions once for all columns and the index.
-- Compute an exact group `quantile` and `median` of a long frame from one buffer of values grouped by key, with a selection in place of a sort, in parallel, and number small-range integer and short text keys without a hash of each row in `drop_duplicates`, `unique`, `nunique` and the group transforms.
-- Run string and math ops on a dictionary column once per distinct value and keep the codes, make `null_count` count null dictionary entries, and make `group_by` read a null dictionary entry as the null key, as the flat column does.
+- Make an Arrow export, an `unnest` or a duql `expand` of a struct field name with a NUL byte fail with an error, where it cut the name.
 - Make `DataFrame.eval` and `DataFrame.query` answer as pandas `eval` on the nullable dtypes `Int64`, `string` and `boolean`.
   A comparison of a null text cell with another column now gives null, `"v" in s` tests `s.isin(["v"])` and not a substring, a `None` in an `isin` list matches the null rows of a text column only, and `== None`, a text column against a number and a Bool against a number now give an answer where they raised.
   `mask` now replaces a row whose condition is null, `where` and `mask` work on a text column, a missing fill value keeps the null, and an order compare of text with a number raises.
@@ -240,20 +266,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   Set `DFTRACER_UTILS_JCC_KERNELS` to `plain`, `jcc` or `auto`.
 - Build zstd 1.5.7 from source with hidden symbols and bundle zlib-ng with hidden symbols, so a program that also loads the system zstd or zlib no longer binds to ours.
   Link Vectorscan only into the duql library.
-- Make `DaskFrame.shuffle` and `DaskFrame.to_frame` keep the pieces of each partition as chunked columns, so a shuffle holds the input and one copy of its rows, not two.
-- Send the frames of `DaskFrame.from_frames` and of a broadcast `DaskFrame.join` straight to the workers, so the client no longer holds a second copy for the scheduler.
-- Pickle a `DataFrame` with protocol 5 as out-of-band column buffers, so Dask and other protocol 5 users send its columns with no copy and the receiver reads them in place.
-- Make `DataFrame.from_pandas` convert the row index once, not once per column, so a frame with a `MultiIndex` imports much faster and with far less memory.
-- Format the rows of `write_table` and the trace sinks on all runtime threads, in slices sized so the threads finish together.
-- Escape JSON strings a run of plain bytes at a time.
-- Read a table file in parts on all runtime threads at any size, so a read holds about one part of text and its compressed bytes, not the whole file.
-  A table read in more than one part gives chunked columns, and a gzip member whose start is not marked no longer sends the rest of the file to one thread.
-- Make `to_pandas` of a table frame build the row index in place and convert chunked columns one chunk at a time, so it holds about half the memory it did.
-- Build the string and integer levels of a table's `MultiIndex` from the column dictionaries in `to_pandas`, so no Python object is made per row.
-- Make `DataFrame.from_pandas` borrow the values of a nullable pandas column (`Int64`, `Float64`, `boolean`) in place of copying them.
-- Make `group_by` with an 8, 16 or 32-bit integer key or value column take the fast fold, so it keeps about one word per group for each aggregate in place of a full statistics record.
-- Make `DataFrame.from_dict` and the `DataFrame` constructor import the row labels of pandas columns that share one index once, and a `MultiIndex` level through its codes, in place of once per column.
-- Make a group-by aggregate of a computed value, such as `col("x").where(col("c") == 1, float("nan")).sum()`, compute it one window of rows at a time, so the value is never held as a full column.
 - Read YAML with our own reader in place of rapidyaml and yaml-cpp.
   A mapping with a duplicate key is now an error, and anchors, aliases, tags, complex keys, directives and null keys are refused with an error that names the feature.
 - Convert between native columns and pandas, NumPy and polars with native code only.
@@ -267,33 +279,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Take and return `dstd::Path` and `dstd::PathView` for every filesystem path of the C++ library, in place of `dstd::String` and `dstd::StringView`.
   A path now joins with the host separator and no caller needs a string cast.
   Store keys, logical index paths, dotted JSON paths, URLs and globs stay text, and the C ABI and the Python API still take `const char*` and `str` or `os.PathLike`.
+- Use less memory and more threads in Dask shuffles, joins and pickles, in table reads and writes, and in `from_pandas` and `to_pandas`.
+  A table read in more than one part gives chunked columns.
 
 ### Added
 
-- Add `DFTRACER_UTILS_STORE_SINGLE_WRITER=1`, which lets a store on a file system without advisory locks publish when only one process writes it.
-- Add typed null literals: `lit(None)` in `when(...).then(...).otherwise(...)` and `if_else` takes the type of the other arm, and `lit(None).cast(dtype)` is a null of that type.
-- Accept computed values in a lazy `group_by(...).agg(...)`, such as `(col("a") * col("b")).sum()`.
-- Add the C++ plan steps `defer_frame` and `LazyFrame::to_front(names)`, and `Source::has_columns`.
-- Add signed provenance to each file on PyPI and in the GitHub releases, which `gh attestation verify` checks.
-- Add `dftracer_plugin check` to the command that pip installs, which had only `new`, `build`, `ops` and `cflags`.
 - Add a `NoSpace` error condition for a full disk or an exceeded quota, the `ErrorCode::NoSpace` code that maps to it, and `DFTU_E_NO_SPACE` for the C API and plugins.
 - Add temporary files and folders, buffered reads and writes, vectored writes and file space controls to dstd.
 - Add `dftu_series_new_string_uninit`, which makes a String or Binary column whose offsets and bytes the caller writes in place.
-- Add `@f(...)` calls of a Python function to `DataFrame.eval` and `query`, as pandas `eval` runs them: each argument is a constant, a variable or the Series of its text, and the function gives a Series or a scalar.
-- Make `DataFrame.eval` and `query` call a function that gives a 1-D NumPy array, a module function such as `@np.sqrt(x)`, and a bare `f(...)` or `np.sqrt(...)` of a function or a module in `local_dict`, as the `@` form.
-  `abs`, `min`, `max`, `int`, `float`, `len`, `round` and `math` keep their engine forms.
-- Add every one-argument `math` function, such as `math.log1p`, `math.sin` and `math.erf`, to `DataFrame.eval`, `query` and the source tier of `apply`.
-- Add `n` to `str.split(...).str[i]` and `str.rsplit(...).str[i]` in `DataFrame.eval` and `query`, and take an `rsplit` separator that overlaps itself, such as `"##"`.
-- Fold a number constant `in` a list, such as `x > 1 and 1 in [1, 2]`, and a compare of two number or Bool constants or an order of two strings, such as `"a" < "b"`, in `DataFrame.eval` and `query`, and read `s in @v` with a string `v` as `s.isin([v])`, as pandas.
-  A string constant `in` a constant and `==` of two string constants raise, as pandas gives an answer that depends on the container.
-- Run a NumPy ufunc in `DataFrame.eval` and `query`, such as `@np.equal(x, 3)`, on the exact values, with null where an argument is null and pandas' known values (`x ** 0` is 1, `True | NA` is True), and raise where pandas and NumPy give different answers, such as a bitwise ufunc of a Bool and a number, an integer `floor_divide` by a column with a zero or a keyword argument.
 - Add per-element counts to `Series.repeat`, as `np.repeat(values, counts)` takes.
 - Add a cast of a value column to a `list<T>` type, which gives one-value lists, and `list<T>` names for every scalar item type (`large_string`, `large_binary`, `float16`, dates, times, `timestamp[unit, tz=zone]`, `duration[unit]`, `decimal128`).
-- Make `Series.where` and `mask` take an arm of empty lists of another item type.
-- Make `DType.FLOAT16.is_float` true.
 - Add `native=True` to `DaskTraceViewer.index_record_futures`, which gives the records as native frames.
 - Write and read table list columns of `float16`, dates, timestamps and `decimal128(precision, scale)` items, with their item type in `elem_dtype`.
-- Add `isin`, `str.split(sep).str[i]`, `True` and `False` and `@name` variables to `DataFrame.eval` and `DataFrame.query`, with the pandas `local_dict=` and `global_dict=` keywords.
 - Add `abs(series)`, `+` on string Series, `Series(data, index=...)`, `Series.map` with a mapping, `cut(labels=..., include_lowest=...)` and `drop(errors="ignore")`.
   `Series(series, index=...)` looks the values up by the new labels and `Series.map` matches a key only when it equals the value exactly, as pandas does.
 - Add exact `nunique` and `median` to the pandas `agg` forms, such as `agg(n=("v", "nunique"))`.
@@ -361,6 +358,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Add `Series.fmax` and `Series.fmin`, the row-wise larger or smaller value where a missing value loses, as `numpy.fmax` and `numpy.fmin`.
   A numpy scalar keeps its dtype in the result type, and a Python integer out of the column range raises `OverflowError`, as in numpy.
 - Add `n` to `str.split` and `str.rsplit`, on a Series and in an expression, as pandas, where `rsplit` takes the splits from the end.
+- Add function calls to `DataFrame.eval` and `query`, such as `@f(x)`, `@np.sqrt(x)` or a bare `f(x)` from `local_dict`, NumPy ufuncs, and every one-argument `math` function.
+- Add `isin`, `in` lists, `str.split(sep, n).str[i]`, `True` and `False` and `@name` variables to `DataFrame.eval` and `query`, with the pandas `local_dict=` and `global_dict=` keywords.
 
 ### Removed
 
@@ -371,8 +370,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   Read `.arrow` files with `pyarrow.ipc.open_file` and `DataFrame.from_arrow`.
 - Remove `build_sst_batch`, `SstArtifactRegistry`, `IndexDatabase` and its file id calls, `resolve_local_staging`, and the `local_staging`, `shared_staging` and `flush_every_files` arguments of `distributed_index`.
   Use `build_index_batch` and `Index`, and find a file by its path.
-- Remove `enable_aggregation_deterministic_ids`, `StringIntern::enable_deterministic_ids` and `StringIntern::try_get_or_insert`.
-  The shards of one index need no equal string ids, so drop the call.
 - Remove `set_default_runtime()`, `try_install_default_runtime()`, `clear_default_runtime_if()` and `dftu_set_default_runtime()`.
   Configure the one runtime with `configure_default_runtime()`, `Runtime(threads=...)` or `dftu_runtime_new()`.
 - Remove the CMake options `DFTRACER_UTILS_ENABLE_ARROW`, `DFTRACER_UTILS_ENABLE_ARROW_IPC`, `DFTRACER_UTILS_ENABLE_ZSTD`, `DFTRACER_UTILS_ENABLE_LZ4` and `DFTRACER_UTILS_USE_ZLIB_NG`, and the LZ4 compression of the index.
@@ -389,309 +386,73 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
-- Give the overflow message of pandas for an integer too large for a nullable column on Python 3.13 and later.
-- Fix lost, stale or mixed data when several processes change one store at once.
-  Each change now takes an advisory lock in the store folder, so all writers of one store must run this version or a later one.
-  A file system without advisory locks makes a change fail with `Unsupported`, and writers on several hosts need `flock` that holds across the cluster.
-  The guide "Write one store from several processes" lists the locks and the errors.
-- Fix index builds that ran at once on one file or one new index folder, which could mix or lose their data.
-- Fix `Store::adopt` of two folders that hold one scope with different data, which merged them in no fixed order; it now fails with `InvalidArgument` and moves nothing.
-  Two folders with different keys of one shared scope still merge.
-- Fix `distributed_index` with Dask workers in their own processes and `dftracer_view` over MPI, where the merge refused the shards because their builders still held them open.
-  A builder of your own calls `dftracer.utils.index.close_index_root` before another process merges its shard.
-- Fix `distributed_index` and `consolidate_shard_set` into an index that already holds a file or an aggregation with other settings, which failed; the shard now replaces it.
-- Fix an aggregated build into an index of merged shards, which could fail with "the id holds another string".
-- Fix `distributed_index` after a merge that failed: the next call finishes that merge before it reads its input files, keeps the aggregation config of those shards and needs no worker for it.
-  With `force=True` it removes those shards first.
-- Fix `distributed_index` calls that run at once on one `index_dir`, which used the same shard folders.
-  Each call now builds in a folder of its own.
-- Fix `distributed_index` after a task that failed: it now waits for the other tasks and removes its shards, so no later call merges them.
-- Fix `consolidate_shard_set`, which deleted the trace files of a shard whose index lies next to its traces.
-- Fix `consolidate_shard_set` into the index of one of its own shards, which deleted the merged index.
-- Fix `consolidate_shard_set` with a relative path or a link to a shard, which could report success without the shard.
-- Fix `distributed_index` with a Dask client that is not the default one.
-- Fix an append to a file whose aggregation or pruning data was missing or had other settings, which left the old chunks without it; such a file is now indexed whole.
-- Fix two index builds of one file at once, where rows of the slower build stayed next to those of the last one.
-- Fix a crash or a wrong name when a new string met an id that an index from disk already used.
-- Fix a cache store open of a removed or replaced folder, which could keep the old writer or hang a process with one worker thread.
-- Fix `DFTRACER_UTILS_INDEX_STAGE=always`, which did not stage when the scratch folder was on the mount of the index.
-- Fix a `ViewFile` whose `uncompressed_size` is below the size of the file, where the scan read past the size and could mark the index current.
-- Fix an `any()` filter that skipped chunks holding a match at an array position an older args record did not list.
-- Fix the args record that an export wrote for members an append replaced while the export ran.
-- Fix process aborts under a small hard memory cap; an allocation that does not fit now fails with `MemoryError` first.
-- Fix a burst of parallel tasks that woke sleeping workers one after another.
-- Fix a hang of `fork` while another thread starts or stops the process runtime.
-- Fix a hang in the child of a `fork` that opens a store while the parent was writing to it.
-- Fix a signed overflow in the rolling operations for a very large window.
-- Fix two hangs in comm: a shutdown that meets a wait on an unfinished operation, and a bulk transfer whose end starts the next one.
-- Fix the read of a Lustre stripe layout from two threads at once, which could mix the defaults of two file systems.
-- Fix a closed Python UDF that its own function can reach, which was never freed.
-- Fix the sum, mean, min and max of negative `decimal128` and `decimal256` values, and their cast to `float64`, which gave a value near zero or near 2^128.
-- Fix a float group sum or mean that gave `inf` when a partial sum passed the largest double and the full sum does not, in every group-by, `group_by_dynamic`, query and plugin fold.
-- Fix a `Float32` mean that was `inf` where the mean fits a `Float32`, and keep the sum, mean, min, max, first and last of a `Float32` column `Float32`.
-- Fix the mean of an integer column whose sum passes `2**53`, which was rounded twice.
-- Fix a group minimum or maximum of `-0.0` and `+0.0`, or of NaNs, that changed with the order of the rows; the minimum is now `-0.0` and the maximum `+0.0`.
-- Fix `set_union` over a chunked list column, which raised, and a merge of typed and untyped `set_union` partials, which mixed values with their text and now raises.
-- Fix lazy plans over `pivot`, `to_dummies` and `describe`, whose columns are known only when the plan runs: `loc`, `iloc`, `join`, `concat`, `rename`, `set_index`, `reset_index`, `drop_duplicates`, `group_by`, `rolling`, `resample`, `agg`, `asof`, `interval` and `compare_agg` after them now give the rows, index, types and errors of the eager frame.
-  These steps copy their arguments at the call, so a later change does not reach the plan.
-  An argument that is not a plain value, such as a callable or a numpy scalar, raises `TypeError` at the call.
-- Fix lazy steps on a frame with an index, such as `shift`, `sum`, `mean`, `agg`, `gather_every` and `drop_duplicates`, which read the index columns as data or dropped them.
-- Fix `cumsum`, `rank` and the other group-by transforms of a frame with an index, which ended the process, and their temporary columns, which could replace a data column of the same name.
-- Fix lazy plans over a trace scan that dropped the columns the scan finds beyond its schema in `set_index`, `reset_index` and `drop_duplicates`.
-- Fix a group-by with no key over a plan, which gave the wrong counts, no row for an empty input or `Float64` for every column.
-- Fix lazy plans with no rows, such as `head(0)`, `slice(0, 0)` or `to_dummies` of an empty frame, which lost their columns or ended the process.
-- Fix the types that `dtypes` and `output_schema()` give a column computed by a column op, which were the types of its input; a type that is known only when the plan runs shows as unknown.
-- Fix an option of a column op with the wrong type or out of range, which was read as another number; it now raises an error that names the option.
-- Fix a rolling op with a very large window, which ended the process.
-- Fix a Bool mask of another length than the frame, or a mask that is not Bool, which ended the process or returned wrong rows; it now raises, and `dftu_dataframe_filter` returns NULL and logs the reason.
-- Fix lazy plans of nested `concat` and `join` calls, whose time doubled with each level.
-- Fix `explain(analyze=True)` of a plan that waits for its data, which gave other row counts than `collect()` or raised.
-- Fix a Python process that did not exit when `collect_async()` or `stream()` was started and not read to the end.
-- Fix a failed `collect_async()` or `build_async()` handle, which lost its Python exception after the first `get()` or kept the caller's frame alive.
-- Fix a join of a plain plan with a lazy `pivot`, which ignored the memory budget.
-- Fix the first read of the columns of a trace with an index but no list of its fields, which ignored the memory budget of the plan.
-- Fix the right plan of a lazy `concat`, which ignored the memory budget of the whole plan.
-- Fix a possible crash when two threads collect the same trace plan for the first time at once.
-- Fix a hang when a Python step of a plan runs another plan after the process used a runtime of one thread.
-- Fix a trace key that holds a NUL byte, `[` or `]`, which a scan, a select or a DUQL quoted key read as null or did not find.
-  The column name writes a NUL as `\u0000` and a bracket as `\[` or `\]`.
-- Fix `cast("list<decimal128>")` and `cast("list<timestamp>")` with no parameters, which raised or lost the unit and zone.
-- Fix a `Decimal` with an exponent past 38 either way, which ran for a long time or gave a wrong value; it now raises `ValueError`.
-- Fix a `datetime` or `Decimal` subclass whose methods return the wrong type, which crashed or gave a wrong value; it now raises `TypeError`.
-- Fix a lazy `clip` with a NaN bound on an integer column, which was refused; a NaN bound is a missing bound.
-- Put all source files in the source package, so pip can build it on a platform with no wheel.
-  The 0.0.14 package lacks some of them.
-- Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.
-  `distributed_index` with threaded Dask workers could stop this way.
-- Fix a group-by on a text key and another key that could stop the process under the hard memory limit when it should refuse.
-- Fix a group-by with a user-defined aggregate that did not count the state of each group under the hard memory limit, also when a spill reads it back.
-- Fix a struct field name that holds a NUL byte, which `Series.data_type()`, `Series.field_name()`, `Series.structs()`, `Series.from_list()`, `Series.to_list()` and an empty lazy result cut at that byte.
-- Fix a group-by that read a dictionary of Decimal values as their codes.
-- Fix a streamed `group_by_dynamic` that gave its window column as text when its last batch added no window.
-- Fix a percentile, histogram or sketch quantile of values that span a wide range counting a low value in a bin above it, which gave some groups a result too high, most often in a group-by of many rows.
-- Fix `set_union` over a `float16`, `large_string` or `decimal128` column, or a list of one of those, which raised; `set_union(typed=True)` also takes a date or timestamp and keeps it, and a decimal, in its own type, with float16 values as `float64` and `large_string` values as `string`.
-- Fix `dftracer_genesis_gen_dist` on a run with Variorum power from `dftracer_service`, which it skipped with `unknown host counter category cpu`.
-  The power records of each family (`cpu`, `gpu`, `node`, `memory`, `network` and `other`) are now host gauges such as `cpu.power.socket_0` and `node.power.total`.
-- Fix `dftracer_genesis_gen_dist` on a run with no `summary.json` whose PAPI sets differ only in non-PAPI counters such as `rocp_sdk:::SQ_WAVES:device=0`, which it merged into one set and skipped.
-  Such sets are now split and named by those counters without the device number, and sets with distinct `PAPI_*` names keep their names and run ids.
-- Fix `Series.to_arrow()` and `DataFrame.to_arrow()` of a filtered or taken column, which gave an Arrow dictionary type, to give the plain type of the column; an Arrow dictionary with int64 indices still exports as that dictionary.
-- Fix `sort_values` over two or more keys where a number key is a filtered column, which crashed.
-- Fix lazy string expressions such as `col(...).str.to_uppercase()`, `str.len_bytes()` and `str.contains()` over a `large_string` column, which raised `DFTUtilsValueError`, to read it as the eager string methods do.
-- Fix a pandas `groupby(...).median()` and `quantile()`, which dropped the null key group with `dropna=False` and sorted the keys with `sort=False`, to keep the null group and the first-seen key order, as `sum` does.
-- Fix a streaming join whose right side has no rows, which refused a list or struct column of the right side, and a lazy join with no result rows, which returned a frame with no columns; both now keep the types the eager join gives.
-- Fix the memory of a long `group_by` with many groups, which held a window of row numbers per thread, so it grew with the thread count.
-- Fix `dftracer_server` startup reading every event of the traces into memory to learn their column names, which took about 25 GB for one 80 MB trace file and got the server killed.
-- Fix the timeline of a trace with aggregated (`ph=3`) records keeping every record in memory, so a whole-run view of a large trace no longer gets the server killed.
-- Fix the `dftracer_server` viz endpoints taking a `begin` or `end` that is not a finite number, such as `nan` or `inf`; they now answer 400, and a negative or very large bound no longer overflows when it is converted.
-- Fix the timeline keeping every event at least one pixel wide in memory until the scan ended; it now keeps only the longest ones the response can carry and folds the rest into density blocks as it scans.
-- Fix the timeline and the stats of a trace whose processes declare different aggregation windows (`trace_interval_ms`); each process now draws and prorates over its own window, and a `?file=` view takes the declared window too.
-- Fix `dftracer_server` viz requests over a window outside the data failing with "time_range needs a time role" when the trace folder holds an empty trace file.
-- Fix a density response not saying it was cut short when only the look-back for aggregates before the view hit the `limit`.
-- Fix a `dftracer_server` density request hanging when more lanes than its block cap fall in one column.
-- Fix the timeline and the stats of a millisecond or second trace losing an event that opened shortly before the view.
-- Fix `str.slice`, `str.get`, `str.slice_replace`, `str.head` and `str.tail` to count characters, not bytes, as pandas and polars do, so a part never cuts a UTF-8 character and `to_list()` no longer raises `UnicodeDecodeError`; a negative `stop` of `str.slice` and a negative `str.get` position now count from the end of each row, `str.head(-n)` drops the last `n` characters and `str.slice_replace` takes `None` for `start` and `repl`, as pandas does.
-  `DataFrame.eval` takes `x.str[i]` on text.
-- Raise `DFTUtilsNotFoundError` for a `TraceViewer` or a `LiveTraceViewer` whose file or folder does not exist on every read path, such as `time_bucket`, a plain `collect` and `snapshot`, where it raised `DFTUtilsIOError` with "Not a gzip trace" or "cannot stat".
-- Fix `Series.sum` and `mean` of a float column to add in numpy's pairwise order, so the result has the bits pandas gives for a `Float64` column with numpy 2.3 and later: each run of values between two nulls is one pairwise sum.
-  An older numpy adds a long run in blocks of 8192 values and can differ in the last bits.
-- Fix the memory that a `group_by` and other steps keep on Linux, where spare vector capacity was not freed when exceptions are off.
-- Fix a `group_by` variance and standard deviation of a group with an infinity to give NaN as pandas does, where it gave infinity.
-- Fix `rolling(1).var()` and `rolling(1).std()`, which gave 0, to give a missing value as pandas and polars do.
-- Fix `Series.where` and `Series.mask` with an int outside the column's range to widen the type as pandas does, where a positive int wrapped and a negative one raised.
-- Fix a Bool compared with an Int64 or UInt64 value in `DataFrame.eval` and `query`, and `min` and `max` of the two, which gave a wrong answer near the integer limits, such as `b > x` for `x` of `-2**63`.
-- Fix `Series.where` and `Series.mask` on a Float32 column with a float `other`, which raised `ValueError`, and keep Float16 there as pandas does.
-- Fix `Series.rdiv`, `Series.full_like` and a group-by transform with an int outside the column's range, which wrapped (`300 / a uint8 Series` gave 44.0), to widen the type as pandas does.
-  A group-by transform with no keys now gives the aggregate's own type, such as Int64 for the sum of an Int8 column.
-- Fix `DataFrame.radd`, `rsub`, `rmul`, `rdiv`, `rfloordiv`, `rmod` and `rpow` with a scalar to compute as the `Series` op does, so `df.radd(2**63)` raises `OverflowError` where it gave a value.
-- Add `2 // df`, `2 % df` and `2 ** df` on a `DataFrame`, which raised `TypeError`.
-- Fix `//`, `%` and `**` of a float Series with an int outside the Int64 range, which raised `OverflowError`.
-- Let a `Series` or `DataFrame` arithmetic op take a numpy scalar, such as `s + np.int64(1)` or `df.rfloordiv(np.int64(3))`.
-  On a `Series` it gave a numpy array, and on a `DataFrame` it raised `TypeError`.
-- Fix `+`, `-`, `*`, `//`, `%` and `**` of a UInt64 Series with an int above the Int64 maximum, or of a float Series with an int outside the Int64 range, which raised `OverflowError`.
-  A negative int with an unsigned Series now raises `OverflowError` as in numpy, where it wrapped.
-- Fix a numpy scalar on the left of a `Series` or `DataFrame` op, such as `np.int64(3) // df`, which gave a numpy array or failed inside numpy.
-- Fix a lazy `col("a") / col("b")` over two integer columns, which divided as integers (1 / 2 gave 0), to give Float64 as its schema says, and make a lazy Bool - Bool raise an error in place of a crash.
-- Fix lazy and expression arithmetic of two temporal columns, such as a Timestamp plus a Duration, which gave raw Int64 ticks, to give the Timestamp or Duration the eager operators give; an undefined pairing such as a Timestamp times a Duration, a Timestamp plus an integer column or a Duration times a float now raises an error, where it gave raw ticks or a truncated factor.
-- Fix `pct_change` over a Duration, which failed in `Series.pct_change`, `col(...).pct_change()` and a `group_by` over a frame with a Duration column and returned the column unchanged in `DataFrame.pct_change`, to give the ratio of the ticks as pandas does.
-  `DataFrame.pct_change` over a date, time, timestamp, Bool or Float16 column now raises `TypeError`, where it kept the column or failed inside the kernel.
-  The lazy schema of `col(...).pct_change()` says Float64, or Float32 for a Float32 column.
-- Fix `unstack(fill_value=...)` of a large_string column, which took a number fill and failed on a text fill.
-- Fix a `group_by` `cumsum`, `cumprod`, `cummax`, `cummin` or `rank` over a float column with an infinity, which gave NaN in that row and in the rows after it, to keep the infinity.
-  A NaN row stays NaN and the rows after it go on from the values before it, as pandas skips a NaN.
-  A `cumsum` of `-inf` then a number gives `-inf`, as numpy gives, where pandas gives NaN.
-- Fix `group_by` transforms over temporal columns, which gave Int64 ticks, dropped the column or failed.
-- Fix `group_by` `cumsum`, `cumprod`, `cummax`, `cummin` and `rank` over a Bool column, which failed, to give the types pandas gives, and make `diff` and `pct_change` raise `TypeError` on one.
-- Fix a `group_by` `rank` of a UInt64 column, which failed.
-  A `cumsum` of a Duration gives a Duration of its unit, a `diff` of a Timestamp or Duration gives a Duration, `rank` ranks a Timestamp and `cummax` and `cummin` take a date column.
-  A `cumsum`, `cumprod` or `pct_change` that pandas refuses, such as a `cumsum` of a timestamp, now raises `TypeError`, where the column was dropped.
-- Fix `Series.cumsum`, `Series.diff` and `DataFrame.cumsum`, `diff`, `cummax` and `cummin` over a Duration or Timestamp column, which failed or kept the column unchanged, to give the Duration or Timestamp that pandas gives.
-  A scan that pandas refuses, such as a `cumsum` of a timestamp, raises `TypeError`.
-- Fix `diff` of a date or time column, which raised `TypeError`, to give a Duration as pandas gives, in `Series`, `DataFrame` and `group_by`.
-  A Date32 diff counts seconds, a Date64 diff milliseconds and a time diff its own unit.
-- Fix `cumsum`, `cumprod`, `cummax` and `cummin` of a Bool `Series` or `DataFrame` column, which failed, to give Int64 for a sum or product and Bool for a max or min.
-- Fix `ffill` and `bfill` of a float column with a NaN, which kept the NaN, to fill over it as pandas does, also in `group_by`.
-- Make `Series.pct_change` and `col(...).pct_change()` of a date or time column raise `TypeError`, where they failed inside the kernel, and refuse a `col(...)` running op that pandas refuses when the plan is built.
-- Fix a lazy `group_by` `diff` and `pct_change` over a column with no declared type, which failed for a Duration and gave numbers for a Bool, to give the Duration ratio and refuse the Bool.
-- Fix `cumsum`, `cumprod`, `cummax`, `cummin`, `diff` and `pct_change` of a Float16 column, which failed, to keep Float16 as pandas does, in `Series`, `DataFrame` and `group_by`.
-  A `Series` scan rounds each step to Float16, as numpy does.
-  A `group_by` `cumsum` or `cumprod` gives the Float32 values pandas computes, where pandas casts back to Float16 only when no value changes.
-- Fix `diff` of an integer column, which gave an integer that could wrap or raise an overflow error, to give the float pandas gives, Float32 for Int8 and Int16 and Float64 for the other widths, in `Series`, `DataFrame`, `group_by`, lazy plans and windows.
-  The difference is exact and rounds once, also when it is outside the Int64 range.
-- Fix `cumsum` and `cumprod` of a narrow integer `Series` or `DataFrame` column, which kept the narrow type and wrapped, to give Int64 or UInt64 as pandas does.
-- Fix `Series.fmax` and `Series.fmin` with a numpy float16 scalar or a 0-d numpy array, which raised `TypeError`, and with a numpy float32 scalar on a Float16 column, which failed, to give numpy's type and values.
-  Two missing values give NaN where one of them is a NaN, as numpy does, and null where both are null.
-- Fix `Series.where` and `Series.mask` with a numpy scalar other than `np.float64`, or a 0-d numpy array, which raised `TypeError`, to keep or widen the column as pandas does, such as Int64 for an Int8 column with `np.int64(300)`.
-  A whole float, such as `256.0` or `np.float16(256)`, counts as an int on an int column, as pandas does, where it gave Float64.
-- Fix `Series.mask` and `DataFrame.mask` at a null in `cond`, which kept the value, to take `other` as pandas does.
-- Make `Series.where` and `Series.mask` with a number on a Bool or text column raise `TypeError`, where they gave a Float64 column or wrong values.
-- Fix `is_nan`, `is_finite`, `is_infinite`, `isna`, `fill_nan`, `fill_null`, `drop_nans` and comparisons of a Float16 column, which gave False for a NaN, kept the NaN or failed, to give numpy's answer.
-- Fix a compare of a Float32 column with a number, such as `s > 2.2`, which compared in Float64, to round the number to Float32 first as numpy and polars do.
-- Fix a compare of a number column with a numpy float64, such as `s > np.float64(2.2)`, to compare in Float64 as numpy does, and add `expr_cmp_f64` for this compare in C++.
-- Fix an expression over a Float16 column, such as `col("h") * 2`, which gave Float32, to give Float16 as numpy and the `Series` operators do, rounding each step and a number to Float16.
-  `abs`, `floor`, `ceil`, `sign`, `sqrt`, `exp`, `log`, `clip`, a compare of two expressions and `when` now take a Float16 expression and give Float16 where numpy does, where they failed or gave Float64.
-- Fix `clip` of a float column, which turned -0.0 into 0.0 at some rows, to keep -0.0 as pandas and polars do.
-  A lower bound above the upper one now gives the polars result in an expression and swaps the bounds in `Series.clip`, as pandas does, where the result depended on the row position.
-  `Series.clip` now takes a Float16 column, where it failed.
-- Fix `Series.clip` of an integer column with a fractional bound or a bound past the column's type, which cut the bound to fit, to widen the column as pandas does, such as Float64 for `clip(1.5, 2.5)` and Int16 for an Int8 column with `clip(300)`.
-  An expression `clip` with such a bound past the type now raises, as polars does.
-  A NaN bound in `Series.clip` clips nothing on its side, and `DataFrame.eval("x.clip(2, 1)")` swaps the bounds, as pandas does.
-- Fix `when`/`then`/`otherwise` and `DataFrame.eval` `clip` with a number past an integer column's type, which wrapped the number (300 gave 44 on an Int8 column), to widen to the narrowest type that holds it, as polars does, and raise when no integer type holds both.
-  A UInt64 column now meets another unsigned column at UInt64 and raises beside a signed one, where both met at Int64 and wrapped values past 2**63.
-  `DataFrame.eval` `where` and `mask` without a replacement keep a UInt64 column's type.
-- Fix a cast to Float16, such as `astype("float16")`, which rounded twice through Float32, to round once as numpy does.
-- Fix a `group_by` `cumsum`, `cumprod` and `diff` of a Float32 column to keep Float32, and a `cumprod` of an unsigned column to give UInt64, as pandas does.
-  A Float32 `cumsum` adds with a Kahan sum in float32 and a `cumprod` multiplies in float32, as pandas does, so a row after an overflow stays infinite.
-- Fix `pct_change` of a ratio that is not exact, such as 3 to 7, which was 1 to 6 units in the last place off the pandas value, and keep a Float32 column Float32, as pandas does, where it gave Float64.
-- Make `Series.where`, `Series.mask` and `if_else` with a number on a temporal column raise an error, where they gave raw float ticks, and make `unstack(fill_value=0)` on a temporal column raise the `Invalid fill_value` error.
-  A NaN `other` of any float type in `Series.where` or `Series.mask` on a temporal column gives a null, as pandas gives NaT.
-- Fix a lazy `col("a") + col("b")` over two text columns, which failed in `with_columns`, to join the strings on every plan path.
-- Fix the schema of a lazy `//`, `%` or `**`, which said the input column's type, such as Int8 for an Int8 and an Int16 column, where the data was Int16.
-- Fix `Series.floordiv`, `mod` and `pow` with a numpy scalar such as `np.float32(1.5)`, which raised `TypeError`, and with a bool on a Bool Series, which gave Int64 where the operators give Int8.
-- Fix the schema of an expression such as `col("b") + 1` on a Bool column or `col("d") + 1` on a Decimal column, which said Bool or Decimal while the data was Int64 or Float64.
-- Fix `abs` of `-0.0` or a negative NaN in the last rows of a float column, which kept the sign, to clear it as numpy does.
-- Fix a float remainder of zero to take the divisor's sign, so `-2.0 % -1` gives `-0.0` as Python and numpy do, also in `DataFrame.eval`.
-- Fix integer `/`, `//` and `%` of the type's minimum by -1, which was undefined behaviour in C++, to wrap as numpy does.
-- Fix `coro::first_success` and the workload replay, which built a channel in a coroutine frame at an address short of its cache-line alignment.
-- Fix a `DataFrame` arithmetic op on a frame with no numeric column to raise `TypeError` as pandas does, where it gave an empty frame.
-- Fix comparing a `Bool` Series with a number or another `Bool` Series, which raised, so a bool compares as 0 or 1 as in pandas.
-- Fix `DataFrame.eval` and `query` to match nothing for a list value of another type than the column's in an `isin` or `in` list.
-- Make `distinct`, `sample` and the other sketch aggregates read LargeString, Binary and LargeBinary cells as their bytes; they read each one as the integer 0, so every group counted one distinct value.
-- Fix `drop_duplicates([])` to raise `ValueError`, as pandas does; it kept every row.
-- Fix the `nearest` group `quantile` to send a half rank to the even one, as pandas does; it rounded the half up.
-- Fix `Series.min`, `max`, `arg_min` and `arg_max` of a float column, and group-by `min` and `max`, to skip NaN in every row, as polars and pandas do; a NaN in the first row of a column or a group gave NaN or row 0. A column or group of only NaN gives NaN, and its first non-null row for the arg ops.
-- Fix `DataFrame.eval` and `query` to give false for `==` and true for `!=` on a missing text cell, as a pandas `str` column does, and to match the missing rows for a `None` in an `isin` or `in` list.
-- Fix the group-wise transforms (`cumcount`, `cumsum`, `cummax`, `cummin`, `diff`, `ffill`, `shift`) of a frame with no rows to keep their typed columns.
-- Fix a scalar assigned to a new column of a frame with no rows to keep the type of the value, and `Series` of an empty NumPy array to keep its type.
-- Fix `Series.isin` of a list that mixes text with other values to match the values of the column's own type, where it raised.
-- Fix the grouped `col(...).quantile` and `percentile` aggregates to give what `np.quantile` gives on each group, infinities included; `GroupBy.quantile` keeps pandas' group formula.
-- Fix `explode` of a null list cell whose offsets span items, which gave those items in place of one missing value.
-- Fix `group_by` on a machine with many threads to hold less memory per group: a partition now takes at least 1024 groups, so the fixed state of a few hundred tiny partitions no longer outweighs the groups.
-- Fix `write_table` of a float list column with a NaN or infinite item, which raised; the item is stored as the `"NaN"`, `"Infinity"` or `"-Infinity"` string a float cell uses.
-- Fix reductions, `group_by`, mask filters, fills, string ops, sorts and the `Series` kernels on a chunked, dictionary, constant or selection column, and read these columns without a full copy.
-  A row that is null at any layer is null, a constant string column reads as its value in place of null, `nunique` does not count a null dictionary entry and `sum`, `min`, `max` and `product` of an empty or all-null column give 0 or 1 in place of None.
-  `rank`, `duplicated`, `is_in`, `take` and `materialize` work on a constant column at any depth, a variance of very large values in a long column is no longer inf and `describe` gives the right mean of an integer column whose sum passes the int64 range.
-- Fix covariance, correlation and regression of very many rows, which could overflow before the division.
-- Fix `cut` with a null break, which gave a column of null bins.
-  The C call now returns NULL and Python raises `ValueError`, as pandas does.
-- Fix `DataFrame.eval` comparisons and `min` and `max` of two number or string columns, which gave wrong rows for two unsigned or very large integer columns and for two infinities, and refused two string columns.
-- Fix float floor division and modulo, which gave `1.0 // 0.1` as 10.0, to give 9.0 as Python and numpy do, also in `DataFrame.eval`, `query` and a traced `apply`.
-  A float floor division by zero gives inf or NaN, as numpy and pandas give, in place of null, and a Uint64 column with a non-negative integer on either side stays Uint64 in place of wrapping to negative numbers or losing precision.
+- Fix wrong or wrapped values in integer, unsigned, Float16 and Float32 arithmetic, compares and running ops, so they give the type and value of numpy and pandas.
+  This covers `where`, `mask`, `clip`, `cumsum`, `cumprod`, `diff`, `pct_change`, `full_like`, `rdiv`, `if_else` and `when`.
+  A number in `where` or `mask` of a Bool, text or temporal column raises an error, and so does arithmetic on a `DataFrame` with no numeric column.
+- Fix integer `/`, `//` and `%` of the type's minimum by -1, and make float `//` and `%` follow Python, so `1.0 // 0.1` is 9.0.
+- Fix numpy scalars in `Series` and `DataFrame` operators, on either side.
+- Fix a lazy `col("a") / col("b")` over two integer columns, which divided as integers.
+- Fix the schema of lazy expressions that named another type than the data had.
+- Fix arithmetic, `diff`, `cumsum`, `rank` and `pct_change` over date, time, timestamp, duration and Bool columns, which gave raw ticks, dropped the column or failed.
+  An op that pandas refuses, such as a `cumsum` of a timestamp, raises `TypeError`.
+- Fix `Series.sum` and `mean` of a float column and the eager group sum and mean to give the bits that pandas gives, and keep `Float32` results `Float32`.
+- Fix NaN, infinity and -0.0 in `min`, `max`, `clip`, `abs`, `ffill`, `bfill`, `rolling`, `quantile`, group variance and the running ops, as pandas does.
+- Fix a percentile, histogram or sketch quantile over a wide range of values, which gave some groups a result too high.
 - Fix the exact median and quantile of more than 2^18 values, which read the wrong rank when the two middle values were far apart.
-- Fix `groupby` on a key column named `size`, which gave the row counts in place of the key values in `size()`, `nunique()` and a named `nunique` aggregate.
-  `groupby("size", as_index=False).size()` raises `ValueError`, as pandas does.
-- Fix a lazy `group_by(...).agg(...)` with an output named as a group key, which silently dropped the aggregate, to raise an error.
-- Give a `quantile` or `median` of zero as `0.0` in every layout, never `-0.0`.
-- Fix `group_by` on a Bool key, which gave an Int64 key column, and the bitwise reductions of a selection, chunked or dictionary timestamp, date or duration column, which gave a value in place of raising `TypeError`.
-- Fix `Series.map` with numpy integer or float keys and on a Float16 column, which matched no row.
-- Fix `Series.quantile` next to an infinity, which gave infinity, to give NaN as numpy does.
-  The median and the group quantile keep the pandas forms, so the median of `[1, inf]` is inf and of `[-1e308, 1e308]` is 0.
-- Fix `group_by("host", "time_range")` on a frame and a lazy frame, which grouped by the first key only and dropped null keys of the first; every leading column name is now a key, as Polars reads it.
-- Fix scalar assignment to an existing column, and a `loc` assignment with a row mask, which needed numpy.
-- Fix nested columns of several Arrow batches or files in lazy `explode` with a memory budget, `head_by` on a struct key and `dftracer_view` output of list and struct fields, which crashed.
-- Fix `Series.child` and `Series.num_children` on a nested column of several batches or after a `filter`, which gave no children.
-- Fix a dictionary or selection over a nested column whose null rows hold unused codes, which failed to materialize.
-- Fix `to_pandas(arrow=True)` of a nested column with `string_view` items.
-- Fix an Arrow export or stream of batches whose text children differ in layout (dictionary, view or plain), which failed or read the wrong buffers; each batch now takes the stream schema.
-- Fix a column of several Arrow batches with `string_view` children, such as `list<string_view>` or `struct<a: string_view>`, which exported empty strings or crashed.
-  The exported Arrow schema now always describes the exported array.
-- Fix `list<binary>`, `list<fixed_size_binary>` and `fixed_size_binary` columns of several Arrow batches, which stopped `to_arrow` and `to_list`.
-- Fix a `filter` of a nested column followed by a collect in small batches, which gave a chunked column of lazy parts or no error for parts of different types.
-- Fix the Arrow export of a list, large list, fixed-size list or map over a dictionary, and of a struct of dictionaries in several batches, whose schema did not describe its array.
-- Fix an Arrow stream whose batches had different child layouts (a string view in one batch, plain text in the next): every batch now has the schema of the first one, and a batch of another layout is converted to it.
-- Fix a diagonal `concat` of binary and large binary columns, which gave all nulls, and of fixed-size binary with a number, which now says the types are incompatible.
-- Fix a chunked dictionary column, which was exported as plain text: it is exported as one dictionary.
-- Fix `where` of two fixed-size binary columns of different widths, which read past the shorter values.
-- Fix the null rows that a `where` or a concat adds next to a filtered `list`, `struct` or `map` column, which had the wrong nested type or crashed, and give a `fixed_size_binary` column the same null rows.
-- Fix a join of dictionary columns over `large_string` or with null entries, which lost the dictionary.
-- Fix a join of `list` or `map` parts whose joined offsets pass 32 bits, which wrapped the offsets and now fails with an error.
-- Fix a diagonal concat of an all-null part next to a `list`, `struct`, `large_list`, `fixed_size_list` or `map` part, and a diagonal concat of a nested and a scalar column, which now fails with an error.
-- Fix `where` on two struct columns with different fields, which merged the fields.
-- Fix importing an Arrow stream or chunked array with no batch, which raised an error in place of giving no rows of its type.
-- Fix `hash_partition` and `partition_id` sending null keys to different parts when different values sit under the nulls.
-  A null dictionary entry now goes with the other nulls too.
-- Fix `Series.group_by` grouping null keys by the values under them; all null keys now form one null group.
-- Fix `rolling` sums and means, `is_sorted` and `search_sorted` reading the values under nulls.
-  `is_sorted` now wants every null after the values, and `search_sorted` puts a null after every value.
-- Fix a table read that stopped at an empty gzip member and lost the rows after it.
-- Fix a table read that held all the text of one large gzip member in memory; such a member now streams.
-- Fix `TraceViewer`, `Indexer` and `discover_trace_files` on a folder that holds traces and dftu.table files, such as checkpoints written next to the traces.
-  They now read only the traces, and `Indexer.query_file_info` lists only the files of the indexer.
-- Fix `DataFrame.from_dict` refusing a column of empty lists next to a pandas `Index`.
-  A pandas `Index` now imports as a pandas `Series` does.
-- Fix `to_pandas` with pandas 3 and pyarrow 17 on a column of view strings, such as the column names that `unstack` gives, which raised `ArrowNotImplementedError`.
-- Fix a crash or a `NULL in or out for a sized value` error in a JIT plugin whose tasks run at once, such as the tasks of one `jit.all`.
+- Fix covariance, correlation and regression of very many rows, which could overflow.
+- Fix `Series.mask` and `DataFrame.mask` at a null in `cond`, which kept the value, to take `other`.
+- Fix `group_by("host", "time_range")`, which grouped by the first key only.
+- Fix group-by on a Bool key, a key column named `size`, a null key and a dictionary of Decimal values.
+  A lazy aggregate named as a group key raises an error, where it was dropped.
+- Fix group-by `median` and `quantile`, which dropped the null key group with `dropna=False` and sorted the keys with `sort=False`.
+- Fix `Series.group_by`, `hash_partition`, `rolling`, `is_sorted` and `search_sorted`, which read the values under nulls.
+- Fix `distinct`, `sample` and the other sketch aggregates of LargeString, Binary and LargeBinary columns, which counted one distinct value.
+- Fix `set_union` over `float16`, `large_string` and `decimal128` columns.
+- Fix `str.slice`, `str.get`, `str.slice_replace`, `str.head` and `str.tail` to count characters, not bytes.
+- Fix lazy string methods over a `large_string` column and a lazy `+` of two text columns, which failed.
+- Fix comparisons of a missing text cell, of Bool with numbers and of very large integers in `DataFrame.eval` and `query`.
+- Fix `Series.isin` of a mixed list and `Series.map` with numpy keys.
+- Fix `loc` and `reindex` keys and fill values for `list` and `fixed_size_binary` labels, which took another item type.
+  A `struct`, `map`, `fixed_size_list` or `decimal256` label raises `TypeError`.
+- Fix `drop_duplicates([])` to raise `ValueError`, `cut` with a null break, and `explode` of a null list cell.
+- Fix crashes in `sort`, `argsort`, `top_k` and `sort_values` over filtered or constant columns.
+- Fix reductions, group-bys, fills and string ops on chunked, dictionary, constant and filtered columns, which gave wrong values or failed.
+- Fix joins, concats, `where` and `take` of nested, dictionary, fixed-size and large columns, which crashed or lost their type.
+- Fix Arrow import and export of nested, dictionary and view columns in several batches, which exported empty strings, crashed or gave a schema that did not match the data.
+- Fix Arrow import of a `null` column and of a stream with no batch.
+- Fix `to_arrow()` of a filtered column, which gave a dictionary type.
 - Fix `DataFrame.with_column`, `with_columns`, `assign` and `select` giving a frame with columns of different lengths.
-- Fix a rare abort at interpreter exit when a daemon thread waits on a batch Python UDF.
-  The thread now ends with a bare `SystemExit` and prints no traceback.
-- Fix a segmentation fault when `argsort`, `top_k` or a frame `sort` read a column that is a selection, a view or a constant of numbers.
-- Fix `group_by(...).agg(...)` so that `min`, `max`, `first`, `last`, `sum` and `mean` keep the type of a temporal column, `first` and `last` give null for a group with no value, and a spilled group-by keeps the unit and zone of a Timestamp key.
-  The mean of an integer, Timestamp or Duration column now divides the exact sum.
-- Fix the results of a keyless aggregation over no rows, `min`, `max`, `mean`, `median` and `std` of a column with no valid value, `Series.exp`, `log` and `clip` for infinities and NaN, and `Series.is_duplicated` for NaN and -0.0.
-- Keep the rows with a null key in `col(...).<agg>().over(key)`, and return an empty frame from `GroupBy.median` and `GroupBy.quantile` of an empty frame ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
-- Keep every digit of a double literal in a query built from an expression, and keep the real value of a double in a zone bound, so a filter on a small or large double no longer skips chunks that hold matches.
-- Keep the columns of an empty result of a streaming `LazyFrame`, and keep the columns of an empty right side in a lazy join under a memory budget.
-- Match `_` and `%` literally in `col(...).str.starts_with`, `ends_with` and `contains` of a `TraceViewer.filter` ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
-- Key a NaN in a duql lookup as a group does, and fix duql `quantile(merge(x), q)` keeping the accuracy of the first sketch it read ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
+- Fix the columns and types of empty results in lazy plans, joins, group transforms and assignments.
+- Fix a struct field name that holds a NUL byte, which was cut at that byte.
+- Fix a table read that stopped at an empty gzip member and lost the rows after it, and `write_table` of a float list with a NaN or infinite item.
+- Fix `TraceViewer`, `Indexer` and `discover_trace_files` on a folder that holds both traces and `dftu.table` files.
+- Raise `DFTUtilsNotFoundError` for a trace file or folder that does not exist on every read path.
+- Keep a line that a strict JSON parser refuses, such as a number too large for a double, an invalid escape or bad UTF-8.
+  A line that cannot be read in full is counted in `dropped_lines` with one warning per file.
+- Fix a line that spans two chunks being lost when a query prunes chunks, and byte range reads that returned the tail of a line.
+- Index every gzip member of a trace that has zero bytes between two members, so files written to striped Lustre read to their end ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
+- Keep every digit of a double in a query, so a filter on a small or large double no longer skips chunks that hold matches.
+- Match `_` and `%` literally in `starts_with`, `ends_with` and `contains` of a `TraceViewer.filter` ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
 - Fix a correlated duql sub-query on a trace with no index yet returning an empty frame ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
-- Keep a line that a strict JSON parser refuses, such as a number too large for a double, an invalid escape, bad UTF-8 or a nesting deeper than 1024 levels.
-  The index and the readers keep such a line and read it on demand, and a line that cannot be read in full is counted in `dropped_lines` with one warning per file.
-- Fix a line that spans two chunks being lost when a query prunes chunks, and fix byte range reads that returned the tail of a line.
-- Index every gzip member of a trace that has zero bytes between two members, and fill every stripe of the padded striped writer with whole gzip members.
-  Files written to striped Lustre now read to their end with any gzip reader ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
 - Fix aggregation queries that aborted or read the wrong chunks after a file was indexed again with another chunk size.
-- Fix a forced index build or a rebuild of a changed trace file clearing the aggregation of other trace folders that share the same `index_dir`.
-  A root whose config cannot be read back now makes the rebuild an error that names the root.
-- Fix `dftracer_server` with an `--index-dir` shared by several trace folders deleting the whole index store of a stale folder.
-- Fix a second `dftracer_index` run on unchanged files indexing every file again, and fix `dftracer_index` exiting with 0 when a file failed to index.
-- Fix `dftracer_split` writing no output on Lustre when an input gzip member is larger than a stripe, and reporting 0 chunk files for a plain input.
-- Fix `dftracer_stats`, `dftracer_info`, `dftracer_event_count` and `dftracer_view` building a missing index on every hardware thread when `--executor-threads` asked for fewer.
-- Fix `dftracer_replay` reporting "No trace files" when it cannot read the trace directory, and make it exit with 1 for a bad `--filter-pid` or `--exclude-pid` token.
-- Fix the CLI tools printing freed memory in `--help`, dumping core on an error that leaves the tool, and crashing with a stack overflow under the DFTracer preload on Linux.
-- Fix crashes of tools built with GCC 12, such as `dftracer_view` dying with SIGILL on the first aggregate of a file and a gzip read from the middle of a file.
-- Read the new index after one process deletes an index and builds it again at the same path.
-- Make a build that starts while another build writes the same index wait for it, so `Indexer.build()` after a dropped `build_async()` no longer fails.
+- Fix an index rebuild, or a stale folder in `dftracer_server`, deleting the data of other trace folders that share the same `--index-dir`.
+- Fix a second `dftracer_index` run on unchanged files indexing every file again, and exiting with 0 when a file failed to index.
+- Fix index builds that run at the same time as another build, and reads after another process rebuilds the index.
+- Fix `dftracer_split` writing no output on Lustre when an input gzip member is larger than a stripe.
+- Fix `dftracer_server` holding every event in memory at startup and in the timeline, which got the server killed on large traces.
+- Fix the `dftracer_server` timeline and stats losing events that open just before the view, mixing aggregation windows of processes, hanging on a density request with many lanes and failing on an empty trace file.
+  A `begin` or `end` that is not a finite number answers 400.
+- Fix `dftracer_genesis_gen_dist` skipping runs with Variorum power, runs whose PAPI sets differ only in non-PAPI counters and groups that did not fit `--memory-budget`.
+- Fix `dftracer_replay` hiding a trace directory it cannot read, and make it exit with 1 for a bad `--filter-pid` or `--exclude-pid` token.
+- Fix the CLI tools building an index on more threads than `--executor-threads`, printing freed memory in `--help` and crashing on some errors.
+- Fix crashes of tools built with GCC 12.
 - Fix memory that grows with the thread count, and give freed memory back to the operating system when the work stops.
-- Fix a runtime that ended the process when a thread could not be created, and fix a hang of a runtime with few threads when a task waits for other tasks.
-- Fix `with_timeout` and query time limits that did not stop a task while it kept every worker thread busy.
+- Fix a hang of a runtime with few threads, and time limits that did not stop a busy task.
 - Raise `TimeoutError` when a Dask cluster has no worker, in place of waiting for ever.
   `DFTRACER_UTILS_DASK_WORKER_TIMEOUT` sets the wait in seconds, 60 by default.
-- Fix a use after free when a plan ran a plugin op after `dftu_op_unregister` removed it, and fix a plugin channel that never closed when its sender did not call `channel_close`.
-- Keep `dftracer_genesis_gen_dist` under `--memory-budget`, run again a group whose statistics do not fit instead of skipping it, and read runs that keep their time slices directly in the run directory ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
+- Fix crashes in JIT plugins with tasks that run at once, in plans that use an unregistered plugin op, and at interpreter exit with a batch Python UDF.
 - Never spill to a RAM-backed directory.
-  The fallback is the temp directory or `~/.cache/dftracer-utils/spill`, whichever is writable and not RAM-backed, and with neither the first spill fails with an error that names `DFTRACER_UTILS_SPILL_DIR` ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
-- Fix a crash when a column of several `large_string` or `large_binary` Arrow chunks goes to Arrow or pandas.
-- Fix `take` and `where` on `fixed_size_list` and `map` columns, which failed.
-- Fix the import of an Arrow `null` column, such as an all-null polars column, which failed; it reads as a `string` column of nulls.
-- Fix `reindex` with a tolerance on `date64` labels.
-- Fix `to_pandas` of a dictionary column collected in several batches, which gave plain strings in place of a category.
-- Fix the string children of a joined nested column, which came back as `string_view` in place of their own type.
-- Fix a dictionary column collected in several batches: the table header stored it as `object`, `to_pandas` of an Arrow-dtype table column kept it a dictionary, and the native `to_polars` gave `String` in place of `Categorical`.
-- Fix `where` on a `pyarrow.Table`, which made every field nullable and dropped its metadata.
-- Fix `Series(series, dtype=pa.timestamp(...))` and `pa.duration(...)`, which ignored the unit and zone of the dtype.
-- Fix a timestamp or duration built from a NumPy value past the year 2262, which raised `OverflowError`.
-- Fix the type of a `MultiIndex` level with missing labels, which depended on the size of the level.
-- Fix `loc` and `reindex` keys and fill values for `list` and `fixed_size_binary` labels, which took another item type; a `struct`, `map`, `fixed_size_list` or `decimal256` label now raises `TypeError`.
-- Fix `quantile` and `median` of a dictionary column, which counted null dictionary entries as values.
+  With no other writable directory the first spill fails with an error that names `DFTRACER_UTILS_SPILL_DIR` ([#112](https://github.com/llnl-asr/dftracer-utils/pull/112)).
 
 ## [0.0.14] - 2026-10-10
 
@@ -2123,7 +1884,8 @@ Initial release.
 - Add gzip block-boundary-aware reading with prefix-based hashes and checkpointing.
 - Add Python packaging and Sphinx documentation with a C++ API reference.
 
-[Unreleased]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.14...HEAD
+[Unreleased]: https://github.com/llnl-asr/dftracer-utils/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.14...v0.1.0
 [0.0.14]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.13...v0.0.14
 [0.0.13]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.11...v0.0.12
