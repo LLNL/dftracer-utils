@@ -15,10 +15,16 @@ pytest.importorskip("dftracer.utils.dftracer_utils_ext")
 _INNER = """
 import os
 import resource
+import subprocess
+import sys
 from dftracer.utils import dftracer_utils_ext as ext
 
 def test_writes():
     os.write(2, b"native noise")
+
+def test_child_dies():
+    code = "import os; os.write(2, b'the ' + b'reason'); os._exit(3)"
+    subprocess.run([sys.executable, "-c", code], capture_output=True, check=True)
 
 def test_dies():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -54,3 +60,9 @@ def test_only_a_fatal_message_is_in_the_output(tmp_path, target, workers):
     code, log = _run(tmp_path / "ends", target, "-k", "test_writes", *workers)
     assert code == 0, log
     assert "native noise" not in log
+
+
+def test_the_stderr_of_a_failed_subprocess_is_in_the_output(tmp_path):
+    code, log = _run(tmp_path, "tests/python", "-k", "test_child_dies")
+    assert code != 0
+    assert "the reason" in log

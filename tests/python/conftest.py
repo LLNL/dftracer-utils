@@ -2,6 +2,7 @@
 """Pytest configuration for dftracer-utils tests."""
 
 import os
+import subprocess
 import tempfile
 
 import pytest
@@ -45,6 +46,22 @@ def pytest_runtest_protocol(item):
         fcntl.flock(run, fcntl.LOCK_EX if item.get_closest_marker("serial") else fcntl.LOCK_SH)
         fcntl.flock(gate, fcntl.LOCK_UN)
         return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    # The text of this error names only the command and the exit code.
+    error = call.excinfo.value if call.excinfo else None
+    if (
+        isinstance(error, subprocess.CalledProcessError | subprocess.TimeoutExpired)
+        and error.stderr
+    ):
+        text = error.stderr
+        if isinstance(text, bytes):
+            text = text.decode(errors="replace")
+        report.sections.append(("Captured stderr of the subprocess", text))
+    return report
 
 
 def pytest_collection_modifyitems(config, items):
