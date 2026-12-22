@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -12,7 +13,6 @@
 #include <cerrno>
 #include <climits>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <thread>
@@ -154,9 +154,9 @@ Error Thread::make_error(int rc) {
 void Thread::launch(void (*run)(void*), void* arg, std::size_t stack_size) {
     const int rc = create(run, arg, stack_size);
     if (rc != 0) {
-        std::fprintf(stderr,
-                     "dftracer-utils: cannot create a thread: error %d\n", rc);
-        std::abort();
+        char detail[32];
+        std::snprintf(detail, sizeof(detail), "error %d", rc);
+        fatal("cannot create a thread", detail);
     }
 }
 

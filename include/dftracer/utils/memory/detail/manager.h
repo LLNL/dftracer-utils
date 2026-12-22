@@ -511,6 +511,15 @@ void exempt_from_exit_check(Pool& pool) noexcept;
  */
 void add_exit_hook(void (*hook)() noexcept) noexcept;
 
+/**
+ * @brief The descriptor that takes the text of an abort of this library.
+ *
+ * Standard error until set_fatal_fd() names another, such as a copy that a
+ * test runner made before it captured standard error. The caller keeps it open.
+ */
+int fatal_fd() noexcept;
+void set_fatal_fd(int fd) noexcept;
+
 }  // namespace dftracer::utils::memory::detail
 
 #endif  // DFTRACER_UTILS_MEMORY_DETAIL_MANAGER_H

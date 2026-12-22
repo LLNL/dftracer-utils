@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,20 +18,19 @@ constexpr int FRAME_LIMIT = 64;
 }  // namespace
 
 void fatal(StringView what, StringView detail) noexcept {
+    const int fd = memory::detail::fatal_fd();
+    std::fflush(stderr);
     const int what_size = static_cast<int>(what.size());
     if (!detail.empty()) {
-        std::fprintf(stderr, "dftracer-utils fatal: %.*s: %.*s\n", what_size,
-                     what.data(), static_cast<int>(detail.size()),
-                     detail.data());
+        ::dprintf(fd, "dftracer-utils fatal: %.*s: %.*s\n", what_size,
+                  what.data(), static_cast<int>(detail.size()), detail.data());
     } else {
-        std::fprintf(stderr, "dftracer-utils fatal: %.*s\n", what_size,
-                     what.data());
+        ::dprintf(fd, "dftracer-utils fatal: %.*s\n", what_size, what.data());
     }
-    std::fflush(stderr);
 #ifdef DFTRACER_UTILS_DSTD_HAS_BACKTRACE
     void* frames[FRAME_LIMIT];
     const int count = ::backtrace(frames, FRAME_LIMIT);
-    ::backtrace_symbols_fd(frames, count, STDERR_FILENO);
+    ::backtrace_symbols_fd(frames, count, fd);
 #endif
     std::abort();
 }

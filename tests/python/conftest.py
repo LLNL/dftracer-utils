@@ -12,6 +12,13 @@ os.environ.setdefault("DFTRACER_UTILS_ELASTIC", "0")
 
 
 def pytest_configure(config):
+    # Capture is off here, so descriptor 2 is still the real stderr.
+    try:
+        from dftracer.utils.dftracer_utils_ext import _set_fatal_fd
+    except ImportError:
+        pass
+    else:
+        _set_fatal_fd(os.dup(2))
     config.addinivalue_line(
         "markers",
         "valgrind: representative case exercising a native path; the Valgrind "

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/memory/attrib.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/heap_system.h>
 #include <dftracer/utils/memory/os_map.h>
 #include <dftracer/utils/memory/settings.h>
@@ -17,11 +18,21 @@
 
 namespace dftracer::utils::memory::detail {
 
+namespace {
+std::atomic<int> g_fatal_fd{STDERR_FILENO};
+}  // namespace
+
+int fatal_fd() noexcept { return g_fatal_fd.load(std::memory_order_relaxed); }
+
+void set_fatal_fd(int fd) noexcept {
+    g_fatal_fd.store(fd, std::memory_order_relaxed);
+}
+
 void abort_with(std::string_view message) noexcept {
     const char* data = message.data();
     std::size_t left = message.size();
     while (left > 0) {
-        ssize_t n = ::write(STDERR_FILENO, data, left);
+        ssize_t n = ::write(fatal_fd(), data, left);
         if (n <= 0) break;
         data += n;
         left -= static_cast<std::size_t>(n);

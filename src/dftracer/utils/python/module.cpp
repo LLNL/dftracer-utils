@@ -150,6 +150,13 @@ PyObject* py_group_by_spills(PyObject*, PyObject*) {
         dftracer::utils::dataframe::lazy_internal::group_by_spills());
 }
 
+PyObject* py_set_fatal_fd(PyObject*, PyObject* args) {
+    int fd = 0;
+    if (!PyArg_ParseTuple(args, "i", &fd)) return nullptr;
+    dftracer::utils::memory::detail::set_fatal_fd(fd);
+    Py_RETURN_NONE;
+}
+
 // scan_file(path, index_dir="", format="") -> LazyFrame: a deferred scan over
 // `path`, planned by the reader that claims it, or by the one `format` names.
 // `index_dir` names the index directory that lets the scan skip chunks; empty
@@ -257,6 +264,9 @@ PyMethodDef dftracer_utils_methods[] = {
     {"_group_by_spills", py_group_by_spills, METH_NOARGS,
      "_group_by_spills() -> int\n\nHow many group-bys of this process wrote "
      "their states to disk."},
+    {"_set_fatal_fd", py_set_fatal_fd, METH_VARARGS,
+     "_set_fatal_fd(fd: int) -> None\n\n"
+     "Write the text of a native abort to `fd` in place of stderr."},
     {"set_log_level", py_set_log_level, METH_VARARGS,
      "set_log_level(level: str) -> None\n\n"
      "Set the C++ logger level (trace|debug|info|warn|error|off)."},

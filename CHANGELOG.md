@@ -389,6 +389,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Print the reason and a stack trace when misuse of a coroutine ends the process, also when the log level hides errors.
 - Give the overflow message of pandas for an integer too large for a nullable column on Python 3.13 and later.
 - Fix lost, stale or mixed data when several processes change one store at once.
   Each change now takes an advisory lock in the store folder, so all writers of one store must run this version or a later one.
