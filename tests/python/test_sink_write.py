@@ -23,7 +23,7 @@ import dftracer.utils as dft  # noqa: E402
 from dftracer.utils import DataFrame, SinkSummary, TraceWriteOptions, col  # noqa: E402
 from dftracer.utils import dftracer_utils_ext as ext  # noqa: E402
 from dftracer.utils.index import Indexer  # noqa: E402
-from dftracer.utils.runtime import get_default_runtime  # noqa: E402
+from dftracer.utils.runtime import worker_share  # noqa: E402
 from dftracer.utils.trace import TraceViewer  # noqa: E402
 
 
@@ -741,7 +741,7 @@ def _collect_peak(src: str, how: str) -> tuple[int, int]:
 def _small_unit_peak_factor() -> float:
     if sys.platform != "linux":
         return 2
-    return 0.75 if get_default_runtime().threads >= 24 else 1.5
+    return 0.75 if worker_share(1).threads >= 24 else 1.5
 
 
 @pytest.mark.serial

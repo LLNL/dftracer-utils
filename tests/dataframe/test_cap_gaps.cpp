@@ -2108,7 +2108,7 @@ TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
     const auto rows = static_cast<std::size_t>(N);
     const auto groups = static_cast<std::size_t>(GROUPS);
     // The slack is still far less than the smaller of the two rooms.
-    CHECK(quantiles > 2 * HELD_SLACK);
+    CHECK(std::min(sums, quantiles) > 2 * HELD_SLACK);
     // The ids, and each group's first row, beside the sums' fold; the sums'
     // output beside the quantile's. A step over, for the heap base's drift.
     const std::size_t predicted =

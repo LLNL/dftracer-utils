@@ -28,6 +28,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 
 from dftracer.utils import DataFrame, col  # noqa: E402
+from dftracer.utils import dftracer_utils_ext as ext  # noqa: E402
 
 SPECS = ("count", "sum:iv", "mean:iv", "min:v", "max:v")
 ZERO_SPECS = ("min:z", "max:z")
@@ -50,6 +51,10 @@ INTS = {
 TEXT = ("short", "long", "view", "binary", "binary_view", "dictionary")
 OTHER = ("nullable", "decimal")
 ALL = (*INTS, *TEXT, *OTHER)
+# Not from .common: a child of this file imports it by its own name.
+UNDER_VALGRIND = bool(os.environ.get("DFTRACER_UTILS_VALGRIND"))
+if UNDER_VALGRIND:
+    MODES, ALL = ("eager", "collect(4096)"), ("int64", "nullable", "long")
 
 
 def _keys(kind: str, ids: np.ndarray) -> pa.Array:
@@ -262,6 +267,8 @@ def _text_case(layout: str, width: int) -> tuple[DataFrame, dict, dict, dict]:
 
 WIDTHS = (12, 13, 16, 17)
 LAYOUTS = ("string", "view", "binary", "binary_view")
+if UNDER_VALGRIND:
+    WIDTHS, LAYOUTS = (16, 17), ("string",)
 
 
 def _check_route(route: str, kind: str, mode: str) -> None:
@@ -327,11 +334,11 @@ def _blocked_case(kind: str) -> tuple[DataFrame, list, np.ndarray, np.ndarray]:
 
 def _check_blocked(kind: str, mode: str) -> None:
     frame, keys, counts, sums = _blocked_case(kind)
+    spills = ext._group_by_spills()
     got = _run(frame, mode, ("sum:v", "mean:v"))
     # A plan that spills gives its groups in part order. It spills when little
-    # memory is free, unless the budget is set.
-    may_spill = mode != "eager" and "DFTRACER_UTILS_MEM_BUDGET" not in os.environ
-    if may_spill and got["k"] != keys:
+    # memory is free.
+    if got["k"] != keys and ext._group_by_spills() != spills:
         at = {k: i for i, k in enumerate(keys)}
         assert len(got["k"]) == len(keys)
         assert set(got["k"]) == set(keys)
@@ -344,9 +351,11 @@ def _check_blocked(kind: str, mode: str) -> None:
 
 
 # The key types the blocked fold takes: integers, nulls among them.
-BLOCKED = (*INTS, "nullable")
+BLOCKED = ("int64",) if UNDER_VALGRIND else (*INTS, "nullable")
 # A batch of one row gives a frame per group, which is gigabytes for these.
-BLOCKED_MODES = ("eager", "collect(0)", "collect(64)", "collect(4096)")
+BLOCKED_MODES = (
+    ("eager",) if UNDER_VALGRIND else ("eager", "collect(0)", "collect(64)", "collect(4096)")
+)
 
 
 @pytest.mark.parametrize("mode", BLOCKED_MODES)
@@ -371,6 +380,7 @@ print("ROUTES_OK", len(cases))
 """
 
 
+@pytest.mark.skipif(UNDER_VALGRIND, reason="Valgrind runs cap a pool at 2 threads")
 def test_every_route_matches_a_plain_fold_on_each_pool_size():
     # The routes size their partitions and windows from the pool's threads.
     # The pools run side by side, one process each.
@@ -378,7 +388,7 @@ def test_every_route_matches_a_plain_fold_on_each_pool_size():
     runs = {
         threads: subprocess.Popen(
             [sys.executable, "-c", _ALL_ROUTES.format(here=here)],
-            env=dict(os.environ, DFTRACER_UTILS_THREADS=threads, DFTRACER_UTILS_MEM_BUDGET="4GB"),
+            env=dict(os.environ, DFTRACER_UTILS_THREADS=threads),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

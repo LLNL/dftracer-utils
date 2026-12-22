@@ -16,6 +16,8 @@ import pytest
 
 from dftracer.utils import DataFrame
 
+from .common import UNDER_VALGRIND
+
 GROUPS = 40
 TYPES = {"decimal128": pa.decimal128(18, 2), "decimal256": pa.decimal256(40, 2)}
 ROUTES = ["eager", "collect(0)", "collect(16)", "collect(4096)", "stream(1000)", "spill"]
@@ -51,7 +53,7 @@ def _stream(plan, batch):
     return [row for frame in plan.stream(batch) for row in frame.to_dicts()]
 
 
-@pytest.mark.parametrize("rows", [4000, 300000])
+@pytest.mark.parametrize("rows", [4000] if UNDER_VALGRIND else [4000, 300000])
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("key", ["int", "spaced", "short", "long"])
 @pytest.mark.parametrize("kind", sorted(TYPES))

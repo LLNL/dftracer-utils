@@ -2682,3 +2682,7 @@ def _apply_worker_share(threads: int, io_threads: int, memory_budget: int, /) ->
 def _process_memory_budget() -> int:
     """The memory budget in effect, in bytes."""
     ...
+
+def _group_by_spills() -> int:
+    """How many group-bys of this process wrote their states to disk."""
+    ...

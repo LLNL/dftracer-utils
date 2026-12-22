@@ -26,6 +26,8 @@ import pytest
 
 from dftracer.utils import DataFrame, col, collect_all
 
+from .common import UNDER_VALGRIND
+
 INF = float("inf")
 
 
@@ -51,6 +53,10 @@ SHAPES = [
     (300000, 32768),
     (300000, 150000),
 ]
+STREAM_SHAPES = [(70000, 32768), (131072, 65535), (300000, 150000)]
+EDGE_ROWS = [4, 70000, 300000]
+if UNDER_VALGRIND:
+    SHAPES, STREAM_SHAPES, EDGE_ROWS = SHAPES[:1], STREAM_SHAPES[:1], EDGE_ROWS[:2]
 
 
 def _routes(f, spec):
@@ -148,7 +154,7 @@ def _stream_routes(f, spec):
 
 @pytest.mark.parametrize("spec", ["sum", "sum_mean"])
 @pytest.mark.parametrize("key", ["int", "text"])
-@pytest.mark.parametrize(("n", "split"), [(70000, 32768), (131072, 65535), (300000, 150000)])
+@pytest.mark.parametrize(("n", "split"), STREAM_SHAPES)
 def test_a_streamed_float_sum_that_a_partial_overflows_is_the_sum_of_the_rows(n, split, key, spec):
     f = _frame(n, split, key)
     for how, run in _stream_routes(f, SPECS[spec]).items():
@@ -178,7 +184,7 @@ ORDERS = [(0, 1, 2, 3), (1, 2, 3, 0), (3, 1, 0, 2), (2, 3, 0, 1), (1, 0, 2, 3), 
 
 
 @pytest.mark.parametrize("key", ["int", "text"])
-@pytest.mark.parametrize("n", [4, 70000, 300000])
+@pytest.mark.parametrize("n", EDGE_ROWS)
 @pytest.mark.parametrize("order", ORDERS)
 def test_a_sum_at_the_edge_of_the_max_is_the_max_or_inf(n, order, key):
     # The cells add up to the largest double exactly; a partial that rounds at the

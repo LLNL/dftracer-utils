@@ -155,6 +155,9 @@ VALGRIND_ROUNDS_TIES_TO_EVEN = bool(
 ) and platform.machine() in ("aarch64", "arm64")
 
 
+UNDER_VALGRIND = bool(os.environ.get("DFTRACER_UTILS_VALGRIND"))
+
+
 def valgrind_capped_threads(n: int) -> int:
     """``n`` threads as a Valgrind build gives them: ``ThreadPoolExecutor`` caps
     its I/O pool, and a resize of its compute pool, at 2."""

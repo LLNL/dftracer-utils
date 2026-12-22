@@ -702,6 +702,7 @@ class _Lowering:
                 # The pandas wheels read a C int here from Python 3.13 on.
                 c = "C int"
                 least, most = -(2**31), 2**31 - 1
+                # A larger type is read from the digits of 30 bits up to two.
                 if name == "int32":
                     least, most = 1 - 2**60, 2**60 - 1
             if not least <= v <= most:
