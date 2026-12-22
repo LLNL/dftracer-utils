@@ -8,8 +8,8 @@ driver), a compare filter that a group sum reads next (the fold over kept
 rows) and blocks of rows that each start with keys of their own (the lanes'
 group count joined over every chunk), and a float sum over many dense groups
 (the blocked fold's ranges). Each runs over every key type the route takes, eager and collected at
-batch sizes 0, 1 and 4096, on the default pool and on 1, 2 and 8 threads. A
-minimum of -0.0 and +0.0 is -0.0 and a maximum +0.0 on every route, and the
+batch sizes 0, 1 and 4096 (64 in place of 1 for the blocked fold), on the
+default pool and on 1, 2 and 8 threads. A minimum of -0.0 and +0.0 is -0.0 and a maximum +0.0 on every route, and the
 minimum and maximum of NaNs alone is the NaN with the smallest bits.
 """
 
@@ -333,9 +333,11 @@ def _check_blocked(kind: str, mode: str) -> None:
 
 # The key types the blocked fold takes: integers, nulls among them.
 BLOCKED = (*INTS, "nullable")
+# A batch of one row gives a frame per group, which is gigabytes for these.
+BLOCKED_MODES = ("eager", "collect(0)", "collect(64)", "collect(4096)")
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("mode", BLOCKED_MODES)
 @pytest.mark.parametrize("kind", BLOCKED)
 def test_a_float_sum_over_many_dense_groups_matches_a_plain_fold(kind, mode):
     _check_blocked(kind, mode)
@@ -351,7 +353,7 @@ for route, kind in cases:
     for mode in t.MODES:
         t._check_route(route, kind, mode)
 for kind in t.BLOCKED:
-    for mode in t.MODES:
+    for mode in t.BLOCKED_MODES:
         t._check_blocked(kind, mode)
 print("ROUTES_OK", len(cases))
 """

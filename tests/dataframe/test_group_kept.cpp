@@ -22,6 +22,7 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -1307,7 +1308,12 @@ TEST_CASE("a group by dynamic with gaps or null times admits its pairs") {
     // The room where each run first fits depends on the state of the
     // allocator and on how the run's threads interleave, so the loop goes on
     // until both have fit once, or to the last room, and checks every run.
-    for (std::size_t room = (first_step() + 1) * step;
+    // The least room is what the heaps of the pool's threads back with no
+    // reservation: an allocation that a cap below it refuses ends the process.
+    const std::size_t heaps = (dftracer::utils::default_runtime_threads() + 3) *
+                              memory::detail::HEAP_FATAL_PAGES *
+                              memory::detail::HEAP_PAGE_SIZE;
+    for (std::size_t room = heaps + (first_step() + 1) * step;
          room <= last && (eager_done == 0 || lazy_done == 0);
          room += SWEEPS * step) {
         CAPTURE(room);

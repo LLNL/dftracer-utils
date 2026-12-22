@@ -2103,6 +2103,13 @@ TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
     constexpr std::size_t STEP = std::size_t{2} << 20;
     const auto rows = static_cast<std::size_t>(N);
     const auto groups = static_cast<std::size_t>(GROUPS);
+#ifdef DFTRACER_UTILS_VALGRIND_MODE
+    // A thread that waits long for its turn holds freed pages meanwhile. Still
+    // far less than the sum of the two rooms.
+    constexpr std::size_t SLACK = std::size_t{128} << 20;
+#else
+    constexpr std::size_t SLACK = 0;
+#endif
     // The ids, and each group's first row, beside the sums' fold; the sums'
     // output beside the quantile's. A step over, for the heap base's drift.
     const std::size_t predicted =
@@ -2112,7 +2119,7 @@ TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
                 rows * sizeof(std::int32_t) + groups * 2 * sizeof(std::int64_t),
                 STEP),
             room_with(quantiles, groups * 4 * sizeof(std::int64_t), STEP)) +
-        STEP;
+        STEP + SLACK;
     CAPTURE(sums);
     CAPTURE(quantiles);
     CAPTURE(predicted);

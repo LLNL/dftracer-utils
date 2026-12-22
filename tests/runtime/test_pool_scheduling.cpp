@@ -188,8 +188,12 @@ TEST_SUITE("PoolScheduling") {
         "a pool wider than the processors keeps cap room for each worker") {
         // An elastic pool starts its workers when work comes, so data the cap
         // admits first must leave the room their heaps back later.
+#ifdef DFTRACER_UTILS_VALGRIND_MODE
+        const std::size_t threads = 2;  // the most a pool has there
+#else
         const std::size_t threads =
             2 * dstd::Thread::hardware_concurrency() + 64;
+#endif
         Runtime rt(
             ExecutorConfig{
                 .thread_count = threads, .min_workers = 1, .io_pool_size = 1},

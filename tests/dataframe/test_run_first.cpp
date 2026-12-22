@@ -78,6 +78,24 @@ dstd::Result<DataFrame> collect_at(const LazyFrame& plan,
 
 constexpr std::int64_t BATCHES[] = {0, 1, 4096};
 
+/// Checks that the best time of `deep` is under 20 times that of `shallow`,
+/// plus 20 ms. The runs take turns, as a run on a busy machine waits for
+/// threads, which the plan does not cost. A burst of load ends, so more runs
+/// follow while the bound does not hold.
+template <class Shallow, class Deep>
+void check_growth(Shallow shallow_once, Deep deep_once) {
+    std::uint64_t shallow = UINT64_MAX;
+    std::uint64_t deep = UINT64_MAX;
+    const auto holds = [&] { return deep < 20 * shallow + 20'000'000; };
+    for (int run = 0; run < 5 || (run < 100 && !holds()); ++run) {
+        shallow = std::min(shallow, shallow_once());
+        deep = std::min(deep, deep_once());
+    }
+    CAPTURE(shallow);
+    CAPTURE(deep);
+    CHECK(holds());
+}
+
 }  // namespace
 
 TEST_SUITE("run_first") {
@@ -513,9 +531,6 @@ TEST_SUITE("run_first") {
                             : leaf.concat(plan);
             return plan;
         };
-        // The best of a few runs of each depth, taken in turn: a run on a busy
-        // machine waits for threads, which the plan does not cost, and a burst
-        // of load then reaches both depths alike.
         auto time_once = [&](const LazyFrame& plan, std::int64_t rows) {
             const std::uint64_t start = dstd::steady_now_ns();
             const DataFrame got =
@@ -528,18 +543,10 @@ TEST_SUITE("run_first") {
             CAPTURE(join);
             const LazyFrame shallow_plan = right_nested(20, join);
             const LazyFrame deep_plan = right_nested(60, join);
-            std::uint64_t shallow = UINT64_MAX;
-            std::uint64_t deep = UINT64_MAX;
-            for (int run = 0; run < 5; ++run) {
-                shallow =
-                    std::min(shallow, time_once(shallow_plan, join ? 3 : 63));
-                deep = std::min(deep, time_once(deep_plan, join ? 3 : 183));
-            }
-            CAPTURE(shallow);
-            CAPTURE(deep);
             // Three times the depth: linear is 3 times the time, and 20 times
             // is far beyond any growth that is slower than cubic.
-            CHECK(deep < 20 * shallow + 20'000'000);
+            check_growth([&] { return time_once(shallow_plan, join ? 3 : 63); },
+                         [&] { return time_once(deep_plan, join ? 3 : 183); });
         }
     }
 
@@ -631,16 +638,9 @@ TEST_SUITE("run_first") {
             return took;
         };
         for (const LazyFrame& base : {leaf, pivot}) {
-            std::uint64_t shallow = UINT64_MAX;
-            std::uint64_t deep = UINT64_MAX;
-            for (int run = 0; run < 5; ++run) {
-                shallow = std::min(shallow, build_once(base, 16));
-                deep = std::min(deep, build_once(base, 24));
-            }
-            CAPTURE(shallow);
-            CAPTURE(deep);
             // Eight more levels: a doubling cost is 256 times the time.
-            CHECK(deep < 20 * shallow + 20'000'000);
+            check_growth([&] { return build_once(base, 16); },
+                         [&] { return build_once(base, 24); });
         }
     }
 }

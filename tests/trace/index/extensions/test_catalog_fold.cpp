@@ -412,12 +412,14 @@ struct SealHold {
     static inline std::condition_variable cv;
     static inline dstd::String first;
     static inline bool sealed = false;
+    static inline bool other = false;
     static inline std::atomic<int> held{0};
 
     static void reset(dstd::StringView file) {
         const std::lock_guard<std::mutex> lock(mu);
         first = dstd::String(file);
         sealed = false;
+        other = false;
         held = 0;
     }
     static bool first_sealed() {
@@ -431,10 +433,16 @@ struct SealHold {
             if (is_sealed) {
                 sealed = true;
                 cv.notify_all();
+            } else if (default_runtime_threads() > 1) {
+                // It seals only once the other file is under way.
+                cv.wait_for(lock, std::chrono::seconds(30),
+                            [] { return other; });
             }
             return;
         }
-        if (is_sealed) return;
+        if (is_sealed || sealed) return;
+        other = true;
+        cv.notify_all();
         if (cv.wait_for(lock, std::chrono::seconds(30), [] { return sealed; }))
             ++held;
     }
@@ -1019,7 +1027,8 @@ TEST_SUITE("CatalogFold") {
         const auto got = v.columns();
         trace::views::detail::g_scan_unit_probe.store(nullptr);
         REQUIRE(SealHold::first_sealed());
-        CHECK(SealHold::held.load() > 0);
+        // One worker reads one file at a time.
+        if (default_runtime_threads() > 1) CHECK(SealHold::held.load() > 0);
         CHECK(fired->load());
         REQUIRE_FALSE(got.has_value());
         CHECK(got.error().condition() == dstd::Condition::Cancelled);
