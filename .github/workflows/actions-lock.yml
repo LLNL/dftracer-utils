@@ -1,0 +1,26 @@
+name: Check the workflows
+
+on:
+  pull_request:
+    paths: ['.github/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      # actionlint does not know the `$/` form yet.
+      - run: uvx --from actionlint-py actionlint -ignore 'specifying action "\$/'

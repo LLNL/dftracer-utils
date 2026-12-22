@@ -25,12 +25,12 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
       - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: web-dist
           path: web/dist
@@ -43,7 +43,7 @@ jobs:
       # retry; a server that is already up answers --show-stats.
       - name: Start sccache
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if sccache --start-server || sccache --show-stats >/dev/null; then
               exit 0
             fi
@@ -55,7 +55,7 @@ jobs:
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Cache CPM dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.cpmsource
           key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
@@ -105,12 +105,12 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
       - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: web-dist
           path: web/dist
@@ -123,7 +123,7 @@ jobs:
       # retry; a server that is already up answers --show-stats.
       - name: Start sccache
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if sccache --start-server || sccache --show-stats >/dev/null; then
               exit 0
             fi
@@ -135,7 +135,7 @@ jobs:
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Cache CPM dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.cpmsource
           key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
@@ -161,7 +161,7 @@ jobs:
 
       - name: Upload Valgrind logs
         if: failure()
-        uses: actions/upload-artifact@v6.0.0
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: valgrind-cpp-logs-${{ matrix.shard }}
           path: build/valgrind-logs/
@@ -188,12 +188,12 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
       - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: web-dist
           path: web/dist
@@ -206,7 +206,7 @@ jobs:
       # retry; a server that is already up answers --show-stats.
       - name: Start sccache
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if sccache --start-server || sccache --show-stats >/dev/null; then
               exit 0
             fi
@@ -218,7 +218,7 @@ jobs:
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Cache CPM dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.cpmsource
           key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
@@ -245,7 +245,7 @@ jobs:
 
       - name: Upload Valgrind logs
         if: failure()
-        uses: actions/upload-artifact@v6.0.0
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: valgrind-mpi-logs
           path: build/valgrind-logs/
@@ -274,25 +274,25 @@ jobs:
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
       - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: web-dist
           path: web/dist
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v6.1.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
           cache: "pip"
           cache-dependency-path: "pyproject.toml"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v8.0.0
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -302,7 +302,7 @@ jobs:
       # retry; a server that is already up answers --show-stats.
       - name: Start sccache
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if sccache --start-server || sccache --show-stats >/dev/null; then
               exit 0
             fi
@@ -314,7 +314,7 @@ jobs:
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Cache CPM dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.cpmsource
           key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
@@ -365,25 +365,25 @@ jobs:
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
       - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: web-dist
           path: web/dist
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v6.1.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
           cache: "pip"
           cache-dependency-path: "pyproject.toml"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v8.0.0
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -393,7 +393,7 @@ jobs:
       # retry; a server that is already up answers --show-stats.
       - name: Start sccache
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if sccache --start-server || sccache --show-stats >/dev/null; then
               exit 0
             fi
@@ -405,7 +405,7 @@ jobs:
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Cache CPM dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.cpmsource
           key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
@@ -432,7 +432,7 @@ jobs:
 
       - name: Upload Valgrind logs
         if: failure()
-        uses: actions/upload-artifact@v6.0.0
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: valgrind-python-logs-${{ matrix.shard }}
           path: build/valgrind-logs/
