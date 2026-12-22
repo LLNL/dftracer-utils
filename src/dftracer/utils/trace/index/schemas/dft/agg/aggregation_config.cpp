@@ -16,6 +16,9 @@ std::uint64_t AggregationConfig::params_hash() const {
     h.update_value(normalize_time);
     h.update_value(group_by_file);
     h.update_value(extra_group_keys.size());
+    // Earlier partials collapsed numeric dimensions into the missing group.
+    // Only builds that retain extra dimensions need to be invalidated.
+    if (!extra_group_keys.empty()) text("scalar-extra-keys-v1");
     for (const auto& k : extra_group_keys) text(k);
     h.update_value(compute_statistics);
     h.update_value(compute_percentiles);

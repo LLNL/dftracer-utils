@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
+#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/event.h>
@@ -85,6 +86,20 @@ class PodAccessor {
             if (const auto* id = std::get_if<std::uint32_t>(v))
                 return resolve(*id);
         return {};
+    }
+
+    // Extra dimensions use the same scalar text as a scan. Do not pass
+    // integers through double: agent step ids can exceed 2^53.
+    dstd::String arg_key(dstd::StringView k) const {
+        if (const auto* v = find(k)) {
+            if (const auto* i = std::get_if<std::int64_t>(v))
+                return dstd::to_string(*i);
+            if (const auto* u = std::get_if<std::uint64_t>(v))
+                return dstd::to_string(*u);
+            if (const auto* d = std::get_if<double>(v))
+                return dstd::double_text(*d);
+        }
+        return dstd::String(arg_string(k));
     }
 
     void metric_args(MetricArgs& m) const {

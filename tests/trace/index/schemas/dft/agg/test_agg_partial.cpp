@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/trace/agg_event_fold.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial_update.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
@@ -325,6 +326,55 @@ TEST_SUITE("AggPartial") {
             INFO("group: ", k.first, " ", k.second);
             check_against_reference(p, ref.at(k), truth.at(k));
         }
+    }
+
+    TEST_CASE("extra dimensions keep scalar values and integer precision") {
+        dstd::StringIntern intern;
+        const MetricArgIds ids(intern);
+        trace::views::detail::FoldEvent ev;
+        const auto add = [&](dstd::StringView name, auto value) {
+            ev.args.emplace_back(intern.get_or_insert(name), value);
+        };
+        add("zero", std::int64_t{0});
+        add("negative", std::int64_t{-1});
+        add("fraction", 1.5);
+        add("large", std::int64_t{9007199254740993});
+        add("unsigned", std::uint64_t{18446744073709551615ULL});
+        add("workflow", intern.get_or_insert("toy"));
+        const PodAccessor acc(ev, intern, ids);
+        AggregationConfig cfg;
+        cfg.extra_group_keys = {"zero",     "negative", "fraction", "large",
+                                "unsigned", "workflow", "missing"};
+        dstd::String actual;
+        extra_values(acc, cfg, actual);
+        const dstd::String expected =
+            "0\x1f"
+            "-1\x1f"
+            "1.5\x1f"
+            "9007199254740993\x1f"
+            "18446744073709551615\x1f"
+            "toy\x1f";
+        CHECK(actual == expected);
+
+        // A chunk re-read must use the same keys as the stored partials.
+        ev.phase = trace::RecordPhase::Complete;
+        ev.has_dur = true;
+        ev.dur = 10;
+        trace::AggQuery query;
+        query.config = cfg;
+        query.by_extra = true;
+        dstd::StringIntern strings;
+        trace::AggEventRules rules(query, intern, strings);
+        trace::AggQueryResult::Rows rows;
+        trace::AggQueryStats stats;
+        trace::AggEventFolder folder(rules, rows, stats);
+        folder.add_event(ev, nullptr);
+        REQUIRE(rows.size() == 1);
+        CHECK(strings.resolve(rows.begin()->first.extra) == expected);
+        ev.args[0].second = std::int64_t{1};
+        folder.add_event(ev, nullptr);
+        CHECK(rows.size() == 2);
+        CHECK(stats.events_read == 2);
     }
 
     TEST_CASE("the metric args of a POD event clamp like get<uint64>") {

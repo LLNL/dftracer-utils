@@ -138,7 +138,7 @@ def distributed_index(
 ) -> DistributedIndexResult:
     """Index a set of trace files using Dask workers that write in parallel.
 
-    Steps (all O(1) on the coordinator except the fan-out):
+    Steps:
       1. Enumerate files + sizes via parallel scan.
       2. LPT bin-pack whole files into one bucket per Dask worker. A file is
          never split across workers: every part of its index is built from the
@@ -147,8 +147,10 @@ def distributed_index(
          as the shard `<index_dir>/shards/<worker>`, a complete index root of
          its own, on node-local scratch when the destination warrants it.
       4. The coordinator catalogs the arrived shards in `<index_dir>/shards.json`
-         and merges them into `<index_dir>/store` by moving their data files,
-         which leaves the manifest and the shard directories gone. A failed task
+         and merges them into `<index_dir>/store`. Shards of new trace files
+         move their data files; replacement shards publish through the
+         destination writer so their generations supersede the previous data.
+         The merge removes the manifest and shard directories. A failed task
          fails the build and leaves the arrived shards in place, so a later call
          retries the merge without a rebuild.
       5. The coordinator writes the aggregation config and refreshes its view of

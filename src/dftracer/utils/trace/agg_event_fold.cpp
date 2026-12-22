@@ -12,12 +12,6 @@
 
 namespace dftracer::utils::trace {
 
-namespace {
-
-constexpr char EXTRA_SEP = '\x1f';
-
-}  // namespace
-
 std::size_t AggGroupHash::operator()(const AggGroup& g) const noexcept {
     using dftracer::utils::dstd::hash::splitmix64;
     return static_cast<std::size_t>(splitmix64(
@@ -91,18 +85,9 @@ std::uint32_t AggEventFolder::read_host(std::uint32_t id) {
 
 template <class Acc>
 std::uint32_t AggEventFolder::extra_id(const Acc& acc) {
-    extra_buf_.clear();
-    bool any = false;
-    bool first = true;
-    for (const auto& k : r_.q.config.extra_group_keys) {
-        if (!first) extra_buf_ += EXTRA_SEP;
-        first = false;
-        const auto v = acc.arg_string(k);
-        if (!v.empty()) any = true;
-        extra_buf_.append(v);
-    }
-    return any ? r_.strings.get_or_insert(extra_buf_)
-               : dstd::StringIntern::NO_ID;
+    trace::index::schemas::dft::agg::extra_values(acc, r_.q.config, extra_buf_);
+    return extra_buf_.empty() ? dstd::StringIntern::NO_ID
+                              : r_.strings.get_or_insert(extra_buf_);
 }
 
 void AggEventFolder::add_event(

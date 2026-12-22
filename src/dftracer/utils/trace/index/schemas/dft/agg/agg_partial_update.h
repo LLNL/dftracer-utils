@@ -103,7 +103,7 @@ void extra_values(const Acc& acc, const AggregationConfig& cfg,
     for (const auto& k : cfg.extra_group_keys) {
         if (!first) out += '\x1f';
         first = false;
-        const auto v = acc.arg_string(k);
+        const auto v = acc.arg_key(k);
         if (!v.empty()) any = true;
         out.append(v);
     }

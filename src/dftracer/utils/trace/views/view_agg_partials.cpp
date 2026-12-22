@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -29,6 +30,7 @@
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
 #include <dftracer/utils/trace/views/view_agg_partials.h>
 #include <dftracer/utils/trace/views/view_aggregate.h>
@@ -153,7 +155,7 @@ dstd::Optional<dstd::Vector<GroupKey>> partial_keys(const ViewPlan& plan) {
         }
         return keys;
     }
-    for (const auto& gk : keys) {
+    for (auto& gk : keys) {
         switch (gk.kind) {
             case Kind::Name:
             case Kind::Cat:
@@ -168,9 +170,18 @@ dstd::Optional<dstd::Vector<GroupKey>> partial_keys(const ViewPlan& plan) {
             case Kind::HostName:
                 break;
             case Kind::Arg:
+                gk.arg = common::strip_args_prefix(gk.arg);
                 break;
+            case Kind::Field: {
+                // The scan accepts both bare args and args.<path>. The
+                // retained dimensions use the bare path in the config.
+                const auto field = canonical_row_column_name(gk.arg);
+                if (!common::has_args_prefix(field)) return dstd::nullopt;
+                gk.kind = Kind::Arg;
+                gk.arg = common::strip_args_prefix(field);
+                break;
+            }
             case Kind::Rank:
-            case Kind::Field:
             case Kind::Expr:
                 return dstd::nullopt;
         }

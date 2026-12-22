@@ -84,12 +84,14 @@ dstd::Result<void> write_shard_set(dstd::PathView root,
                                    dstd::Span<const dstd::Path> shard_dirs);
 
 /// Merge the shards the root's `shards.json` names into the root's own store,
-/// by moving each shard's data files, and return the number of trace files the
-/// shards indexed. Removes the manifest and the emptied shard directories once
-/// every file moved, so a later query over `root` opens one index.
+/// and return the number of trace files the shards indexed. A shard of new
+/// trace files moves its data files. A shard that replaces an indexed trace
+/// publishes its records through the destination writer, in bounded batches,
+/// so its scope generations supersede the previous copies. Removes the
+/// manifest and the shard directories after every shard succeeds.
 ///
 /// An Io error result when the root has no manifest, and the error of the move
-/// when a file cannot move: the files that did not move stay in their shard,
+/// when a file cannot move or publish: the remaining data stays in its shard,
 /// with the manifest and the shard directories, so a later call retries the
 /// merge without a rebuild. Releases the handles of the root and of every
 /// shard.

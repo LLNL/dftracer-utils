@@ -505,6 +505,31 @@ TEST_SUITE("ShardedView") {
                                       dftracer::utils::common::ErrorCode::Io);
     }
 
+    TEST_CASE("replacement shards supersede an existing trace index") {
+        TestEnvironment env(200);
+        const dstd::Path a = make_x_trace(env, "replace_a", 30, 20);
+        const dstd::Path b = make_x_trace(env, "replace_b", 10, 40);
+        const dstd::Vector<dstd::Path> files{a, b};
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        build_shards_under(root, files);
+        REQUIRE(dftu_utils_test::ok(consolidate_shard_set(root)) == 2);
+        // Several fresh shard sets start their generations at one again.
+        // The destination must select every replacement, not an older copy.
+        for (int reads : {3, 7, 2}) {
+            REQUIRE(make_x_trace(env, "replace_a", reads, 5) == a);
+            build_shards_under(root, files);
+            REQUIRE(dftu_utils_test::ok(consolidate_shard_set(root)) == 2);
+            CHECK(indexed_files(root, files).size() == 2);
+            const auto records = dftu_utils_test::ok(
+                by_cat_count(view_over_all(files, root.str()))
+                    .collect_index_records()
+                    .get());
+            const auto counts = number_by_key(records.regular, "cat", "n");
+            CHECK(counts.at("posix") == reads + 10);
+            CHECK(counts.at("stdio") == 45);
+        }
+    }
+
     // No-rescan tier merge: transcode each shard's tier into one consolidated
     // index. Deleting the traces afterward proves it answers from the merged
     // tier, and the result must equal the sharded query.

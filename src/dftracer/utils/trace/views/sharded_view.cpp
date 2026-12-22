@@ -35,6 +35,99 @@ namespace dftracer::utils::trace::views {
 
 namespace {
 
+constexpr std::size_t SHARD_COPY_BATCH_BYTES = std::size_t{8} << 20;
+
+// A shard starts its scope generations at one. Moving its files over an
+// existing trace can therefore leave the older destination copy current.
+// Publish replacement shards through the destination writer instead, which
+// advances generations and replaces the shared extension scopes atomically.
+// Shards of new trace files still take the data-file move path below.
+coro::CoroTask<dstd::Result<bool>> replace_shard(dstd::Path source_root,
+                                                 dstd::Path target_root) {
+    auto source_index = trace::index::plan::open_snapshot(source_root);
+    if (!source_index) co_return source_index.error();
+    auto target_index = trace::index::plan::open_snapshot(target_root);
+    if (!target_index) co_return target_index.error();
+    auto files = source_index->files();
+    if (!files) co_return files.error();
+    bool overlaps = false;
+    for (const auto& file : *files)
+        if (target_index->file(file.path())) {
+            overlaps = true;
+            break;
+        }
+    if (!overlaps) co_return false;
+
+    auto source = store::Store::open(trace::index::store_dir(source_root));
+    if (!source) co_return source.error();
+    auto target = store::Store::open(trace::index::store_dir(target_root));
+    if (!target) co_return target.error();
+    // A newly opened writer must see every previously consolidated shard.
+    auto closed = co_await target->close();
+    if (!closed) co_return closed.error();
+    auto taken = source->snapshot();
+    if (!taken) co_return taken.error();
+    auto declared = taken->namespaces();
+    if (!declared) co_return declared.error();
+
+    struct Copy {
+        store::Namespace ns;
+        store::ScopeEntry entry;
+    };
+    dstd::Vector<Copy> copies;
+    for (const auto& decl : *declared) {
+        store::NamespaceSpec spec;
+        spec.name = decl.name;
+        spec.format_version = decl.format_version;
+        spec.shared = decl.shared;
+        auto ns = target->ns(spec);
+        if (!ns) co_return ns.error();
+        auto scopes = taken->scopes(*ns);
+        if (!scopes) co_return scopes.error();
+        for (auto& entry : *scopes) copies.push_back({*ns, std::move(entry)});
+    }
+    dstd::Vector<store::Publish> publish;
+    publish.reserve(copies.size());
+    for (const auto& copy : copies) {
+        const auto& entry = copy.entry;
+        if (entry.copy.state == store::ScopeState::Bad)
+            co_return common::make_error<"cannot merge corrupt shard {}">(
+                common::ErrorCode::Io, source_root.str());
+        if (entry.copy.state == store::ScopeState::Failed) {
+            publish.push_back({&copy.ns, &entry.scope, entry.copy.params_hash,
+                               nullptr, store::Publish::Change::Failed});
+            continue;
+        }
+        auto batch = target->building_batch(copy.ns, entry.scope);
+        std::size_t bytes = 0;
+        auto cursor = taken->scan(copy.ns, entry.scope, dstd::ByteView{});
+        while (!cursor.at_end()) {
+            auto value = cursor.value();
+            if (!value) co_return value.error();
+            batch.put(cursor.key(), *value);
+            bytes += cursor.key().size() + value->size();
+            cursor.next();
+            if (bytes >= SHARD_COPY_BATCH_BYTES) {
+                auto committed = co_await target->commit(std::move(batch));
+                if (!committed) co_return committed.error();
+                batch = target->building_batch(copy.ns, entry.scope);
+                bytes = 0;
+            }
+        }
+        if (cursor.error()) co_return *cursor.error();
+        auto committed = co_await target->commit(std::move(batch));
+        if (!committed) co_return committed.error();
+        publish.push_back({&copy.ns, &entry.scope, entry.copy.params_hash,
+                           &entry.copy.sources, store::Publish::Change::Ready,
+                           copy.ns.spec.shared});
+    }
+    auto published = co_await target->publish(publish);
+    if (!published) co_return published.error();
+    auto finished = co_await target->close();
+    if (!finished) co_return finished.error();
+    co_return true;
+}
+
 // Each shard's aggregate_partial, run concurrently in waves as wide as the
 // spill budget allows, the budget split evenly across a wave.
 coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_partials(
@@ -221,6 +314,11 @@ dstd::Result<std::size_t> consolidate_shard_set(dstd::PathView root) {
 
     const dstd::Path target = dftracer::utils::trace::index::store_dir(root);
     for (const auto& shard_root : shard_roots) {
+        auto replaced = default_runtime().block_on(
+            replace_shard(shard_root, dstd::Path(root)));
+        if (!replaced.has_value()) return replaced.error();
+        trace::index::release_root(shard_root);
+        if (*replaced) continue;
         auto adopted = dftracer::utils::store::Store::adopt(
             dftracer::utils::trace::index::store_dir(shard_root), target);
         if (!adopted) return adopted.error();
