@@ -30,7 +30,7 @@ else()
 endif()
 
 find_package(
-  Python 3.8
+  Python 3.10
   COMPONENTS Interpreter ${DEV_MODULE}
   OPTIONAL_COMPONENTS Development.SABIModule)
 

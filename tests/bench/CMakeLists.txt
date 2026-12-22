@@ -14,7 +14,7 @@ if(NOT rc EQUAL 0)
   message(FATAL_ERROR "gen_fake_trace failed: ${rc}")
 endif()
 execute_process(
-  COMMAND "${UV}" run --no-project --python ">=3.8" python "${SCRIPT}"
+  COMMAND "${UV}" run --no-project --python ">=3.10" python "${SCRIPT}"
           --build "${BIN_DIR}" --set "smoke=${WORK}/set"
           --threads 1,2 --scratch "${WORK}/scratch" --out "${WORK}/out.tsv"
   RESULT_VARIABLE rc)
@@ -22,7 +22,7 @@ if(NOT rc EQUAL 0)
   message(FATAL_ERROR "scale_ladder.py failed: ${rc}")
 endif()
 execute_process(
-  COMMAND "${UV}" run --no-project --python ">=3.8" python "${SCRIPT}"
+  COMMAND "${UV}" run --no-project --python ">=3.10" python "${SCRIPT}"
           --check "${WORK}/out.tsv"
   RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
@@ -30,7 +30,7 @@ if(NOT rc EQUAL 0)
 endif()
 file(WRITE "${WORK}/known.tsv" "index\tsmoke\t*\t139\tstale on purpose\n")
 execute_process(
-  COMMAND "${UV}" run --no-project --python ">=3.8" python "${SCRIPT}"
+  COMMAND "${UV}" run --no-project --python ">=3.10" python "${SCRIPT}"
           --check "${WORK}/out.tsv" --known "${WORK}/known.tsv"
   RESULT_VARIABLE rc)
 if(rc EQUAL 0)

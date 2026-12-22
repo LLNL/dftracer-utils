@@ -16,6 +16,12 @@ function(_set_shared_library_properties TARGET_NAME OUTPUT_NAME)
                LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib
                ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
+  # A wheel holds copies, not links, so its one file takes the name that loads.
+  if(SKBUILD)
+    set_target_properties(${TARGET_NAME} PROPERTIES VERSION
+                                                    ${DFTRACER_UTILS_ABI_VERSION})
+  endif()
+
   if(DFTRACER_UTILS_API_VERSION VERSION_LESS DFTRACER_UTILS_ABI_VERSION)
     message(
       FATAL_ERROR

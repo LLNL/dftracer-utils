@@ -24,7 +24,7 @@ _ARROW_ARRAY = hasattr(_ext.Series, "__arrow_c_array__")
 _ARROW_IMPORT = hasattr(_ext, "_series_from_arrow")
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _pyarrow() -> ModuleType | None:
     """pyarrow, or None when it is not installed; looked up once."""
     try:

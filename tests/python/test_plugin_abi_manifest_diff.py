@@ -153,6 +153,7 @@ def test_release_tags_skip_pre_releases_and_develop(module):
     names = [
         "develop-latest",
         "pre-0.0.14.post2.dev0",
+        "nightly-0.0.15.dev2612220700",
         "V0.0.8",
         "v0.0.8",
         "v1.2.3",

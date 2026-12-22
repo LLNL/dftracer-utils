@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Static-typing guard for dftracer.utils.formats.
 
-Runs mypy --strict (the newest, and 1.14 on Python 3.8, the last that supports
-it) and ty on the fixtures under tests/python/typing/: the sample must check
+Runs mypy --strict (on the newest Python and on 3.10) and ty on the fixtures under tests/python/typing/: the sample must check
 clean, and the wrong fixture must be flagged on every deliberate mistake.
 """
 
@@ -19,10 +18,8 @@ def test_mypy_sample_checks_clean(tmp_path):
     tc.assert_clean(tc.run_mypy(tmp_path, _SAMPLE))
 
 
-def test_mypy_sample_checks_clean_on_python_38(tmp_path):
-    tc.assert_clean(
-        tc.run_mypy(tmp_path, _SAMPLE, extra=("--python", "3.8", "--from", "mypy==1.14.1"))
-    )
+def test_mypy_sample_checks_clean_on_python_310(tmp_path):
+    tc.assert_clean(tc.run_mypy(tmp_path, _SAMPLE, extra=("--python", "3.10")))
 
 
 def test_ty_sample_checks_clean():

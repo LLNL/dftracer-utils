@@ -4,8 +4,8 @@ dir, select a compiler, and build a source text or file to a loadable shared obj
 
 ``@jit.plugin``, ``@jit.op``, ``@dft.udf`` and the ``dftracer_plugin`` console
 script all build through it. Include-dir resolution order:
-(1) ``DFTRACER_UTILS_PLUGIN_INCLUDE``, (2) headers bundled in the installed package
-(``<pkg>/include``), (3) the source-tree parent walk (dev checkout).
+(1) ``DFTRACER_UTILS_PLUGIN_INCLUDE``, (2) headers bundled in the installed package or in
+``dftracer-utils-native`` (``<pkg>/include``), (3) the source-tree parent walk (dev checkout).
 
 The compiler, the flags and the digest of everything but the source are resolved
 once per environment (:func:`toolchain`), so a cached build costs one hash of its
@@ -24,6 +24,7 @@ import threading
 from pathlib import Path
 from typing import NamedTuple, Sequence, Tuple
 
+from . import dftracer_utils_ext
 from .dftracer_utils_ext import PLUGIN_ABI_VERSION
 
 
@@ -48,19 +49,31 @@ def include_dir() -> str:
     if env:
         return env
     rel = Path("dftracer") / "utils" / "plugins" / "abi.h"
-    # An installed package ships them under dftracer/include, beside
-    # dftracer/lib and dftracer/bin; a source checkout has include/.
+    # dftracer/include in a self-contained install, dftracer_utils_native/include
+    # in a PyPI install, include/ in a source checkout.
     for base in Path(__file__).resolve().parents:
-        if (base / "include" / rel).is_file():
-            return str(base / "include")
+        for include in (base / "include", base / "dftracer_utils_native" / "include"):
+            if (include / rel).is_file():
+                return str(include)
     raise BuildError("cannot locate the plugin include dir; set DFTRACER_UTILS_PLUGIN_INCLUDE")
+
+
+def tool(name: str) -> str:
+    """The path of the installed command line tool ``name``."""
+    # The extension, not this file: an editable install keeps the tools beside it.
+    package = Path(dftracer_utils_ext.__file__).resolve().parent.parent
+    for root in (package, package.parent / "dftracer_utils_native"):
+        path = root / "bin" / name
+        if path.is_file():
+            return str(path)
+    raise BuildError(f"cannot find the tool {name} beside {package}")
 
 
 def compiler() -> str:
     return os.environ.get("CXX") or shutil.which("c++") or shutil.which("clang++") or "c++"
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _is_gcc(cxx: str) -> bool:
     # GCC binds the statics of inline functions and templates as GNU unique
     # symbols, which keep a dlopen-ed plugin mapped after dlclose.
@@ -72,7 +85,7 @@ def _is_gcc(cxx: str) -> bool:
     return "clang" not in text and ("free software foundation" in text or "gcc" in text)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _cxx_version(cxx: str) -> str:
     # A compiler upgraded in place keeps its path; its version line must still
     # change the cache key.

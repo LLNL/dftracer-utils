@@ -62,9 +62,7 @@ The field types are:
 - ``Set[T]`` and ``List[T]``, where ``T`` is an ``int`` or a ``str``
 - a bare ``int`` or ``float`` for a whole-scan scalar
 
-Builtin generics (``dict[int, int]``) work
-where the running Python allows them.
-Use ``typing.Dict`` on Python 3.8.
+Builtin generics such as ``dict[int, int]`` work too.
 A field starts empty or at 0.
 The default is the empty container, ``defaultdict(int)``
 or ``defaultdict(float)``, or absent.

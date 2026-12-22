@@ -30,6 +30,15 @@ function(create_python_wrapper target_name)
     return()
   endif()
 
+  # The native package has no wrappers: 0.0.14 owns their names in bin/.
+  if(NOT DFTRACER_UTILS_BUILD_PYTHON)
+    return()
+  endif()
+  # pyproject.toml gives this name to a Python script.
+  if(target_name STREQUAL "dftracer_plugin")
+    return()
+  endif()
+
   if(NOT DEFINED CMAKE_INSTALL_VENV_BIN_DIR)
     message(
       FATAL_ERROR
@@ -43,30 +52,23 @@ function(create_python_wrapper target_name)
     CONTENT
       "#!/bin/sh
 # Wrapper script for ${target_name}
-# Binary is in site-packages/dftracer/bin/, wrapper is in venv/bin/
+# Binary is in site-packages/${DFTRACER_UTILS_NATIVE_DIR}/bin/, wrapper is in venv/bin/
 
 # Get the directory of this wrapper script
 wrapper_dir=\$(cd \"\$(dirname \"\$0\")\" && pwd)
 
-# Find site-packages directory using glob pattern
-for site_pkg in \"\$wrapper_dir\"/../lib/python*/site-packages; do
-  if [ -d \"\$site_pkg\" ]; then
-    break
+# Several Python versions can share one prefix, so take the first with the binary
+for site_pkg in \"\$wrapper_dir\"/../lib*/python*/*-packages; do
+  binary=\"\$site_pkg/${DFTRACER_UTILS_NATIVE_DIR}/bin/${target_name}\"
+  if [ -f \"\$binary\" ]; then
+    exec \"\$binary\" \"\$@\"
   fi
 done
 
-# Look for the binary
-binary=\"\$site_pkg/dftracer/bin/${target_name}\"
-
-if [ ! -f \"\$binary\" ]; then
-  echo \"Error: Could not find binary at \$binary\" >&2
-  echo \"Wrapper location: \$wrapper_dir\" >&2
-  echo \"Site-packages search: \$wrapper_dir/../lib/python*/site-packages\" >&2
-  exit 1
-fi
-
-# Execute the binary with all arguments
-exec \"\$binary\" \"\$@\"
+echo \"Error: Could not find ${DFTRACER_UTILS_NATIVE_DIR}/bin/${target_name}\" >&2
+echo \"Wrapper location: \$wrapper_dir\" >&2
+echo \"Site-packages search: \$wrapper_dir/../lib*/python*/*-packages\" >&2
+exit 1
 ")
 
   # Install the wrapper to venv/bin with the same name as the target

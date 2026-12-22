@@ -19,7 +19,6 @@ pytestmark = [
     pytest.mark.skipif(
         shutil.which("uvx") is None, reason="uvx not available to format the output"
     ),
-    pytest.mark.skipif(sys.version_info < (3, 9), reason="gen_trace_lazy.py needs ast.unparse"),
 ]
 
 

@@ -36,6 +36,17 @@ macro(add_rpath)
     set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
   endif()
 
+  # The Python extension is in dftracer/utils, two levels below the wheel root.
+  if(SKBUILD)
+    if(APPLE)
+      list(PREPEND CMAKE_INSTALL_RPATH
+           "@loader_path/../../${DFTRACER_UTILS_NATIVE_DIR}/lib")
+    else()
+      list(PREPEND CMAKE_INSTALL_RPATH
+           "$ORIGIN/../../${DFTRACER_UTILS_NATIVE_DIR}/lib")
+    endif()
+  endif()
+
   set(CMAKE_BUILD_RPATH "${DEPENDENCY_LIBRARY_DIRS}")
 endmacro()
 

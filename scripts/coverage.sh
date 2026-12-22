@@ -190,6 +190,9 @@ run_python_tests() {
 		[ -e "$lib" ] && ln -sf "${PWD}/${lib}" "python/lib/$(basename "$lib")"
 	done
 
+	# `dftracer_plugin check` looks for the tools beside the extension's folder.
+	ln -sfn ../bin "${BUILD_DIR}/dftracer/bin"
+
 	# Install test dependencies only (not the package itself): the dev extras
 	# of pyproject.toml, which tests/python reads (dask, scipy, hypothesis).
 	pip install pytest pytest-xdist pyarrow pandas numpy scipy hypothesis "pytz>=2024.1,<2026" \
