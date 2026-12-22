@@ -65,6 +65,7 @@ coro::TaskResult<T> run(coro::CoroTask<T> task) {
     return default_runtime().submit(std::move(task)).get();
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
 /// The line a helper says when its command reaches `point`.
 dstd::String at_line(internal::FencePoint point) {
     return dstd::fmt<"AT {}">(static_cast<int>(point));
@@ -82,6 +83,7 @@ std::uint64_t summary_size(const dstd::Path& dir) {
         dstd::fs::stat((dir / store::engine::SUMMARY_FILE_NAME).view());
     return found ? found->size : 0;
 }
+#endif
 
 const dstd::String STAMP_KEY(internal::STAMP_KEY);
 
@@ -123,6 +125,20 @@ dstd::Optional<dstd::String> text_of(
                         bytes.size());
 }
 
+/// The names in `dir`.
+dstd::Vector<dstd::String> names_in(dstd::PathView dir) {
+    auto opened = dstd::Dir::open(dir);
+    REQUIRE(opened.has_value());
+    auto listing = opened->entries();
+    REQUIRE(listing.has_value());
+    dstd::Vector<dstd::String> names;
+    for (const dstd::DirEntry& entry : *listing) {
+        names.push_back(dstd::String(entry.name));
+    }
+    return names;
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
 /// The change count in the publish lock of the root `dir`.
 std::uint64_t change_count(const dstd::Path& dir) {
     auto opened = dstd::File::open(dir / dstd::StringView(".publish.lock"),
@@ -147,20 +163,6 @@ bool fence_busy(const dstd::Path& dir) {
     return !*took;
 }
 
-/// The names in `dir`.
-dstd::Vector<dstd::String> names_in(dstd::PathView dir) {
-    auto opened = dstd::Dir::open(dir);
-    REQUIRE(opened.has_value());
-    auto listing = opened->entries();
-    REQUIRE(listing.has_value());
-    dstd::Vector<dstd::String> names;
-    for (const dstd::DirEntry& entry : *listing) {
-        names.push_back(dstd::String(entry.name));
-    }
-    return names;
-}
-
-#if DFTRACER_UTILS_TEST_PROBES
 /// A probe that stops the first fence hold after `pause_next` is set until
 /// `release`, and notes a wait on the process-local fence.
 struct AliasProbe {
@@ -193,7 +195,6 @@ void on_alias_point(internal::FencePoint point) {
     probe.changed.notify_all();
     probe.changed.wait(lock, [&] { return probe.released; });
 }
-#endif
 
 /// Stops the first pass of one point until release, when the points that
 /// the same thread passed just before are `after`, most recent first. The
@@ -341,7 +342,6 @@ dstd::Optional<dstd::String> stage_in(const dstd::Path& dir,
     return dstd::nullopt;
 }
 
-#if DFTRACER_UTILS_TEST_PROBES
 /// A plain folder of a tree removal becomes a store whose fence another
 /// process holds while the delete stops at `point` in that folder: none of
 /// the store's files go and a later sweep removes the box.
@@ -568,7 +568,6 @@ void opener_kept_out(Retirer op, dstd::StringView test_dir) {
     opener.ok("put shared /s a 1");
     CHECK(value_of(opener, "shared", "/s", "a") == "1");
 }
-#endif
 
 /// A durable namespace of the same name as the helper's "durable".
 Namespace durable_ns(Store& store) {
@@ -677,6 +676,7 @@ bool publish_one(Store& store, const Namespace& ns, dstd::StringView path) {
     return run(store.publish_owned(dstd::Span<const OwnedPublish>(&target, 1)))
         .has_value();
 }
+#endif
 
 /// The data files in `dir`.
 dstd::Vector<dstd::Path> data_files_in(const dstd::Path& dir) {

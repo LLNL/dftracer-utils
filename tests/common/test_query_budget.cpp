@@ -556,6 +556,7 @@ TEST_CASE("a pool limit above the budget refuses its room as PoolFailure") {
     CHECK(tiny->reserved() == 0);
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
 // A hard cap that leaves @p room for reservations beside the backed bytes and
 // the admitted ones, all of it open to fallible requests. The old cap after.
 struct CapRoom {
@@ -630,6 +631,7 @@ TEST_CASE("the process budget's first charge fits a cap below a room step") {
     CHECK(fresh_process::run("fresh process budget under a small cap", 60000)
               .ok());
 }
+#endif
 
 TEST_CASE("the hard cap refuses a budget's room as ProcessCap") {
     auto budget = open_budget(0, 1);

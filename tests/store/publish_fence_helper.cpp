@@ -202,7 +202,6 @@ int point_of(dstd::StringView name) {
 std::mutex g_go_mutex;
 std::condition_variable g_go_cv;
 int g_go = 0;
-int g_go_at[256] = {};
 
 /// A bare "GO" lets one waiting command go on.
 void go_any() {
@@ -221,6 +220,8 @@ void wait_go() {
 }
 
 #if DFTRACER_UTILS_TEST_PROBES
+int g_go_at[256] = {};
+
 /// "GO <point>" lets the paused "bg" command at that point go on.
 void go_at(dstd::StringView name) {
     {

@@ -202,7 +202,7 @@ def _check(plan_name, build, plan):
     assert ref() is None
 
 
-@pytest.mark.parametrize("call", FLAT, ids=[f"{n}{a}{k}" for n, a, k in FLAT])
+@pytest.mark.parametrize("call", FLAT, ids=[f"{n}-{i}" for i, (n, _, _) in enumerate(FLAT)])
 @pytest.mark.parametrize(("plan_name", "key", "dropna"), CASES, ids=IDS)
 def test_a_group_by_method_gives_what_the_eager_frame_gives(plan_name, key, dropna, call):
     name, args, kwargs = call

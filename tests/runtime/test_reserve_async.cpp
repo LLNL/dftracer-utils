@@ -22,7 +22,6 @@
 #include <doctest/doctest.h>
 #include <memory/child.h>
 #include <memory/fresh_process.h>
-#include <runtime/cap_wait.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <unistd.h>
@@ -37,6 +36,10 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+
+#if DFTRACER_UTILS_TEST_PROBES
+#include <runtime/cap_wait.h>
+#endif
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::coro;
