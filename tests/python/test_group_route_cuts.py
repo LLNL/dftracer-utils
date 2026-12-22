@@ -20,7 +20,7 @@ import os
 import subprocess
 import sys
 from decimal import Decimal
-from functools import cache
+from functools import lru_cache
 
 import numpy as np
 import pytest
@@ -235,7 +235,9 @@ IDS = {
 }
 
 
-@cache
+# Each test of one case runs after the other, so one case is held at a time:
+# all of them together hold over a gigabyte in each process.
+@lru_cache(maxsize=1)
 def _case(route: str, kind: str) -> tuple[DataFrame, pa.Table, dict, dict, dict]:
     ids = IDS[route](kind)
     frame, table = _frame(_keys(kind, ids), len(ids), len(route))
@@ -243,7 +245,7 @@ def _case(route: str, kind: str) -> tuple[DataFrame, pa.Table, dict, dict, dict]
     return frame, table, _want(table, keep), _want_zeros(table, keep), _want_nans(table, keep)
 
 
-@cache
+@lru_cache(maxsize=1)
 def _text_case(layout: str, width: int) -> tuple[DataFrame, dict, dict, dict]:
     # More rows than sixteen morsels and many groups: the packed driver's
     # shape, with keys on each side of its 16-byte bound.
@@ -306,7 +308,7 @@ def test_keys_new_in_each_block_match_a_plain_fold(kind, mode):
     _check_route("blocks", kind, mode)
 
 
-@cache
+@lru_cache(maxsize=1)
 def _blocked_case(kind: str) -> tuple[DataFrame, list, np.ndarray, np.ndarray]:
     # Groups too many for the chunked sums, each on two rows: the blocked
     # fold, which splits the groups into ranges, under a float sum and mean.

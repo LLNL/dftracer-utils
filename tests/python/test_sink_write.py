@@ -734,7 +734,15 @@ def _collect_peak(src: str, how: str) -> tuple[int, int]:
 # admitted by that fixed cost. The budget bounds the scan, not the frame it
 # builds, so the child collects a filter that matches no row and the peak is the
 # scan alone.
-_SMALL_UNIT_PEAK_FACTOR = 0.75 if sys.platform == "linux" else 2
+#
+# The child has 24 threads. On fewer CPUs a thread that waits for its turn keeps
+# the pages it freed.
+if sys.platform != "linux":
+    _SMALL_UNIT_PEAK_FACTOR = 2.0
+elif len(os.sched_getaffinity(0)) >= 24:
+    _SMALL_UNIT_PEAK_FACTOR = 0.75
+else:
+    _SMALL_UNIT_PEAK_FACTOR = 1.5
 
 
 @pytest.mark.serial
