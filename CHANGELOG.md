@@ -385,6 +385,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 - Put all source files in the source package, so pip can build it on a platform with no wheel.
   The 0.0.14 package lacks some of them.
+- Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.
+  `distributed_index` with threaded Dask workers could stop this way.
 - Fix a group-by on a text key and another key that could stop the process under the hard memory limit when it should refuse.
 - Fix a group-by with a user-defined aggregate that did not count the state of each group under the hard memory limit, also when a spill reads it back.
 - Fix a struct field name that holds a NUL byte, which `Series.data_type()`, `Series.field_name()`, `Series.structs()`, `Series.from_list()`, `Series.to_list()` and an empty lazy result cut at that byte.
