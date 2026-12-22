@@ -35,6 +35,7 @@
 #include <memory/fresh_process.h>
 #include <store/test_support.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
 
 #include <algorithm>
@@ -343,16 +344,20 @@ coro::CoroTask<void> hold_worker(std::atomic<int>* arrived,
 class WorkersHeld {
    public:
     WorkersHeld() {
-        for (int i = 0; i < RUNTIME_THREADS; ++i) {
+        constexpr int workers =
+            static_cast<int>(dftu_utils_test::pool_width(RUNTIME_THREADS));
+        for (int i = 0; i < workers; ++i) {
             handles_.push_back(
                 store_runtime().submit(hold_worker(&arrived_, &go_), "hold"));
         }
         const auto deadline = dstd::steady_now() + WAIT_LIMIT;
-        while (arrived_.load(std::memory_order_acquire) < RUNTIME_THREADS &&
+        while (arrived_.load(std::memory_order_acquire) < workers &&
                dstd::steady_now() < deadline) {
             std::this_thread::yield();
         }
-        REQUIRE(arrived_.load(std::memory_order_acquire) == RUNTIME_THREADS);
+        const int arrived = arrived_.load(std::memory_order_acquire);
+        if (arrived != workers) release();
+        REQUIRE(arrived == workers);
     }
     ~WorkersHeld() { release(); }
     WorkersHeld(const WorkersHeld&) = delete;
