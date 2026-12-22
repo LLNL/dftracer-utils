@@ -185,7 +185,9 @@ def _eager(name):
     return PLANS[name][0]().collect()
 
 
-def _check(plan_name, build, plan):
+def _check(plan_name, build):
+    # Made here: before Python 3.11 a caller keeps what it passes alive.
+    plan = PLANS[plan_name][0]()
     want = _snap_frame(lambda: build(_eager(plan_name)))
     try:
         step = build(plan)
@@ -210,7 +212,7 @@ def test_a_group_by_method_gives_what_the_eager_frame_gives(plan_name, key, drop
     def build(frame):
         return getattr(frame.group_by(key, dropna=dropna), name)(*args, **kwargs)
 
-    _check(plan_name, build, PLANS[plan_name][0]())
+    _check(plan_name, build)
 
 
 @pytest.mark.parametrize("plan_name", sorted(PLANS))
@@ -225,7 +227,7 @@ def test_inline_group_by_specs_give_what_the_eager_frame_gives(plan_name, aggs):
     def build(frame):
         return frame.group_by(key, *aggs)
 
-    _check(plan_name, build, PLANS[plan_name][0]())
+    _check(plan_name, build)
 
 
 @pytest.mark.parametrize(
@@ -244,7 +246,7 @@ def test_a_key_gives_what_the_eager_frame_gives(key):
     def build(frame):
         return frame.group_by(key).sum()
 
-    _check("pivot", build, PLANS["pivot"][0]())
+    _check("pivot", build)
 
 
 @pytest.mark.parametrize("window", [1, 2, 3])
@@ -269,7 +271,7 @@ def test_a_rolling_window_gives_what_the_eager_frame_gives(plan_name, key, dropn
     def build(frame):
         return getattr(frame.group_by(key, dropna=dropna).rolling(window), name)(*args, **kwargs)
 
-    _check(plan_name, build, PLANS[plan_name][0]())
+    _check(plan_name, build)
 
 
 def test_every_rolling_method_is_tried():
@@ -355,7 +357,7 @@ def test_a_group_resample_gives_what_the_eager_frame_gives(plan_name, call, rule
         on = "k" if plan_name == "pivot" else None
         return getattr(frame.group_by("a").resample(rule, on=on), name)(*args, **kwargs)
 
-    _check(plan_name, build, PLANS[plan_name][0]())
+    _check(plan_name, build)
 
 
 @pytest.mark.parametrize("name", ["cum_sum", "expanding", "ngroups", "groups", "nlargest", "_x"])

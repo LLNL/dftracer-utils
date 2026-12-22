@@ -447,7 +447,8 @@ run_cpp_one() {
   # while those threads run.
   local -a leak_errors=(--errors-for-leak-kinds=definite,indirect)
   case "$name" in
-  store/test_store_fork | runtime/test_process_runtime | \
+  store/test_store_fork | coro/test_process_timers | \
+    runtime/test_process_runtime | \
     runtime/scheduler/test_runtime_elasticity | runtime/test_io_op)
     leak_errors=(--errors-for-leak-kinds=none)
     ;;

@@ -852,6 +852,7 @@ PAIRS = [
 ]
 
 
+@_PANDAS_3
 @pytest.mark.parametrize(("left", "right"), PAIRS)
 @pytest.mark.parametrize(
     "expr", ["x // y", "x % y", "x // (y * 1)", "(x * 1) % y", "x % (y + 0)", "(x + 0) // (y - 0)"]
@@ -873,6 +874,7 @@ def test_an_integer_pair_by_a_zero_row_is_zero_as_pandas(left, right, expr):
     assert got.dtype.name.lower() == str(want.dtype).lower()
 
 
+@_PANDAS_3
 @pytest.mark.parametrize(
     "expr",
     [
@@ -2179,6 +2181,7 @@ def _na_or_nan(values):
     return out
 
 
+@_PANDAS_3
 @pytest.mark.parametrize(
     ("expr", "x", "y"),
     [
@@ -2282,6 +2285,7 @@ def _int_frame():
     )
 
 
+@_PANDAS_3
 @pytest.mark.parametrize(
     "expr",
     [
@@ -2441,6 +2445,7 @@ def test_a_fill_from_a_column_of_the_other_sign_keeps_the_owner_type_as_pandas(e
     assert got.dtype.name.lower() == str(want.dtype).lower()
 
 
+@_PANDAS_3
 @pytest.mark.parametrize("expr", ["a.where(a < 3, s)", "s.where(s > 3, a)", "s.mask(s < 4, a)"])
 @pytest.mark.parametrize("null", [False, True])
 def test_a_fill_from_a_column_the_owner_cannot_hold_raises_as_pandas(expr, null):
@@ -2503,6 +2508,7 @@ def _as_pandas(theirs, expr):
     assert got.dtype.name.lower() == str(want.dtype).lower()
 
 
+@_PANDAS_3
 @pytest.mark.parametrize("other", [[1000, 5, 7], [5, 6, 1000]])
 @pytest.mark.parametrize(
     "expr",
@@ -2522,6 +2528,7 @@ def test_a_where_from_a_wider_column_keeps_a_nullable_type_as_pandas(expr, other
     _as_pandas(theirs, expr)
 
 
+@_PANDAS_3
 @pytest.mark.parametrize(
     "expr",
     [

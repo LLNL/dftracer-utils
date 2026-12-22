@@ -65,7 +65,11 @@ def _by_key(rows):
 
 
 def _same_as_arrow(table):
-    want = table.group_by("k").aggregate(
+    plain = table
+    if table["k"].type == pa.string_view():
+        # An older pyarrow groups by no string_view key, and casts none.
+        plain = table.set_column(0, "k", pa.array(table["k"].to_pylist(), pa.string()))
+    want = plain.group_by("k").aggregate(
         [("v", "count"), ("v", "sum"), ("v", "mean"), ("v", "min"), ("v", "max")]
     )
     want = _by_key(want.to_pylist())

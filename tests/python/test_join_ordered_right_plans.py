@@ -4,6 +4,7 @@ to_dummies) or is a concat, under a slice: the rows are those of the whole
 join, taken by place."""
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -12,6 +13,11 @@ import pytest
 
 from dftracer.utils import DataFrame, Series, col, collect_all
 from dftracer.utils import dftracer_utils_ext as _ext
+
+# Not from common: _in_a_child() runs this file on its own.
+_TIMES = pytest.mark.skipif(
+    bool(os.environ.get("DFTRACER_UTILS_VALGRIND")), reason="timings under Valgrind say nothing"
+)
 
 
 def _left():
@@ -1760,6 +1766,7 @@ def _right_nested(kind, depth):
     return plan
 
 
+@_TIMES
 @pytest.mark.serial
 @pytest.mark.parametrize("kind", ["concat", "join"])
 def test_a_right_nested_plain_plan_of_depth_60_collects_in_under_50_ms(kind):
@@ -1777,6 +1784,7 @@ def _timed(run):
     return time.monotonic() - start
 
 
+@_TIMES
 @pytest.mark.serial
 @pytest.mark.parametrize("kind", ["concat", "join"])
 def test_a_right_nested_plan_over_a_pivot_of_depth_40_collects_once_each_way(kind):
@@ -2552,6 +2560,7 @@ def _concat_doubling_time(depth, make_base):
     return best
 
 
+@_TIMES
 @pytest.mark.serial
 @pytest.mark.parametrize("kind", ["plain", "pivot"])
 def test_building_a_plan_that_concatenates_itself_costs_no_more_than_its_size(kind):
@@ -2667,6 +2676,7 @@ def _nested_concat_collect_time(depth, right):
     return best
 
 
+@_TIMES
 @pytest.mark.serial
 @pytest.mark.parametrize("right", [True, False])
 def test_collecting_a_deeply_nested_concat_grows_with_its_depth_not_faster(right):

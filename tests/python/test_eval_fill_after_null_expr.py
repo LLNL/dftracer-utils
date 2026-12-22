@@ -8,6 +8,8 @@ import pytest
 
 from dftracer.utils import DataFrame, col
 
+from .common import skip_below_pandas3
+
 
 def _cells(values):
     return [None if (v is pd.NA or v != v) else v for v in values]
@@ -49,6 +51,7 @@ def _frame():
     ],
 )
 def test_fillna_fills_the_nulls_an_expression_made(expr):
+    skip_below_pandas3()
     # A where that makes a null is float64 here, as in pandas.
     _same_as_pandas(_frame(), expr)
 
@@ -66,6 +69,7 @@ def test_fillna_fills_the_nulls_an_expression_made(expr):
     ],
 )
 def test_fillna_of_an_expression_with_no_null_leaves_it(expr):
+    skip_below_pandas3()
     _same_as_pandas(_frame(), expr)
 
 
@@ -98,6 +102,7 @@ def _mixed(x, xd, o, od):
     ],
 )
 def test_where_and_mask_keep_what_they_keep_and_widen_for_what_they_replace(x, xd, o, od, expr):
+    skip_below_pandas3()
     _same_as_pandas(_mixed(x, xd, o, od), expr)
 
 
@@ -122,6 +127,7 @@ def _zeros():
     ],
 )
 def test_fillna_fills_the_nulls_a_division_by_zero_made(expr):
+    skip_below_pandas3()
     # pandas holds a numpy integer % by 0 as NaN in float64, and so does the eval.
     _same_as_pandas(_zeros(), expr)
 
@@ -138,6 +144,7 @@ def test_fillna_fills_the_nulls_a_division_by_zero_made(expr):
 )
 @pytest.mark.parametrize("head", ["x.mask(x > 2)", "x.where(x > 2)"])
 def test_a_column_a_mask_made_fills_as_float64(head, tail):
+    skip_below_pandas3()
     text = "a = %s\nb = %s" % (head, tail)
     theirs = _frame()
     want = theirs.eval(text, engine="python")["b"]
@@ -233,6 +240,7 @@ def test_a_column_made_with_a_null_is_float64_in_the_lines_after_it(text):
     ],
 )
 def test_an_expression_that_makes_a_null_is_float64_in_the_rest_of_it(expr):
+    skip_below_pandas3()
     _same_as_pandas(_nulls(), expr)
 
 
@@ -393,6 +401,7 @@ def test_a_nan_in_a_float_column_compares_false_in_a_mask_condition_assigned(tex
     ],
 )
 def test_a_zero_divisor_of_numpy_integers_gives_the_float64_pandas_gives(expr):
+    skip_below_pandas3()
     # inf or NaN by a zero row, an integer type when no row is zero; a nullable
     # integer column gives 0 there.
     _same_as_pandas(_kinds(), expr)
@@ -550,6 +559,7 @@ def test_a_kind_survives_an_assignment_to_its_own_name(text):
     ],
 )
 def test_a_remainder_of_numpy_integers_beyond_2_to_53_is_exact(text, x, z, dtype):
+    skip_below_pandas3()
     theirs = pd.DataFrame({"x": pd.Series(x, dtype=dtype), "z": pd.Series(z, dtype=dtype)})
     _run_both(theirs, text)
 

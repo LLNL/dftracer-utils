@@ -10,6 +10,8 @@ import pytest
 
 from dftracer.utils import DataFrame
 
+from .common import skip_below_pandas3
+
 
 def _cells(values):
     return [None if (v is pd.NA or v != v) else v for v in values]
@@ -118,6 +120,7 @@ def test_a_float_column_that_fits_widens_no_nullable_column():
 
 
 def test_a_numpy_integer_column_still_widens_for_a_float_column():
+    skip_below_pandas3()
     theirs = pd.DataFrame(
         {"I": np.array([1, 2, 3], dtype=np.int64), "o": np.array([10.0, 5.5, 7.0])}
     )
@@ -154,6 +157,7 @@ def _plain(owner_dtype, other, other_dtype, owner=(1, 2, 3)):
 def test_a_numpy_integer_column_of_another_sign_widens_as_pandas(
     method, owner_dtype, other, other_dtype
 ):
+    skip_below_pandas3()
     cond = "x > 1" if method == "where" else "x <= 1"
     _same_as_pandas(_plain(owner_dtype, other, other_dtype), f"x.{method}({cond}, o)")
 
@@ -206,6 +210,7 @@ def test_a_numpy_integer_column_keeps_every_bit_when_filled_from_a_float_column(
     ],
 )
 def test_a_numpy_integer_column_keeps_its_type_for_whole_floats_that_fit(method, dtype, other):
+    skip_below_pandas3()
     cond = "x > 2" if method == "where" else "x <= 2"
     theirs = pd.DataFrame(
         {"x": pd.Series([3, 1], dtype=dtype), "o": pd.Series(other, dtype="float64")}

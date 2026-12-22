@@ -23,6 +23,7 @@ import pytest
 from dftracer.utils import DataFrame, col
 from dftracer.utils._expr import Expr, Named
 
+from .common import skip_below_pandas3
 from .test_owned_arguments import _agree, _runs, _snap_frame
 
 LOG = []
@@ -343,6 +344,7 @@ def test_a_pandas_named_agg_gives_what_the_eager_frame_gives(spec):
 
 
 def test_a_pandas_named_agg_is_the_same_class_kept_with_its_own_parts():
+    skip_below_pandas3()
     from dftracer.utils._owned import owned
 
     spec = pd.NamedAgg("a", "sum")

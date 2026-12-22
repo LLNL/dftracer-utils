@@ -26,6 +26,8 @@ from dftracer.utils import DataFrame  # noqa: E402
 from .test_owned_arguments import _runs, _snap_frame  # noqa: E402
 
 ROWS = 200_000
+# Each case runs a plan every way it can run, which takes minutes there.
+VALGRIND = bool(os.environ.get("DFTRACER_UTILS_VALGRIND"))
 BIG = 2**63 - 1
 
 KEYS = {
@@ -54,6 +56,8 @@ EXACT = [
     ["mean:i", "mean:j"],
     ["mean:i", "count"],
 ]
+if VALGRIND:
+    EXACT = EXACT[::5]
 
 
 def _values(rows: int = ROWS) -> list:
@@ -103,6 +107,8 @@ def test_an_integer_mean_is_exact_beside_any_spec(eager, key, specs):
 
 
 WIDTHS = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"]
+if VALGRIND:
+    WIDTHS = ["int8", "uint64"]
 WIDTH_SHAPES = [
     ["mean:v", "sum:v"],
     ["mean:v", "min:v", "max:v"],
