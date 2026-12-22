@@ -176,13 +176,14 @@ A token that is already stopped cancels the call before it starts.
 What a failure does depends on the call:
 
 - A deadline, a cancel or a stop on a collective aborts the whole group.
-  Every pending and later call of the group ends with one error, which names the rank that caused it.
+  Its pending and later collectives then fail with an error that names a rank that caused the abort.
   The ranks of the same process see the abort before the stopped task ends.
   The ranks of other processes learn of it by a message, and their calls can still succeed until it arrives.
   The peers already matched the call, so the group cannot go on without it.
 - A deadline, a cancel or a stop on a channel call or a bulk transfer ends that call alone.
   The group stays usable.
-- The abort of a group, or a rank that dies, ends all channel and bulk calls of the group.
+- The abort of a group, or a rank that dies, also ends the pending channel and bulk calls of the group.
+  You can still close a buffer that you exposed.
 - ``Op::cancel()`` returns at once.
   The call still ends exactly once, with its value, ``Cancelled`` or another error.
   A call that already ended keeps its outcome.
