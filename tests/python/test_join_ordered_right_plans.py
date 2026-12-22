@@ -2263,7 +2263,13 @@ def test_a_failed_handle_in_a_frame_is_freed_by_the_collector(read, keep_excepti
         return ref
 
     ref = run()
+    # The pool worker holds the handle until its done callback returns, which can
+    # be after the loop has the result.
+    until = time.monotonic() + 30
     gc.collect()
+    while ref() is not None and time.monotonic() < until:
+        time.sleep(0.01)
+        gc.collect()
     assert ref() is None
 
 
