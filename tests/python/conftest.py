@@ -2,6 +2,9 @@
 """Pytest configuration for dftracer-utils tests."""
 
 import os
+import tempfile
+
+import pytest
 
 # Force an eager default runtime so tests are deterministic (the extension reads
 # this when it lazily builds the default runtime). Set before importing the ext.
@@ -14,6 +17,27 @@ def pytest_configure(config):
         "valgrind: representative case exercising a native path; the Valgrind "
         "run executes only these in files that mark any.",
     )
+    config.addinivalue_line(
+        "markers",
+        "serial: runs while no other test runs, also under pytest-xdist; for a "
+        "test that measures peak memory, threads or time.",
+    )
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item):
+    run_id = getattr(item.config, "workerinput", {}).get("testrunuid")
+    if run_id is None:
+        return (yield)
+    import fcntl
+
+    base = os.path.join(tempfile.gettempdir(), f"dftu-pytest-{run_id}")
+    with open(base + ".gate", "w") as gate, open(base + ".run", "w") as run:
+        # A serial test holds the gate while it waits, so no new test starts.
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        fcntl.flock(run, fcntl.LOCK_EX if item.get_closest_marker("serial") else fcntl.LOCK_SH)
+        fcntl.flock(gate, fcntl.LOCK_UN)
+        return (yield)
 
 
 def pytest_collection_modifyitems(config, items):

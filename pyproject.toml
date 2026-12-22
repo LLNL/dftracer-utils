@@ -125,6 +125,10 @@ cmake.args = [
   "-DDFTRACER_UTILS_BUILD_BINARIES=ON",
 ]
 
+[tool.pytest.ini_options]
+# Print every thread's stack when one test hangs.
+faulthandler_timeout = 600
+
 [tool.cibuildwheel]
 build-verbosity = 1
 # The build tree is not needed once the wheel exists, and the tests need the
