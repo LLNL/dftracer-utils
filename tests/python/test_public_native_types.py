@@ -92,6 +92,7 @@ def test_pickle_and_copy_keep_the_class_and_values():
 
 
 def test_instances_free_without_leaking_the_class_reference():
+    gc.collect()
     base = sys.getrefcount(Series)
     for _ in range(20000):
         Series([1, 2, 3]).abs().head(2)

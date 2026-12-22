@@ -80,6 +80,7 @@ def test_client_without_wait_for_workers():
         _require_workers(_NoWaitClient({}))
 
 
+@pytest.mark.serial
 def test_zero_timeout_raises_at_once(empty_client, monkeypatch):
     monkeypatch.setenv("DFTRACER_UTILS_DASK_WORKER_TIMEOUT", "0")
     frame = DataFrame.from_dict({"a": [1, 2, 3]})

@@ -6,6 +6,7 @@ Test cases for DFTracer indexer Python bindings
 
 import glob
 import os
+import time
 
 import pytest
 
@@ -420,6 +421,8 @@ class TestDirectoryIndexer:
                 assert again.needs_work == []
                 assert {p: os.stat(p).st_mtime_ns for p in stores if os.path.exists(p)} == before
 
+                # Linux stamps files with a clock that ticks every 1 to 10 ms.
+                time.sleep(0.02)
                 forced = indexer.build(force=True)
                 assert forced.ready == [gz_file]
                 after = {
