@@ -284,7 +284,7 @@ PyObject *Store_new(PyTypeObject *type, PyObject *, PyObject *) {
 }
 
 void Store_dealloc(StoreObject *self) {
-    destroy(self->store);
+    dftracer::utils::python::core::release_gil([&] { destroy(self->store); });
     Py_TYPE(self)->tp_free(reinterpret_cast<PyObject *>(self));
 }
 
@@ -295,6 +295,11 @@ int Store_init(StoreObject *self, PyObject *args, PyObject *kwds) {
     }
     dstd::String dir;
     if (!path_text(path, dir)) return -1;
+    const auto refuse = [] {
+        PyErr_SetString(PyExc_TypeError, "Store is already initialized");
+        return -1;
+    };
+    if (self->store) return refuse();
     dstd::Optional<Store> opened;
     int unused = 0;
     if (!run_blocking_r(
@@ -305,6 +310,11 @@ int Store_init(StoreObject *self, PyObject *args, PyObject *kwds) {
             },
             unused)) {
         return -1;
+    }
+    // Another thread can finish its __init__ while this one opens.
+    if (self->store) {
+        dftracer::utils::python::core::release_gil([&] { opened.reset(); });
+        return refuse();
     }
     self->store = std::move(opened);
     return 0;
@@ -551,7 +561,7 @@ PyGetSetDef Namespace_getsetters[] = {
 
 void Batch_dealloc(BatchObject *self) {
     destroy(self->batch);
-    destroy(self->store);
+    dftracer::utils::python::core::release_gil([&] { destroy(self->store); });
     Py_TYPE(self)->tp_free(reinterpret_cast<PyObject *>(self));
 }
 

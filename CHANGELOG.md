@@ -25,6 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 - Put all source files in the source package, so pip can build it on a platform with no wheel.
   Earlier source packages lack some of them.
+- Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.
+  `distributed_index` with threaded Dask workers could stop this way.
 
 ## [0.1.0] - 2026-12-22
 

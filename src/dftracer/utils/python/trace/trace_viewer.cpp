@@ -555,7 +555,9 @@ PyObject* tv_duql(PyObject* self, PyObject* args) {
     const char* text = nullptr;
     dftracer::utils::duql::Params params;
     if (!duql_args(args, text, params)) return nullptr;
-    return build(self, [&](const View& t) { return t.duql(text, params); });
+    return build(self, [&](const View& t) {
+        return python::core::release_gil([&] { return t.duql(text, params); });
+    });
 }
 
 PyObject* tv_explain_duql(PyObject* self, PyObject* args) {
@@ -564,8 +566,8 @@ PyObject* tv_explain_duql(PyObject* self, PyObject* args) {
     if (!duql_args(args, text, params)) return nullptr;
     return guard([&] {
         const dftracer::utils::dstd::String plan =
-            dftracer::utils::python::core::py_unwrap(
-                tv_of(self).explain_duql(text, params));
+            python::core::py_unwrap(python::core::release_gil(
+                [&] { return tv_of(self).explain_duql(text, params); }));
         return PyUnicode_FromStringAndSize(
             plan.data(), static_cast<Py_ssize_t>(plan.size()));
     });
