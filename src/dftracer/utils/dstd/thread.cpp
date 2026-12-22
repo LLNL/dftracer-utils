@@ -12,7 +12,6 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
-#include <cstdio>
 #include <cstring>
 #include <new>
 #include <thread>
@@ -155,8 +154,8 @@ void Thread::launch(void (*run)(void*), void* arg, std::size_t stack_size) {
     const int rc = create(run, arg, stack_size);
     if (rc != 0) {
         char detail[32];
-        std::snprintf(detail, sizeof(detail), "error %d", rc);
-        fatal("cannot create a thread", detail);
+        const FmtResult text = fmt_to<"error {}">(detail, sizeof(detail), rc);
+        fatal("cannot create a thread", {detail, text.size});
     }
 }
 
