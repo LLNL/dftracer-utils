@@ -9,6 +9,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Changed
 
+- Make a hard memory cap the default: this library's heap now stops at 90 per cent of the process limit (the cgroup limit, else the available memory), also when nothing calls `memory::configure()`.
+  Set `DFTRACER_UTILS_MEM_HARD_LIMIT` or `hard_cap` to choose the cap, and `hard_cap` to `memory::NO_HARD_CAP` to turn it off.
+  The cap covers only this library's heap, so use an operating system limit for a ceiling on a whole job.
+- Count the buffers of a JIT plugin batch and the rings of the io_uring backend under the hard memory cap.
+  A buffer that the cap refuses fails the batch with an out-of-memory error, where the batch lost rows or nulls with no error.
+- Make a float group sum or mean use plain adds in place of a Kahan sum, so every group-by takes less time.
+  The last digits may differ from pandas, and by more where large values of both signs cancel.
+  The same input and thread count give the same bits on every run, and an integer sum stays exact.
+- Make group-by take less time for few and many groups, integer, float and text keys, several keys and several aggregates, on one thread and on many, eager, lazy and streamed.
+- Make a lazy filter that keeps most rows, and a lazy filter before a group sum, take less time.
+- Make small plans and plans of many steps build and run in less time.
+- Make `group_by_dynamic` with tumbling windows check the time order in parallel.
+- Make an index built with no bloom tier record its args columns, so the schema calls of a trace viewer list every args column without a scan.
 - Require Python 3.10 or later, and publish wheels for Python 3.15.
   Python 3.8 and 3.9 stay on 0.0.14.
 - Ship the libraries, tools and headers of the wheels in a second package, `dftracer-utils-native`, which pip installs with `dftracer-utils`.
@@ -44,19 +57,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make a group by on integer keys over a filtered frame read the kept rows of its columns in place for a sum, mean or quantile, with no copy of the rows.
 - Make a large frame filter hand a text column in the view layout out as a view of the kept rows too; it still exports to Arrow in its own type.
 - Make the row list of a large Bool mask build on every thread; a frame filter of millions of rows used only a few.
-- Make a group mean of an integer column take the parallel route that gives pandas' bits, with an exact integer sum where no partial sum can round; a mean of integer and float columns together no longer falls to the row-by-row route.
-- Make a group-by over several keys number the key pairs on every thread, split by hash into a fixed set of parts, so the groups keep their first-seen order for any thread count; a text key of many short values takes the same split, and a row count next to a group sum or mean takes the parallel route that gives pandas' bits.
 - Make `nunique` of a long text column of few short values count them without a number for each row, and make a group-by `nunique` count each group's distinct values in one native pass in place of four group-bys.
-- Make a group-by mean of an integer column by an integer key of a short range read each row's group from the key, in one pass that gives pandas' bits.
 - Make the null count of a filtered column count on every thread.
 - Make a filter that keeps under a quarter of a frame hand out views of the columns another frame still holds, so it copies only the columns no one else keeps alive.
 - Make a lazy filter over an in-memory frame hand out views of the kept rows on the same terms, so a lazy plan no longer copies the columns the filter keeps.
-- Make a lazy Float64 group sum or mean over an in-memory frame add fixed chunks of rows on all threads, with the same bits for any thread count.
-  The eager group-by keeps the bits pandas gives.
 - Make a lazy filter that a Float64 group sum or mean by one short-range integer key reads next skip the dropped rows in the fold, so the kept rows are not copied first.
-- Make a lazy compare filter such as `v > 0.5` that a Float64 group sum or mean by one integer key reads next test each row in the fold, with no mask and no key scan first.
-  Its bits are the same for any thread count, but can differ in the last place from a filter that runs first.
-  Under a tight budget it folds fewer chunks at once, and when not even one chunk fits the group-by streams instead, which can spill to disk.
 - Make a lazy filter that a group-by reads next admit its mask, its kept rows and the group-by's ids and tables under the hard limit before it makes them.
   When they do not fit, the group-by streams instead, with sums that can differ in the last place, or fails with an out-of-memory error, where it ended the process.
 - Make a group-by under the hard limit admit the text it keeps and writes (first, last, set unions of text and of lists, computed keys and values and each step of their expressions) before it makes it, so it fails with an out-of-memory error where it ended the process.
@@ -81,8 +86,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make `Series::strings` write each value once into the new column, with no buffer before it.
 - Fix first and last of a LargeString or LargeBinary column giving a String column.
 - Make the sum, difference or product of two filtered Int64 or Float64 columns read the kept rows once, with no copy of either column first.
-- Make a group sum or mean that gives pandas' bits fold a block of rows at a time in cache, and on one integer key of a short range read each row's group from the key itself, with no buffer of row ids.
-- Compute a `Float64` group `sum` and `mean` of a long frame from one buffer of each group's values in row order, folding the groups in parallel, four at a time; the result keeps the bits pandas gives.
 - Make `Series` and `DataFrame` arithmetic take numpy's result type, such as Int8 for `int8 // 3`, Int16 for an Int8 and a UInt8 column, Float32 for a Float32 and an Int16 column and Float16 for Float16 arithmetic, where it widened to Int64, Float64 or Float32.
   An int outside a narrow integer column's range raises `OverflowError`, and an integer to a negative integer power raises `ValueError`, as in numpy, where they wrapped or gave a missing value.
 - Make an expression refuse an int literal outside a narrow integer column, such as `col("u8") + -1`, where it wrapped.
@@ -92,10 +95,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Take column buffers from the library heap, not the C library, so a lazy `filter` then `group_by` on glibc keeps no more memory at its peak than the eager steps, and the memory hard limit covers column buffers.
 - Hold `string` and `binary` text that `from_arrow` reads as 16-byte views into the Arrow buffers, as polars does, so a filter, take or sort moves one view a row and copies no text.
   `to_arrow` still gives `string` or `binary`, and `large_string` stays as it is.
-- Compute the group `count`, `size`, `sum`, `mean`, `min` and `max` of Int64 and Float64 columns over a few thousand groups or fewer in up to 64 fixed lanes of rows, each with a table of every group, numbering small-range integer keys from their values and other integer and short text keys in a small dictionary per key.
-  A float sum or mean over more rows than one task takes still adds in row order, so it keeps the bits pandas gives.
 - Make a join whose left rows each meet at most one right row share the left columns when every row stays, and filter them by a mask when some leave, in place of a gather of every left column.
-- Make `group_by_dynamic` with tumbling windows check the time order in parallel and group by the window number, so its windows fold in fixed lanes.
 - Read flat text group keys of up to 16 bytes as two whole words when they sit inside the byte buffer, in place of two copies of their length.
 - Reduce a whole flat column with no keys (sum, mean, var, std, min and max of floats and integers) in one parallel pass, in place of the per-row aggregate state, so lazy `sum` and `std` run as fast as the eager ones. A float sum, mean, var or std adds in a fixed pairwise order and can differ in its last bits.
 - Count the distinct values of a whole integer or text column with no keys exactly, as `nunique` does, when there are fewer than the sketch keeps; the sketch is exact there too.
@@ -270,6 +270,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Added
 
+- Add `DFTRACER_UTILS_STORE_SINGLE_WRITER=1`, which lets a store on a file system without advisory locks publish when only one process writes it.
+- Add typed null literals: `lit(None)` in `when(...).then(...).otherwise(...)` and `if_else` takes the type of the other arm, and `lit(None).cast(dtype)` is a null of that type.
+- Accept computed values in a lazy `group_by(...).agg(...)`, such as `(col("a") * col("b")).sum()`.
+- Add the C++ plan steps `defer_frame` and `LazyFrame::to_front(names)`, and `Source::has_columns`.
 - Add signed provenance to each file on PyPI and in the GitHub releases, which `gh attestation verify` checks.
 - Add `dftracer_plugin check` to the command that pip installs, which had only `new`, `build`, `ops` and `cflags`.
 - Add a `NoSpace` error condition for a full disk or an exceeded quota, the `ErrorCode::NoSpace` code that maps to it, and `DFTU_E_NO_SPACE` for the C API and plugins.
@@ -367,6 +371,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   Read `.arrow` files with `pyarrow.ipc.open_file` and `DataFrame.from_arrow`.
 - Remove `build_sst_batch`, `SstArtifactRegistry`, `IndexDatabase` and its file id calls, `resolve_local_staging`, and the `local_staging`, `shared_staging` and `flush_every_files` arguments of `distributed_index`.
   Use `build_index_batch` and `Index`, and find a file by its path.
+- Remove `enable_aggregation_deterministic_ids`, `StringIntern::enable_deterministic_ids` and `StringIntern::try_get_or_insert`.
+  The shards of one index need no equal string ids, so drop the call.
 - Remove `set_default_runtime()`, `try_install_default_runtime()`, `clear_default_runtime_if()` and `dftu_set_default_runtime()`.
   Configure the one runtime with `configure_default_runtime()`, `Runtime(threads=...)` or `dftu_runtime_new()`.
 - Remove the CMake options `DFTRACER_UTILS_ENABLE_ARROW`, `DFTRACER_UTILS_ENABLE_ARROW_IPC`, `DFTRACER_UTILS_ENABLE_ZSTD`, `DFTRACER_UTILS_ENABLE_LZ4` and `DFTRACER_UTILS_USE_ZLIB_NG`, and the LZ4 compression of the index.
@@ -383,6 +389,72 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix lost, stale or mixed data when several processes change one store at once.
+  Each change now takes an advisory lock in the store folder, so all writers of one store must run this version or a later one.
+  A file system without advisory locks makes a change fail with `Unsupported`, and writers on several hosts need `flock` that holds across the cluster.
+  The guide "Write one store from several processes" lists the locks and the errors.
+- Fix index builds that ran at once on one file or one new index folder, which could mix or lose their data.
+- Fix `Store::adopt` of two folders that hold one scope with different data, which merged them in no fixed order; it now fails with `InvalidArgument` and moves nothing.
+  Two folders with different keys of one shared scope still merge.
+- Fix `distributed_index` with Dask workers in their own processes and `dftracer_view` over MPI, where the merge refused the shards because their builders still held them open.
+  A builder of your own calls `dftracer.utils.index.close_index_root` before another process merges its shard.
+- Fix `distributed_index` and `consolidate_shard_set` into an index that already holds a file or an aggregation with other settings, which failed; the shard now replaces it.
+- Fix an aggregated build into an index of merged shards, which could fail with "the id holds another string".
+- Fix `distributed_index` after a merge that failed: the next call finishes that merge before it reads its input files, keeps the aggregation config of those shards and needs no worker for it.
+  With `force=True` it removes those shards first.
+- Fix `distributed_index` calls that run at once on one `index_dir`, which used the same shard folders.
+  Each call now builds in a folder of its own.
+- Fix `distributed_index` after a task that failed: it now waits for the other tasks and removes its shards, so no later call merges them.
+- Fix `consolidate_shard_set`, which deleted the trace files of a shard whose index lies next to its traces.
+- Fix `consolidate_shard_set` into the index of one of its own shards, which deleted the merged index.
+- Fix `consolidate_shard_set` with a relative path or a link to a shard, which could report success without the shard.
+- Fix `distributed_index` with a Dask client that is not the default one.
+- Fix an append to a file whose aggregation or pruning data was missing or had other settings, which left the old chunks without it; such a file is now indexed whole.
+- Fix two index builds of one file at once, where rows of the slower build stayed next to those of the last one.
+- Fix a crash or a wrong name when a new string met an id that an index from disk already used.
+- Fix a cache store open of a removed or replaced folder, which could keep the old writer or hang a process with one worker thread.
+- Fix `DFTRACER_UTILS_INDEX_STAGE=always`, which did not stage when the scratch folder was on the mount of the index.
+- Fix a `ViewFile` whose `uncompressed_size` is below the size of the file, where the scan read past the size and could mark the index current.
+- Fix an `any()` filter that skipped chunks holding a match at an array position an older args record did not list.
+- Fix the args record that an export wrote for members an append replaced while the export ran.
+- Fix process aborts under a small hard memory cap; an allocation that does not fit now fails with `MemoryError` first.
+- Fix a burst of parallel tasks that woke sleeping workers one after another.
+- Fix a hang of `fork` while another thread starts or stops the process runtime.
+- Fix two hangs in comm: a shutdown that meets a wait on an unfinished operation, and a bulk transfer whose end starts the next one.
+- Fix the read of a Lustre stripe layout from two threads at once, which could mix the defaults of two file systems.
+- Fix a closed Python UDF that its own function can reach, which was never freed.
+- Fix the sum, mean, min and max of negative `decimal128` and `decimal256` values, and their cast to `float64`, which gave a value near zero or near 2^128.
+- Fix a float group sum or mean that gave `inf` when a partial sum passed the largest double and the full sum does not, in every group-by, `group_by_dynamic`, query and plugin fold.
+- Fix a `Float32` mean that was `inf` where the mean fits a `Float32`, and keep the sum, mean, min, max, first and last of a `Float32` column `Float32`.
+- Fix the mean of an integer column whose sum passes `2**53`, which was rounded twice.
+- Fix a group minimum or maximum of `-0.0` and `+0.0`, or of NaNs, that changed with the order of the rows; the minimum is now `-0.0` and the maximum `+0.0`.
+- Fix `set_union` over a chunked list column, which raised, and a merge of typed and untyped `set_union` partials, which mixed values with their text and now raises.
+- Fix lazy plans over `pivot`, `to_dummies` and `describe`, whose columns are known only when the plan runs: `loc`, `iloc`, `join`, `concat`, `rename`, `set_index`, `reset_index`, `drop_duplicates`, `group_by`, `rolling`, `resample`, `agg`, `asof`, `interval` and `compare_agg` after them now give the rows, index, types and errors of the eager frame.
+  These steps copy their arguments at the call, so a later change does not reach the plan.
+  An argument that is not a plain value, such as a callable or a numpy scalar, raises `TypeError` at the call.
+- Fix lazy steps on a frame with an index, such as `shift`, `sum`, `mean`, `agg`, `gather_every` and `drop_duplicates`, which read the index columns as data or dropped them.
+- Fix `cumsum`, `rank` and the other group-by transforms of a frame with an index, which ended the process, and their temporary columns, which could replace a data column of the same name.
+- Fix lazy plans over a trace scan that dropped the columns the scan finds beyond its schema in `set_index`, `reset_index` and `drop_duplicates`.
+- Fix a group-by with no key over a plan, which gave the wrong counts, no row for an empty input or `Float64` for every column.
+- Fix lazy plans with no rows, such as `head(0)`, `slice(0, 0)` or `to_dummies` of an empty frame, which lost their columns or ended the process.
+- Fix the types that `dtypes` and `output_schema()` give a column computed by a column op, which were the types of its input; a type that is known only when the plan runs shows as unknown.
+- Fix an option of a column op with the wrong type or out of range, which was read as another number; it now raises an error that names the option.
+- Fix a rolling op with a very large window, which ended the process.
+- Fix a Bool mask of another length than the frame, or a mask that is not Bool, which ended the process or returned wrong rows; it now raises, and `dftu_dataframe_filter` returns NULL and logs the reason.
+- Fix lazy plans of nested `concat` and `join` calls, whose time doubled with each level.
+- Fix `explain(analyze=True)` of a plan that waits for its data, which gave other row counts than `collect()` or raised.
+- Fix a Python process that did not exit when `collect_async()` or `stream()` was started and not read to the end.
+- Fix a failed `collect_async()` or `build_async()` handle, which lost its Python exception after the first `get()` or kept the caller's frame alive.
+- Fix a join of a plain plan with a lazy `pivot`, which ignored the memory budget.
+- Fix the first read of the columns of a trace with an index but no list of its fields, which ignored the memory budget of the plan.
+- Fix the right plan of a lazy `concat`, which ignored the memory budget of the whole plan.
+- Fix a possible crash when two threads collect the same trace plan for the first time at once.
+- Fix a trace key that holds a NUL byte, `[` or `]`, which a scan, a select or a DUQL quoted key read as null or did not find.
+  The column name writes a NUL as `\u0000` and a bracket as `\[` or `\]`.
+- Fix `cast("list<decimal128>")` and `cast("list<timestamp>")` with no parameters, which raised or lost the unit and zone.
+- Fix a `Decimal` with an exponent past 38 either way, which ran for a long time or gave a wrong value; it now raises `ValueError`.
+- Fix a `datetime` or `Decimal` subclass whose methods return the wrong type, which crashed or gave a wrong value; it now raises `TypeError`.
+- Fix a lazy `clip` with a NaN bound on an integer column, which was refused; a NaN bound is a missing bound.
 - Put all source files in the source package, so pip can build it on a platform with no wheel.
   The 0.0.14 package lacks some of them.
 - Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.
@@ -418,9 +490,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Raise `DFTUtilsNotFoundError` for a `TraceViewer` or a `LiveTraceViewer` whose file or folder does not exist on every read path, such as `time_bucket`, a plain `collect` and `snapshot`, where it raised `DFTUtilsIOError` with "Not a gzip trace" or "cannot stat".
 - Fix `Series.sum` and `mean` of a float column to add in numpy's pairwise order, so the result has the bits pandas gives for a `Float64` column with numpy 2.3 and later: each run of values between two nulls is one pairwise sum.
   An older numpy adds a long run in blocks of 8192 values and can differ in the last bits.
-- Fix a `group_by` sum or mean of a float column with text or integer keys to add with Kahan compensation in row order, so it gives the bits pandas `groupby` gives.
-- Fix a group sum of one float column on a frame of up to about 130,000 rows to add with Kahan compensation, so it gives the bits pandas `groupby` gives.
-- Fix a `Float32` sum and mean to add in float32 as pandas and polars do, and keep a `group_by` sum, mean, minimum, maximum, first or last of a `Float32` column `Float32`.
 - Fix the memory that a `group_by` and other steps keep on Linux, where spare vector capacity was not freed when exceptions are off.
 - Fix a `group_by` variance and standard deviation of a group with an infinity to give NaN as pandas does, where it gave infinity.
 - Fix `rolling(1).var()` and `rolling(1).std()`, which gave 0, to give a missing value as pandas and polars do.

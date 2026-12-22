@@ -37,7 +37,7 @@ struct Shape {
 
 inline const Shape SHAPES[] = {
     {"dup_ts", R"j({"ph":1,"ts":1,"ts":2})j",
-     "ph=1 pid=0 tid=0 ts=2 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=1 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_ts_bad_later", R"j({"ph":1,"ts":1,"ts":"x"})j",
      "ph=1 pid=0 tid=0 ts=1 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_ts_neg_later", R"j({"ph":1,"ts":1,"ts":-4})j",
@@ -45,54 +45,55 @@ inline const Shape SHAPES[] = {
     {"dup_ts_double_later", R"j({"ph":1,"ts":1,"ts":2.5})j",
      "ph=1 pid=0 tid=0 ts=1 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_pid_tid", R"j({"ph":1,"pid":1,"pid":2,"tid":3,"tid":4})j",
-     "ph=1 pid=2 tid=4 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=1 tid=3 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_ph", R"j({"ph":"X","ph":"C"})j",
-     "ph=2 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_ph_letter", R"j({"ph":1,"ph":2})j",
-     "ph=2 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_ph_bad_later", R"j({"ph":1,"ph":"zz"})j",
-     "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_ph_after_fields", R"j({"ph":1,"ts":5,"ph":3})j",
-     "ph=3 pid=0 tid=0 ts=5 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=5 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_name", R"j({"ph":1,"name":"a","name":"b"})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"b\" fh=- hh=- args{} top{} "
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"a\" fh=- hh=- args{} top{} "
      "sp{}"},
     {"dup_name_bad_later", R"j({"ph":1,"name":"a","name":3})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"a\" fh=- hh=- args{} top{} "
      "sp{}"},
     {"dup_name_empty_later", R"j({"ph":1,"name":"a","name":""})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"a\" fh=- hh=- args{} top{} "
+     "sp{}"},
     {"dup_cat", R"j({"ph":1,"cat":"a","cat":"b","cat":null})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=\"b\" name=- fh=- hh=- args{} top{} "
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=\"a\" name=- fh=- hh=- args{} top{} "
      "sp{}"},
     {"dup_dur", R"j({"ph":1,"dur":5,"dur":7})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=7 cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=5 cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_dur_bad_later", R"j({"ph":1,"dur":5,"dur":-1})j",
      "ph=1 pid=0 tid=0 ts=0 dur=5 cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_dur_null_later", R"j({"ph":1,"dur":5,"dur":null})j",
      "ph=1 pid=0 tid=0 ts=0 dur=5 cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_args_two_objects", R"j({"ph":1,"args":{"a":1},"args":{"b":2}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"b\"=i2} top{} "
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1} top{} "
      "sp{}"},
     {"dup_args_scalar_later", R"j({"ph":1,"args":{"a":1},"args":3})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1} top{} "
      "sp{}"},
     {"dup_args_scalar_first", R"j({"ph":1,"args":3,"args":{"a":1}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1} top{} "
-     "sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dup_args_array_later", R"j({"ph":1,"args":{"a":1},"args":[1,2]})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1} top{} "
      "sp{}"},
     {"dup_args_hash_in_first",
      R"j({"ph":1,"args":{"fhash":"x","hhash":"y","a":1},"args":{"b":2}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"b\"=i2} top{} "
-     "sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"x\" hh=\"y\" "
+     "args{\"a\"=i1} top{} sp{}"},
     {"dup_args_hash_in_second",
      R"j({"ph":1,"args":{"a":1},"args":{"fhash":"x","b":2}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"x\" hh=- args{\"b\"=i2} "
-     "top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1} top{} "
+     "sp{}"},
     {"dup_args_empty_later", R"j({"ph":1,"args":{"a":1},"args":{}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1} top{} "
+     "sp{}"},
     {"args_before_scalars", R"j({"args":{"a":1},"ph":1,"name":"n","ts":3})j",
      "ph=1 pid=0 tid=0 ts=3 dur=- cat=- name=\"n\" fh=- hh=- args{\"a\"=i1} "
      "top{} sp{}"},
@@ -172,9 +173,9 @@ inline const Shape SHAPES[] = {
     {"ts_int64_min", R"j({"ph":1,"ts":-9223372036854775808})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ts_double_integral", R"j({"ph":1,"ts":1.0})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=1 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ts_exponent", R"j({"ph":1,"ts":1e3})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=1000 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ts_double", R"j({"ph":1,"ts":1.5})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ts_string", R"j({"ph":1,"ts":"5"})j",
@@ -322,8 +323,8 @@ inline const Shape SHAPES[] = {
      "\xC3\xA9"
      "x\"=i5} top{} sp{}"},
     {"args_dup_keys", R"j({"ph":1,"args":{"a":1,"a":2,"a":"x"}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1 "
-     "\"a\"=i2 \"a\"=s\"x\"} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1} top{} "
+     "sp{}"},
     {"args_nested_object", R"j({"ph":1,"args":{"o":{"a":{"b":1},"c":2}}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"o.a.b\"=i1 "
      "\"o.c\"=i2} top{} sp{}"},
@@ -336,8 +337,8 @@ inline const Shape SHAPES[] = {
      "\"o.a.1.b\"=i2 \"o.a.2.0\"=i3 \"o.a.2.1\"=i4 \"o.c.d.e\"=s\"f\"} top{} "
      "sp{}"},
     {"args_nested_dup", R"j({"ph":1,"args":{"o":{"a":1,"a":2},"o":{"a":3}}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"o.a\"=i1 "
-     "\"o.a\"=i2 \"o.a\"=i3} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"o.a\"=i1} "
+     "top{} sp{}"},
     {"args_empty_array", R"j({"ph":1,"args":{"a":[]}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
      "sp{\"a\":3}"},
@@ -354,8 +355,8 @@ inline const Shape SHAPES[] = {
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"o.kA\"=i1 "
      "\"o.k.b\"=i2} top{} sp{}"},
     {"args_dotted_key", R"j({"ph":1,"args":{"a.b":1,"a":{"b":2}}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a.b\"=i1 "
-     "\"a.b\"=i2} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a.b\"=i2} "
+     "top{} sp{}"},
     {"args_deep",
      R"j({"ph":1,"args":{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":{"j":{"k":{"l":1}}}}}}}}}}}}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
@@ -381,13 +382,13 @@ inline const Shape SHAPES[] = {
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"x\"=i1} top{} "
      "sp{}"},
     {"fhash_dup", R"j({"ph":1,"args":{"fhash":"a","fhash":"b","hhash":"c"}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"b\" hh=\"c\" args{} top{} "
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"a\" hh=\"c\" args{} top{} "
      "sp{}"},
     {"fhash_dup_bad_later", R"j({"ph":1,"args":{"fhash":"a","fhash":3}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
-    {"fhash_dup_good_after_bad", R"j({"ph":1,"args":{"fhash":3,"fhash":"a"}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"a\" hh=- args{} top{} "
      "sp{}"},
+    {"fhash_dup_good_after_bad", R"j({"ph":1,"args":{"fhash":3,"fhash":"a"}})j",
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"fhash_escaped", R"j({"ph":1,"args":{"fhash":"a\"b","hhash":"c"}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"a\\\"b\" hh=\"c\" args{} "
      "top{} sp{}"},
@@ -547,6 +548,9 @@ inline const char* const PATH_LINES[] = {
     R"j({"args":{"l":[{"x":1},{"x":2}],"a":1,"a":2},"ph":1,"args":{"b":1}})j",
     R"j({"":1,"x":{"":2,"y":3},"k":4})j",
     R"j({"a.b":1,"a":{"b":2},"a":[{"b":3}]})j",
+    R"j({"a.0":1,"a":[5],"b.c":1,"b":{"c":5},"d.e":5,"d":{"f":1}})j",
+    R"j({"a":[5],"a.0":1,"b":{"c":5},"b.c":null,"d":{"f":1},"d.e":5})j",
+    R"j({"x":{"a.b.c":1,"a.b":{"c":2},"a":{"b.c":3}},"y.z":[1],"y":{"z":[]}})j",
     R"j([{"k":1},[2,3],"s",4,null,true,{"o":{"a":1}}])j",
     R"j([])j",
     R"j([[],{},[[]]])j",
@@ -710,7 +714,8 @@ inline const char* const CAPTURE_NAMES[] = {
     "l[0].m",      "ts",         "meta.x.y[2]", "",
     ".",           "a..b",       "[0]",         "l.9",
     "k.q",         "hosts",      "args",        "ph",
-    "cat",         "dur",
+    "cat",         "dur",        "a[0]",        "b.c",
+    "d.e",         "x.a.b.c",    "m.n",         "args.a\\][0]",
 };
 
 /// Lines for the captures, with the nested values the names above reach.
@@ -732,6 +737,9 @@ inline const char* const CAPTURE_LINES[] = {
     R"j({"ph":1,"args":{"size":1},"args":{"size":2,"io":{"off":3}},"size":5})j",
     R"j({"ph":1,"size":5,"args":{"a":{"b":9},"io":{"off":3}},"a":{"b":{"c":1}},"a.b.c":2})j",
     R"j({"ph":1,"a":{"b.c":1,"b":{"c":2}},"args":{"a":{"b.c":3}},"x.y":4,"x":{"y":5}})j",
+    R"j({"ph":1,"args":{"a.0":1,"a":[5],"b.c":1,"b":{"c":5},"d.e":5,"d":{"f":1}}})j",
+    R"j({"ph":1,"args":{"a":[5],"a.0":1,"b":{"c":5},"b.c":true,"d":{"f":1},"d.e":5},"m.n":1,"m":{"n":2}})j",
+    R"j({"ph":1,"args":{"args.a].0":5,"a]":[11],"x":{"a.b.c":1,"a.b":{"c":2},"a":{"b.c":3}}}})j",
 };
 
 /// A hundred names, the first of them real, to cross the batch of one walk.

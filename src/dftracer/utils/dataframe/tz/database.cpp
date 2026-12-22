@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 
+#include <climits>
 #include <iterator>
 #include <mutex>
 
@@ -181,20 +182,30 @@ Failure take_failure(dstd::String* message) {
     return kind;
 }
 
-bool is_valid_zone_name(dstd::StringView name) noexcept {
-    if (name.empty() || name.front() == '/' || name.back() == '/') return false;
+namespace {
+
+// A fault that shows in any prefix of a name: a character other than
+// [A-Za-z0-9_+-/], a leading '/' or an empty component. A trailing '/' is a
+// fault of the whole name only.
+bool has_fault(dstd::StringView name) noexcept {
     std::size_t component = 0;
-    for (std::size_t i = 0; i <= name.size(); ++i) {
-        if (i == name.size() || name[i] == '/') {
-            if (i == component) return false;
-            component = i + 1;
-            continue;
-        }
+    for (std::size_t i = 0; i < name.size(); ++i) {
         const char c = name[i];
-        if (!dstd::is_ascii_alnum(c) && c != '_' && c != '+' && c != '-')
-            return false;
+        if (c == '/') {
+            if (i == component) return true;
+            component = i + 1;
+        } else if (!dstd::is_ascii_alnum(c) && c != '_' && c != '+' &&
+                   c != '-') {
+            return true;
+        }
     }
-    return true;
+    return false;
+}
+
+}  // namespace
+
+bool is_valid_zone_name(dstd::StringView name) noexcept {
+    return !name.empty() && name.back() != '/' && !has_fault(name);
 }
 
 void set_search_path(dstd::StringView paths) {
@@ -251,6 +262,19 @@ dstd::Result<Zone> load_zone(dstd::StringView name,
 }
 
 dstd::Result<const Zone*> zone(dstd::StringView name) {
+    // No path is PATH_MAX bytes long, so no zone file has a name that long. A
+    // name of any size is refused at a cost that does not grow with it, as any
+    // other name that the database does not hold: unknown, or invalid where its
+    // first PATH_MAX bytes or its last byte hold a fault. A fault after the
+    // first PATH_MAX bytes shows as unknown.
+    if (name.size() >= PATH_MAX) {
+        if (name.back() == '/' || has_fault(name.substr(0, PATH_MAX)))
+            return common::make_error<"invalid time zone name of {} bytes">(
+                common::ErrorCode::InvalidArgument, name.size());
+        return common::make_error<
+            "unknown time zone of {} bytes, longer than any path">(
+            common::ErrorCode::NotFound, name.size());
+    }
     Cache& c = Cache::get();
     const std::lock_guard<std::mutex> lock(c.mutex);
     State& s = c.locked();

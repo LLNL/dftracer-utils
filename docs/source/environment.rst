@@ -346,6 +346,22 @@ Index storage and indexing
        Leave it off for tools that query the same index again and again,
        since only the page cache keeps the bytes between runs.
        A value that is not an integer makes the store open fail.
+   * - ``DFTRACER_UTILS_STORE_SINGLE_WRITER``
+     - ``0``
+     - ``1`` lets a store on a file system without advisory locks publish.
+       Its changes are then ordered only inside this process, so set it only
+       when one process writes the store.
+       ``0`` makes such a publish fail with ``Unsupported``.
+       The stores of this process that name one folder, also through a
+       symlink, share one lock.
+       An adopt and the replace of a store folder fail with ``Unsupported``
+       also with ``1``.
+       A lock that works on one host only, such as Lustre ``localflock`` or
+       NFS ``local_lock=flock``, does not fail, so this setting cannot help
+       there: writers on several hosts need ``flock`` that holds across the
+       cluster.
+       A full lock table (``ENOLCK``) is tried again a few times and then
+       fails with ``Timeout``, which a later try can pass.
    * - ``DFTRACER_UTILS_SCHEMA_PATH``
      - unset
      - Record schema spec files or directories, ``:``-separated, registered

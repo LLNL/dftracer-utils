@@ -159,6 +159,9 @@ struct TField {
     dstd::Vector<syntax::PathStep> steps;
     std::size_t neg_at = 0;
     FieldRoot root = FieldRoot::Record;
+    /// The keys of `base`, joined when the term is built; null or for another
+    /// base, a read joins them itself.
+    dstd::SharedPtr<const PathJoin> join = nullptr;
 };
 
 enum class TermOp : std::uint8_t {

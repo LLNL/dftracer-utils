@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/dir.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/little_endian.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -16,9 +20,11 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <dftracer/utils/store/open_count.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/store_id.h>
+#include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
 #include <store/test_support.h>
@@ -29,8 +35,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -620,6 +629,204 @@ TEST_SUITE("store api") {
         check_get(store, again, absent, "b", "a");
     }
 
+    TEST_CASE("an owned building batch erases in its own copy") {
+        dftu_utils_test::ScopedTestDir dir("store_api_owned_erase");
+        Store store = open_store(dir);
+        const Namespace ns = register_ns(store, spec_of("dftu.test.oerase"));
+        const ScopeKey written = scope_of("/traces/written.pfw");
+        const ScopeKey fresh = scope_of("/traces/fresh.pfw");
+        put_all(store, ns, written, {{"a", "old"}});
+        REQUIRE(run(store.close()).has_value());
+
+        // Another data file holds the copy readers see of `written`, and no
+        // file holds one of `fresh`.
+        const Namespace again = register_ns(store, spec_of("dftu.test.oerase"));
+        const std::uint64_t build = Store::new_build();
+        const dstd::String a = "a", x = "x", y = "y";
+        for (const ScopeKey* scope : {&written, &fresh}) {
+            Batch staged = store.building_batch(again, *scope, build);
+            staged.put(view_of(a), view_of(y));
+            staged.put(view_of(x), view_of(y));
+            REQUIRE(run(store.commit(std::move(staged))).has_value());
+            Batch erasing = store.building_batch(again, *scope, build);
+            erasing.erase(view_of(x));
+            REQUIRE(run(store.commit(std::move(erasing))).has_value());
+        }
+        const OwnedPublish targets[] = {
+            {Publish{&again, &written, 1, nullptr}, build},
+            {Publish{&again, &fresh, 1, nullptr}, build}};
+        REQUIRE(run(store.publish_owned(targets)).has_value());
+        for (const ScopeKey* scope : {&written, &fresh}) {
+            check_get(store, again, *scope, "a", "y");
+            check_absent(store, again, *scope, "x");
+        }
+    }
+
+    TEST_CASE("the store's own build and an owned build each publish whole") {
+        StoreCase c("store_api_own_and_owned", "dftu.test.own",
+                    "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
+        using Rows = dstd::Vector<dstd::Pair<dstd::String, dstd::String>>;
+        const auto rows = [&] {
+            auto snapshot = store.snapshot();
+            REQUIRE(snapshot.has_value());
+            return collect(snapshot->scan(ns, scope, dstd::ByteView{}));
+        };
+        const auto stage_owned = [&](std::uint64_t build,
+                                     dstd::StringView key) {
+            Batch batch = store.building_batch(ns, scope, build);
+            batch.put(view_of(key), view_of(dstd::StringView("owned")));
+            REQUIRE(run(store.commit(std::move(batch))).has_value());
+        };
+        const Publish own{&ns, &scope, 1, nullptr};
+
+        // A batch of the store's own build on each side of an owned publish.
+        const std::uint64_t first = Store::new_build();
+        put_all(store, ns, scope, {{"l1", "own"}}, true);
+        stage_owned(first, "o1");
+        const OwnedPublish owned{Publish{&ns, &scope, 2, nullptr}, first};
+        REQUIRE(run(store.publish_owned({&owned, 1})).has_value());
+        CHECK(rows() == Rows{{"o1", "owned"}});
+        put_all(store, ns, scope, {{"l2", "own"}}, true);
+        REQUIRE(run(store.publish({&own, 1})).has_value());
+        CHECK(rows() == Rows{{"l1", "own"}, {"l2", "own"}});
+
+        // An owned batch on each side of a publish of the store's own build.
+        const std::uint64_t second = Store::new_build();
+        stage_owned(second, "o2");
+        put_all(store, ns, scope, {{"l3", "own"}}, true);
+        REQUIRE(run(store.publish({&own, 1})).has_value());
+        CHECK(rows() == Rows{{"l3", "own"}});
+        stage_owned(second, "o3");
+        const OwnedPublish later{Publish{&ns, &scope, 3, nullptr}, second};
+        REQUIRE(run(store.publish_owned({&later, 1})).has_value());
+        CHECK(rows() == Rows{{"o2", "owned"}, {"o3", "owned"}});
+        CHECK_FALSE(run(store.publish_owned({&later, 1})).has_value());
+    }
+
+    TEST_CASE("an erase with no build hides keys in the store's staged copy") {
+        StoreCase c("store_api_legacy_erase", "dftu.test.lerase",
+                    "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
+        put_all(store, ns, scope, {{"x", "old"}});
+        put_all(store, ns, scope, {{"x", "new"}, {"y", "new"}}, true);
+        const dstd::String x = "x", after_x = dstd::fmt<"x\0">();
+        REQUIRE(
+            store.erase(ns, scope, view_of(x), view_of(after_x)).has_value());
+        // A build that staged nothing of the scope hides nothing.
+        REQUIRE(store
+                    .erase(ns, scope, view_of(x), view_of(after_x),
+                           Store::new_build())
+                    .has_value());
+        flush_store(store);
+        check_get(store, ns, scope, "x", "old");
+
+        const Publish own{&ns, &scope, 1, nullptr};
+        REQUIRE(run(store.publish({&own, 1})).has_value());
+        check_absent(store, ns, scope, "x");
+        check_get(store, ns, scope, "y", "new");
+    }
+
+    TEST_CASE("fail and drop end the staged copy of their build, not others") {
+        StoreCase c("store_api_retire", "dftu.test.retire", "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
+        enum class End : std::uint8_t { Fail, Drop, PublishFail, PublishDrop };
+        for (const End end :
+             {End::Fail, End::Drop, End::PublishFail, End::PublishDrop}) {
+            CAPTURE(static_cast<int>(end));
+            const std::uint64_t other = Store::new_build();
+            Batch kept = store.building_batch(ns, scope, other);
+            kept.put(view_of(dstd::StringView("k")),
+                     view_of(dstd::StringView("other")));
+            REQUIRE(run(store.commit(std::move(kept))).has_value());
+            put_all(store, ns, scope, {{"k", "half"}}, true);
+            switch (end) {
+                case End::Fail:
+                    REQUIRE(store.fail(ns, scope, 3).has_value());
+                    break;
+                case End::Drop:
+                    REQUIRE(store.drop(ns, scope).has_value());
+                    break;
+                case End::PublishFail:
+                case End::PublishDrop: {
+                    const Publish ended{&ns, &scope, 3, nullptr,
+                                        end == End::PublishFail
+                                            ? Publish::Change::Failed
+                                            : Publish::Change::Dropped};
+                    REQUIRE(run(store.publish({&ended, 1})).has_value());
+                    break;
+                }
+            }
+            // Nothing of the store's build is left to publish.
+            const Publish own{&ns, &scope, 1, nullptr};
+            CHECK_FALSE(run(store.publish({&own, 1})).has_value());
+
+            // The other build still stages the scope, so a plain batch waits
+            // for its publish.
+            Batch early = store.batch(ns, scope);
+            early.put(view_of(dstd::StringView("k")),
+                      view_of(dstd::StringView("plain")));
+            CHECK_FALSE(run(store.commit(std::move(early))).has_value());
+            const OwnedPublish theirs{Publish{&ns, &scope, 0, nullptr}, other};
+            REQUIRE(run(store.publish_owned({&theirs, 1})).has_value());
+            check_get(store, ns, scope, "k", "other");
+            put_all(store, ns, scope, {{"k", "plain"}});
+            flush_store(store);
+            check_get(store, ns, scope, "k", "plain");
+        }
+    }
+
+    TEST_CASE("a plain batch waits for the publish of a staged copy") {
+        StoreCase c("store_api_plain_refused", "dftu.test.plain",
+                    "/traces/a.pfw");
+        auto& [dir, store, ns, scope] = c;
+        put_all(store, ns, scope, {{"k", "old"}});
+        put_all(store, ns, scope, {{"k", "new"}}, true);
+        Batch early = store.batch(ns, scope);
+        early.put(view_of(dstd::StringView("p")),
+                  view_of(dstd::StringView("plain")));
+        CHECK_FALSE(run(store.commit(std::move(early))).has_value());
+        flush_store(store);
+        check_get(store, ns, scope, "k", "old");
+
+        const Publish own{&ns, &scope, 0, nullptr};
+        REQUIRE(run(store.publish({&own, 1})).has_value());
+        put_all(store, ns, scope, {{"p", "plain"}});
+        flush_store(store);
+        check_get(store, ns, scope, "k", "new");
+        check_get(store, ns, scope, "p", "plain");
+    }
+
+    TEST_CASE("Batch and Publish keep the layout callers were built with") {
+        // The members of each type before builds owned their copies.
+        struct BatchLayout {
+            std::uint64_t writer_serial;
+            std::uint32_t namespace_id;
+            ScopeKey scope;
+            std::uint64_t params_hash;
+            dstd::Vector<SourceStat> sources;
+            FoldKind fold;
+            dstd::Optional<dstd::Error> error;
+            bool building;
+            dstd::Vector<dstd::Pair<dstd::ByteView, dstd::ByteView>> entries;
+            dstd::Vector<dstd::Pair<dstd::ByteView, dstd::ByteView>> erases;
+            dstd::UniquePtr<std::uint8_t> arena;
+        };
+        struct PublishLayout {
+            const Namespace* ns;
+            const ScopeKey* scope;
+            std::uint64_t params_hash;
+            const dstd::Vector<SourceStat>* sources;
+            Publish::Change change;
+            bool replaces_older;
+        };
+        static_assert(sizeof(Batch) == sizeof(BatchLayout));
+        static_assert(alignof(Batch) == alignof(BatchLayout));
+        static_assert(sizeof(Publish) == sizeof(PublishLayout));
+        static_assert(alignof(Publish) == alignof(PublishLayout));
+        CHECK(sizeof(Publish) == sizeof(PublishLayout));
+    }
+
     TEST_CASE("a write after close opens a new writer") {
         StoreCase c("store_api_close", "dftu.test.close", "/traces/a.pfw");
         auto& [dir, store, ns, scope] = c;
@@ -1040,6 +1247,38 @@ TEST_SUITE("store api") {
         CHECK(count_suffix(names_in(dir), ".mark") == 1);
     }
 
+    TEST_CASE("a copy of the directory put in its place is not current") {
+        dftu_utils_test::ScopedTestDir dir("store_api_copied_root");
+        dftu_utils_test::ScopedTestDir aside("store_api_copied_aside");
+        Store store = open_store(dir);
+        write_one(store);
+        REQUIRE(store.is_current());
+        const dstd::Path old = aside.file("old");
+        REQUIRE(dstd::fs::rename(dir.path().view(), old.view()).has_value());
+        REQUIRE(dstd::fs::create_directories(dir.path().view()).has_value());
+        // The copy keeps the id and the marker of the old directory.
+        auto opened = dstd::Dir::open(old.view());
+        REQUIRE(opened.has_value());
+        auto listing = opened->entries();
+        REQUIRE(listing.has_value());
+        std::size_t copied = 0;
+        for (const dstd::DirEntry& entry : *listing) {
+            const dstd::String name(entry.name);
+            if (name != "store.id" &&
+                dstd::PathView(name).extension() != ".mark")
+                continue;
+            auto text = dstd::fs::read_file((old / name).view());
+            REQUIRE(text.has_value());
+            REQUIRE(dstd::fs::write_file(dstd::PathView(dir.file(name)), *text)
+                        .has_value());
+            ++copied;
+        }
+        REQUIRE(copied == 2);
+        CHECK_FALSE(store.is_current());
+        Store again = open_store(dir);
+        CHECK(again.is_current());
+    }
+
     TEST_CASE("a reader reads an invalid store.id once") {
         dftu_utils_test::ScopedTestDir dir("store_api_marker_junk");
         write_one_without_markers(dir);
@@ -1082,3 +1321,376 @@ TEST_SUITE("store api") {
     }
 #endif
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+namespace {
+
+std::mutex g_waiting_mutex;
+std::condition_variable g_waiting_cv;
+bool g_open_waits = false;
+bool g_second_started = false;
+/// The pool of the one-worker runtime.
+ThreadPoolExecutor* g_pool = nullptr;
+
+// The open says that it waits on a held lock.
+void on_contended(internal::FencePoint point) {
+    if (point != internal::FencePoint::Contended) return;
+    {
+        std::lock_guard<std::mutex> lock(g_waiting_mutex);
+        g_open_waits = true;
+    }
+    g_waiting_cv.notify_all();
+}
+
+/// The steps of the two-root schedule on one worker, each set once.
+struct TwoRoots {
+    std::mutex mutex;
+    std::condition_variable changed;
+    dstd::Thread::Id committer;
+    bool held = false;
+    bool go_held = false;
+    bool admitted = false;
+    bool released = false;
+    bool land_wait = false;
+    bool local_wait = false;
+    bool lifecycle_wait = false;
+};
+
+TwoRoots& two_roots() {
+    static TwoRoots steps;
+    return steps;
+}
+
+void on_two_roots(internal::FencePoint point) {
+    TwoRoots& steps = two_roots();
+    std::unique_lock<std::mutex> lock(steps.mutex);
+    switch (point) {
+        case internal::FencePoint::Held:
+            // The first fence after the probe is the publish's: it stops
+            // there until a batch was admitted after its settle.
+            if (steps.held) return;
+            steps.held = true;
+            steps.changed.notify_all();
+            steps.changed.wait(lock, [&] { return steps.go_held; });
+            return;
+        case internal::FencePoint::Admitted:
+            // Only the batch of the committer thread stops here.
+            if (dstd::Thread::current_id() != steps.committer) return;
+            steps.admitted = true;
+            steps.changed.notify_all();
+            steps.changed.wait(lock, [&] { return steps.released; });
+            return;
+        case internal::FencePoint::LandWait:
+            steps.land_wait = true;
+            break;
+        case internal::FencePoint::LocalWait:
+            steps.local_wait = true;
+            break;
+        case internal::FencePoint::LifecycleWait:
+            steps.lifecycle_wait = true;
+            break;
+        default:
+            return;
+    }
+    steps.changed.notify_all();
+}
+
+/// Waits up to 30 s for `ready`, and ends the test when it never comes: a
+/// deadlocked worker cannot be joined.
+template <typename Ready>
+void wait_step(Ready ready, dstd::StringView what) {
+    TwoRoots& steps = two_roots();
+    std::unique_lock<std::mutex> lock(steps.mutex);
+    if (!steps.changed.wait_for(lock, std::chrono::seconds(30), ready)) {
+        std::fprintf(stderr, "the two-root schedule hung at %.*s\n",
+                     static_cast<int>(what.size()), what.data());
+        std::_Exit(EXIT_FAILURE);
+    }
+}
+
+}  // namespace
+
+TEST_SUITE("store open on one worker") {
+    TEST_CASE(
+        "an open that makes the root under a caller lock ends while a queued "
+        "task waits for that lock") {
+        dftu_utils_test::ScopedTestDir root("api_open_caller_lock");
+        const dstd::Path made = dstd::Path(root.path()) / "made";
+        ScopedDefaultRuntime one_worker(1);
+        std::mutex caller;
+        std::atomic<bool> second_queued{false};
+        auto first = [&]() -> coro::CoroTask<bool> {
+            std::lock_guard<std::mutex> lock(caller);
+            while (!second_queued.load()) std::this_thread::yield();
+            co_return Store::open(made).has_value();
+        };
+        auto second = [&]() -> coro::CoroTask<bool> {
+            {
+                std::lock_guard<std::mutex> lock(g_waiting_mutex);
+                g_second_started = true;
+            }
+            g_waiting_cv.notify_all();
+            std::lock_guard<std::mutex> lock(caller);
+            co_return true;
+        };
+        // The open waits on the root lock that this thread holds, so the
+        // queued task runs while the open is still inside its root lock.
+        auto root_lock =
+            dstd::File::open(dstd::Path(root.path()) / ".made.root.lock",
+                             {.access = dstd::Access::ReadWrite,
+                              .creation = dstd::Creation::IfNeeded});
+        REQUIRE(root_lock.has_value());
+        REQUIRE(root_lock->lock().has_value());
+        g_open_waits = false;
+        g_second_started = false;
+        auto& runtime = default_runtime();
+        g_pool = static_cast<ThreadPoolExecutor*>(runtime.executor());
+        const std::size_t handoffs_before = g_pool->handoffs();
+        internal::set_fence_probe(&on_contended);
+        auto opened = runtime.submit(first());
+        auto waited = runtime.submit(second());
+        second_queued.store(true);
+        // The unlock comes only once the open waits inside its root lock,
+        // and its worker gave its run slot to a stand-in, which runs the
+        // queued task. That task then waits for the caller lock.
+        {
+            std::unique_lock<std::mutex> lock(g_waiting_mutex);
+            const bool waits = g_waiting_cv.wait_for(
+                lock, std::chrono::seconds(30),
+                [] { return g_open_waits && g_second_started; });
+            REQUIRE(waits);
+            CHECK(g_pool->handoffs() > handoffs_before);
+        }
+        internal::set_fence_probe(nullptr);
+        g_pool = nullptr;
+        REQUIRE(root_lock->unlock().has_value());
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(30);
+        while (!(opened.done() && waited.done()) &&
+               dstd::steady_now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!(opened.done() && waited.done())) {
+            // A deadlocked worker cannot be joined, so the test ends here.
+            std::fputs("the open and the queued task deadlocked\n", stderr);
+            std::_Exit(EXIT_FAILURE);
+        }
+        auto open_result = opened.get();
+        REQUIRE(open_result.has_value());
+        CHECK(*open_result);
+        auto wait_result = waited.get();
+        REQUIRE(wait_result.has_value());
+        CHECK(*wait_result);
+    }
+
+    TEST_CASE(
+        "a cold open on one worker waits for a root lock whose holder waits "
+        "for a fence held by a task of that worker") {
+        dftu_utils_test::ScopedTestDir root("api_two_roots_one_worker");
+        const dstd::Path from = dstd::Path(root.path()) / "a";
+        const dstd::Path into = dstd::Path(root.path()) / "b";
+        ScopedDefaultRuntime one_worker(1);
+        auto& runtime = default_runtime();
+        auto opened = Store::open(from);
+        REQUIRE(opened.has_value());
+        Store store = std::move(*opened);
+        const Namespace ns = register_ns(store, spec_of("dftu.test.tworoots"));
+        const ScopeKey scope = scope_of("/s");
+        const std::uint64_t build = Store::new_build();
+        {
+            Batch staged = store.building_batch(ns, scope, build);
+            staged.put(view_of("k"), view_of("v"));
+            REQUIRE(runtime.submit(store.commit(std::move(staged)))
+                        .get()
+                        .has_value());
+        }
+        TwoRoots& steps = two_roots();
+        internal::set_fence_probe(&on_two_roots);
+        // The publish settles and holds the fence of the root.
+        const OwnedPublish target{
+            Publish{&ns, &scope, 0, nullptr, Publish::Change::Ready}, build};
+        auto publishing = runtime.submit(
+            store.publish_owned(dstd::Span<const OwnedPublish>(&target, 1)));
+        wait_step([&] { return steps.held; }, "the publish fence");
+        // A batch of the copy is admitted on a thread of its own and stops
+        // before it lands.
+        std::atomic<int> committed{-1};
+        dstd::Thread committer([&] {
+            {
+                std::lock_guard<std::mutex> lock(steps.mutex);
+                steps.committer = dstd::Thread::current_id();
+            }
+            // On a loop of this thread, not on the one worker.
+            coro::RunLoop loop;
+            coro::CurrentScope bound(loop);
+            Batch late = store.building_batch(ns, scope, build);
+            late.put(view_of("k2"), view_of("v2"));
+            committed.store(
+                store.commit(std::move(late)).get().has_value() ? 1 : 0);
+        });
+        wait_step([&] { return steps.admitted || committed.load() >= 0; },
+                  "the admitted batch");
+        INFO(committed.load());
+        REQUIRE(steps.admitted);
+        // The flush of the publish waits inside the fence, as a task of the
+        // one worker, for that batch to land.
+        {
+            std::lock_guard<std::mutex> lock(steps.mutex);
+            steps.go_held = true;
+        }
+        steps.changed.notify_all();
+        wait_step([&] { return steps.land_wait; }, "the publish");
+        // The adopt holds the lifecycle locks of both roots and waits for
+        // the fence of its source. The source has an open data file, so
+        // under the fence the adopt refuses it.
+        std::atomic<int> adopted{-1};
+        dstd::Thread adopter([&] {
+            auto result = internal::adopt_retire(from.view(), into.view());
+            const bool refused = !result.has_value() &&
+                                 result.error().message().find(
+                                     "is not closed") != dstd::StringView::npos;
+            adopted.store(result.has_value() ? 1 : (refused ? 2 : 0));
+        });
+        wait_step([&] { return steps.local_wait || adopted.load() >= 0; },
+                  "the adopt");
+        INFO(adopted.load());
+        REQUIRE(steps.local_wait);
+        // A cold open of the destination waits on the one worker for its
+        // lifecycle lock.
+        auto open_into = [](dstd::Path dir) -> coro::CoroTask<bool> {
+            co_return Store::open(dir).has_value();
+        };
+        auto opening = runtime.submit(open_into(into));
+        wait_step([&] { return steps.lifecycle_wait; }, "the cold open");
+        // The batch lands; the publish goes on only on a stand-in worker.
+        {
+            std::lock_guard<std::mutex> lock(steps.mutex);
+            steps.released = true;
+        }
+        steps.changed.notify_all();
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(30);
+        while (!(publishing.done() && opening.done() && adopted.load() >= 0 &&
+                 committed.load() >= 0) &&
+               dstd::steady_now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!(publishing.done() && opening.done() && adopted.load() >= 0 &&
+              committed.load() >= 0)) {
+            std::fputs("the two-root schedule deadlocked\n", stderr);
+            std::_Exit(EXIT_FAILURE);
+        }
+        committer.join();
+        adopter.join();
+        internal::set_fence_probe(nullptr);
+        CHECK(committed.load() == 1);
+        CHECK(adopted.load() == 2);
+        auto published = publishing.get();
+        REQUIRE(published.has_value());
+        auto open_result = opening.get();
+        REQUIRE(open_result.has_value());
+        CHECK(*open_result);
+        {
+            std::lock_guard<std::mutex> lock(steps.mutex);
+            steps.committer = dstd::Thread::Id();
+            steps.held = steps.go_held = false;
+            steps.admitted = steps.released = steps.land_wait = false;
+            steps.local_wait = steps.lifecycle_wait = false;
+        }
+    }
+
+    TEST_CASE(
+        "a remove on one worker ends while a cold open of its root waits for "
+        "the root lock") {
+        dftu_utils_test::ScopedTestDir root("api_remove_one_worker");
+        const dstd::Path dir = dstd::Path(root.path()) / "store";
+        REQUIRE(Store::open(dir).has_value());
+        ScopedDefaultRuntime one_worker(1);
+        static const dstd::Path* target = nullptr;
+        static std::atomic<bool> open_started{false};
+        static std::atomic<bool> open_done{false};
+        static dstd::Optional<TypedTaskHandle<bool>> opening;
+        target = &dir;
+        open_started.store(false);
+        open_done.store(false);
+        // With the root lock held, an open of the root starts on the one
+        // worker and waits for that lock, ahead of anything the remove
+        // would queue.
+        internal::set_fence_probe([](internal::FencePoint point) {
+            if (point != internal::FencePoint::RetireLocked) return;
+            auto open = []() -> coro::CoroTask<bool> {
+                open_started.store(true);
+                const bool opened = Store::open(*target).has_value();
+                open_done.store(true);
+                co_return opened;
+            };
+            opening.emplace(default_runtime().submit(open()));
+            while (!open_started.load()) std::this_thread::yield();
+        });
+        std::atomic<int> removed{-1};
+        dstd::Thread remover([&removed, &dir] {
+            auto done = internal::remove_root(dir);
+            removed.store(done.has_value() && *done ? 1 : 0);
+        });
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(30);
+        while (removed.load() < 0 && dstd::steady_now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (removed.load() < 0) {
+            // A deadlocked worker cannot be joined, so the test ends here.
+            std::fputs("the remove and the queued open deadlocked\n", stderr);
+            std::_Exit(EXIT_FAILURE);
+        }
+        remover.join();
+        internal::set_fence_probe(nullptr);
+        CHECK(removed.load() == 1);
+        REQUIRE(opening.has_value());
+        auto opened = opening->get();
+        REQUIRE(opened.has_value());
+        CHECK(*opened);
+        CHECK(open_done.load());
+        opening.reset();
+        target = nullptr;
+    }
+
+    TEST_CASE(
+        "a remove ends while the only worker waits for it outside a region") {
+        dftu_utils_test::ScopedTestDir root("api_remove_pinned_worker");
+        const dstd::Path dir = dstd::Path(root.path()) / "store";
+        REQUIRE(Store::open(dir).has_value());
+        ScopedDefaultRuntime one_worker(1);
+        // The task holds the one worker with no blocking region, so no
+        // stand-in runs: the local fence of the retire must not need a task
+        // of the pool.
+        static std::atomic<bool> pinned{false};
+        static std::atomic<bool> released{false};
+        pinned.store(false);
+        released.store(false);
+        auto pin = []() -> coro::CoroTask<bool> {
+            pinned.store(true);
+            while (!released.load()) std::this_thread::yield();
+            co_return true;
+        };
+        auto pinning = default_runtime().submit(pin());
+        while (!pinned.load()) std::this_thread::yield();
+        std::atomic<int> removed{-1};
+        dstd::Thread remover([&removed, &dir] {
+            auto done = internal::remove_root(dir);
+            removed.store(done.has_value() && *done ? 1 : 0);
+        });
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(30);
+        while (removed.load() < 0 && dstd::steady_now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (removed.load() < 0) {
+            // A deadlocked worker cannot be joined, so the test ends here.
+            std::fputs("the remove waited for the pinned worker\n", stderr);
+            std::_Exit(EXIT_FAILURE);
+        }
+        released.store(true);
+        remover.join();
+        CHECK(removed.load() == 1);
+        auto unpinned = pinning.get();
+        REQUIRE(unpinned.has_value());
+        CHECK(*unpinned);
+    }
+}
+#endif

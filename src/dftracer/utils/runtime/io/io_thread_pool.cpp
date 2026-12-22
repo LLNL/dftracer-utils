@@ -172,6 +172,12 @@ void IoThreadPool::worker_loop() {
                 return !running_.load() || !queue_.empty();
             };
             const auto trim_after = std::min(IDLE_TRIM_AFTER, keepalive_);
+            if (!ready()) {
+                // Credit kept while it waits stays counted against the cap.
+                lock.unlock();
+                memory::detail::return_thread_credit();
+                lock.lock();
+            }
             if (!ready() && !cv_.wait_for(lock, trim_after, ready)) {
                 // Only this thread may purge its heap.
                 lock.unlock();

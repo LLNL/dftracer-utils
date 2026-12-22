@@ -231,4 +231,19 @@ TEST_SUITE("EventSource") {
         CHECK(seen["offset"] == doctest::Approx(512));
         CHECK(seen["dur_d"] == doctest::Approx(1.5));
     }
+
+    TEST_CASE("DomSource reads a bracket name as a path or an escaped key") {
+        simdjson::dom::parser p;
+        dstd::String buf;
+        auto root = parse(
+            p, buf,
+            R"({"ph":1,"name":"r","a[0]":5,"a":[7],"k\u0000":2,"k\\u0000":1})");
+        DomSource dom(root);
+        // a[0] is the list item, `a[0]` the key.
+        CHECK(dom.value("a[0]") == "7");
+        CHECK(dom.value("a\\[0\\]") == "5");
+        // The escape names the NUL key; a doubled backslash the text.
+        CHECK(dom.value("k\\u0000") == "2");
+        CHECK(dom.value("k\\\\u0000") == "1");
+    }
 }

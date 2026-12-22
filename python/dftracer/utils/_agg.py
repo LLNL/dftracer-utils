@@ -151,7 +151,7 @@ def has_agg_leaf(expr: Expr) -> bool:
 # the aggregated frame as inside each group.
 _ROWWISE_COLUMN_OPS = frozenset(
     f"dftu.series.{op}{form}" for op in ("pow", "floordiv", "mod") for form in ("", "_scalar")
-)
+) | {f"dftu.series.{op}_or_zero{form}" for op in ("floordiv", "mod") for form in ("", "_scalar")}
 
 
 def _check_computed(name: str, expr: Expr) -> None:

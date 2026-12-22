@@ -47,8 +47,8 @@ dstd::UniquePtr<Fold> IndexRuleFold::slice() const {
 dstd::Result<void> IndexRuleFold::step(const FoldBatch& batch) {
     const bool filter = rules_->apply_query && rules_->plan->query.has_value();
     for (const FoldEvent& ev : batch.events) {
-        if (filter &&
-            !pod_matches(*rules_->plan->query, ev, rules_->events.read, qmap_))
+        if (filter && !pod_matches(*rules_->plan->query, ev,
+                                   rules_->events.read, qmap_, qkeys_))
             continue;
         folder_.add_event(ev, nullptr);
     }

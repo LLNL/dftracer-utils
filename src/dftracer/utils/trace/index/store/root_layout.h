@@ -18,6 +18,8 @@ inline constexpr dstd::StringView PHASE_SEEDS_DIR = "phase_seeds";
 inline constexpr dstd::StringView VIEWS_DIR = "views";
 inline constexpr dstd::StringView VIEW_PARTS_DIR = "parts";
 inline constexpr dstd::StringView SHARDS_DIR = "shards";
+// `shards/run-<id>/<n>` is a shard of one build, `shards/<n>` one of a rank.
+inline constexpr dstd::StringView SHARD_RUN_PREFIX = "run-";
 inline constexpr dstd::StringView SHARD_MANIFEST = "shards.json";
 inline constexpr dstd::StringView SPILL_DIR = "spill";
 
@@ -40,7 +42,8 @@ dstd::Path shard_manifest_path(dstd::PathView root);
 dstd::Path spill_dir(dstd::PathView root);
 
 // The nearest ancestor-or-self of `path` that is a view or shard root, that is
-// `<x>/.dftindex/{views,shards}/<name>`. Lexical only.
+// `<x>/.dftindex/{views,shards}/<name>` or `<x>/.dftindex/shards/run-<id>/<n>`.
+// Lexical only.
 dstd::Optional<dstd::Path> nested_root_of(dstd::PathView path);
 
 }  // namespace dftracer::utils::trace::index

@@ -1,7 +1,7 @@
 # ThreadSanitizer suppressions for known-benign, third-party first-use races.
 #
 # Note: zlib-ng's analogous lazy functable init race is NOT suppressed here -
-# it is eliminated by warming zlib single-threaded in Executor::start().
+# fileio::compress::open_inflate_stream() runs that init once, under a lock.
 
 # libstdc++ counts exception_ptr references with atomics inside libsupc++,
 # which is not instrumented, so the free of an exception a future handed to

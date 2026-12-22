@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/dataframe/containment.h>
 #include <dftracer/utils/dataframe/flame_arena.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -48,11 +49,15 @@ FieldRef classify(dftracer::utils::dstd::StringIntern& intern,
         if (f == "name") return {FieldRef::Kind::Name};
         if (f == "cat") return {FieldRef::Kind::Cat};
     }
-    if (is_nested_path(f))
+    // An escaped name may spell a top-level key, so it is captured too.
+    if (is_nested_path(f) || f.find('\\') != dstd::StringView::npos)
         nested.emplace_back(f);
     else
         needs_args = true;
-    return {FieldRef::Kind::Captured, intern.get_or_insert(f)};
+    // A capture is stored under the flattened key its column name spells.
+    dstd::String flat;
+    return {FieldRef::Kind::Captured,
+            intern.get_or_insert(common::flat_key_view(f, flat))};
 }
 
 const FoldEvent::ArgValue* find_arg(const FoldEvent& ev, std::uint32_t id) {

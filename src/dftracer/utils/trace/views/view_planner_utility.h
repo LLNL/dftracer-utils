@@ -59,6 +59,9 @@ struct ViewPlannerOutput {
     dstd::Vector<ViewChunkCandidate> candidates;
     std::uint64_t total_checkpoints = 0;
     std::uint64_t skipped_checkpoints = 0;
+    /// The candidates are every chunk of the index's chunk table, in order,
+    /// each over the bytes of its span.
+    bool covers_chunk_table = false;
 };
 
 struct ViewPlannerUtility {

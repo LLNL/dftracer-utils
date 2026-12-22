@@ -143,11 +143,14 @@ PY_METHOD(Series, is_null, "dftu.series.null_mask", NONE, BOOL, KEEP, NO, "", ""
           "Bool mask: row is null.")
 PY_METHOD(Series, is_not_null, "dftu.series.valid_mask", NONE, BOOL, KEEP, NO, "", "", "",
           "Bool mask: row is present.")
-PY_METHOD(Series, is_nan, "dftu.series.is_nan", NONE, BOOL, KEEP, YES, "", "", "",
+PY_METHOD(Series, is_nan, "dftu.series.is_nan", NONE, BOOL, KEEP, YES, "", "",
+          "is_nan: the column must be a number, a bool or a temporal type",
           "Bool mask: value is NaN (SIMD).")
-PY_METHOD(Series, is_finite, "dftu.series.is_finite", NONE, BOOL, KEEP, YES, "", "", "",
+PY_METHOD(Series, is_finite, "dftu.series.is_finite", NONE, BOOL, KEEP, YES, "", "",
+          "is_finite: the column must be a number, a bool or a temporal type",
           "Bool mask: value is finite (SIMD).")
-PY_METHOD(Series, is_infinite, "dftu.series.is_infinite", NONE, BOOL, KEEP, YES, "", "", "",
+PY_METHOD(Series, is_infinite, "dftu.series.is_infinite", NONE, BOOL, KEEP, YES, "", "",
+          "is_infinite: the column must be a number, a bool or a temporal type",
           "Bool mask: value is +/-Inf (SIMD).")
 PY_METHOD(Series, is_unique, "dftu.series.is_unique", NONE, BOOL, KEEP, YES, "", "", "",
           "Bool mask: value occurs exactly once.")

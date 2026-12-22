@@ -36,6 +36,7 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <testing_runtime.h>
@@ -70,7 +71,7 @@ std::size_t heap_base() {
     int same = 0;
     for (int i = 0; i < MOST_READS; ++i) {
         memory::detail::trim(memory::detail::Mode::All);
-        const std::size_t now = memory::detail::Manager::get().stats().reserved;
+        const std::size_t now = memory::detail::backed_total();
         same = i > 0 && now == last ? same + 1 : 1;
         if (same == SAME_READS) return now;
         last = now;
@@ -448,9 +449,11 @@ TEST_CASE("a lazy group-by of a wide UDAF state admits each fold") {
                         .collect(4096))
             .get();
     };
+    // The result alone holds 3 MiB, so the first room refuses each run. The
+    // next can fit a run whose threads spill early.
     const auto [refused, folded] =
-        sweep(collect, std::size_t{4} << 20, std::size_t{4} << 20,
-              std::size_t{1} << 30);
+        sweep(collect, std::size_t{2} << 20, std::size_t{2} << 20,
+              std::size_t{1} << 30, 6);
     CHECK(refused > 0);
     CHECK(folded > 0);
 }
@@ -1154,9 +1157,13 @@ TEST_CASE("a lazy take that repeats a long list row asks room for each copy") {
         }
         return out;
     };
+    // Two sweeps share the 64 MiB steps, as each run copies half a GiB.
+    std::size_t start = 0;
+    SUBCASE("rooms from 32 MiB") { start = std::size_t{32} << 20; }
+    SUBCASE("rooms from 96 MiB") { start = std::size_t{96} << 20; }
+    REQUIRE(start > 0);
     const auto [refused, folded] =
-        sweep(run, std::size_t{32} << 20, std::size_t{64} << 20,
-              std::size_t{3} << 30, 1);
+        sweep(run, start, std::size_t{128} << 20, std::size_t{3} << 30, 1);
     CHECK(refused > 0);
     CHECK(folded > 0);
     CHECK(whole == results);
@@ -1908,4 +1915,283 @@ TEST_CASE("an aggregate drain asks room for the reader of each run") {
     auto drained = spiller.drain(*live, names);
     REQUIRE(drained);
     CHECK(drained->num_rows() == 3);
+}
+
+TEST_CASE("an eager group-by of few integer groups admits them, not its rows") {
+    // 1M rows of 16 keys: the groups a fold holds follow the keys' range, so
+    // a cap far under a state a row folds them, and gives what no cap gives.
+    constexpr std::int64_t N = std::int64_t{1} << 20;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_v(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_k[static_cast<std::size_t>(r)] = (r * 7919) % 16;
+        v_v[static_cast<std::size_t>(r)] = r % 1013;
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "v"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::flat_i64(v_v.data(), N));
+    const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::Min, "v", "lo"},
+                                      GroupAgg{Agg::Max, "v", "hi"}};
+    auto group = [&] { return frame.group_by("k", aggs); };
+    auto free = group();
+    REQUIRE(free.has_value());
+    const dstd::Vector<double> want = column_sums(*free);
+    // A state a row is 176 bytes for these specs, 176 MiB here; the groups
+    // and the rows' ids take under 20 MiB.
+    const std::size_t base = heap_base();
+    dstd::Result<DataFrame> tight = [&] {
+        const CapGuard cap(base + (std::size_t{96} << 20));
+        return group();
+    }();
+    if (!tight) MESSAGE("refused: " << tight.error().message());
+    REQUIRE(tight.has_value());
+    CHECK(tight->num_rows() == 16);
+    CHECK(column_sums(*tight) == want);
+}
+
+namespace {
+
+// The smallest room past the heap base, in steps of `fine`, at which `op`
+// folds: a scan in steps of `coarse` up to `last`, then in steps of `fine`
+// over the step that folded first. Every run folds to `want` or refuses with
+// OutOfMemory.
+template <class Op>
+std::size_t first_room(Op&& op, dstd::Span<const double> want,
+                       std::size_t coarse, std::size_t fine, std::size_t last) {
+    auto folds = [&](std::size_t room) {
+        CAPTURE(room);
+        const std::size_t base = heap_base();
+        dstd::Result<DataFrame> tight = [&] {
+            const CapGuard cap(base + room);
+            return op();
+        }();
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            return false;
+        }
+        const dstd::Vector<double> got = column_sums(*tight);
+        REQUIRE(got.size() == want.size());
+        for (std::size_t c = 0; c < got.size(); ++c)
+            CHECK(std::fabs(got[c] - want[c]) <= 1e-9 * std::fabs(want[c]));
+        return true;
+    };
+    std::size_t hi = coarse;
+    while (hi <= last && !folds(hi)) hi += coarse;
+    REQUIRE(hi <= last);
+    std::size_t room = hi - coarse + fine;
+    while (room < hi && !folds(room)) room += fine;
+    return room;
+}
+
+// The smallest room past the heap base, `room` and steps of `step` above it,
+// whose fallible part takes `more` bytes past that of `room`: the cap keeps a
+// share of itself back from reservations, and the share grows with the cap.
+std::size_t room_with(std::size_t room, std::size_t more, std::size_t step) {
+    const std::size_t base = heap_base();
+    auto fallible = [&](std::size_t r) {
+        const CapGuard cap(base + r);
+        return memory::detail::fallible_cap();
+    };
+    const std::size_t want = fallible(room) + more;
+    std::size_t r = room + (more + step - 1) / step * step;
+    while (fallible(r) < want) r += step;
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("a packed group-by runs under the cap that admits its pages") {
+    // Short text keys over many groups and order-free specs: the packed
+    // driver's shape. Below the room it admits, another route folds or the
+    // group-by refuses.
+    constexpr std::int64_t N = 17 * (std::int64_t{1} << 16);
+    constexpr std::int64_t GROUPS = N / 8;
+    dstd::Vector<dstd::String> text(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::StringView> views(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_v(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        text[i] = dstd::fmt<"k{}">((r * 7919) % GROUPS);
+        views[i] = text[i];
+        v_v[i] = r % 1013;
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "v"});
+    frame.columns.push_back(
+        Series::strings(dstd::Span<const dstd::StringView>(views)));
+    frame.columns.push_back(Series::flat_i64(v_v.data(), N));
+    const dstd::Vector<GroupAgg> aggs{
+        GroupAgg{Agg::Count, "v", "n"}, GroupAgg{Agg::Sum, "v", "s"},
+        GroupAgg{Agg::Min, "v", "lo"}, GroupAgg{Agg::Max, "v", "hi"}};
+    auto group = [&] { return frame.group_by("k", aggs); };
+    const std::uint64_t before = agg_packed_runs();
+    auto free = group();
+    REQUIRE(free.has_value());
+    REQUIRE(agg_packed_runs() - before == 1U);
+    const dstd::Vector<double> want = column_sums(*free);
+    // The first room, in steps of 2 MiB, at which the packed driver runs.
+    constexpr std::size_t COARSE = std::size_t{32} << 20;
+    constexpr std::size_t FINE = std::size_t{2} << 20;
+    constexpr std::size_t LAST = std::size_t{3} << 30;
+    auto packs = [&](std::size_t room) {
+        CAPTURE(room);
+        const std::size_t base = heap_base();
+        const std::uint64_t runs = agg_packed_runs();
+        dstd::Result<DataFrame> tight = [&] {
+            const CapGuard cap(base + room);
+            return group();
+        }();
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            CHECK(agg_packed_runs() == runs);
+            return false;
+        }
+        CHECK(tight->num_rows() == free->num_rows());
+        CHECK(column_sums(*tight) == want);
+        return agg_packed_runs() != runs;
+    };
+    std::size_t hi = COARSE;
+    while (hi <= LAST && !packs(hi)) hi += COARSE;
+    REQUIRE(hi <= LAST);
+    std::size_t room = hi - COARSE + FINE;
+    while (room < hi && !packs(room)) room += FINE;
+    REQUIRE(room > FINE);
+    // Just below that room the packed driver does not run.
+    CHECK_FALSE(packs(room - FINE));
+}
+
+TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
+    // The sum folds by the ids first, then the quantile reads the cells by
+    // id. Each admits its own room when it runs, so the two together fold
+    // under the larger of the rooms each needs alone, with the ids and the
+    // sums' output held across.
+    constexpr std::int64_t N = std::int64_t{1} << 21;
+    constexpr std::int64_t GROUPS = N / 2;
+    dstd::Vector<std::int32_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_v(static_cast<std::size_t>(N));
+    std::uint64_t state = 7;
+    for (std::int64_t r = 0; r < N; ++r) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        // Each key first shows in its own order, so the ids are the keys.
+        v_k[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(
+            r < GROUPS ? r : static_cast<std::int64_t>((state >> 33) % GROUPS));
+        v_v[static_cast<std::size_t>(r)] = static_cast<double>(r % 1013) / 4;
+    }
+    const Series k = Series::flat(TypeId::Int32, v_k.data(), N, nullptr);
+    const Series v = Series::flat_f64(v_v.data(), N);
+    const dstd::Vector<const Series*> keys{&k};
+    const dstd::Vector<const Series*> values{&v};
+    AggSpec sum{AggOp::Sum, 0, "s"};
+    AggSpec q{AggOp::Quantile, 0, "q"};
+    q.param = 0.5;
+    auto run = [&](dstd::Vector<AggSpec> specs) {
+        return [&keys, &values, specs] {
+            return group_agg(keys, values, specs,
+                             dstd::Vector<dstd::String>{"k"});
+        };
+    };
+    auto first = [&](dstd::Vector<AggSpec> specs) {
+        auto op = run(std::move(specs));
+        auto free = op();
+        REQUIRE(free.has_value());
+        return first_room(op, column_sums(*free), std::size_t{32} << 20,
+                          std::size_t{2} << 20, std::size_t{2} << 30);
+    };
+    const std::size_t sums = first({sum});
+    const std::size_t quantiles = first({q});
+    constexpr std::size_t STEP = std::size_t{2} << 20;
+    const auto rows = static_cast<std::size_t>(N);
+    const auto groups = static_cast<std::size_t>(GROUPS);
+    // The ids, and each group's first row, beside the sums' fold; the sums'
+    // output beside the quantile's. A step over, for the heap base's drift.
+    const std::size_t predicted =
+        std::max(
+            room_with(
+                sums,
+                rows * sizeof(std::int32_t) + groups * 2 * sizeof(std::int64_t),
+                STEP),
+            room_with(quantiles, groups * 4 * sizeof(std::int64_t), STEP)) +
+        STEP;
+    CAPTURE(sums);
+    CAPTURE(quantiles);
+    CAPTURE(predicted);
+    auto both = run({sum, q});
+    auto free = both();
+    REQUIRE(free.has_value());
+    const dstd::Vector<double> want = column_sums(*free);
+    const std::size_t base = heap_base();
+    dstd::Result<DataFrame> tight = [&] {
+        const CapGuard cap(base + predicted);
+        return both();
+    }();
+    if (!tight) MESSAGE("refused: " << tight.error().message());
+    REQUIRE(tight.has_value());
+    CHECK(column_sums(*tight) == want);
+}
+
+TEST_CASE("an eager group-by counts a UDAF state's growth once") {
+    // Every row is a new group. Beside a sum alone, each wide UDAF adds the
+    // growth copies of its state a group and its output, and nothing more.
+    auto reg = make_udaf<WideState>();
+    REQUIRE(reg.has_value());
+    constexpr std::int64_t N = std::int64_t{1} << 17;
+    constexpr std::size_t WIDE = 4;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_v(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_k[static_cast<std::size_t>(r)] = (r * 7919) % N;
+        v_v[static_cast<std::size_t>(r)] = r % 13;
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "v"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::flat_i64(v_v.data(), N));
+    dstd::Vector<GroupAgg> sum_aggs{GroupAgg{Agg::Sum, "v", "sum"}};
+    dstd::Vector<GroupAgg> wide_aggs = sum_aggs;
+    const dstd::Vector<AggSpec> alone{AggSpec{AggOp::Sum, 0, "sum"}};
+    dstd::Vector<AggSpec> with = alone;
+    for (std::size_t w = 0; w < WIDE; ++w) {
+        const dstd::String out = dstd::fmt<"w{}">(w);
+        wide_aggs.push_back(udaf_agg(WideState::NAME, "v", out));
+        AggSpec udaf{AggOp::Udaf, 0, out};
+        udaf.fn = WideState::NAME;
+        with.push_back(std::move(udaf));
+    }
+    auto run = [&](dstd::Vector<GroupAgg> aggs) {
+        return [&frame, aggs] { return frame.group_by("k", aggs); };
+    };
+    constexpr std::size_t STEP = std::size_t{1} << 20;
+    auto sums_op = run(sum_aggs);
+    auto sums_free = sums_op();
+    REQUIRE(sums_free.has_value());
+    const std::size_t sums =
+        first_room(sums_op, column_sums(*sums_free), std::size_t{16} << 20,
+                   STEP, std::size_t{1} << 30);
+    // The states a route makes, a partition or a lane each, at most this
+    // many, and the admissions past the table a lone sum can stop at.
+    constexpr std::size_t STATES = 256;
+    constexpr std::size_t SLACK = std::size_t{8} << 20;
+    const std::size_t more =
+        static_cast<std::size_t>(N) *
+            (AGG_GROWTH_COPIES *
+                 (agg_group_bytes(with) - agg_group_bytes(alone)) +
+             2 * sizeof(std::int64_t) * WIDE) +
+        STATES * (agg_empty_bytes(with) - agg_empty_bytes(alone));
+    const std::size_t predicted = room_with(sums, more, STEP) + SLACK;
+    CAPTURE(sums);
+    CAPTURE(more);
+    CAPTURE(predicted);
+    auto wide = run(wide_aggs);
+    auto free = wide();
+    REQUIRE(free.has_value());
+    const dstd::Vector<double> want = column_sums(*free);
+    const std::size_t base = heap_base();
+    dstd::Result<DataFrame> tight = [&] {
+        const CapGuard cap(base + predicted);
+        return wide();
+    }();
+    if (!tight) MESSAGE("refused: " << tight.error().message());
+    REQUIRE(tight.has_value());
+    CHECK(column_sums(*tight) == want);
 }

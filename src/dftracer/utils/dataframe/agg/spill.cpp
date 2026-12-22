@@ -186,7 +186,7 @@ dstd::Result<DataFrame> AggSpiller::drain(
     // the state it reads itself, and that state stays in the heap until the
     // next one replaces it.
     memory::Reservation room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         const std::size_t need = dstd::bits::mul_sat(
             impl_->runs.size(), sizeof(spill::AggRunReader));
         room = memory::detail::current_pool().try_reserve(need);

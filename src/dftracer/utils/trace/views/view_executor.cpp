@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
@@ -166,15 +167,16 @@ static dstd::String project_event(simdjson::dom::parser& parser,
     const json::JsonValue root(doc);
     dstd::String out = "{";
     bool first = true;
+    dstd::String key;
     for (const auto& name : select) {
-        json::JsonValue val = root.at(name);
+        json::JsonValue val = root.at_column(name);
         if (!val.exists() && args_fallback && !common::has_args_prefix(name))
-            val = root.at("args." + name);
+            val = root.at_column("args." + name);
         if (!val.exists()) continue;
         if (!first) out += ',';
         first = false;
         out += '"';
-        json::append_json_escaped(out, name);
+        json::append_json_escaped(out, common::column_key_view(name, key));
         out += "\":";
         json::append_canonical_json(out, val.raw());
     }
@@ -258,8 +260,6 @@ struct BootstrapRoot {
     dstd::Path index_path;
     dstd::Vector<std::size_t> members;
     dstd::Optional<dftracer::utils::trace::index::Index> index;
-    /// The index before this bootstrap; empty when it could not be read.
-    dstd::Optional<dftracer::utils::trace::index::Snapshot> before;
     dstd::String index_error;
 };
 
@@ -302,11 +302,9 @@ coro::CoroTask<void> open_bootstrap_stores(const ViewPlan& plan,
         store->members.assign(members.begin(), members.end());
         auto opened = dftracer::utils::trace::index::Index::open(
             dftracer::utils::trace::index::normalize_index_root(index_path));
-        if (opened) {
+        if (opened)
             store->index.emplace(std::move(*opened));
-            auto taken = store->index->snapshot();
-            if (taken) store->before.emplace(std::move(*taken));
-        } else
+        else
             store->index_error = dstd::String(opened.error().message());
         out.roots.push_back(std::move(store));
     }
@@ -318,7 +316,6 @@ coro::CoroTask<void> open_bootstrap_stores(const ViewPlan& plan,
 struct BootstrapBuild {
     dstd::Optional<dftracer::utils::trace::index::FileBuild> build;
     dstd::String failure;
-    bool fresh = false;
 };
 
 BootstrapBuild open_bootstrap_build(BootstrapRoot& root, dstd::PathView file,
@@ -330,7 +327,6 @@ BootstrapBuild open_bootstrap_build(BootstrapRoot& root, dstd::PathView file,
         return out;
     }
     const dstd::String logical = fileio::get_logical_path(file);
-    out.fresh = root.before && !root.before->file(logical).has_value();
     auto started = root.index->build(
         logical, trace::index::SourceStat{mtime, source.size, source.hash});
     if (started)
@@ -346,16 +342,10 @@ dstd::Result<void> fill_bootstrap_file(
     const dftracer::utils::trace::index::gzip::GzipBuildArtifacts& arts,
     const dftracer::utils::trace::index::RecordSchema& schema,
     dftracer::utils::trace::index::extensions::BloomFold& bloom,
-    dftracer::utils::trace::index::extensions::RowSetFold& rowsets,
-    bool fresh) {
+    dftracer::utils::trace::index::extensions::RowSetFold& rowsets) {
     trace::index::gzip::persist_gzip_index_artifacts(build, arts);
-    // The new members renumber the chunks the old copies describe. A fresh
-    // file has none, so it skips the check, which costs a store snapshot per
-    // file, and the record per namespace that hides older copies.
-    if (fresh)
-        build.keep_older_copies();
-    else
-        trace::index::clear_chunk_copies(build);
+    // The new members renumber the chunks the old copies describe.
+    trace::index::clear_chunk_copies(build);
     trace::index::put_profile(build, schema.id);
     build.finish(trace::index::store::IndexExtension::Profile,
                  schema.params_hash());
@@ -501,8 +491,8 @@ coro::CoroTask<bool> try_export_bootstrap(const ViewPlan& plan,
                                      f.file_path, started.failure);
             continue;
         }
-        const auto filled = fill_bootstrap_file(*started.build, arts, schema,
-                                                bloom, rowsets, started.fresh);
+        const auto filled =
+            fill_bootstrap_file(*started.build, arts, schema, bloom, rowsets);
         if (!filled) {
             DFTRACER_UTILS_LOG_ERROR("bootstrap index write failed for {}: {}",
                                      f.file_path, filled.error().message());
@@ -837,15 +827,18 @@ coro::CoroTask<dstd::Result<ExportStats>> run_export_trace(
 coro::CoroTask<dstd::Result<ExportStats>> run_folds(
     const ViewPlan& plan, dstd::Span<Fold* const> folds,
     dftracer::utils::dstd::StringIntern& intern, DynamicPrune* dyn_prune,
-    coro::AsyncSemaphore* gate) {
+    coro::AsyncSemaphore* gate, bool catalog) {
     auto made = make_vdef(plan, /*for_aggregation=*/false);
     if (!made) co_return made.error();
     ViewDefinition vdef = std::move(*made);
-    auto selected = select_catalog_fold(plan, vdef, intern);
-    if (!selected) co_return selected.error();
-    auto catalog = std::move(*selected);
+    dstd::UniquePtr<Fold> catalog_fold;
+    if (catalog) {
+        auto selected = select_catalog_fold(plan, vdef, intern);
+        if (!selected) co_return selected.error();
+        catalog_fold = std::move(*selected);
+    }
     dstd::Vector<Fold*> all(folds.begin(), folds.end());
-    if (catalog) all.push_back(catalog.get());
+    if (catalog_fold) all.push_back(catalog_fold.get());
     co_return co_await fuse(plan, vdef, all, intern,
                             /*covered=*/nullptr,
                             /*limit=*/0, dyn_prune, gate);
@@ -998,8 +991,8 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
     read.events_scanned = arts.total_lines;
     counted(*plan, read);
     driver.seal();
-    const auto filled = fill_bootstrap_file(*started.build, arts, schema, bloom,
-                                            rowsets, started.fresh);
+    const auto filled =
+        fill_bootstrap_file(*started.build, arts, schema, bloom, rowsets);
     if (!filled) {
         DFTRACER_UTILS_LOG_ERROR("bootstrap index write failed for {}: {}",
                                  f.file_path, filled.error().message());
@@ -1062,10 +1055,13 @@ coro::CoroTask<dstd::Result<bool>> bootstrap_worker(BootstrapRun* run) {
                 stop = !published;
             }
             if (!file.state) continue;
-            if (!merged)
+            if (!merged) {
                 merged = std::move(file.state);
-            else
+            } else {
+                // Each file numbers its rows from 0.
+                dataframe::agg_rows_after(*file.state, *merged);
                 dataframe::agg_merge(*merged, *file.state);
+            }
         }
         const bool published = co_await commit_bootstrap(group);
         if (error) {
@@ -1129,14 +1125,26 @@ coro::CoroTask<dstd::Result<bool>> try_collect_bootstrap(
         run.rule_query = std::move(*rule);
     }
     for (const auto& store : stores.roots) {
-        dstd::Vector<std::uint64_t> costs;
-        costs.reserve(store->members.size());
-        for (std::size_t i : store->members)
-            costs.push_back(plan.files[i].uncompressed_size);
-        const auto starts = dftracer::utils::trace::index::build::cut_blocks(
-            store->members.size(), costs, workers);
-        for (std::size_t b = 0; b + 1 < starts.size(); ++b)
-            run.blocks.push_back({store.get(), starts[b], starts[b + 1]});
+        // A block holds files that follow each other in the plan, so the
+        // states of the blocks, merged by their first file, put every file in
+        // plan order even when files of other index roots come between.
+        const dstd::Vector<std::size_t>& members = store->members;
+        for (std::size_t from = 0; from < members.size();) {
+            std::size_t to = from + 1;
+            while (to < members.size() && members[to] == members[to - 1] + 1)
+                ++to;
+            dstd::Vector<std::uint64_t> costs;
+            costs.reserve(to - from);
+            for (std::size_t k = from; k < to; ++k)
+                costs.push_back(plan.files[members[k]].uncompressed_size);
+            const auto starts =
+                dftracer::utils::trace::index::build::cut_blocks(
+                    to - from, costs, workers);
+            for (std::size_t b = 0; b + 1 < starts.size(); ++b)
+                run.blocks.push_back(
+                    {store.get(), from + starts[b], from + starts[b + 1]});
+            from = to;
+        }
     }
     run.states.resize(run.blocks.size());
     const std::size_t at_once =
@@ -1175,10 +1183,12 @@ coro::CoroTask<dstd::Result<bool>> try_collect_bootstrap(
                   });
         for (const std::size_t b : order) {
             if (!run.states[b]) continue;
-            if (!merged)
+            if (!merged) {
                 merged = std::move(run.states[b]);
-            else
+            } else {
+                dataframe::agg_rows_after(*run.states[b], *merged);
                 dataframe::agg_merge(*merged, *run.states[b]);
+            }
         }
     }
     // The index now carries the row sets; a normal engine scan resolves
@@ -1904,10 +1914,13 @@ dstd::Result<dataframe::AggStatePtr> decode_partials(
         auto decoded = dataframe::agg_deserialize(dstd::String(p.substr(1)));
         if (!decoded) return decoded.error();
         dataframe::AggStatePtr st = std::move(*decoded);
-        if (!state)
+        if (!state) {
             state = std::move(st);
-        else
+        } else {
+            // Partials come in shard order and number their rows from 0.
+            dataframe::agg_rows_after(*st, *state);
             dataframe::agg_merge(*state, *st);
+        }
         if (dstd::Result<void> checked = dataframe::agg_check(*state); !checked)
             return checked.error();
     }
@@ -2192,8 +2205,14 @@ class BranchDriverFold : public UnitlessFold {
     dstd::UniquePtr<Fold> slice() const override {
         auto s = dstd::make_unique<BranchDriverFold>(branches_, gate_metadata_);
         s->consumers_.reserve(branches_->size());
-        for (const auto* br : *branches_)
-            s->consumers_.push_back(br->make_consumer());
+        s->unit_consumers_.reserve(branches_->size());
+        for (const auto* br : *branches_) {
+            s->consumers_.push_back(br->make_consumer ? br->make_consumer()
+                                                      : BranchConsumer{});
+            s->unit_consumers_.push_back(br->make_unit_consumer
+                                             ? br->make_unit_consumer()
+                                             : BranchUnitConsumer{});
+        }
         return s;
     }
 
@@ -2219,7 +2238,10 @@ class BranchDriverFold : public UnitlessFold {
                 }
                 json::detail::ValueAccess::rewind(event);
                 if (json::detail::ValueAccess::broken(event)) break;
-                consumers_[i](event, line);
+                if (unit_consumers_[i])
+                    unit_consumers_[i](event, line, b.unit.seq);
+                else
+                    consumers_[i](event, line);
             }
         }
         return {};
@@ -2246,6 +2268,7 @@ class BranchDriverFold : public UnitlessFold {
     dstd::SharedPtr<dstd::Vector<const BranchHooks*>> branches_;
     bool gate_metadata_;
     dstd::Vector<BranchConsumer> consumers_;
+    dstd::Vector<BranchUnitConsumer> unit_consumers_;
     json::Document doc_;
 };
 
@@ -2389,10 +2412,14 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     for (const StreamBranch& sb : state->stream_branches) {
         const bool keep_metadata = metadata_rows(*sb.plan);
         if (keep_metadata) avdef.include_metadata = true;
+        dstd::Vector<dstd::String> named;
+        for (const dataframe::Field& f : sb.plan->named_columns)
+            named.push_back(f.name);
         streams.push_back(dstd::make_unique<StreamRowFold>(
             sb.channel, sb.budget, intern_owner, sb.plan->select,
             sb.plan->time_scale, keep_metadata, false, sb.plan, sb.dropped,
-            plan_by_path(*sb.plan)));
+            plan_by_path(*sb.plan), false, nullptr, std::move(named),
+            sb.plan->scalar_columns));
     }
 
     dstd::Vector<dstd::UniquePtr<EngineAggFold>> aggs(agg_b.size());

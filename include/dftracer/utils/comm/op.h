@@ -107,7 +107,8 @@ class PendingOp {
               coro::detail::ParkNode*& node) noexcept;
 
     /// Removes the waiter @p handle when the call is still pending, and gives
-    /// true. False once the call ended or while another thread holds the call.
+    /// true. Waits for the lock of the call. False once the call ended or when
+    /// @p handle does not wait on it.
     bool withdraw(std::coroutine_handle<> handle) noexcept;
 
     /// Ends the call on its own, with @p why, for a call that stands alone.

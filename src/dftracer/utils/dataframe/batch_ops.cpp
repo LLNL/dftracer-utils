@@ -3342,7 +3342,7 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     // cap the pairs are counted, then admitted before they are listed, and
     // each value column before it is gathered; with no room the caller gets
     // OutOfMemory, and a lazy plan streams the windows instead.
-    const bool capped = memory::config().hard_cap != 0;
+    const bool capped = memory::explicit_hard_cap() != 0;
     const auto for_each_pair = [&](auto&& emit) {
         for (std::int64_t i = 0; i < n; ++i) {
             if (tcol.is_null(i)) continue;
@@ -3474,58 +3474,6 @@ dstd::Result<DataFrame> group_by(const DataFrame& b,
                                  dstd::Span<const GroupAgg> aggs) {
     dstd::Result<DataFrame> out = group_by_raw(b, keys, aggs);
     if (out) index_keys<"group_by">(b, keys, *out);
-    return out;
-}
-
-dstd::Result<dstd::Optional<DataFrame>> group_by_where(
-    const DataFrame& b, dstd::Span<const dstd::String> keys,
-    dstd::Span<const GroupAgg> aggs, std::int32_t x, CmpOp op, Scalar rhs) {
-    if (x < 0 || static_cast<std::size_t>(x) >= b.columns.size())
-        return dstd::Optional<DataFrame>{};
-    dstd::Vector<const Series*> key_cols;
-    for (const dstd::String& key : keys) {
-        const dstd::Result<std::int64_t> ki = require_index(b, key, "group_by");
-        if (!ki) return dstd::Optional<DataFrame>{};
-        key_cols.push_back(&b.columns[static_cast<std::size_t>(*ki)]);
-    }
-    dstd::Vector<const Series*> values;
-    auto specs = lower_group_aggs_with(
-        aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
-            const dstd::Result<std::int64_t> vi =
-                require_index(b, name, "group_by");
-            if (!vi) return vi.error();
-            values.push_back(&b.columns[static_cast<std::size_t>(*vi)]);
-            return static_cast<std::int32_t>(values.size() - 1);
-        });
-    if (!specs) return dstd::Optional<DataFrame>{};
-    auto out = group_agg_where(key_cols, values, *specs, keys,
-                               b.columns[static_cast<std::size_t>(x)], op, rhs);
-    if (out && *out) index_keys<"group_by">(b, keys, **out);
-    return out;
-}
-
-dstd::Result<dstd::Optional<DataFrame>> group_by_kept(
-    const DataFrame& b, dstd::Span<const dstd::String> keys,
-    dstd::Span<const GroupAgg> aggs, const Series& keep) {
-    using Maybe = dstd::Result<dstd::Optional<DataFrame>>;
-    dstd::Vector<const Series*> key_cols;
-    for (const dstd::String& key : keys) {
-        const dstd::Result<std::int64_t> ki = require_index(b, key, "group_by");
-        if (!ki) return Maybe(dstd::nullopt);
-        key_cols.push_back(&b.columns[static_cast<std::size_t>(*ki)]);
-    }
-    dstd::Vector<const Series*> values;
-    auto specs = lower_group_aggs_with(
-        aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
-            const dstd::Result<std::int64_t> vi =
-                require_index(b, name, "group_by");
-            if (!vi) return vi.error();
-            values.push_back(&b.columns[static_cast<std::size_t>(*vi)]);
-            return static_cast<std::int32_t>(values.size() - 1);
-        });
-    if (!specs) return Maybe(dstd::nullopt);
-    Maybe out = group_agg_kept(key_cols, values, std::move(*specs), keys, keep);
-    if (out && *out) index_keys<"group_by">(b, keys, **out);
     return out;
 }
 

@@ -373,7 +373,8 @@ def test_floordiv_mod_pow_ffill_bfill_match_python_and_pandas():
     with pytest.raises(ValueError, match="negative integer powers"):
         2**s  # as numpy and pandas
     assert (100 // s).to_list() == [14, -15, None, 20]
-    assert (s // 0).to_list() == [None] * 4 and (s % 0).to_list() == [None] * 4
+    # An integer zero divisor gives 0, as numpy and pandas' nullable arrays do.
+    assert (s // 0).to_list() == [0, 0, None, 0] and (s % 0).to_list() == [0, 0, None, 0]
     assert (
         s.floordiv(2).to_list() == (s // 2).to_list()
         and s.rfloordiv(100).to_list() == (100 // s).to_list()

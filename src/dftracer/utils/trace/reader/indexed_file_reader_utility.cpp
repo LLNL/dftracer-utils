@@ -46,7 +46,8 @@ IndexedFileReaderUtility::operator()(const IndexedReadInput& input) const {
             const dstd::Path store =
                 dftracer::utils::trace::index::store_of(normalized_index_path);
             dftracer::utils::trace::index::release_root(normalized_index_path);
-            auto removed = dstd::fs::remove_all(store);
+            auto removed =
+                dftracer::utils::trace::index::remove_store_dir(store);
             if (!removed.has_value()) co_return removed.error();
             common::forget_input(store);
         }

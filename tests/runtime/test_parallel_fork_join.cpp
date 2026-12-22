@@ -56,6 +56,38 @@ TEST_CASE("fork-join from workers starts a thread only for a handoff") {
     rt.shutdown();
 }
 
+namespace {
+
+// Every chunk holds its thread until all chunks have started, so the caller's
+// own chunk ends only once each helper has taken one.
+coro::CoroTask<void> gated_fork_join(Runtime* rt, std::int64_t chunks,
+                                     std::atomic<std::int64_t>* started) {
+    dftu_utils_test::ok(
+        rt->parallel_for(chunks, 1, [=](std::int64_t, std::int64_t) {
+            started->fetch_add(1);
+            while (started->load() < chunks) std::this_thread::yield();
+        }));
+    co_return;
+}
+
+}  // namespace
+
+TEST_CASE("fork-join from a worker queues every helper where others steal") {
+    Runtime rt(ExecutorConfig{.thread_count = POOL_THREADS}, false);
+    auto& pool = pool_of(rt);
+    const auto chunks = static_cast<std::int64_t>(POOL_THREADS);
+    for (int round = 0; round < 20; ++round) {
+        std::atomic<std::int64_t> started{0};
+        dftu_utils_test::ok(
+            rt.submit(gated_fork_join(&rt, chunks, &started), "gated").wait());
+        CHECK(started.load() == chunks);
+    }
+    // A helper left in the caller's LIFO slot starts only when the sysmon
+    // moves it out, as no other worker steals from that slot.
+    CHECK(pool.lifo_rescues() == 0);
+    rt.shutdown();
+}
+
 TEST_CASE("fork-join with no helper never enters a blocking region") {
     Runtime rt(ExecutorConfig{.thread_count = 1}, false);
     run_fork_joins(rt, 200);

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Count, sum, mean, min and max over few groups of a long frame (each row
-gets a group id, fixed lanes of rows fold into tables of every group) give
-what a plain fold gives, for every key shape, with null keys, null and NaN
-values, -0.0 and integer sums past Int64. A float sum has the same bits for
-any thread count."""
+"""Count, sum, mean, min and max over few groups of a long frame (the
+group-by drivers, which fold rows by key) give what a plain fold gives, for
+every key shape, with null keys, null and NaN values, -0.0 and integer sums
+past Int64. A float sum has the same bits for any thread count."""
 
 import json
 import math
@@ -18,7 +17,7 @@ pa = pytest.importorskip("pyarrow")
 
 from dftracer.utils import DataFrame  # noqa: E402
 
-ROWS = 200_000  # past the row count the id paths start at
+ROWS = 200_000  # past the rows of one morsel
 BIG = (1 << 62) + 12345
 
 SPECS = ["count", "count_valid:{v}", "sum:{v}", "mean:{v}", "min:{v}", "max:{v}"]

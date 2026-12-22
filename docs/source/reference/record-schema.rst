@@ -95,6 +95,10 @@ Field settings
        - Time and duration fields are ``int`` or ``float``.
          A ``string`` time holds ISO-8601 text and reads as microseconds
          since the epoch.
+         A time range reads the value the path reaches, as a query does, and
+         a record whose value there is no time is out of the range.
+         A time path that holds a backtick fails a time range, because no
+         DUQL key can spell it.
        - Entity (the process, dftracer ``pid``), lane (the thread,
          ``tid``) and name fields are ``int`` or ``string``.
          A text entity or lane reads as a stable 31-bit id.

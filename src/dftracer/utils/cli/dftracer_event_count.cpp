@@ -151,7 +151,8 @@ class StreamCounter {
                     trace::views::detail::decode_record_into(
                         ev_, *parsed, intern_,
                         {.max_children =
-                             trace::views::detail::INDEX_MAX_CHILDREN});
+                             trace::views::detail::INDEX_MAX_CHILDREN,
+                         .hints = &hints_});
                 const bool counted =
                     path_decoder_
                         ? true
@@ -170,6 +171,8 @@ class StreamCounter {
     dstd::String work_;
     dftracer::utils::dstd::StringIntern intern_;
     trace::views::detail::FoldEvent ev_;
+    // The refused lines of one file share their shape, as in the index build.
+    trace::views::detail::DecodeHints hints_;
     std::size_t count_ = 0;
     std::size_t dropped_ = 0;
     bool path_decoder_;

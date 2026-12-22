@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/int128.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -228,9 +229,22 @@ FieldStat dense_stat(const FsRaw& r, std::size_t n, FieldStatDomain domain) {
     return fs;
 }
 
+// Min and Max keep either zero of -0.0 and +0.0 and leave a NaN lane
+// unspecified, so a block whose min or max is a zero, or that holds a NaN,
+// folds its min and max again as FieldStat::add does.
 FieldStat dense_stat(const double* x, std::size_t n) {
-    return dense_stat(HWY_DYNAMIC_DISPATCH(MomentsF64Impl)(x, n), n,
-                      FieldStatDomain::F64);
+    FieldStat fs = dense_stat(HWY_DYNAMIC_DISPATCH(MomentsF64Impl)(x, n), n,
+                              FieldStatDomain::F64);
+    if (fs.min != 0.0 && fs.max != 0.0 && !std::isnan(fs.sum)) return fs;
+    double lo = x[0];
+    double hi = x[0];
+    for (std::size_t i = 1; i < n; ++i) {
+        fold_min(lo, x[i]);
+        fold_max(hi, x[i]);
+    }
+    fs.min = lo;
+    fs.max = hi;
+    return fs;
 }
 
 FieldStat dense_stat(const std::int64_t* x, std::size_t n) {

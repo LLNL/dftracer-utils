@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/store/store.h>
+#include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/cache/lookup_store.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scan.h>
@@ -14,9 +20,13 @@
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <thread>
 
 using namespace dftracer::utils;
@@ -106,6 +116,65 @@ void expect_sides_kept(trace::index::cache::CacheStore& db, bool first,
           third);
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+// Runs `body` on a thread of its own and ends the process when it does not
+// return: a deadlock cannot be joined.
+template <typename Body>
+void run_or_exit(Body body, dstd::CStringView what) {
+    coro::BlockingRegion blocking;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    dstd::Thread worker([&] {
+        body();
+        std::lock_guard<std::mutex> lock(mutex);
+        done = true;
+        cv.notify_all();
+    });
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!cv.wait_for(lock, std::chrono::seconds(30), [&] { return done; })) {
+        std::fputs(what.c_str(), stderr);
+        std::_Exit(EXIT_FAILURE);
+    }
+    lock.unlock();
+    worker.join();
+}
+
+std::atomic<int> g_held_passes{0};
+std::atomic<int> g_touch_at{0};
+std::atomic<trace::index::cache::CacheStore*> g_touched{nullptr};
+
+// At the chosen pass of a held fence, another thread reads side 1, which
+// touches it.
+void touch_at_held(store::internal::FencePoint point) {
+    if (point != store::internal::FencePoint::Held) return;
+    if (++g_held_passes != g_touch_at.load()) return;
+    run_or_exit(
+        [] {
+            CHECK(dftu_utils_test::ok(
+                      trace::index::cache::read_lookup(*g_touched.load(), 1))
+                      .has_value());
+        },
+        "the touch inside the eviction deadlocked\n");
+}
+
+std::atomic<bool> g_second_started{false};
+std::mutex g_started_mutex;
+std::condition_variable g_started_cv;
+
+// The close of the stale handle waits until the queued open runs.
+void wait_for_second(store::internal::FencePoint point) {
+    if (point != store::internal::FencePoint::CloseSettled) return;
+    coro::BlockingRegion blocking;
+    std::unique_lock<std::mutex> lock(g_started_mutex);
+    if (!g_started_cv.wait_for(lock, std::chrono::seconds(30),
+                               [] { return g_second_started.load(); })) {
+        std::fputs("the queued open never ran\n", stderr);
+        std::_Exit(EXIT_FAILURE);
+    }
+}
+#endif
+
 }  // namespace
 
 TEST_SUITE("LookupStore") {
@@ -188,6 +257,92 @@ TEST_SUITE("LookupStore") {
               "small");
     }
 
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("an eviction can drop a side touched after its choice") {
+        TestEnvironment env(200);
+        auto db = store_in(env);
+        REQUIRE(db);
+        const dstd::String value(1000, 'v');
+        ::setenv("DFTRACER_UTILS_CACHE_MAX_BYTES",
+                 dstd::to_string(3 * entry_bytes(value.size())).c_str(), 1);
+        dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 1, value));
+        tick();
+        dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 2, value));
+        tick();
+        // A put under the budget counts the fences of a put alone.
+        g_held_passes = 0;
+        g_touch_at = 0;
+        store::internal::set_fence_probe(&touch_at_held);
+        dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 4, value));
+        const int put_passes = g_held_passes.load();
+        tick();
+        // The next fence after those of the put is the first drop of its
+        // eviction, which chose side 1 before the touch.
+        g_held_passes = 0;
+        g_touched = db.get();
+        g_touch_at = put_passes + 1;
+        dftu_utils_test::ok(trace::index::cache::persist_lookup(*db, 3, value));
+        store::internal::set_fence_probe(nullptr);
+        g_touched = nullptr;
+        ::unsetenv("DFTRACER_UTILS_CACHE_MAX_BYTES");
+        CHECK(g_held_passes.load() > put_passes);
+        expect_sides_kept(*db, false, true, true);
+        CHECK(dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, 4)));
+        bool listed = false;
+        for (const auto& use : dftu_utils_test::ok(db->usage()))
+            listed = listed || use.sig == 1;
+        CHECK_FALSE(listed);
+    }
+
+    TEST_CASE(
+        "a reopen of a removed folder lets a queued open run on one "
+        "worker") {
+        TestEnvironment env(200);
+        const std::size_t previous = default_runtime().threads();
+        configure_default_runtime({.threads = 1, .eager = true});
+        const dstd::String removed((env.dir() / "removed").str());
+        const dstd::String other((env.dir() / "other").str());
+        {
+            auto db = trace::index::cache::open_lookup_db(
+                removed, trace::index::cache::CacheStore::Mode::ReadWrite);
+            REQUIRE(db);
+            dftu_utils_test::ok(
+                trace::index::cache::persist_lookup(*db, 1, "rows"));
+        }
+        REQUIRE(dstd::fs::remove_all(dstd::PathView(removed)).has_value());
+        g_second_started = false;
+        store::internal::set_fence_probe(&wait_for_second);
+        auto first = [&]() -> coro::CoroTask<bool> {
+            co_return trace::index::cache::open_lookup_db(
+                removed, trace::index::cache::CacheStore::Mode::ReadWrite) !=
+                nullptr;
+        };
+        auto second = [&]() -> coro::CoroTask<bool> {
+            {
+                std::lock_guard<std::mutex> lock(g_started_mutex);
+                g_second_started = true;
+            }
+            g_started_cv.notify_all();
+            co_return trace::index::cache::open_lookup_db(
+                other, trace::index::cache::CacheStore::Mode::ReadWrite) !=
+                nullptr;
+        };
+        auto& runtime = default_runtime();
+        auto reopened = runtime.submit(first());
+        auto queued = runtime.submit(second());
+        run_or_exit(
+            [&] {
+                auto a = reopened.get();
+                auto b = queued.get();
+                CHECK((a.has_value() && *a));
+                CHECK((b.has_value() && *b));
+            },
+            "the reopen and the queued open deadlocked\n");
+        store::internal::set_fence_probe(nullptr);
+        configure_default_runtime({.threads = previous});
+    }
+#endif
+
     TEST_CASE("re-indexing a file with new records changes the signature") {
         TestEnvironment env(200);
         const auto gz = indexed_trace(env, 30);
@@ -231,6 +386,41 @@ TEST_SUITE("LookupStore") {
             trace::index::cache::persist_lookup(*db, *sig, "rows"));
         CHECK(dftu_utils_test::ok(
                   trace::index::cache::read_lookup(*db, *sig)) == "rows");
+    }
+
+    TEST_CASE("a cache folder replaced under a retained handle reopens on it") {
+        TestEnvironment env(200);
+        const auto gz = indexed_trace(env, 30);
+        const auto plan = plan_of(gz);
+        const auto path = trace::index::cache::lookup_cache_path(*plan);
+        const dstd::Path staged = env.dir() / "staged_cache";
+        const auto sig = trace::index::cache::lookup_signature(*plan, "side");
+        REQUIRE(sig);
+        const dstd::Pair<dstd::PathView, dstd::StringView> stores[] = {
+            {path.view(), "old"}, {staged.view(), "new"}};
+        for (const auto& [where, rows] : stores) {
+            auto db = trace::index::cache::open_lookup_db(
+                where, trace::index::cache::CacheStore::Mode::ReadWrite);
+            REQUIRE(db);
+            dftu_utils_test::ok(
+                trace::index::cache::persist_lookup(*db, *sig, rows));
+        }
+        // The handle of `path` stays retained, on the root that the replace
+        // retires.
+        REQUIRE(store::Store::close_all().has_value());
+        REQUIRE(
+            store::internal::replace_dir(trace::index::store_dir(staged.view()),
+                                         trace::index::store_dir(path.view()))
+                .has_value());
+        auto db = trace::index::cache::open_lookup_db(
+            path, trace::index::cache::CacheStore::Mode::ReadWrite);
+        REQUIRE(db);
+        CHECK(dftu_utils_test::ok(
+                  trace::index::cache::read_lookup(*db, *sig)) == "new");
+        dftu_utils_test::ok(
+            trace::index::cache::persist_lookup(*db, *sig, "newer"));
+        CHECK(dftu_utils_test::ok(
+                  trace::index::cache::read_lookup(*db, *sig)) == "newer");
     }
 
     TEST_CASE("repeated queries that hit a stored side add one data file") {

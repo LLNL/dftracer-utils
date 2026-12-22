@@ -178,13 +178,11 @@ coro::CoroTask<dstd::Result<ViewPlannerOutput>> ViewPlannerUtility::operator()(
             candidate.start_byte = 0;
             candidate.end_byte = input.uncompressed_size;
         } else {
-            co_return common::make_error(
-                common::ErrorCode::Indexer,
-                dstd::String("ViewPlanner: the chunk table of ") +
-                    dstd::String(input.file_path.str()) + " has " +
-                    dstd::to_string(chunk_spans.size()) +
-                    " chunks and cannot place chunk " +
-                    dstd::to_string(ckpt_idx));
+            co_return common::make_error<
+                "ViewPlanner: the chunk table of {} has {} chunks and cannot "
+                "place chunk {}">(common::ErrorCode::Indexer,
+                                  input.file_path.str(), chunk_spans.size(),
+                                  ckpt_idx);
         }
 
         output.candidates.push_back(candidate);
@@ -193,6 +191,16 @@ coro::CoroTask<dstd::Result<ViewPlannerOutput>> ViewPlannerUtility::operator()(
     output.file_may_match = !output.candidates.empty();
     output.skipped_checkpoints =
         total_checkpoints - candidate_checkpoints.size();
+    output.covers_chunk_table =
+        !chunk_spans.empty() && output.candidates.size() == chunk_spans.size();
+    for (std::size_t i = 0; output.covers_chunk_table && i < chunk_spans.size();
+         ++i) {
+        const ViewChunkCandidate& c = output.candidates[i];
+        const auto& span = chunk_spans[i];
+        output.covers_chunk_table = c.checkpoint_idx == i &&
+                                    c.start_byte == span.uc_offset &&
+                                    c.end_byte == span.uc_offset + span.uc_size;
+    }
     co_return output;
 }
 

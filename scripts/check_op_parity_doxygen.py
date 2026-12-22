@@ -52,7 +52,8 @@ NAME_RE = re.compile(r"<name>([^<]*)</name>")
 
 # Methods a registered op backs under a different leaf name: an op code folds
 # a family of methods onto one op (compare, logical, reduce), or the registry
-# uses the canonical name for a method spelled as its alias. The value is the
+# uses the canonical name for a method spelled as its alias, or a method gives
+# the row positions of the rows an op keeps (arg_topk, arg_true). The value is the
 # registry leaf, looked up across every bucket - Series::value_counts returns a
 # frame, so its op is keyed dftu.frame.value_counts.
 FOLDS = {
@@ -74,6 +75,8 @@ FOLDS = {
         "max": "reduce",
         "min": "reduce",
         "value_counts": "value_counts",
+        "arg_topk": "top_k",
+        "arg_true": "filter",
     },
     "DataFrame": {"melt": "unpivot", "hash_partition": "partition_id"},
     "LazyFrame": {},
@@ -154,6 +157,7 @@ ALLOWLIST = {
     "LazyFrame": {
         "index_names",
         "with_index",
+        "to_front",
         "collect",
         "collect_group_state",
         "explain",
@@ -163,6 +167,8 @@ ALLOWLIST = {
         "schema",
         "output_schema",
         "has_undeclared_columns",
+        "holds_packed_columns",
+        "holds_untyped_columns",
         "status",
         "reduce_specs",
         "sink",
@@ -656,6 +662,9 @@ PY_ALLOWLIST = {
         "explain",
         "output_schema",
         "schema",
+        "has_undeclared_columns",
+        "holds_packed_columns",
+        "holds_untyped_columns",
         "set_index",
         "index_names",
         "with_index",
@@ -679,6 +688,10 @@ REACHED_AS = {
         "floordiv_scalar": "floordiv",
         "mod_scalar": "mod",
         "pow_scalar": "pow",
+        "floordiv_or_zero": "floordiv",
+        "mod_or_zero": "mod",
+        "floordiv_or_zero_scalar": "floordiv",
+        "mod_or_zero_scalar": "mod",
         "format64": "hex64_format",
         "parse64": "hex64_parse",
         "filter_gt": "ops",

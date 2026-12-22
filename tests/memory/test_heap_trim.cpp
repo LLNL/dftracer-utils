@@ -212,10 +212,11 @@ TEST_CASE("cached span scenario" * doctest::skip()) {
     worker.join();
 
     REQUIRE(seen.size() == 6);
-    const std::size_t heap = HEAP_PAGE_SIZE;
-    const std::size_t span = HEAP_SPAN_SIZE;
-    CHECK(seen[0] - base == heap + 2 * span);
-    CHECK(seen[1] - base == heap + 2 * span);
+    // The heap page, two span headers and the pages of the four runs: a span
+    // counts only the pages it hands out.
+    const std::size_t held = (1 + 2 + 4 * 16) * HEAP_PAGE_SIZE;
+    CHECK(seen[0] - base == held);
+    CHECK(seen[1] - base == held);
     CHECK(seen[2] - base == 3 * HEAP_PAGE_SIZE);
     CHECK(seen[3] - base == (1 + 49 + 17) * HEAP_PAGE_SIZE);
     CHECK(seen[4] - base == (1 + 49 + 17) * HEAP_PAGE_SIZE);

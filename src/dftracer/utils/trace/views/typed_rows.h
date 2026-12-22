@@ -81,19 +81,22 @@ struct FieldRead;
 template <typename T, trace::index::FixedString PATH, typename... Options>
 struct FieldRead<trace::index::Field<T, PATH, Options...>> {
     static void read(json::Value& root, T& out) {
-        auto fill = [&out](json::Value& e) {
-            if constexpr (trace::index::detail::Unwrap<T>::OPTIONAL) {
-                typename trace::index::detail::Unwrap<T>::type v{};
-                if (!convert(e, v)) return false;
-                out = std::move(v);
-            } else {
-                T v{};
-                if (!convert(e, v)) return false;
-                out = std::move(v);
-            }
-            return true;
+        using Unwrap = trace::index::detail::Unwrap<T>;
+        if constexpr (Unwrap::OPTIONAL)
+            read_as<typename Unwrap::type>(root, out);
+        else
+            read_as<T>(root, out);
+    }
+
+    template <typename V>
+    static void read_as(json::Value& root, T& out) {
+        auto read_one = [](json::Value& e) -> dstd::Optional<V> {
+            V v{};
+            if (!convert(e, v)) return dstd::nullopt;
+            return v;
         };
-        json::at_path(root, PATH.view(), fill);
+        auto got = json::at_raw_path(root, PATH.view(), read_one);
+        if (got && *got) out = std::move(**got);
     }
 };
 

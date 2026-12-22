@@ -55,7 +55,9 @@ class Executor {
     /// Registers a waiter suspended on an awaitable that only another party can
     /// finish, so shutdown can cancel it. Register once the
     /// waiter is queued and before its lock is released, and unpark() the
-    /// returned entry from await_resume. The default returns null and the
+    /// returned entry from await_resume. An awaitable whose lock a shutdown
+    /// takes registers before it locks and queues, and reads the owner's cancel
+    /// flag again once queued. The default returns null and the
     /// waiter is never cancelled.
     virtual detail::ParkNode* park(void* /*waiter*/,
                                    detail::ParkCancelFn) noexcept {

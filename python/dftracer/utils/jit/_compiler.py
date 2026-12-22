@@ -301,6 +301,26 @@ def out_name(decl: AnyMap, comp: int) -> str:
     return f"v{comp}"
 
 
+def row_buffers(attr: str, decl: AnyMap) -> list[tuple[str, str]]:
+    """The (name, C type) of each per-batch row buffer of one accumulator."""
+    bufs: list[tuple[str, str]] = []
+    for idx, kt in enumerate(decl.key_types):
+        bufs.append((f"_k{idx}_{attr}", key_type(kt.dft).ctype))
+    for c, m in enumerate(decl.values):
+        bufs.append((f"_v{c}_{attr}", kind_type(m.elem).ctype))
+        if decl.is_product:
+            bufs.append((f"_o{c}_{attr}", "uint8_t"))
+        if m.needs_by:
+            bufs.append((f"_b{c}_{attr}", "double"))
+    return bufs
+
+
+def row_bytes(attr: str, ctype: str) -> str:
+    """The C size of one row buffer of ``attr`` at its current capacity, the
+    size its host alloc took and its host free passes."""
+    return f"sizeof({ctype}) * (size_t)(_cap_{attr} ? _cap_{attr} : 1u)"
+
+
 class _Update(NamedTuple):
     """One merge-inferable update to a plain-container field: its ``form``
     (``sum``, ``max``, ``min``, ``add`` or ``append``), the key and value
@@ -3071,16 +3091,10 @@ class Compiler:
 
     def _grow_rows(self, attr: str, decl: AnyMap) -> list[str]:
         """Room for one more row of ``attr``: a loop appends an unknown number of
-        rows per event, so the batch-sized buffers grow when they fill."""
-        bufs: list[tuple[str, str]] = []
-        for idx, kt in enumerate(decl.key_types):
-            bufs.append((f"_k{idx}_{attr}", key_type(kt.dft).ctype))
-        for c, m in enumerate(decl.values):
-            bufs.append((f"_v{c}_{attr}", kind_type(m.elem).ctype))
-            if decl.is_product:
-                bufs.append((f"_o{c}_{attr}", "uint8_t"))
-            if m.needs_by:
-                bufs.append((f"_b{c}_{attr}", "double"))
+        rows per event, so the batch-sized buffers grow when they fill. Each
+        buffer grows on the host heap; a refusal frees the new ones and keeps
+        the old, so every buffer keeps the capacity its free passes."""
+        bufs = row_buffers(attr, decl)
         fail = (
             f'{{ _st = dftu_fail(ctx, DFTU_E_NO_MEMORY, "out of memory"); _unw = 1; '
             f"goto {self._target()}; }}"
@@ -3089,13 +3103,25 @@ class Compiler:
             f"    if (_n_{attr} >= _cap_{attr}) {{",
             f"        if (_cap_{attr} > 0x3fffffffu) {fail}",
             f"        uint32_t _nc = _cap_{attr} ? _cap_{attr} * 2u : 64u;",
-            "        void* _gp;",
+            "        int _gok = 1;",
         ]
-        for name, ctype in bufs:
+        for idx, (_, ctype) in enumerate(bufs):
             lines += [
-                f"        _gp = realloc({name}, sizeof({ctype}) * (size_t)_nc);",
-                f"        if (!_gp) {fail}",
-                f"        {name} = ({ctype}*)_gp;",
+                f"        {ctype}* _g{idx} = ({ctype}*)dftu_jit_alloc(host, "
+                f"sizeof({ctype}) * (size_t)_nc);",
+                f"        if (!_g{idx}) _gok = 0;",
+            ]
+        lines.append("        if (!_gok) {")
+        for idx, (_, ctype) in enumerate(bufs):
+            lines.append(
+                f"            dftu_jit_free(host, _g{idx}, sizeof({ctype}) * (size_t)_nc);"
+            )
+        lines += [f"            {fail}", "        }"]
+        for idx, (name, ctype) in enumerate(bufs):
+            lines += [
+                f"        std::memcpy(_g{idx}, {name}, sizeof({ctype}) * (size_t)_n_{attr});",
+                f"        dftu_jit_free(host, {name}, {row_bytes(attr, ctype)});",
+                f"        {name} = _g{idx};",
             ]
         lines += [f"        _cap_{attr} = _nc;", "    }"]
         return lines

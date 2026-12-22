@@ -96,9 +96,11 @@ struct WalkState {
     String* path;
     std::uint64_t count = 0;
     bool stopped = false;
+    /// A child that is gone between the listing and its stat is an error.
+    bool strict = false;
 };
 
-Expected<void, Error> walk_children(Dir& dir, WalkState& state) {
+Expected<void, Error> walk_children(const Dir& dir, WalkState& state) {
     const std::size_t parent_size = state.path->size();
     Listing listing;
     const Expected<void, Error> listed =
@@ -111,7 +113,9 @@ Expected<void, Error> walk_children(Dir& dir, WalkState& state) {
         if (kind == FileKind::Unknown) {
             const Expected<FileStat, Error> found = dir.lstat(name);
             if (!found) {
-                if (found.error().is(Condition::NotFound)) continue;
+                if (found.error().is(Condition::NotFound) && !state.strict) {
+                    continue;
+                }
                 return Unexpected(found.error());
             }
             kind = found->kind;
@@ -398,6 +402,26 @@ Expected<bool, Error> rename_no_replace(PathView from, PathView to) {
     return Unexpected(errno_error(error, from.str(), to.str()));
 }
 
+Expected<void, Error> rename_exchange(PathView a, PathView b) {
+    const PathCString first(a.str());
+    const PathCString second(b.str());
+#if defined(__APPLE__)
+    const int status = ::renamex_np(first.c_str(), second.c_str(), RENAME_SWAP);
+#else
+    const int status = ::renameat2(AT_FDCWD, first.c_str(), AT_FDCWD,
+                                   second.c_str(), RENAME_EXCHANGE);
+#endif
+    if (status == 0) return {};
+    const int error = errno;
+    if (error == EINVAL || error == ENOSYS || error == ENOTSUP) {
+        return Unexpected(
+            Error(Condition::Unsupported,
+                  make_message(a.str(), b.str(),
+                               "the file system cannot swap two entries")));
+    }
+    return Unexpected(errno_error(error, a.str(), b.str()));
+}
+
 Expected<void, Error> copy_file(PathView from, PathView to, CopyMode mode) {
     const PathCString source(from.str());
     const PathCString target(to.str());
@@ -499,13 +523,13 @@ Expected<Path, Error> absolute(PathView path) {
 
 Expected<Path, Error> canonical(PathView path) {
     const PathCString name(path.str());
-    char* resolved = ::realpath(name.c_str(), nullptr);
-    if (resolved == nullptr) {
+    // Not a null buffer: in a forked child under TSan, realpath is the oldest
+    // one of glibc, which refuses it.
+    char resolved[PATH_MAX];
+    if (::realpath(name.c_str(), resolved) == nullptr) {
         return Unexpected(errno_error(errno, path.str()));
     }
-    Path out(resolved);
-    std::free(resolved);
-    return out;
+    return Path(resolved);
 }
 
 Expected<String, Error> read_file(PathView path) {
@@ -777,6 +801,16 @@ Expected<std::uint64_t, Error> walk(
     Expected<Dir, Error> dir = open_dir_nofollow(AT_FDCWD, bytes, bytes);
     if (!dir) return Unexpected(dir.error());
     const Expected<void, Error> below = walk_children(*dir, state);
+    if (!below) return Unexpected(below.error());
+    return state.count;
+}
+
+Expected<std::uint64_t, Error> walk_strict(
+    const Dir& dir, PathView shown,
+    FunctionRef<WalkAction(PathView path, FileKind kind)> fn) {
+    String path(strip_trailing_separators(shown.str()));
+    WalkState state{fn, &path, 0, false, true};
+    const Expected<void, Error> below = walk_children(dir, state);
     if (!below) return Unexpected(below.error());
     return state.count;
 }

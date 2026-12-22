@@ -22,11 +22,20 @@ dstd::StringView bytes_of(dstd::Span<const std::uint8_t> bytes) {
 }
 }  // namespace
 
-std::uint32_t AggregationFold::agg_id(dstd::StringView text) {
-    auto id = agg_intern_->intern.try_get_or_insert(text);
-    if (id) return *id;
-    if (!error_) error_.emplace(id.error());
-    return NO_ID;
+dstd::Result<void> AggregationFold::continue_file(
+    const trace::index::Snapshot& snapshot, const trace::index::FileRef& file) {
+    dstd::HashMap<std::uint32_t, dstd::String> held;
+    auto read = trace::index::agg_file_texts(snapshot, file, held);
+    if (!read) return read.error();
+    for (const auto& [id, text] : held) {
+        if (texts_->insert_at_id(id, text) ==
+            dstd::StringIntern::InsertStatus::Ok)
+            continue;
+        return common::make_error<
+            "aggregation dictionary: {} has the invalid id {}">(
+            common::ErrorCode::Parse, file.path(), id);
+    }
+    return {};
 }
 
 std::uint32_t AggregationFold::root_id(dstd::Vector<std::uint32_t>& cache,
@@ -41,7 +50,7 @@ std::uint32_t AggregationFold::root_id(dstd::Vector<std::uint32_t>& cache,
                                 : build_intern_->resolve(build_id);
     dstd::String storage;
     if (lower) text = trace::internal::to_lower_ascii(text, storage);
-    const std::uint32_t id = agg_id(text);
+    const std::uint32_t id = texts_->get_or_insert(text);
     if (cacheable) cache[build_id] = id;
     return id;
 }
@@ -56,11 +65,11 @@ void AggregationFold::add_to_partial(const trace::views::detail::FoldEvent& ev,
         kind == last_kind_) {
         at = last_slot_;
     } else {
-        if (empty_id_ == NO_ID) empty_id_ = agg_id("");
+        if (empty_id_ == NO_ID) empty_id_ = texts_->get_or_insert("");
         std::uint32_t extra = empty_id_;
         if (has_extra) {
             extra_values(acc, config_, extra_buf_);
-            extra = agg_id(extra_buf_);
+            extra = texts_->get_or_insert(extra_buf_);
         }
         const SlotKey key{root_id(cat_ids_, ev.cat_id, true),
                           root_id(name_ids_, ev.name_id, false),
@@ -101,7 +110,7 @@ void AggregationFold::add_to_file_partial(
     PartialKind kind) {
     std::uint32_t file = NO_ID;
     if (ev.fhash_id != NO_ID) {
-        if (empty_id_ == NO_ID) empty_id_ = agg_id("");
+        if (empty_id_ == NO_ID) empty_id_ = texts_->get_or_insert("");
         file = root_id(fhash_ids_, ev.fhash_id, false);
         if (file == empty_id_) file = NO_ID;
     }
@@ -313,7 +322,6 @@ dstd::Result<void> AggregationFold::merge(trace::views::detail::Fold& other) {
     state_.max_time_bucket =
         std::max(state_.max_time_bucket, os.max_time_bucket);
     state_.events_processed += os.events_processed;
-    if (!error_ && o.error_) error_.emplace(*o.error_);
 
     close_chunk();
     o.close_chunk();
@@ -333,15 +341,13 @@ dstd::Result<void> AggregationFold::merge(trace::views::detail::Fold& other) {
     return {};
 }
 
-dstd::Result<void> AggregationFold::write(trace::index::FileBuild& build) {
+void AggregationFold::write(trace::index::FileBuild& build) {
     if (!has_file_) {
         dstd::fatal(
             "an aggregation fold writes the data of one file, and has none");
     }
-    if (error_) return *error_;
     close_chunk();
     finish_rows(build);
-    return {};
 }
 
 void AggregationFold::write_through(trace::index::FileBuild& build) {
@@ -352,8 +358,7 @@ void AggregationFold::write_through(trace::index::FileBuild& build) {
 void AggregationFold::finish_rows(trace::index::FileBuild& build) {
     put_closed(build);
     for (const std::uint32_t id : referenced_)
-        trace::index::put_agg_dictionary_entry(build, id,
-                                               agg_intern_->intern.resolve(id));
+        trace::index::put_agg_dictionary_entry(build, id, texts_->resolve(id));
     build.finish(trace::index::store::IndexExtension::Agg,
                  config_.params_hash());
     referenced_.clear();

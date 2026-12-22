@@ -14,9 +14,15 @@ namespace dftracer::utils::dataframe {
 /// type of the two (Bool + Bool is an or, Bool * Bool an and, Bool - Bool is
 /// refused); an integer overflow wraps. Invalid (empty) when the types or the
 /// lengths do not fit.
-Series add(const Series& a, const Series& b);
-Series sub(const Series& a, const Series& b);
-Series mul(const Series& a, const Series& b);
+inline Series add(const Series& a, const Series& b) {
+    return Series{dftu_series_add(a.handle(), b.handle())};
+}
+inline Series sub(const Series& a, const Series& b) {
+    return Series{dftu_series_sub(a.handle(), b.handle())};
+}
+inline Series mul(const Series& a, const Series& b) {
+    return Series{dftu_series_mul(a.handle(), b.handle())};
+}
 
 /// How many add, sub or mul calls have read two SELECTION columns through
 /// their shared row list, with no copy of either first, since a test called
@@ -27,7 +33,9 @@ void count_row_list_runs() noexcept;
 /// Elementwise a / b in the result type of @ref add. Floats divide with SIMD;
 /// integers use a scalar loop where a zero divisor gives 0 and the minimum over
 /// -1 wraps. Python's true division widens integers to Float64 first.
-Series div(const Series& a, const Series& b);
+inline Series div(const Series& a, const Series& b) {
+    return Series{dftu_series_div(a.handle(), b.handle())};
+}
 
 /// Elementwise arithmetic against a broadcast scalar: a + value / a - value /
 /// a * value, with numpy's weak-scalar rule: an int keeps the column's type
@@ -54,9 +62,9 @@ inline Series div_scalar(const Series& a, T value) {
 /// arithmetic_extra.cpp) in numpy's result type, Int8 for two Bool columns and
 /// the weak-scalar rule of @ref add_scalar for a scalar; an integer result
 /// wraps. A zero integer divisor and a negative integer exponent are null.
-Series floordiv(const Series& a, const Series& b);
-Series mod(const Series& a, const Series& b);
-Series pow(const Series& a, const Series& b);
+inline Series pow(const Series& a, const Series& b) {
+    return Series{dftu_series_pow(a.handle(), b.handle())};
+}
 template <class T>
 inline Series floordiv_scalar(const Series& a, T value, bool reverse = false) {
     return Series{
@@ -71,6 +79,27 @@ template <class T>
 inline Series pow_scalar(const Series& a, T value, bool reverse = false) {
     return Series{
         dftu_series_pow_scalar(a.handle(), to_scalar(value), reverse)};
+}
+
+/// @ref Series::floordiv and @ref Series::mod, except that an integer result
+/// by a zero divisor is 0, as numpy and pandas' nullable integer arrays give.
+inline Series floordiv_or_zero(const Series& a, const Series& b) {
+    return Series{dftu_series_floordiv_or_zero(a.handle(), b.handle())};
+}
+inline Series mod_or_zero(const Series& a, const Series& b) {
+    return Series{dftu_series_mod_or_zero(a.handle(), b.handle())};
+}
+template <class T>
+inline Series floordiv_or_zero_scalar(const Series& a, T value,
+                                      bool reverse = false) {
+    return Series{dftu_series_floordiv_or_zero_scalar(
+        a.handle(), to_scalar(value), reverse)};
+}
+template <class T>
+inline Series mod_or_zero_scalar(const Series& a, T value,
+                                 bool reverse = false) {
+    return Series{
+        dftu_series_mod_or_zero_scalar(a.handle(), to_scalar(value), reverse)};
 }
 
 /// Nulls filled from the nearest present value before (ffill) or after

@@ -18,6 +18,7 @@
 #include <lustre/lustreapi.h>
 
 #include <cstdint>
+#include <mutex>
 #endif
 
 namespace dftracer::utils::common {
@@ -199,8 +200,15 @@ StripeInfo lustre_stripe([[maybe_unused]] dstd::PathView path) noexcept {
     const dstd::Path probe = probe_path(path);
     // The layout, not a single getstripe ioctl: a progressive file layout
     // (PFL) has several components with a stripe size each.
-    struct llapi_layout* layout =
-        llapi_layout_get_by_path(probe.c_str(), LLAPI_LAYOUT_GET_EXPECTED);
+    struct llapi_layout* layout = nullptr;
+    {
+        // liblustreapi keeps the last file system's default stripe in an
+        // unlocked static, so two calls at once can mix two file systems.
+        static std::mutex defaults_mutex;
+        std::lock_guard<std::mutex> lock(defaults_mutex);
+        layout =
+            llapi_layout_get_by_path(probe.c_str(), LLAPI_LAYOUT_GET_EXPECTED);
+    }
     if (!layout) return info;
     for (int rc = llapi_layout_comp_use(layout, LLAPI_LAYOUT_COMP_USE_FIRST);
          rc == 0;

@@ -89,6 +89,11 @@ class File {
     File& operator=(File&& other) noexcept;
 
     static Expected<File, Error> open(PathView path, OpenOptions options);
+    /// open() of @p name in the open directory @p dir, so a rename of the
+    /// directory's path does not change which file is opened. Caching::Bypass
+    /// is Condition::Unsupported here.
+    static Expected<File, Error> open_at(const File& dir, StringView name,
+                                         OpenOptions options);
 
     /// Takes ownership of @p handle, which must be an open file descriptor
     /// that nothing else closes. The File closes it.
@@ -161,6 +166,17 @@ class File {
     Expected<std::uint64_t, Error> size() const;
 
     Expected<fs::FileStat, Error> stat() const;
+    /// The metadata of @p name in this open directory, not following a final
+    /// symlink.
+    Expected<fs::FileStat, Error> stat_at(StringView name) const;
+    /// The number of names the file has, 0 once it was unlinked. A removed
+    /// directory on APFS keeps its count.
+    Expected<std::uint64_t, Error> link_count() const;
+    /// Removes the file @p name of this open directory.
+    Expected<void, Error> remove_at(StringView name) const;
+    /// Renames @p from to @p to, both in this open directory, replacing a
+    /// file that @p to names.
+    Expected<void, Error> rename_at(StringView from, StringView to) const;
 
     /// The metadata of an open @p handle that this call does not own.
     static Expected<fs::FileStat, Error> stat_of(NativeHandle handle);
@@ -171,6 +187,10 @@ class File {
     /// Takes the exclusive advisory lock (flock) without waiting. False when
     /// another open file holds it. The lock goes with @ref unlock or close.
     Expected<bool, Error> try_lock() const;
+
+    /// Takes the exclusive advisory lock (flock), waiting while another open
+    /// file holds it. The lock goes with @ref unlock or close.
+    Expected<void, Error> lock() const;
 
     Expected<void, Error> unlock() const;
 

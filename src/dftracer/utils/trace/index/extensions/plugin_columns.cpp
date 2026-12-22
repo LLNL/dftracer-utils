@@ -80,7 +80,7 @@ void PluginColumns::put(std::int32_t acc, Kind kind, std::uint64_t bits,
                         bool negative, bool big) {
     if (acc < 0) return;
     Acc& a = accs_[static_cast<std::size_t>(acc)];
-    if (a.never || a.kind == Kind::Mixed) return;
+    if (a.never || a.kind == Kind::Mixed || a.kind == Kind::Loose) return;
     if (a.kind == Kind::None) {
         a.kind = kind;
     } else if (a.kind != kind) {
@@ -101,6 +101,14 @@ void PluginColumns::put_uint(std::int32_t acc, std::uint64_t value) {
     put(acc, Kind::Int, value, false, value > INT64_TOP);
 }
 
+void PluginColumns::put_axis(std::int32_t acc, std::uint64_t value,
+                             bool loose) {
+    if (!loose) return put_uint(acc, value);
+    if (acc < 0) return;
+    Acc& a = accs_[static_cast<std::size_t>(acc)];
+    if (!a.never) a.kind = Kind::Loose;
+}
+
 void PluginColumns::put_id(std::int32_t acc, std::uint32_t id) {
     put(acc, Kind::String, id, false, false);
 }
@@ -118,10 +126,15 @@ void PluginColumns::add(
                     put_id(fixed_index(FxFhash), e.fhash_id);
                 if (e.hhash_id != NO_ID)
                     put_id(fixed_index(FxHhash), e.hhash_id);
-                put_uint(fixed_index(FxPid), e.pid);
-                put_uint(fixed_index(FxTid), e.tid);
-                put_uint(fixed_index(FxTs), e.ts);
-                if (e.has_dur) put_uint(fixed_index(FxDur), e.dur);
+                put_axis(fixed_index(FxPid), e.pid,
+                         is_loose(e.loose, LooseAxis::Pid));
+                put_axis(fixed_index(FxTid), e.tid,
+                         is_loose(e.loose, LooseAxis::Tid));
+                put_axis(fixed_index(FxTs), e.ts,
+                         is_loose(e.loose, LooseAxis::Ts));
+                const bool loose_dur = is_loose(e.loose, LooseAxis::Dur);
+                if (e.has_dur || loose_dur)
+                    put_axis(fixed_index(FxDur), e.dur, loose_dur);
             }
             for (const auto& [key, value] : e.args) {
                 const std::int32_t acc = arg_index(key, e.by_path);
@@ -149,7 +162,9 @@ PluginColumns::Taken PluginColumns::take() {
         const Kind kind = a.kind;
         if (kind == Kind::None) continue;
         const bool unsound = kind == Kind::Mixed || (a.big && a.negative);
-        if (unsound) {
+        if (kind == Kind::Loose) {
+            out.loose.push_back(a.path);
+        } else if (unsound) {
             out.mixed.push_back(a.path);
         } else {
             a.valid.resize(rows_, 0);

@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/build/file_admission.h>
 #include <dftracer/utils/trace/index/extensions/bloom_fold.h>
+#include <dftracer/utils/trace/index/extensions/catalog_fold.h>
 #include <dftracer/utils/trace/index/extensions/extension_registry.h>
 #include <dftracer/utils/trace/index/extensions/rowset_fold.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
@@ -26,28 +27,34 @@
 namespace dftracer::utils::trace::index::build {
 
 using trace::index::extensions::BloomFold;
+using trace::index::extensions::CatalogFold;
 using trace::index::extensions::RowSetFold;
 using trace::index::schemas::dft::agg::AggregationFold;
 
-struct ParsedIndexJob {
-    /// The file was not in the index before, so it has no old tier to clear.
-    bool fresh = false;
-    /// These are new members of a file the index holds: the keys add to it.
-    bool appended = false;
-    dstd::Path file_path;
+/// What the parse of one file gives the index.
+struct FileFolds {
     trace::index::gzip::GzipBuildArtifacts artifacts;
     // The folds' intern, destroyed after them.
     dstd::UniquePtr<dftracer::utils::dstd::StringIntern> intern;
     dstd::UniquePtr<BloomFold> bloom_fold;
     dstd::UniquePtr<RowSetFold> rowset_fold;
+    /// The path catalog of a build with no bloom tier.
+    dstd::UniquePtr<CatalogFold> catalog_fold;
     dstd::UniquePtr<AggregationFold> agg_fold;
     dstd::UniquePtr<trace::index::extensions::ExtensionBuilders>
         plugin_builders;
+    /// The schema the file was decoded with; written with its members.
+    const trace::index::RecordSchema* schema = nullptr;
+};
+
+struct ParsedIndexJob : FileFolds {
+    /// Set for new members of a file that this snapshot holds: the keys add to
+    /// it. Must outlive the job.
+    const trace::index::Snapshot* appended_to = nullptr;
+    dstd::Path file_path;
     bool success = true;
     /// Write only the bloom fold's tier; see IndexBuildBatchConfig::tier_only.
     bool tier_only = false;
-    /// The schema the file was decoded with; written with its members.
-    const trace::index::RecordSchema* schema = nullptr;
     dstd::String error_message;
 };
 
@@ -73,26 +80,26 @@ inline dstd::Result<void> fill_file_build(trace::index::FileBuild& build,
         auto written = job.bloom_fold->write(build);
         if (!written) return written.error();
     }
+    if (job.catalog_fold) {
+        auto written = job.catalog_fold->write(build);
+        if (!written) return written.error();
+    }
     if (job.plugin_builders) job.plugin_builders->write(build);
     if (job.rowset_fold) {
         auto written = job.rowset_fold->write(build);
         if (!written) return written.error();
     }
-    if (job.agg_fold) {
-        auto written = job.agg_fold->write(build);
-        if (!written) return written.error();
-    }
-    if (job.appended) {
+    if (job.agg_fold) job.agg_fold->write(build);
+    if (job.appended_to != nullptr) {
         // A row set frame holds the whole file, and these members are not in
         // it. Queries scan until a rebuild writes it again.
-        build.keep_older_copies();
+        build.keep_older_copies(*job.appended_to);
         build.clear(trace::index::store::IndexExtension::Rowset);
         return {};
     }
-    // A fresh file has no older copies. A rebuild renumbers the chunks, so a
-    // copy it does not write would describe old ones.
-    if (job.fresh) build.keep_older_copies();
-    if (job.tier_only || job.fresh) return {};
+    if (job.tier_only) return {};
+    // The build numbers the chunks anew, so a copy it does not write would
+    // describe other ones. Another process may have indexed a new file too.
     trace::index::clear_unwritten(build);
     return {};
 }
@@ -109,6 +116,7 @@ inline bool fill_index_job(trace::index::FileBuild& build, ParsedIndexJob& job,
     job.artifacts = {};
     job.bloom_fold.reset();
     job.rowset_fold.reset();
+    job.catalog_fold.reset();
     job.agg_fold.reset();
     job.plugin_builders.reset();
     job.intern.reset();

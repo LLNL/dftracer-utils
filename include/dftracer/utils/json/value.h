@@ -75,6 +75,15 @@ class Value {
     /// text of a name that holds an invalid escape.
     dstd::Optional<Value> find(dstd::StringView key);
 
+    /// As @ref find, but `key` is compared with the decoded name, and the
+    /// first member of that name wins whatever its spelling: a name written
+    /// with an escape (`"ph"`) is `ph`, and an earlier one beats a later
+    /// plain one. A line with no backslash before the member costs one look
+    /// at those bytes more than @ref find; a caller that knows the line holds
+    /// no backslash calls @ref find. On a child value that has already read,
+    /// it is @ref find.
+    dstd::Optional<Value> find_first(dstd::StringView key);
+
     /// Calls `fn` with each member name and value of an object, in order.
     /// Does nothing when this is not an object, or for a child value after
     /// @ref find or an earlier visit. The root value restarts instead, so
@@ -85,11 +94,20 @@ class Value {
     /// comes back empty.
     void for_each_member(dstd::FunctionRef<void(dstd::StringView, Value)> fn);
 
+    /// As @ref for_each_member, but stops at the first call of `fn` that
+    /// returns false. The members after it are not read.
+    void for_each_member_while(
+        dstd::FunctionRef<bool(dstd::StringView, Value)> fn);
+
     /// Calls `fn` with each element of an array, in order. Does nothing when
     /// this is not an array, or for a child value after an earlier visit. The
     /// value passed to `fn` is valid only inside that call, and `fn` must not
     /// read this value or its parent: such a read comes back empty.
     void for_each_element(dstd::FunctionRef<void(Value)> fn);
+
+    /// As @ref for_each_element, but stops at the first call of `fn` that
+    /// returns false. The elements after it are not read.
+    void for_each_element_while(dstd::FunctionRef<bool(Value)> fn);
 
     /// The integer, or empty when this is not an integer or does not fit
     /// int64. An unsigned integer past INT64_MAX is empty; read it with
@@ -124,6 +142,10 @@ class Value {
 
     bool fresh_for_read();
     bool restart_root();
+    template <class Fn>
+    void walk_members(Fn&& fn);
+    template <class Fn>
+    void walk_elements(Fn&& fn);
 
     static constexpr std::size_t STORAGE_SIZE = 24;
 

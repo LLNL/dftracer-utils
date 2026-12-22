@@ -89,6 +89,16 @@ std::int32_t open_inflate_stream(zng_stream& zs, int window_bits) {
     return zng_inflateInit2(&zs, window_bits);
 }
 
+std::int32_t run_inflate_stream(zng_stream& zs, int flush) {
+    return zng_inflate(&zs, flush);
+}
+
+std::int32_t reset_inflate_stream(zng_stream& zs) {
+    return zng_inflateReset(&zs);
+}
+
+void close_inflate_stream(zng_stream& zs) { zng_inflateEnd(&zs); }
+
 std::uint64_t zlib_checksum_streams_opened() {
     return CHECKSUM_STREAMS.load(std::memory_order_relaxed);
 }

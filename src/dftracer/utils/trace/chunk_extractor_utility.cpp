@@ -20,7 +20,7 @@ using fileio::ChunkWriterConfig;
 
 dstd::StringView event_of_line(dstd::StringView line) {
     dstd::StringView trimmed;
-    if (json::trim_and_validate(line, trimmed) && trimmed.size() > 8)
+    if (json::trim_and_validate_with_comma(line, trimmed) && trimmed.size() > 8)
         return trimmed;
     return {};
 }

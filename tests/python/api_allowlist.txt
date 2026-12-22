@@ -792,6 +792,9 @@ LazyFrame.group_by | python-semantics | plan step written in Python over native 
 LazyFrame.group_by_dynamic | python-semantics | plan step written in Python over native plan ops
 LazyFrame.head | python-semantics | plan step written in Python over native plan ops
 LazyFrame.head_by | python-semantics | plan step written in Python over native plan ops
+LazyFrame.has_undeclared_columns | python-semantics | accessor or shape property of the frame, not an op
+LazyFrame.holds_packed_columns | python-semantics | accessor or shape property of the frame, not an op
+LazyFrame.holds_untyped_columns | python-semantics | accessor or shape property of the frame, not an op
 LazyFrame.iloc | python-semantics | accessor or shape property of the frame, not an op
 LazyFrame.index_names | python-semantics | native method of the binding, the row index of the plan, not one registry op
 LazyFrame.interval | python-semantics | plan step written in Python over native plan ops

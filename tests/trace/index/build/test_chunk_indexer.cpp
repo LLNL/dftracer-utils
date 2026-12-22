@@ -230,6 +230,121 @@ TEST_SUITE("ChunkIndexer") {
         dstd::fs::remove_all(test_dir).discard();
     }
 
+    TEST_CASE("ChunkIndexer - A loose pid or tid stores no bloom") {
+        dstd::Path test_dir =
+            dftu_utils_test::make_unique_test_path("test_chunk_indexer_loose");
+        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
+
+        dstd::Path plain_path = dstd::PathView(test_dir) / "loose.trace";
+        {
+            dftu_utils_test::FileOut ofs(plain_path);
+            // A scan matches pid 77.5 by pid > 77 and tid -8 by tid < 0; the
+            // reads below give 0 for them.
+            ofs << R"({"name":"read","cat":"POSIX","pid":77.5,"tid":5,"ts":1000,"dur":5,"ph":1,"args":{}})"
+                << "\n";
+            ofs << R"({"name":"read","cat":"POSIX","pid":3,"tid":-8,"ts":2000,"dur":5,"ph":1,"args":{}})"
+                << "\n";
+            ofs.close();
+        }
+        auto [gz_path, uncompressed_size] =
+            gzip_plain_trace(dstd::String(plain_path.str()));
+
+        ChunkIndexerConfig config;
+        config.expected_entries_per_chunk = 100;
+        ChunkIndexer indexer;
+        auto output = dftu_utils_test::ok(
+            indexer(make_input(gz_path, uncompressed_size, config)).get());
+
+        CHECK(output.events_processed == 2);
+        CHECK(output.bloom_filters.count("pid") == 0);
+        CHECK(output.bloom_filters.count("tid") == 0);
+        REQUIRE(output.skipped_blooms.size() == 2);
+        CHECK(output.skipped_blooms[0] == "pid");
+        CHECK(output.skipped_blooms[1] == "tid");
+        const dstd::StringView names[] = {"read"};
+        check_bloom_has(output, "name", names);
+
+        dstd::fs::remove_all(test_dir).discard();
+    }
+
+    TEST_CASE(
+        "ChunkIndexer - A whole number spelled with a fraction or an "
+        "exponent keeps the bloom") {
+        dstd::Path test_dir =
+            dftu_utils_test::make_unique_test_path("test_chunk_indexer_whole");
+        REQUIRE(dstd::fs::create_directories(test_dir).has_value());
+
+        dstd::Path plain_path = dstd::PathView(test_dir) / "whole.trace";
+        {
+            dftu_utils_test::FileOut ofs(plain_path);
+            ofs << R"({"name":"read","cat":"POSIX","pid":7.7e1,"tid":5,"ts":1e3,"dur":5.0,"ph":1,"args":{}})"
+                << "\n";
+            ofs << R"({"name":"read","cat":"POSIX","pid":3,"tid":8.0,"ts":2000,"dur":5,"ph":1,"args":{}})"
+                << "\n";
+            ofs.close();
+        }
+        auto [gz_path, uncompressed_size] =
+            gzip_plain_trace(dstd::String(plain_path.str()));
+
+        ChunkIndexerConfig config;
+        config.expected_entries_per_chunk = 100;
+        ChunkIndexer indexer;
+        auto output = dftu_utils_test::ok(
+            indexer(make_input(gz_path, uncompressed_size, config)).get());
+
+        CHECK(output.events_processed == 2);
+        CHECK(output.skipped_blooms.empty());
+        const std::int64_t pids[] = {77, 3};
+        const std::int64_t tids[] = {5, 8};
+        check_bloom_has_ints(output, "pid", pids);
+        check_bloom_has_ints(output, "tid", tids);
+        CHECK(output.statistics.min_timestamp_us == 1000);
+        CHECK(output.statistics.duration_count == 2);
+
+        dstd::fs::remove_all(test_dir).discard();
+    }
+
+    TEST_CASE("ChunkIndexer - A value with no hash stores no bloom") {
+        // A scan with no index matches these rows (`level == ""`, `level >
+        // 1e300`, `level is null`, `level.a == 5`), and a bloom of the hashed
+        // values would prune them.
+        const dstd::StringView values[] = {"[5]", R"({"a":5})", "null", R"("")",
+                                           "1e400"};
+        for (const dstd::StringView value : values) {
+            CAPTURE(value);
+            dstd::Path test_dir = dftu_utils_test::make_unique_test_path(
+                "test_chunk_indexer_nohash");
+            REQUIRE(dstd::fs::create_directories(test_dir).has_value());
+            dstd::Path plain_path = dstd::PathView(test_dir) / "nohash.trace";
+            {
+                dftu_utils_test::FileOut ofs(plain_path);
+                ofs << R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1,"dur":5,"ph":1,"args":{"level":3,"io":{"size":4}}})"
+                    << "\n";
+                ofs << R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":2,"dur":5,"ph":1,"args":{"level":)"
+                    << value << R"(,"io":{"size":)" << value << "}}}\n";
+                ofs.close();
+            }
+            auto [gz_path, uncompressed_size] =
+                gzip_plain_trace(dstd::String(plain_path.str()));
+
+            ChunkIndexerConfig config;
+            config.expected_entries_per_chunk = 100;
+            config.extra_dimensions = {"level", "io.size"};
+            ChunkIndexer indexer;
+            auto output = dftu_utils_test::ok(
+                indexer(make_input(gz_path, uncompressed_size, config)).get());
+
+            CHECK(output.events_processed == 2);
+            for (const dstd::StringView dim : {"level", "io.size"}) {
+                CAPTURE(dim);
+                CHECK(output.bloom_filters.count(dstd::String(dim)) == 0);
+                CHECK(std::count(output.skipped_blooms.begin(),
+                                 output.skipped_blooms.end(), dim) == 1);
+            }
+            dstd::fs::remove_all(test_dir).discard();
+        }
+    }
+
     TEST_CASE("ChunkIndexer - A missing file is an error") {
         dstd::String test_dir = "test_chunk_indexer_missing";
         dstd::fs::create_directories(test_dir).discard();

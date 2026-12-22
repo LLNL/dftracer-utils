@@ -10,6 +10,10 @@ namespace dftracer::utils::memory::detail {
 
 inline constexpr std::size_t HEAP_PAGE_SIZE = std::size_t{64} << 10;
 inline constexpr std::size_t HEAP_SPAN_SIZE = std::size_t{4} << 20;
+/// The pages a thread heap backs for the fatal allocations no reservation
+/// admits: its heap page, a span header and the pages of its small classes.
+/// The fallible cap leaves this room for each heap.
+inline constexpr std::size_t HEAP_FATAL_PAGES = 5;
 inline constexpr std::size_t SMALL_MAX = std::size_t{32} << 10;
 inline constexpr std::size_t SMALL_MAX_ALIGN = 64;
 inline constexpr std::size_t MEDIUM_MAX = std::size_t{1} << 20;

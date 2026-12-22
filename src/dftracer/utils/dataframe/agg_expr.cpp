@@ -39,7 +39,7 @@ dstd::Result<Series> computed_key(const Expr& key,
                                   dstd::Span<const Series* const> inputs) {
     constexpr std::int64_t WINDOW = std::int64_t{1} << 16;
     const std::int64_t n = inputs.empty() ? 0 : inputs[0]->length();
-    if (memory::config().hard_cap == 0) return eval(key, inputs);
+    if (memory::explicit_hard_cap() == 0) return eval(key, inputs);
     dstd::Result<ExprWindows> windows =
         ExprWindows::compile(dstd::Span<const Expr>(&key, 1), inputs);
     if (!windows) return windows.error();

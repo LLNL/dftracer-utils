@@ -177,7 +177,7 @@ _AST_STR_REPLACE, _AST_STR_SLICE, _AST_IS_IN, _AST_SELECT = 16, 17, 18, 19
 _AST_STR_PRED_COL, _AST_STR_REPLACE_COL, _AST_LIT_S = 23, 24, 25
 
 
-_AST_UDF = 26
+_AST_UDF, _AST_LIT_NULL, _AST_LIT_B = 26, 27, 28
 
 
 _AST_IS_NULL, _AST_CMP_EXPR, _AST_STR_FN = 20, 21, 22
@@ -469,22 +469,23 @@ class Expr(_Namespaces):
             first, second = (other, self) if reverse else (self, other)
             return ColumnOpNode(first, ColumnOp(f"dftu.series.{name}", second))
         if isinstance(other, bool) or not isinstance(other, (int, float)):
-            raise TypeError(f"{name}: expected a column expr or a number, got {other!r}")
+            shown = name.split("_or_zero")[0]
+            raise TypeError(f"{shown}: expected a column expr or a number, got {other!r}")
         return ColumnOpNode(
             self, ColumnOp(f"dftu.series.{name}_scalar", None, other, 1 if reverse else 0)
         )
 
     def __floordiv__(self, other: object) -> Expr:
-        return self._series_arith("floordiv", other)
+        return self._series_arith("floordiv_or_zero", other)
 
     def __rfloordiv__(self, other: object) -> Expr:
-        return self._series_arith("floordiv", other, True)
+        return self._series_arith("floordiv_or_zero", other, True)
 
     def __mod__(self, other: object) -> Expr:
-        return self._series_arith("mod", other)
+        return self._series_arith("mod_or_zero", other)
 
     def __rmod__(self, other: object) -> Expr:
-        return self._series_arith("mod", other, True)
+        return self._series_arith("mod_or_zero", other, True)
 
     def __pow__(self, other: object) -> Expr:
         return self._series_arith("pow", other)
@@ -493,12 +494,14 @@ class Expr(_Namespaces):
         return self._series_arith("pow", other, True)
 
     def floordiv(self, other: Expr | int | float) -> Expr:
-        """Floor division (Python semantics); ``//``."""
-        return self._series_arith("floordiv", other)
+        """Floor division (Python semantics); ``//``. An integer zero
+        divisor gives 0, as pandas' nullable integers do."""
+        return self._series_arith("floordiv_or_zero", other)
 
     def mod(self, other: Expr | int | float) -> Expr:
-        """Remainder with the sign of the divisor (Python semantics); ``%``."""
-        return self._series_arith("mod", other)
+        """Remainder with the sign of the divisor (Python semantics); ``%``.
+        An integer zero divisor gives 0, as pandas' nullable integers do."""
+        return self._series_arith("mod_or_zero", other)
 
     def pow(self, exponent: Expr | int | float) -> Expr:
         """This expression raised to ``exponent``; ``**``."""
@@ -1607,7 +1610,7 @@ def resolve_selectors(
 
 
 class Lit(Expr):
-    def __init__(self, value: Scalar | str) -> None:
+    def __init__(self, value: Scalar | str | None) -> None:
         self.value = value
 
 
@@ -1910,8 +1913,10 @@ def col(name: str) -> Expr:
     return Col(name)
 
 
-def lit(value: Scalar | str) -> Expr:
-    """A scalar literal (kept distinct from a column name, Polars-style)."""
+def lit(value: Scalar | str | None) -> Expr:
+    """A scalar literal (kept distinct from a column name, Polars-style).
+    ``lit(None)`` is a null of the type of the select arm beside it
+    (``when(c).then(col("x")).otherwise(lit(None))``) or of a cast around it."""
     return Lit(value)
 
 
@@ -2561,7 +2566,7 @@ class Udf:
         origin: str = "",
     ) -> None:
         self._name = name
-        self._handle = handle
+        self._handle: _ext._UdfHandle | None = handle
         self._owning = owning
         self._closed = False
         self._func = func
@@ -2592,6 +2597,9 @@ class Udf:
         if not self._owning or self._closed:
             return
         self._closed = True
+        # The handle holds the Python function, whose globals can hold this
+        # object: a cycle that the garbage collector cannot see.
+        self._handle = None
         if _OWNED_UDFS.get(self._name) is self:
             del _OWNED_UDFS[self._name]
             _ext.udf_unregister(self._name)
@@ -2603,9 +2611,10 @@ class Udf:
         self.close()
 
     def __call__(self, *args: Value | Expr) -> Expr:
-        if self._closed:
+        handle = self._handle
+        if handle is None:
             raise RuntimeError(f"udf {self._name!r} is closed")
-        return _Udf(self._name, self._handle, tuple(wrap(a) for a in args))
+        return _Udf(self._name, handle, tuple(wrap(a) for a in args))
 
     def __repr__(self) -> str:
         return f"Udf({self._name!r})"
@@ -2839,8 +2848,8 @@ class _When:
     def __init__(self, cond: Expr) -> None:
         self._cond = cond
 
-    def then(self, value: Expr | int | float) -> _Then:
-        return _Then(self._cond, wrap(value))
+    def then(self, value: Expr | int | float | None) -> _Then:
+        return _Then(self._cond, _arm(value))
 
 
 class _Then:
@@ -2850,8 +2859,13 @@ class _Then:
         self._cond = cond
         self._value = value
 
-    def otherwise(self, value: Expr | int | float) -> Expr:
-        return Select(self._cond, self._value, wrap(value))
+    def otherwise(self, value: Expr | int | float | None) -> Expr:
+        return Select(self._cond, self._value, _arm(value))
+
+
+def _arm(value: Expr | int | float | None) -> Expr:
+    """A select arm; ``None`` is ``lit(None)``."""
+    return Lit(None) if value is None else wrap(value)
 
 
 def where(table: Frame, pred: Expr | str) -> Frame:
@@ -2921,10 +2935,11 @@ def when(cond: Expr) -> _When:
     return _When(as_expr(cond))
 
 
-def if_else(cond: Expr, a: Expr | int | float, b: Expr | int | float) -> Expr:
+def if_else(cond: Expr, a: Expr | int | float | None, b: Expr | int | float | None) -> Expr:
     """``a`` where ``cond`` holds, else ``b``, per row (numpy ``where`` over
-    expressions; the frame filter keeps the name ``where``)."""
-    return Select(as_expr(cond), wrap(a), wrap(b))
+    expressions; the frame filter keeps the name ``where``). ``None`` is
+    ``lit(None)``, as in ``when(...).then(...).otherwise(...)``."""
+    return Select(as_expr(cond), _arm(a), _arm(b))
 
 
 class _FAccessor:
@@ -2967,7 +2982,10 @@ F.any = Wildcard()
 # type inference, CSE, and lowering, so every consumer gets the same engine.
 def emit_ast(expr: Expr, resolve: Callable[[str], int], ast: list[tuple[object, ...]]) -> None:
     if isinstance(expr, Lit):
-        if isinstance(expr.value, str):
+        if expr.value is None:
+            # The engine gives it the type of the select arm or cast around it.
+            ast.append((_AST_LIT_NULL,))
+        elif isinstance(expr.value, str):
             ast.append((_AST_LIT_S, expr.value))
         elif isinstance(expr.value, float):
             ast.append((_AST_LIT_F, float(expr.value)))
@@ -3070,8 +3088,18 @@ def emit_ast(expr: Expr, resolve: Callable[[str], int], ast: list[tuple[object, 
         ast.append((_AST_STR_SLICE, expr.start, expr.length))
     elif isinstance(expr, Select):
         emit_ast(expr.cond, resolve, ast)
-        emit_ast(expr.a, resolve, ast)
-        emit_ast(expr.b, resolve, ast)
+        for arm, other in ((expr.a, expr.b), (expr.b, expr.a)):
+            # A bool arm beside a bare null is a Bool literal, so the select
+            # is Bool; beside a typed arm it stays an integer literal.
+            if (
+                isinstance(arm, Lit)
+                and isinstance(arm.value, bool)
+                and isinstance(other, Lit)
+                and other.value is None
+            ):
+                ast.append((_AST_LIT_B, int(arm.value)))
+            else:
+                emit_ast(arm, resolve, ast)
         ast.append((_AST_SELECT,))
     elif isinstance(expr, IsNull):
         emit_ast(expr.arg, resolve, ast)

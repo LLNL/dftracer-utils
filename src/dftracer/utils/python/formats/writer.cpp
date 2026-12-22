@@ -62,12 +62,6 @@ PyTypeObject g_object_type = {
 template <class F>
 PyTypeObject g_array_type = {
     .ob_base = PyVarObject_HEAD_INIT(nullptr, 0).tp_name = nullptr};
-template <class F>
-dstd::String g_writer_name;
-template <class F>
-dstd::String g_object_name;
-template <class F>
-dstd::String g_array_name;
 
 class BusyScope {
    public:
@@ -563,10 +557,9 @@ PyMethodDef g_array_methods[] = {
     {nullptr, nullptr, 0, nullptr}};
 
 template <class F>
-void fill_builder_type(PyTypeObject &type, dstd::String &name, const char *leaf,
+void fill_builder_type(PyTypeObject &type, const char *name,
                        PyMethodDef *methods, const char *doc) {
-    name = dstd::String("dftracer.utils.formats.") + F::NAME + "." + leaf;
-    type.tp_name = name.c_str();
+    type.tp_name = name;
     type.tp_basicsize = sizeof(BuilderObject<F>);
     type.tp_dealloc = Builder_dealloc<F>;
     type.tp_flags = Py_TPFLAGS_DEFAULT;
@@ -578,10 +571,8 @@ void fill_builder_type(PyTypeObject &type, dstd::String &name, const char *leaf,
 
 template <class F>
 int init_writer(PyObject *m) {
-    g_writer_name<F> =
-        dstd::String("dftracer.utils.formats.") + F::NAME + ".Writer";
     PyTypeObject &writer = g_writer_type<F>;
-    writer.tp_name = g_writer_name<F>.c_str();
+    writer.tp_name = TYPE_NAME<F, "Writer">.data;
     writer.tp_basicsize = sizeof(WriterObject<F>);
     writer.tp_dealloc = Writer_dealloc<F>;
     writer.tp_flags = Py_TPFLAGS_DEFAULT;
@@ -605,14 +596,14 @@ int init_writer(PyObject *m) {
     writer.tp_new = Writer_new<F>;
     dstd::String prefix(F::TYPE_PREFIX);
     if (register_type(m, &writer, (prefix + "Writer").c_str()) < 0) return -1;
-    fill_builder_type<F>(g_object_type<F>, g_object_name<F>, "ObjectBuilder",
+    fill_builder_type<F>(g_object_type<F>, TYPE_NAME<F, "ObjectBuilder">.data,
                          g_object_methods<F>,
                          "A record or a member that is an object, built "
                          "member by member.");
     if (register_type(m, &g_object_type<F>,
                       (prefix + "ObjectBuilder").c_str()) < 0)
         return -1;
-    fill_builder_type<F>(g_array_type<F>, g_array_name<F>, "ArrayBuilder",
+    fill_builder_type<F>(g_array_type<F>, TYPE_NAME<F, "ArrayBuilder">.data,
                          g_array_methods<F>,
                          "A member or an element that is an array, built "
                          "element by element.");

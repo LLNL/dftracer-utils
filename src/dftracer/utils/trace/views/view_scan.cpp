@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
@@ -50,10 +51,11 @@
 
 namespace dftracer::utils::trace::views::detail {
 
-std::uint64_t unit_reserve_bytes(const ScanUnit& unit) {
+std::uint64_t unit_reserve_bytes(const ScanUnit& unit, bool schema_only) {
     const std::uint64_t span =
         unit.end_byte > unit.start_byte ? unit.end_byte - unit.start_byte : 0;
-    return common::constants::scan::UNIT_FIXED_BYTES +
+    return (schema_only ? common::constants::scan::SCHEMA_UNIT_FIXED_BYTES
+                        : common::constants::scan::UNIT_FIXED_BYTES) +
            span * common::constants::scan::UNIT_BYTES_PER_SPAN_BYTE;
 }
 
@@ -65,7 +67,7 @@ std::size_t checkpoint_size_or_default(std::size_t s) {
 
 const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
     const ViewPlan& plan) {
-    if (auto p = plan.record_schema) return *p;
+    if (const auto p = plan.record_schema.get()) return *p;
     dstd::Vector<trace::index::plan::RowSetFile> files;
     files.reserve(plan.files.size());
     for (const auto& f : plan.files)
@@ -77,23 +79,23 @@ const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
     } else {
         // The error stays with the plan for resolve_record_schema; the
         // callers that cannot fail read dftracer's schema meanwhile.
-        plan.record_schema_error =
-            dstd::make_shared<const dstd::Error>(resolved.error());
+        plan.record_schema_error.set(
+            dstd::make_shared<const dstd::Error>(resolved.error()));
         auto fallback = trace::index::get_schema("dftracer");
         if (!fallback) dstd::fatal("the dftracer record schema is missing");
         found = *fallback;
     }
     // Registered record_schemas live until the process exits, so the pointer
     // never dangles.
-    plan.record_schema = dstd::SharedPtr<const trace::index::RecordSchema>(
-        dstd::SharedPtr<void>(), found);
+    plan.record_schema.set(dstd::SharedPtr<const trace::index::RecordSchema>(
+        dstd::SharedPtr<void>(), found));
     return *found;
 }
 
 dstd::Result<void> resolve_record_schema(const ViewPlan& plan) {
     if (plan.error) return *plan.error;
     plan_record_schema(plan);
-    if (plan.record_schema_error) return *plan.record_schema_error;
+    if (const auto error = plan.record_schema_error.get()) return *error;
     return {};
 }
 
@@ -210,8 +212,9 @@ dstd::Vector<dstd::String> needed_paths(const ViewPlan& plan) {
     const bool rows = plan.group_by.empty() && plan.agg.empty();
     if (plan.auto_numeric_metrics || (rows && plan.select.empty())) return {};
     dstd::Vector<dstd::String> out;
+    // Fields are column names; the decoder walks the raw record paths.
     auto add = [&](dstd::StringView f) {
-        if (!f.empty()) out.emplace_back(f);
+        if (!f.empty()) out.push_back(common::decode_column_key(f, true));
     };
     for (const auto& sel : plan.select) add(select_source_field(sel));
     if (plan.query)
@@ -231,12 +234,15 @@ dstd::Vector<dstd::String> needed_paths(const ViewPlan& plan) {
     // A computed column is not a record field, unless a computed column reads
     // the field of its name (a key computed as itself).
     std::erase_if(out, [&](dstd::StringView f) {
-        const auto named = [&](const ComputedColumn& c) { return c.name == f; };
+        const auto named = [&](const ComputedColumn& c) {
+            return common::decode_column_key(c.name, true) == f;
+        };
         const auto reads = [&](const ComputedColumn& c) {
-            return std::any_of(c.inputs.begin(), c.inputs.end(),
-                               [&](dstd::StringView in) {
-                                   return select_source_field(in) == f;
-                               });
+            return std::any_of(
+                c.inputs.begin(), c.inputs.end(), [&](dstd::StringView in) {
+                    return common::decode_column_key(select_source_field(in),
+                                                     true) == f;
+                });
         };
         return std::any_of(plan.computed.begin(), plan.computed.end(), named) &&
                std::none_of(plan.computed.begin(), plan.computed.end(), reads);
@@ -254,15 +260,25 @@ namespace {
 // microsecond test.
 dstd::Result<void> add_time_conditions(const ViewPlan& plan,
                                        ViewDefinition& vdef) {
+    // A schema path names raw keys and a quoted key keeps them raw, so `t[0]`
+    // is the key and no list step. No DUQL key spells a backtick.
+    if ((plan.timed || plan.time_range) &&
+        vdef.time_path.find('`') != dstd::String::npos)
+        return common::make_error(
+            duql::DuqlErrc::Parse,
+            dstd::fmt<"the time path '{}' holds a backtick, which no DUQL key "
+                      "can spell, so a time range cannot bound it">(
+                vdef.time_path));
     // ISO-8601 text times are compared after decoding, not on the raw record.
     const auto* time_field = plan_record_schema(plan).field_at(vdef.time_path);
     if (time_field &&
         time_field->type == dftracer::utils::trace::index::FieldType::String)
         return {};
+    const dstd::String field = dstd::fmt<"`{}`">(vdef.time_path);
     dstd::Vector<dstd::String> conds;
     auto bound = [&](dstd::StringView op, double v) {
         conds.push_back(dstd::fmt<"{} {} {}">(
-            vdef.time_path, op, dstd::to_string(static_cast<long long>(v))));
+            field, op, dstd::to_string(static_cast<long long>(v))));
     };
     if (plan.timed) bound(">=", 0);
     if (plan.time_range) {
@@ -374,12 +390,64 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
         ckpt_counts[fi] = plan.files[fi].checkpoint_count;
     }
 
+    // Supplied sizes skip the metadata read only when the index holds the
+    // file's members: the read builds them, and a fold stamps its copy with
+    // the members the scan read.
+    dstd::Map<dstd::Path, trace::index::Snapshot> snapshots;
+    // Roots with no snapshot: true when the store is missing, false when
+    // taking one failed.
+    dstd::Map<dstd::Path, bool> unopened;
+    dstd::Vector<char> read_meta(plan.files.size(), 1);
+    // A file the read finds larger than its supplied size is planned as with
+    // no members, so the scan stays in the bound.
+    dstd::Vector<char> clipped(plan.files.size(), 0);
+    dstd::Vector<dstd::Optional<dftracer::utils::store::SourceStat>> known(
+        plan.files.size());
+    dstd::Vector<char> looked_up(plan.files.size(), 0);
+    for (std::size_t fi = 0; fi < plan.files.size(); ++fi) {
+        const auto& f = plan.files[fi];
+        if (uc_sizes[fi] == 0 || ckpt_counts[fi] == 0) continue;
+        if (f.index_path.empty()) {
+            read_meta[fi] = 0;
+            continue;
+        }
+        auto held = snapshots.find(f.index_path);
+        if (held == snapshots.end()) {
+            auto missed = unopened.find(f.index_path);
+            if (missed == unopened.end()) {
+                if (!common::input_exists(
+                        trace::index::store_of(f.index_path))) {
+                    missed = unopened.emplace(f.index_path, true).first;
+                } else if (auto taken = snapshot_of(plan, f.index_path)) {
+                    held = snapshots.emplace(f.index_path, std::move(*taken))
+                               .first;
+                } else {
+                    missed = unopened.emplace(f.index_path, false).first;
+                }
+            }
+            if (held == snapshots.end()) {
+                read_meta[fi] = missed->second;
+                continue;
+            }
+        }
+        if (const auto file =
+                held->second.file(fileio::get_logical_path(f.file_path)))
+            known[fi] = file->stat();
+        looked_up[fi] = 1;
+        read_meta[fi] = !known[fi];
+    }
+    // A root that a read builds is taken again after it.
+    for (std::size_t fi = 0; fi < plan.files.size(); ++fi)
+        if (read_meta[fi]) snapshots.erase(plan.files[fi].index_path);
+    for (std::size_t fi = 0; fi < plan.files.size(); ++fi)
+        if (!snapshots.contains(plan.files[fi].index_path)) looked_up[fi] = 0;
+
     // Every file's metadata first, then the planners: a planner holds the
     // index root open read-only, and a file that must still build its index
     // there cannot open it read-write while it does.
     co_await coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
         for (std::size_t fi = 0; fi < plan.files.size(); ++fi) {
-            if (uc_sizes[fi] != 0 && ckpt_counts[fi] != 0) continue;
+            if (!read_meta[fi]) continue;
             scope.spawn([&, fi]() -> coro::CoroTask<void> {
                 // Each file keeps its own error, so the first file's error is
                 // returned.
@@ -406,8 +474,17 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                         common::ErrorCode::Io, f.file_path, md.error_message);
                     co_return;
                 }
-                uc_sizes[fi] = md.uncompressed_size;
-                ckpt_counts[fi] = md.checkpoint_count;
+                // Each missing field is filled on its own, so a supplied
+                // byte bound stays when the count is missing.
+                if (uc_sizes[fi] == 0) {
+                    uc_sizes[fi] = md.uncompressed_size;
+                } else if (md.uncompressed_size > uc_sizes[fi]) {
+                    clipped[fi] = 1;
+                }
+                // The whole file is in the bound: its chunks read the bytes
+                // one unit would. A count the caller gave stays its bound.
+                if (!clipped[fi] && ckpt_counts[fi] == 0)
+                    ckpt_counts[fi] = md.checkpoint_count;
             });
         }
         co_return;
@@ -417,11 +494,11 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
 
     // One snapshot per index root, taken after the metadata pass may have
     // built the index, and shared read-only by every planner.
-    dstd::Map<dstd::Path, trace::index::Snapshot> snapshots;
     dstd::Set<dstd::Path> seen_roots;
     for (const auto& f : plan.files) {
         if (f.index_path.empty()) continue;
         if (!seen_roots.insert(f.index_path).second) continue;
+        if (snapshots.find(f.index_path) != snapshots.end()) continue;
         if (!common::input_exists(trace::index::store_of(f.index_path)))
             continue;
         if (auto taken = snapshot_of(plan, f.index_path))
@@ -441,13 +518,25 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 pin.with_view(vdef)
                     .with_file_path(f.file_path)
                     .with_index_path(
-                        common::input_exists(trace::index::store_of(index_path))
+                        !clipped[fi] && common::input_exists(
+                                            trace::index::store_of(index_path))
                             ? index_path
                             : dstd::Path())
                     .with_uncompressed_size(uc_sizes[fi])
                     .with_checkpoint_count(ckpt_counts[fi]);
                 const auto held = snapshots.find(index_path);
-                if (held != snapshots.end()) pin.with_snapshot(&held->second);
+                dstd::Optional<dftracer::utils::store::SourceStat> members =
+                    known[fi];
+                if (held != snapshots.end() && !clipped[fi]) {
+                    pin.with_snapshot(&held->second);
+                    if (!looked_up[fi]) {
+                        if (const auto file = held->second.file(
+                                fileio::get_logical_path(f.file_path)))
+                            members = file->stat();
+                    }
+                } else {
+                    members.reset();
+                }
                 // Path-decoded files prune time through their time field.
                 if (plan.time_range && !vdef.by_path)
                     pin.with_time_range(plan.time_range->first,
@@ -463,6 +552,8 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 }
                 skip_v[fi] = planned->skipped_checkpoints;
                 if (!planned->file_may_match) co_return;
+                // A fold stamps only a scan of every chunk of the members.
+                if (!planned->covers_chunk_table) members.reset();
 
                 auto& out = per_file[fi];
                 if (planned->candidates.empty()) co_return;
@@ -477,20 +568,28 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                     }
                     indexer = std::move(*made);
                 }
+                // A supplied size bounds the scan: an indexed span past it
+                // is cut or left out, and a cut scan stamps nothing.
+                const std::uint64_t bound = f.uncompressed_size;
+                bool whole = true;
                 for (const auto& c : planned->candidates) {
                     std::uint64_t start = c.start_byte;
                     std::uint64_t end = c.end_byte;
+                    if (bound != 0) end = std::min(end, bound);
                     // A rebuild can merge members, so a pin can fall inside
                     // a chunk.
                     if (f.pinned_c_end > 0) {
                         start = std::max(start, f.pinned_uc_begin);
                         end = std::min(end, f.pinned_uc_end);
-                        if (start >= end) continue;
                     }
+                    whole &= start == c.start_byte && end == c.end_byte;
+                    if (start >= end) continue;
                     out.push_back(ScanUnit{f.file_path, index_path, ckpt,
                                            c.checkpoint_idx, start, end, 0,
-                                           nullptr, indexer});
+                                           nullptr, indexer, members});
                 }
+                if (!whole)
+                    for (auto& u : out) u.members.reset();
             });
         }
         co_return;
@@ -502,7 +601,10 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
     for (auto s : skip_v) skipped_out += s;
     dstd::Vector<ScanUnit> units;
     for (auto& v : per_file)
-        for (auto& u : v) units.push_back(std::move(u));
+        for (auto& u : v) {
+            u.seq = units.size();
+            units.push_back(std::move(u));
+        }
     co_return units;
 }
 
@@ -708,7 +810,7 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
                                             fold_events.append(),
                                             doc.value_unsafe(), *intern,
                                             any_needs_args, nullptr,
-                                            any_wants_schema);
+                                            any_wants_schema, &hints, line);
                                         continue;
                                     }
                                     // A line the DOM parser refuses is read on
@@ -741,7 +843,8 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
                                 } else {
                                     extract_fold_event_into(
                                         fe, record, *intern, any_needs_args,
-                                        &*cache, nullptr, any_wants_schema);
+                                        &*cache, nullptr, any_wants_schema,
+                                        &hints);
                                 }
                                 if (json::detail::ValueAccess::broken(record))
                                     fold_events.discard_last();
@@ -772,6 +875,10 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
                     pending.mark_complete(units[i].file_path,
                                           units[i].checkpoint_idx);
                     pending.seal();
+#if DFTRACER_UTILS_TEST_PROBES
+                    if (auto* probe = g_scan_unit_probe.load())
+                        probe(units[i], true);
+#endif
                 }
                 co_return;
             });

@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -1083,6 +1084,68 @@ TEST_SUITE("tz") {
         ::unsetenv("DFTRACER_UTILS_TZDIR");
         ::unsetenv("TZDIR");
         remove_tree(root);
+    }
+
+    TEST_CASE(
+        "a zone name as long as a path is refused with a short error of the "
+        "class of a short name") {
+        for (const std::size_t size :
+             {static_cast<std::size_t>(PATH_MAX), std::size_t{100000}}) {
+            const dstd::String name(size, 'a');
+            auto got = tz::zone(name);
+            REQUIRE_FALSE(got.has_value());
+            CHECK(has_code(got.error(), common::ErrorCode::NotFound));
+            CHECK(got.error().message().size() < 200);
+            dstd::String bad("a/../");
+            bad.append(name);
+            auto invalid = tz::zone(bad);
+            REQUIRE_FALSE(invalid.has_value());
+            CHECK(
+                has_code(invalid.error(), common::ErrorCode::InvalidArgument));
+            CHECK(invalid.error().message().size() < 200);
+            const dstd::String slashes(size, '/');
+            auto rooted = tz::zone(slashes);
+            REQUIRE_FALSE(rooted.has_value());
+            CHECK(has_code(rooted.error(), common::ErrorCode::InvalidArgument));
+        }
+        auto fits = tz::zone(dstd::String(PATH_MAX - 1, 'a'));
+        REQUIRE_FALSE(fits.has_value());
+        CHECK(has_code(fits.error(), common::ErrorCode::NotFound));
+        for (const std::size_t size :
+             {std::size_t{10}, std::size_t{PATH_MAX - 2},
+              std::size_t{PATH_MAX - 1}, static_cast<std::size_t>(PATH_MAX),
+              std::size_t{1100}, std::size_t{100000}}) {
+            CAPTURE(size);
+            dstd::String name(size, 'a');
+            name.push_back('/');
+            auto slash = tz::zone(name);
+            REQUIRE_FALSE(slash.has_value());
+            CHECK(has_code(slash.error(), common::ErrorCode::InvalidArgument));
+            if (name.size() >= PATH_MAX)
+                CHECK(slash.error().message().size() < 200);
+        }
+        for (const std::size_t size :
+             {std::size_t{10}, std::size_t{300}, std::size_t{PATH_MAX - 1},
+              static_cast<std::size_t>(PATH_MAX), std::size_t{4096},
+              std::size_t{100000}}) {
+            const dstd::String unknown(size, 'Q');
+            const dstd::String invalid(size, '!');
+            CAPTURE(size);
+            dftu_series* stamp = nullptr;
+            const std::int64_t tick = 0;
+            stamp =
+                dftu_series_new_flat(DFTU_TYPE_TIMESTAMP, &tick, 1, nullptr);
+            REQUIRE(stamp != nullptr);
+            CHECK(dftu_series_with_timezone(
+                      stamp, unknown.c_str(),
+                      static_cast<std::int32_t>(unknown.size())) == nullptr);
+            CHECK(dftu_tz_take_error(nullptr) == DFTU_TZ_ERROR_UNKNOWN_ZONE);
+            CHECK(dftu_series_with_timezone(
+                      stamp, invalid.c_str(),
+                      static_cast<std::int32_t>(invalid.size())) == nullptr);
+            CHECK(dftu_tz_take_error(nullptr) == DFTU_TZ_ERROR_INVALID_ZONE);
+            dftu_series_free(stamp);
+        }
     }
 
     TEST_CASE("the cache builds one Zone per name under concurrent callers") {

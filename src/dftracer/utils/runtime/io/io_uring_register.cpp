@@ -3,8 +3,10 @@
 // Copyright 2020 Jens Axboe, file src/register.c.
 #ifdef DFTRACER_UTILS_HAVE_IO_URING
 
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/runtime/io/io_uring_register.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
@@ -271,14 +273,25 @@ int BufRing::setup(Ring& ring, unsigned entries, unsigned bgid,
         bgid > 0xffffU) {
         return -EINVAL;
     }
-    const std::size_t size =
+    // The ring maps whole pages, so the charge is the entries rounded up to
+    // the page.
+    const std::size_t page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    const std::size_t bytes =
         static_cast<std::size_t>(entries) * sizeof(ProvidedBuf);
+    const std::size_t size = (bytes + page - 1) / page * page;
     const bool is_kernel_memory = (flags & PBUF_RING_MMAP) != 0;
+    // The ring's pages count against the hard cap until release(), the
+    // kernel's as well as ours.
+    if (!memory::detail::try_charge_mapped(size)) return -ENOMEM;
     void* memory = MAP_FAILED;
     if (!is_kernel_memory) {
         memory = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (memory == MAP_FAILED) return -errno;
+        if (memory == MAP_FAILED) {
+            const int error = -errno;
+            memory::detail::uncharge_mapped(size);
+            return error;
+        }
     }
     BufReg reg;
     reg.ring_addr = is_kernel_memory ? 0 : to_u64(memory);
@@ -288,6 +301,7 @@ int BufRing::setup(Ring& ring, unsigned entries, unsigned bgid,
     const int ret = register_pbuf_ring(ring, reg);
     if (ret < 0) {
         if (!is_kernel_memory) ::munmap(memory, size);
+        memory::detail::uncharge_mapped(size);
         return ret;
     }
     if (is_kernel_memory) {
@@ -299,6 +313,7 @@ int BufRing::setup(Ring& ring, unsigned entries, unsigned bgid,
         if (memory == MAP_FAILED) {
             const int error = -errno;
             (void)unregister_pbuf_ring(ring, bgid);
+            memory::detail::uncharge_mapped(size);
             return error;
         }
     }
@@ -335,6 +350,7 @@ void BufRing::release() {
     if (memory_ == nullptr) return;
     (void)unregister_pbuf_ring(*ring_, bgid_);
     ::munmap(memory_, memory_size_);
+    memory::detail::uncharge_mapped(memory_size_);
     memory_ = nullptr;
     ring_ = nullptr;
     entries_ = 0;

@@ -32,9 +32,7 @@ class GzipLineByteStream : public GzipStream {
     GzipLineByteStream(std::size_t buffer_size = DEFAULT_BUFFER_SIZE)
         : GzipStream(buffer_size > 0 ? buffer_size : DEFAULT_BUFFER_SIZE),
           actual_start_bytes_(0),
-          bytes_returned_(0) {
-        partial_line_buffer_.reserve(1 * 1024 * 1024);
-    }
+          bytes_returned_(0) {}
 
     using GzipStream::read_async;
 

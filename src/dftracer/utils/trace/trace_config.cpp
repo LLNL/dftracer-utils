@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/line.h>
 #include <dftracer/utils/trace/event.h>
 #include <dftracer/utils/trace/time_metric_event.h>
 #include <dftracer/utils/trace/trace_config.h>
@@ -125,11 +126,13 @@ TimeMetric read_time_metric(dstd::CStringView trace_path) {
         dstd::StringView line(reinterpret_cast<const char*>(uc.data() + pos),
                               nl - pos);
         // Only pay the parse for a candidate line.
-        if (line.find("time_metric") != dstd::StringView::npos) {
-            simdjson::padded_string padded(line);
+        dstd::StringView record;
+        if (line.find("time_metric") != dstd::StringView::npos &&
+            json::trim_and_validate_with_comma(line, record)) {
+            simdjson::padded_string padded(record);
             simdjson::dom::element doc;
             if (!parser.parse(padded).get(doc) ||
-                !json::parse_refused(parser, line).get(doc)) {
+                !json::parse_refused(parser, record).get(doc)) {
                 auto args = doc["args"];
                 if (!args.error()) {
                     dstd::StringView nm, val;
@@ -148,13 +151,15 @@ TimeMetric read_time_metric(dstd::CStringView trace_path) {
 
 dstd::Optional<TraceConfig> parse_end_event(dstd::StringView line) {
     static constexpr dstd::StringView END_MARK = "\"name\":\"end\"";
-    if (line.empty() || line.find(END_MARK) == dstd::StringView::npos)
+    dstd::StringView record;
+    if (line.find(END_MARK) == dstd::StringView::npos ||
+        !json::trim_and_validate_with_comma(line, record))
         return dstd::nullopt;
     thread_local simdjson::dom::parser parser;
-    dstd::String padded(line);
-    padded.resize(line.size() + simdjson::SIMDJSON_PADDING);
-    auto doc = parser.parse(padded.data(), line.size(), false);
-    if (doc.error()) doc = json::parse_refused(parser, line);
+    dstd::String padded(record);
+    padded.resize(record.size() + simdjson::SIMDJSON_PADDING);
+    auto doc = parser.parse(padded.data(), record.size(), false);
+    if (doc.error()) doc = json::parse_refused(parser, record);
     if (doc.error()) return dstd::nullopt;
     DFTracerEvent ev;
     JsonValue jv(doc.value_unsafe());

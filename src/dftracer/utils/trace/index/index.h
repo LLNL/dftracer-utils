@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/store/store.h>
@@ -25,6 +26,9 @@ using SourceStat = dftracer::utils::store::SourceStat;
 /// bytes past `stored.size` are not read and may be short or bad.
 bool is_append_of(dstd::PathView path, std::uint64_t size,
                   const SourceStat& stored);
+
+/// One recorded source equals another: mtime, size and hash.
+bool same_source(const SourceStat& a, const SourceStat& b);
 
 /// What a snapshot knows about a file or one of its extensions.
 enum class Freshness : std::uint8_t { Current, Stale, Missing, Failed };
@@ -58,10 +62,15 @@ class Snapshot {
     dstd::Optional<FileRef> file(dstd::StringView path) const;
     /// Every indexed file, in path order.
     dstd::Expected<dstd::Vector<FileRef>, dstd::Error> files() const;
-    /// Compares the stored stat with `now`. Only mtime and size count.
+    /// Compares the stored stat with `now`. Only mtime and size count, for a
+    /// caller that stats a file without hashing it.
     Freshness freshness(dstd::StringView path, const SourceStat& now) const;
-    /// Current when the extension is built for the file's stat with
-    /// `params_hash`. A plugin extension is always Missing here.
+    /// True when the index holds Ready members of `path` recorded with exactly
+    /// `recorded`, as @ref same_source compares.
+    bool holds_members(dstd::StringView path, const SourceStat& recorded) const;
+    /// Current when the copy is current for the file, as extension_current
+    /// decides, and built with `params_hash`. A plugin extension is always
+    /// Missing here.
     Freshness extension(const FileRef& file, store::IndexExtension ext,
                         std::uint64_t params_hash) const;
 
@@ -89,6 +98,10 @@ class FileBuild {
     /// replace only the same keys. By default a written extension stands for
     /// the whole file. Call before commit().
     void keep_older_copies();
+    /// keep_older_copies() for keys that add to what `base` shows. The commit
+    /// fails with a conflict error, and changes nothing, when another build
+    /// changed an extension that this one writes since `base` was taken.
+    void keep_older_copies(const Snapshot& base);
 
     /// Drops the file's copy of the extension in the same record as the
     /// commit. An extension the build neither writes nor clears keeps its
@@ -119,12 +132,9 @@ class Index {
 
     dstd::Expected<Snapshot, dstd::Error> snapshot() const;
 
-    /// Names this incarnation of the index: the @ref Store::generation of its
-    /// store, the same while the store on disk is the one this handle opened
-    /// and different for an index that was deleted and built again at the same
-    /// root. Creates the store directory. Fails when the store cannot be
-    /// opened.
-    dstd::Expected<std::uint64_t, dstd::Error> generation() const;
+    /// Makes the next snapshot() show what other processes committed until
+    /// now, which it otherwise looks for at most once per second.
+    dstd::Expected<void, dstd::Error> refresh() const;
 
     /// Starts the data of `path`, which is named as snapshots name it, with
     /// the stat of the trace file the data is read from.
@@ -149,6 +159,37 @@ class Index {
 /// Closes the kept handle of one index root so a later open sees a fresh
 /// root. Call it before the root is deleted or rebuilt.
 void release_root(dstd::PathView root);
+/// Closes the store writer that this process holds for the index root, so its
+/// data files are complete for another process, then release_root(). A failed
+/// close keeps the writer, so another call can close it. A root with no store
+/// is no error. No build of the root may run.
+coro::CoroTask<dstd::Expected<void, dstd::Error>> close_root(dstd::Path root);
+/// Moves the data files of the index root `from` into the index root `into` and
+/// retires the store of `from`. The number of data files moved. Where a file or
+/// a record differs, the copy of `from` wins: a file with other chunks loses
+/// every extension that `from` lacks, but the time bounds of one aggregation
+/// config become the union. `from` is only read, so a later call finishes after
+/// a failure or a crash. A conflict error means that other writers changed the
+/// same records of `into` in every round. Every writer of `from` must be
+/// closed. A build of another file in `into` may be open. Release both roots
+/// first. Blocking.
+dstd::Expected<std::size_t, dstd::Error> adopt_root(dstd::PathView from,
+                                                    dstd::PathView into);
+/// Installs the store directory `src` as `dst` when no store is there. False
+/// when another process installed one first: `src` is gone and the store of
+/// `dst` is that process's. Release both roots first.
+dstd::Expected<bool, dstd::Error> install_store_dir(dstd::PathView src,
+                                                    dstd::PathView dst);
+/// Removes the store directory `store` under its lifecycle lock and its
+/// fence, so no change of another process is cut in half. False when it does
+/// not exist. Release the root first.
+dstd::Expected<bool, dstd::Error> remove_store_dir(dstd::PathView store);
+/// Removes the directory `tree` and each store directory inside it, as
+/// store::internal::remove_tree() does it. `roots` names the store
+/// directories the caller knows of, whose lifecycle locks are held before
+/// the tree moves. Release the roots first.
+dstd::Expected<void, dstd::Error> remove_store_tree(
+    dstd::PathView tree, dstd::Span<const dstd::PathView> roots = {});
 /// Closes every kept root, every cache folder and every store writer, for an
 /// exit while the runtime still runs. Each step is safe to repeat.
 void release_all_roots();

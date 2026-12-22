@@ -26,7 +26,9 @@
 #include <dftracer/utils/trace/index/build/index_batch_writer.h>
 #include <dftracer/utils/trace/index/build/index_fold_driver.h>
 #include <dftracer/utils/trace/index/build/new_members.h>
+#include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/extensions/bloom_fold.h>
+#include <dftracer/utils/trace/index/extensions/catalog_fold.h>
 #include <dftracer/utils/trace/index/extensions/rowset_fold.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
@@ -76,20 +78,14 @@ struct PreparedFile {
     dstd::SharedPtr<dstd::File> input_fd;
 };
 
-struct ParsedBloomJob {
+// The intern feeds the folds during the parse only; write reads the
+// already-resolved chunk/dictionary state.
+struct ParsedBloomJob : trace::index::build::FileFolds {
     PreparedFile identity;
     IndexBuildResult result;
-    trace::index::gzip::GzipBuildArtifacts artifacts;
-    // The intern feeds the folds during the parse only; write reads the
-    // already-resolved chunk/dictionary state, so the folds outlive it.
-    dstd::UniquePtr<dftracer::utils::dstd::StringIntern> intern;
-    dstd::UniquePtr<trace::index::extensions::BloomFold> bloom_fold;
-    dstd::UniquePtr<trace::index::extensions::RowSetFold> rowset_fold;
-    dstd::UniquePtr<trace::index::schemas::dft::agg::AggregationFold> agg_fold;
-    dstd::UniquePtr<trace::index::extensions::ExtensionBuilders>
-        plugin_builders;
     dstd::Optional<trace::index::schemas::dft::agg::AggFoldOutput> agg_output;
-    const trace::index::RecordSchema* schema = nullptr;
+    /// The publish met a change of another build of the file.
+    bool has_conflict = false;
 };
 
 PreparedFile prepare_file(std::size_t i, dstd::Path file_path,
@@ -139,6 +135,8 @@ struct BatchWriteState {
     bool walk_members = false;
     bool build_bloom = true;
     bool tier_only = false;
+    /// Look for what other processes published before the build starts.
+    bool refresh = false;
     std::uint64_t memory_budget = 0;
     dstd::String schema;
     IndexBuildBatchConfig::AggFoldFactory agg_fold_factory;
@@ -151,14 +149,14 @@ static dstd::String basename_of(dstd::PathView path) {
 
 struct BlockWriter {
     const trace::index::Index* index = nullptr;
-    /// The index as it was when the build started, so a file it does not hold
-    /// is new and its commit has no old tiers to clear.
+    /// The index as it was when the build started. New members add to it.
     const trace::index::Snapshot* snapshot = nullptr;
     trace::index::build::BatchWriterMetrics* metrics = nullptr;
 };
 
 static coro::CoroTask<void> commit_group(
     BlockWriter* writer, dstd::Vector<IndexBuildResult>* results,
+    dstd::Vector<dstd::Optional<ParsedBloomJob>>* jobs,
     trace::index::build::FileGroup& group) {
     if (group.size() == 0) co_return;
     const auto w0 = dstd::steady_now();
@@ -166,6 +164,10 @@ static coro::CoroTask<void> commit_group(
     for (const auto& failure : result.failures) {
         (*results)[failure.tag].success = false;
         (*results)[failure.tag].error_message = failure.message;
+        if (failure.is_conflict) {
+            (*jobs)[failure.tag]->has_conflict = true;
+            continue;
+        }
         DFTRACER_UTILS_LOG_ERROR(
             "Failed to write index for {}: {}; file dropped from index",
             failure.path, failure.message);
@@ -197,6 +199,11 @@ static coro::CoroTask<void> parse_and_write_worker(
     const IndexBuildBatchConfig::ProgressFn* progress_ptr, Admission* admission,
     BlockWriter* writer) {
     trace::index::build::FileGroup group;
+    // The row sets of the schema read last: the files of a build mostly have
+    // one, and to compile its source for each file costs more than a small
+    // file.
+    const trace::index::RecordSchema* rowset_schema = nullptr;
+    dstd::Vector<trace::index::IndexedRowSet> rowsets;
     while (true) {
         const auto block =
             next_block_ptr->fetch_add(1, std::memory_order_relaxed);
@@ -258,8 +265,6 @@ static coro::CoroTask<void> parse_and_write_worker(
             NewMembers new_members;
             trace::index::gzip::GzipMemberSlice member_slice;
             dstd::Optional<trace::index::FileRef> appended_file;
-            const bool fresh =
-                !writer->snapshot->file(pf.logical_path).has_value();
             do {
                 if (!admit_error.empty()) {
                     result.error_message = admit_error;
@@ -270,6 +275,31 @@ static coro::CoroTask<void> parse_and_write_worker(
                         dstd::fmt<"cannot open {}">(pf.file_path);
                     break;
                 }
+                const trace::index::RecordSchema* schema_found = nullptr;
+                const auto find_schema = [&]() -> dstd::Result<void> {
+                    if (schema_found) return {};
+                    const auto s0 = dstd::steady_now();
+                    const auto found =
+                        admission->schema.empty()
+                            ? trace::index::detect_file_schema(
+                                  pf.file_path, *input_fd, pf.file_size,
+                                  pf.file_mtime_ns)
+                            : trace::index::get_schema(admission->schema);
+                    writer->metrics->schema_ns.fetch_add(
+                        static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<
+                                std::chrono::nanoseconds>(dstd::steady_now() -
+                                                          s0)
+                                .count()),
+                        std::memory_order_relaxed);
+                    if (!found) return found.error();
+                    schema_found = *found;
+                    return {};
+                };
+                job.intern =
+                    dstd::make_unique<dftracer::utils::dstd::StringIntern>();
+                if (agg_fold_factory_ptr && *agg_fold_factory_ptr)
+                    job.agg_fold = (*agg_fold_factory_ptr)(*job.intern);
                 // A file that grew by whole members adds only those members.
                 const auto known = writer->snapshot->file(pf.logical_path);
                 dstd::Optional<trace::index::store::FileMetadataResult> stored;
@@ -290,8 +320,26 @@ static coro::CoroTask<void> parse_and_write_worker(
                          stored->checkpoint_size == checkpoint_size) &&
                         fileio::calculate_file_hash(*input_fd,
                                                     known->stat().size) ==
-                            known->stat().hash) {
-                        is_appending = stored->next_member_idx > 0;
+                            known->stat().hash &&
+                        stored->next_member_idx > 0) {
+                        dstd::Result<bool> appends = false;
+                        if (auto found = find_schema(); found) {
+                            ChunkTiers tiers;
+                            tiers.schema = schema_found;
+                            if (build_bloom) tiers.bloom_config = bloom_config;
+                            if (job.agg_fold)
+                                tiers.aggregation = job.agg_fold->params_hash();
+                            appends =
+                                can_append(*writer->snapshot, *known, tiers);
+                        } else {
+                            appends = found.error();
+                        }
+                        if (!appends.has_value()) {
+                            result.error_message =
+                                dstd::String(appends.error().message());
+                            break;
+                        }
+                        is_appending = *appends;
                     }
                 }
                 const bool whole_only =
@@ -323,25 +371,12 @@ static coro::CoroTask<void> parse_and_write_worker(
                 pf.file_hash =
                     fileio::calculate_file_hash(*input_fd, pf.file_size);
                 job.identity = pf;
-                const auto s0 = dstd::steady_now();
-                const auto schema_found =
-                    admission->schema.empty()
-                        ? trace::index::detect_file_schema(
-                              pf.file_path, *input_fd, pf.file_size,
-                              pf.file_mtime_ns)
-                        : trace::index::get_schema(admission->schema);
-                writer->metrics->schema_ns.fetch_add(
-                    static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            dstd::steady_now() - s0)
-                            .count()),
-                    std::memory_order_relaxed);
-                if (!schema_found) {
+                if (auto found = find_schema(); !found) {
                     result.error_message =
-                        dstd::String(schema_found.error().message());
+                        dstd::String(found.error().message());
                     break;
                 }
-                const trace::index::RecordSchema& schema = **schema_found;
+                const trace::index::RecordSchema& schema = *schema_found;
                 // The build exists before the folds, so one that spills
                 // writes its runs into the file it is parsing.
                 auto started = writer->index->build(
@@ -361,8 +396,6 @@ static coro::CoroTask<void> parse_and_write_worker(
                     dstd::Vector<trace::views::detail::Fold*> fold_ptrs;
                     dstd::Optional<trace::index::build::IndexFoldDriver> driver;
                     {
-                        job.intern = dstd::make_unique<
-                            dftracer::utils::dstd::StringIntern>();
                         if (build_bloom) {
                             job.bloom_fold = dstd::make_unique<
                                 trace::index::extensions::BloomFold>(
@@ -379,15 +412,43 @@ static coro::CoroTask<void> parse_and_write_worker(
                                     ticket.elastic_bytes(), *build);
                             fold_ptrs.push_back(job.bloom_fold.get());
                         }
+                        // The bloom tier writes the path catalog; without it
+                        // the build still lists the paths, so a schema call
+                        // never has to scan for them. An append adds the new
+                        // members' paths to the stored catalog.
+                        if (!build_bloom && !tier_only) {
+                            job.catalog_fold = dstd::make_unique<
+                                trace::index::extensions::CatalogFold>(
+                                *job.intern, file_config.params_hash(
+                                                 trace::index::store::
+                                                     IndexExtension::Catalog));
+                            if (is_appending) {
+                                appended_file = known;
+                                job.catalog_fold->continue_file(
+                                    &*writer->snapshot, &*appended_file);
+                            }
+                            fold_ptrs.push_back(job.catalog_fold.get());
+                        }
                         if (!tier_only && !is_appending) {
+                            if (rowset_schema != &schema) {
+                                rowsets = trace::index::indexed_rowsets(schema);
+                                rowset_schema = &schema;
+                            }
                             job.rowset_fold = dstd::make_unique<
                                 trace::index::extensions::RowSetFold>(
-                                *job.intern,
-                                trace::index::indexed_rowsets(schema));
+                                *job.intern, rowsets);
                             fold_ptrs.push_back(job.rowset_fold.get());
                         }
-                        if (agg_fold_factory_ptr && *agg_fold_factory_ptr) {
-                            job.agg_fold = (*agg_fold_factory_ptr)(*job.intern);
+                        if (job.agg_fold) {
+                            if (is_appending) {
+                                auto continued = job.agg_fold->continue_file(
+                                    *writer->snapshot, *known);
+                                if (!continued) {
+                                    result.error_message = dstd::String(
+                                        continued.error().message());
+                                    break;
+                                }
+                            }
                             job.agg_fold->write_through(*build);
                             fold_ptrs.push_back(job.agg_fold.get());
                         }
@@ -549,17 +610,11 @@ static coro::CoroTask<void> parse_and_write_worker(
             {
                 trace::index::build::ParsedIndexJob write_job;
                 write_job.file_path = pf.file_path;
-                write_job.fresh = fresh;
-                write_job.appended = is_appending;
-                write_job.artifacts = std::move(job.artifacts);
-                write_job.intern = std::move(job.intern);
-                write_job.bloom_fold = std::move(job.bloom_fold);
-                write_job.rowset_fold = std::move(job.rowset_fold);
-                write_job.agg_fold = std::move(job.agg_fold);
-                write_job.plugin_builders = std::move(job.plugin_builders);
+                if (is_appending) write_job.appended_to = writer->snapshot;
+                static_cast<trace::index::build::FileFolds&>(write_job) =
+                    std::move(job);
                 write_job.success = true;
                 write_job.tier_only = tier_only;
-                write_job.schema = job.schema;
 
                 ParsedBloomJob holder;
                 holder.identity = pf;
@@ -589,9 +644,11 @@ static coro::CoroTask<void> parse_and_write_worker(
                         .count()),
                 std::memory_order_relaxed);
             ticket = {};
-            if (group.full()) co_await commit_group(writer, results_ptr, group);
+            if (group.full())
+                co_await commit_group(writer, results_ptr, parsed_jobs_ptr,
+                                      group);
         }
-        co_await commit_group(writer, results_ptr, group);
+        co_await commit_group(writer, results_ptr, parsed_jobs_ptr, group);
     }
     co_return;
 }
@@ -648,7 +705,12 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
         }
         co_return;
     }
-    auto taken = writer_index->snapshot();
+    const auto refreshed = state->refresh ? writer_index->refresh()
+                                          : dstd::Expected<void, dstd::Error>{};
+    auto taken = refreshed
+                     ? writer_index->snapshot()
+                     : dstd::Expected<trace::index::Snapshot, dstd::Error>(
+                           dstd::Unexpected<dstd::Error>(refreshed.error()));
     if (!taken) {
         for (auto& result : *state->results) {
             result.success = false;
@@ -825,10 +887,82 @@ static void finalize_batch_result(BatchWriteState* state,
     }
 }
 
+// The files of `state` whose publish met a conflict, as a build of their own.
+// Null when there are none.
+static dstd::UniquePtr<BatchWriteState> conflicted_files(
+    BatchWriteState& state, dstd::Vector<std::size_t>& at) {
+    at.clear();
+    for (std::size_t i = 0; i < state.file_count; ++i) {
+        const auto& job = (*state.parsed_jobs)[i];
+        if (job && job->has_conflict) at.push_back(i);
+    }
+    if (at.empty()) return nullptr;
+    auto again = dstd::make_unique<BatchWriteState>();
+    copy_build_options(*again, state);
+    again->file_count = at.size();
+    again->index_path = state.index_path;
+    again->bloom_dims = state.bloom_dims;
+    again->results =
+        dstd::make_shared<dstd::Vector<IndexBuildResult>>(at.size());
+    again->parsed_jobs =
+        dstd::make_shared<dstd::Vector<dstd::Optional<ParsedBloomJob>>>(
+            at.size());
+    again->prepared = dstd::make_shared<dstd::Vector<PreparedFile>>();
+    for (std::size_t k = 0; k < at.size(); ++k)
+        again->prepared->push_back(prepare_file(
+            k, (*state.prepared)[at[k]].file_path, state.index_path));
+    if (state.agg_fold_factory)
+        again->agg_fold_factory =
+            [factory = &state.agg_fold_factory](
+                dftracer::utils::dstd::StringIntern& build_intern) {
+                return (*factory)(build_intern);
+            };
+    return again;
+}
+
+static void add_metrics(IndexBuildBatchMetrics& into,
+                        const IndexBuildBatchMetrics& from) {
+    into.parse_ns += from.parse_ns;
+    into.write_ns += from.write_ns;
+    into.schema_ns += from.schema_ns;
+    into.files_enqueued += from.files_enqueued;
+    into.files_parsed += from.files_parsed;
+    into.files_written += from.files_written;
+    into.max_files_in_flight =
+        std::max(into.max_files_in_flight, from.max_files_in_flight);
+    into.files_spilled += from.files_spilled;
+    into.max_spill_runs = std::max(into.max_spill_runs, from.max_spill_runs);
+}
+
+// Builds the files that another build changed meanwhile again, each time from
+// a new snapshot. The last look reads each file whole, and a whole build
+// replaces what it finds, so it meets no conflict.
+static coro::CoroTask<void> build_conflicted(BatchWriteState* state) {
+    constexpr int MAX_LOOKS = 3;
+    dstd::Vector<std::size_t> at;
+    for (int look = 1; look <= MAX_LOOKS; ++look) {
+        auto again = conflicted_files(*state, at);
+        if (!again) co_return;
+        DFTRACER_UTILS_LOG_INFO(
+            "IndexBatch: another build changed {} of the files; building them "
+            "again",
+            at.size());
+        again->refresh = true;
+        again->force_rebuild = again->force_rebuild || look == MAX_LOOKS;
+        co_await run_streaming_pipeline(again.get());
+        for (std::size_t k = 0; k < at.size(); ++k) {
+            (*state->results)[at[k]] = std::move((*again->results)[k]);
+            (*state->parsed_jobs)[at[k]] = std::move((*again->parsed_jobs)[k]);
+        }
+        add_metrics(state->metrics, again->metrics);
+    }
+}
+
 static coro::CoroTask<IndexBuildBatchResult> run_single_batch(
     IndexBuildBatchConfig chunk_config) {
     auto state = init_batch_write_state(chunk_config);
     co_await run_streaming_pipeline(state.get());
+    co_await build_conflicted(state.get());
     IndexBuildBatchResult partial;
     finalize_batch_result(state.get(), &partial);
     co_return partial;
@@ -898,18 +1032,7 @@ coro::CoroTask<IndexBuildBatchResult> BatchBuilder::process(
         out.skipped += got.skipped;
         out.failed += got.failed;
         out.total_events += got.total_events;
-        auto& m = out.metrics;
-        m.parse_ns += got.metrics.parse_ns;
-        m.write_ns += got.metrics.write_ns;
-        m.schema_ns += got.metrics.schema_ns;
-        m.files_enqueued += got.metrics.files_enqueued;
-        m.files_parsed += got.metrics.files_parsed;
-        m.files_written += got.metrics.files_written;
-        m.max_files_in_flight =
-            std::max(m.max_files_in_flight, got.metrics.max_files_in_flight);
-        m.files_spilled += got.metrics.files_spilled;
-        m.max_spill_runs =
-            std::max(m.max_spill_runs, got.metrics.max_spill_runs);
+        add_metrics(out.metrics, got.metrics);
         for (auto& a : got.agg_outputs) out.agg_outputs.push_back(std::move(a));
     }
     co_return out;

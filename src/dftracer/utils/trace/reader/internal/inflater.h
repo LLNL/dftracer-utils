@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 namespace dftracer::utils::trace::reader::internal {
 
@@ -103,14 +104,19 @@ class ReaderInflater {
         DFTRACER_UTILS_LOG_DEBUG(
             "Seeking to member {}: c_offset={}, uc_offset={}",
             member.member_idx, member.c_offset, member.uc_offset);
+        using dftracer::utils::trace::index::gzip::GzipRecordKind;
+        const bool whole = member.kind == GzipRecordKind::Member;
         reset();
         const auto begin_at_ok =
-            co_await begin_at(fd, offset, member.c_offset, expected_out);
+            co_await begin_at(fd, offset, member.c_offset, expected_out,
+                              whole ? member.uc_size : 0);
         if (!begin_at_ok) {
             co_return false;
         }
-        using dftracer::utils::trace::index::gzip::GzipRecordKind;
-        if (member.kind == GzipRecordKind::Member) co_return true;
+        if (whole) {
+            first_read_ = std::min<std::uint64_t>(member.c_size, bound_);
+            co_return true;
+        }
         if (member.kind == GzipRecordKind::Head) {
             co_return start_stream(31);
         }
@@ -198,6 +204,7 @@ class ReaderInflater {
         member_pos_ = 0;
         comp_off_ = 0;
         next_read_ = 0;
+        first_read_ = 0;
         file_size_ = 0;
         exhausted_ = false;
         failed_ = false;
@@ -209,11 +216,13 @@ class ReaderInflater {
     std::uint64_t file_end_ = 0;
     static constexpr std::size_t READ_CHUNK = 1u << 20;
     static constexpr std::size_t INIT_OUT = 1u << 20;
+    static constexpr std::size_t MIN_OUT = 4096;
     static constexpr std::size_t BOUND_DEFAULT = std::size_t{32} << 20;
 
     coro::CoroTask<bool> begin_at(int fd, off_t& offset,
                                   std::uint64_t file_offset,
-                                  std::size_t expected_out = 0) {
+                                  std::size_t expected_out = 0,
+                                  std::uint64_t first_out = 0) {
         const auto st = dstd::File::stat_of(fd);
         if (!st) co_return false;
         file_size_ = st->size;
@@ -221,11 +230,16 @@ class ReaderInflater {
         comp_off_ = file_offset;
         next_read_ = file_offset;
         offset = static_cast<off_t>(file_offset);
-        // Pre-size to the known span so the first member does not grow the
-        // buffer by doubling.
+        // Pre-size so the first member does not grow the buffer by doubling:
+        // to the size of that member when the index gave it, else to the known
+        // span. A span past the member has more members, of unknown sizes.
         if (!cache_) {
-            const std::size_t want =
-                std::min(std::max<std::size_t>(INIT_OUT, expected_out), bound_);
+            const std::size_t room =
+                first_out == 0
+                    ? std::max<std::size_t>(INIT_OUT, expected_out)
+                    : std::max({MIN_OUT, static_cast<std::size_t>(first_out),
+                                std::min(INIT_OUT, expected_out)});
+            const std::size_t want = std::min(room, bound_);
             if (member_owned_.size() < want) member_owned_.resize(want);
         }
         co_return dec_.valid();
@@ -453,9 +467,13 @@ class ReaderInflater {
             }
             // Each retry decodes the member from its start, so the buffered
             // input at least doubles per retry to keep a large member linear.
+            // The first read takes the member whole when its size is known.
+            const std::uint64_t step =
+                first_read_ != 0
+                    ? std::exchange(first_read_, 0)
+                    : std::uint64_t{std::max(READ_CHUNK, comp_.size())};
             const std::size_t want = static_cast<std::size_t>(
-                std::min<std::uint64_t>(std::max(READ_CHUNK, comp_.size()),
-                                        file_size_ - next_read_));
+                std::min<std::uint64_t>(step, file_size_ - next_read_));
             const std::size_t old = comp_.size();
             comp_.resize(old + want);
             const ssize_t n = co_await dftracer::utils::runtime::io::pread(
@@ -538,6 +556,8 @@ class ReaderInflater {
     std::size_t member_pos_ = 0;
     std::uint64_t comp_off_ = 0;
     std::uint64_t next_read_ = 0;
+    // The compressed size of the member the reader was put at; 0 once read.
+    std::uint64_t first_read_ = 0;
     std::uint64_t file_size_ = 0;
     bool exhausted_ = false;
     // A stream hit damage after it had given text; the next decode fails.

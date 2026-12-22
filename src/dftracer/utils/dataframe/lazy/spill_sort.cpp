@@ -149,7 +149,7 @@ struct KeyData {
 };
 
 dstd::Result<memory::Reservation> gather_room(std::size_t bytes) {
-    if (memory::config().hard_cap == 0) return memory::Reservation{};
+    if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
     auto room = memory::detail::current_pool().try_reserve(bytes);
     if (room) return room;
     return dstd::Unexpected(
@@ -208,7 +208,7 @@ class RunMerger {
         dstd::Vector<std::int32_t> out_segment;
         dstd::Vector<std::int64_t> out_at;
         dstd::Vector<int> open_segment(cur_.size(), -1);
-        const bool capped = memory::config().hard_cap != 0;
+        const bool capped = memory::explicit_hard_cap() != 0;
         if (capped) {
             const auto rows = static_cast<std::size_t>(max_rows);
             auto room = gather_room(dstd::bits::mul_sat(
@@ -235,7 +235,7 @@ class RunMerger {
             cols.reserve(cur_[k]->columns.size());
             for (const Series& c : cur_[k]->columns) {
                 memory::Reservation room;
-                if (memory::config().hard_cap != 0) {
+                if (memory::explicit_hard_cap() != 0) {
                     auto admitted =
                         gather_room(spill::range_gather_bytes(c, first, rows));
                     if (!admitted) return admitted.error();
@@ -547,7 +547,7 @@ class SortMergeCursor : public Cursor {
     // tracks the held rows stays, as it may be above what the heap holds for
     // them.
     static bool room_to_hold(std::size_t pend_need, std::size_t m_need) {
-        if (memory::config().hard_cap == 0) return true;
+        if (memory::explicit_hard_cap() == 0) return true;
         return static_cast<bool>(memory::detail::current_pool().try_reserve(
             dstd::bits::add_sat(pend_need, m_need)));
     }
@@ -555,7 +555,7 @@ class SortMergeCursor : public Cursor {
     // What sorting one held morsel adds to its run: the joined and sorted
     // copies and the sort's scratch a row. Zero with no hard cap.
     std::size_t morsel_need(dstd::Span<const Series> cols) const {
-        if (memory::config().hard_cap == 0 || cols.empty()) return 0;
+        if (memory::explicit_hard_cap() == 0 || cols.empty()) return 0;
         // The scratch a row: its order and the next one, the packed key
         // codes, their column, a gathered key, a 128-bit pack buffer and its
         // sorted copy, a merge buffer and the argsort's result.
@@ -595,7 +595,7 @@ class SortMergeCursor : public Cursor {
     // before its copies are made.
     dstd::Result<memory::Reservation> run_room(
         dstd::Span<const dstd::Vector<Series>> pending) const {
-        if (memory::config().hard_cap == 0) return memory::Reservation{};
+        if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
         std::size_t need = 0;
         for (const dstd::Vector<Series>& cols : pending)
             need = dstd::bits::add_sat(need, morsel_need(cols));
@@ -614,7 +614,7 @@ class SortMergeCursor : public Cursor {
                              int id, std::int64_t chunk) {
         // Under the hard cap the heap counts the held rows, so the
         // reservation that tracked them goes before the run asks.
-        const bool capped = memory::config().hard_cap != 0;
+        const bool capped = memory::explicit_hard_cap() != 0;
         if (capped) gov_.spilled(0);
         auto run_ok = spill_run(pending, id, chunk);
         if (!run_ok) return run_ok;
@@ -694,7 +694,7 @@ class SortMergeCursor : public Cursor {
         const auto per_run = std::max<std::size_t>(reader_bytes(), 1);
         auto fan = static_cast<std::size_t>(
             std::max<std::uint64_t>(4, budget_ / per_run));
-        if (memory::config().hard_cap == 0) return fan;
+        if (memory::explicit_hard_cap() == 0) return fan;
         while (fan > 2 && !admit_runs(fan, out_rows)) fan /= 2;
         return fan;
     }
@@ -704,7 +704,7 @@ class SortMergeCursor : public Cursor {
     // the heap, so no room stands for bytes already on the heap.
     dstd::Result<memory::Reservation> admit_runs(std::size_t runs,
                                                  std::int64_t out_rows) const {
-        if (memory::config().hard_cap == 0) return memory::Reservation{};
+        if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
         constexpr std::size_t ROW_PICK_BYTES =
             sizeof(std::int32_t) + 3 * sizeof(std::int64_t);
         constexpr std::size_t VECTOR_GROWTH = 2;
@@ -822,7 +822,7 @@ class SortMergeCursor : public Cursor {
             const bool any = !pending.empty();
             // Under the hard cap the heap counts the held rows, so the
             // reservation that tracked them goes before the sort asks.
-            if (memory::config().hard_cap != 0) gov_.spilled(0);
+            if (memory::explicit_hard_cap() != 0) gov_.spilled(0);
             auto room = run_room(pending);
             if (!room) co_return room.error();
             if (any) {
@@ -966,7 +966,7 @@ dstd::Result<Series> merge_output_column(
     dstd::Span<const dstd::Vector<Series>> segments, std::size_t c,
     dstd::Span<const std::int64_t> order) {
     memory::Reservation room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         std::size_t bytes = 0;
         for (const auto& segment : segments) {
             const Series& part = segment[c];

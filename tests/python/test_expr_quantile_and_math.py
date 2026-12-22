@@ -175,6 +175,32 @@ def test_expr_pow_floordiv_mod():
     assert col("a").mod(col("b")).apply(df).to_list() == [1, 1, -3, 2]
 
 
+@pytest.mark.parametrize("dtype", ["int8", "int64", "uint64"])
+def test_expr_floordiv_and_mod_by_zero_match_the_series_and_pandas(dtype):
+    pd = pytest.importorskip("pandas")
+    x = np.array([7, 9, 0, 5], dtype=dtype)
+    y = np.array([0, 2, 0, 3], dtype=dtype)
+    df = DataFrame.from_pandas(pd.DataFrame({"a": x, "b": y}))
+    nullable = dtype.capitalize().replace("Ui", "UI")
+    pa, pb = pd.Series(x, dtype=nullable), pd.Series(y, dtype=nullable)
+    five = np.array(5, dtype=dtype)
+    with np.errstate(all="ignore"):
+        cases = [
+            (col("a") // col("b"), df["a"] // df["b"], pa // pb),
+            (col("a") % col("b"), df["a"] % df["b"], pa % pb),
+            (col("a").floordiv(col("b")), df["a"] // df["b"], pa // pb),
+            (col("a").mod(col("b")), df["a"] % df["b"], pa % pb),
+            (col("a") // 0, df["a"] // 0, pa // 0),
+            (col("a") % 0, df["a"] % 0, pa % 0),
+            # pandas makes a constant over a nullable column Float64; the
+            # Series form keeps numpy's integers there.
+            (5 // col("b"), 5 // df["b"], five // y),
+            (5 % col("b"), 5 % df["b"], five % y),
+        ]
+    for expr, series, want in cases:
+        assert expr.apply(df).to_list() == series.to_list() == want.tolist()
+
+
 def test_expr_str_find_is_null_on_a_miss_and_series_keeps_minus_one():
     df = DataFrame({"s": Series(["abcabc", "xyz", None, "bc"])})
     assert col("s").str.find("bc").apply(df).to_list() == [1, None, None, 0]

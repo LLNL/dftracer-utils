@@ -29,6 +29,12 @@ class Writer;
 
 }  // namespace engine
 
+namespace internal {
+
+struct StoreAccess;
+
+}  // namespace internal
+
 /// NamespaceItem::fold_kind stores these numbers, so they are append only.
 enum class FoldKind : std::uint8_t {
     None = 0,
@@ -147,9 +153,10 @@ class Batch {
     /// InvalidArgument on a non-fold namespace, and when a numeric fold gets a
     /// value that is not 8 bytes. Reported by commit.
     void fold(dstd::ByteView key, dstd::ByteView value);
-    /// Hides `key` in the copy of this batch's scope. The erases of a batch
-    /// apply before its puts, whatever the call order, so a put of an erased
-    /// key stays. Commit reports Unsupported when another data file holds the
+    /// Hides `key` in the copy of this batch's scope, or in a building batch
+    /// in the copy its build owns. The erases of a batch apply before its
+    /// puts, whatever the call order, so a put of an erased key stays. Commit
+    /// of a plain batch reports Unsupported when another data file holds the
     /// current copy. With no current copy there is nothing to hide.
     void erase(dstd::ByteView key);
     /// erase() of every key in [begin, end). An empty `end` means to the last
@@ -182,6 +189,7 @@ class Batch {
     std::uint64_t writer_serial_ = 0;
     std::uint32_t namespace_id_ = 0;
     ScopeKey scope_;
+    /// In a building batch, the build that owns its copy.
     std::uint64_t params_hash_ = 0;
     dstd::Vector<SourceStat> sources_;
     FoldKind fold_ = FoldKind::None;
@@ -266,6 +274,7 @@ class Snapshot {
 
    private:
     friend class Store;
+    friend struct internal::StoreAccess;
 
     Cursor wrap(engine::ScanCursor&& scan) const;
 
@@ -284,9 +293,17 @@ struct Publish {
     /// Ready only. Null, or one per path of the scope in its path order.
     const dstd::Vector<SourceStat>* sources = nullptr;
     Change change = Change::Ready;
-    /// Ready only, in a shared namespace. The new copy stands for the whole
-    /// scope, and the same record hides every older copy.
+    /// Ready or Failed, in a shared namespace. The new copy stands for the
+    /// whole scope, and the same record hides every older copy.
     bool replaces_older = false;
+};
+
+/// A Publish whose Ready change publishes the building copy that `build`, from
+/// Store::new_build(), owns, for Store::publish_owned. Failed and Dropped end
+/// that building copy too.
+struct OwnedPublish {
+    Publish target;
+    std::uint64_t build = 0;
 };
 
 /// When Store::pack rewrites a file, and how long a replaced one stays.
@@ -309,7 +326,8 @@ struct PackReport {
     std::size_t files_packed = 0;
     std::size_t copies_written = 0;
     /// Scopes left where they are, because their namespace differs from one
-    /// this process registered under that name.
+    /// this process registered under that name, or because another writer
+    /// changed them while pack ran.
     std::size_t copies_skipped = 0;
     std::size_t files_deleted = 0;
     std::uint64_t bytes_deleted = 0;
@@ -317,6 +335,16 @@ struct PackReport {
 
 /// One store directory, shared by every handle to it in this process, with one
 /// writer that opens on the first write. Thread safe.
+///
+/// Every change that a reader can see (a publish, a fail, a drop, an erase of
+/// a published copy and the record that shows batches at a flush, a close or
+/// a full extent) takes the publish lock of the directory, an flock on
+/// `.publish.lock`. A call that makes such a change returns once it is on
+/// disk. Each such change orders after every change of another process that
+/// came before it. A publish, a close or a flush waits for the batches whose
+/// commit started before it. A file system without flock refuses these changes
+/// with Unsupported unless DFTRACER_UTILS_STORE_SINGLE_WRITER is set, which
+/// says that one process writes the store.
 ///
 /// A handle that a fork child inherited reports dstd::Condition::ForkedHandle
 /// from every call. Destroying it joins and closes nothing. The child calls
@@ -335,15 +363,15 @@ class Store {
     /// inherited.
     ///
     /// The directory holds an id in `store.id` and an empty marker file named
-    /// by it, and no process removes them. A handle is current while its
-    /// marker exists. When only the marker is gone and `store.id` still holds
-    /// the handle's id, the marker is made again and the handle stays current.
-    /// A handle is replaced only when `store.id` is gone or holds another id,
-    /// so a copy of the directory put over a deleted one, which keeps its id,
-    /// is not detected. A failure of the check other than "not found", such as
-    /// ESTALE or a timeout, leaves the handle current. A store with no id,
-    /// made by an older version and not yet written by this one, is checked by
-    /// the device and inode of its directory.
+    /// by it, and no process removes them. A handle is current while the path
+    /// names the directory it opened, by device and inode, and its marker
+    /// exists. When only the marker is gone and `store.id` still holds the
+    /// handle's id, the marker is made again and the handle stays current. A
+    /// directory put in the place of the opened one is never current for the
+    /// handle, also a copy that keeps its id. A failure of the check other than
+    /// "not found", such as ESTALE or a timeout, leaves the handle current. A
+    /// store with no id, made by an older version and not yet written by this
+    /// one, is checked by the device and inode of its directory.
     bool is_current() const;
 
     /// Unique in this process for each store that @ref Store::open made, so
@@ -359,30 +387,67 @@ class Store {
     Batch batch(const Namespace& ns, const ScopeKey& scope,
                 std::uint64_t params_hash = 0,
                 const dstd::Vector<SourceStat>* sources = nullptr);
-    /// A batch of a new copy of `scope` that no reader sees until publish().
-    /// Like batch(), it belongs to the writer that made it.
+    /// A batch of the new copy of `scope` that `build`, from new_build(),
+    /// owns. No reader sees it until a publish of the same build. No other
+    /// build adds to it, and the last build to publish its copy of the scope
+    /// wins whole. A plain batch of the scope is InvalidArgument at commit
+    /// while a build stages it. A fail or drop of the build ends the copy.
+    /// Like batch(), it belongs to the writer that made it. Build 0 is
+    /// InvalidArgument at commit.
+    Batch building_batch(const Namespace& ns, const ScopeKey& scope,
+                         std::uint64_t build);
+    /// building_batch() of one build that this store keeps for the callers
+    /// that name none. publish() of Publish targets publishes its copies.
     Batch building_batch(const Namespace& ns, const ScopeKey& scope);
+    /// A build id unique in this process, never 0.
+    static std::uint64_t new_build();
+    /// Forgets the building copies of `build`, which nothing can publish
+    /// then. Opens no writer.
+    void abandon(std::uint64_t build);
 
     /// Waits for writer space when the writer is busy. Readers see the batch
     /// after flush(), publish() or close(), or once its extent fills.
     coro::CoroTask<dstd::Expected<void, dstd::Error>> commit(Batch batch);
     /// Flushes, then applies every change of `targets` in one record: a reader
-    /// sees all of them or none. A bad target changes nothing.
+    /// sees all of them or none. A bad target changes nothing. A Ready target
+    /// publishes the copy of the build that it names, and a Failed or Dropped
+    /// one ends that copy.
+    coro::CoroTask<dstd::Expected<void, dstd::Error>> publish_owned(
+        dstd::Span<const OwnedPublish> targets);
+    /// publish_owned() of the store's own build, the one of building_batch()
+    /// with no build.
     coro::CoroTask<dstd::Expected<void, dstd::Error>> publish(
         dstd::Span<const Publish> targets);
 
+    /// fail() and drop() also end the building copy of the store's own build.
     dstd::Expected<void, dstd::Error> fail(const Namespace& ns,
                                            const ScopeKey& scope,
                                            std::uint64_t params_hash);
     dstd::Expected<void, dstd::Error> drop(const Namespace& ns,
                                            const ScopeKey& scope);
-    /// Hides the keys of [begin, end) in the copy of `scope` that this
-    /// process's writer wrote. Unsupported when another data file holds the
-    /// current copy, such as one from another process or an earlier writer.
+    /// fail() and drop() that end the building copy of `build` instead.
+    dstd::Expected<void, dstd::Error> fail(const Namespace& ns,
+                                           const ScopeKey& scope,
+                                           std::uint64_t params_hash,
+                                           std::uint64_t build);
+    dstd::Expected<void, dstd::Error> drop(const Namespace& ns,
+                                           const ScopeKey& scope,
+                                           std::uint64_t build);
+    /// Hides the keys of [begin, end) in the building copy of the store's own
+    /// build, or with none in the copy of `scope` that this process's writer
+    /// wrote. Unsupported when another data file holds the current copy, such
+    /// as one from another process or an earlier writer.
     dstd::Expected<void, dstd::Error> erase(const Namespace& ns,
                                             const ScopeKey& scope,
                                             dstd::ByteView begin,
                                             dstd::ByteView end);
+    /// erase() in the building copy of `build` (from new_build()). Nothing
+    /// happens when the build staged no copy of `scope` yet.
+    dstd::Expected<void, dstd::Error> erase(const Namespace& ns,
+                                            const ScopeKey& scope,
+                                            dstd::ByteView begin,
+                                            dstd::ByteView end,
+                                            std::uint64_t build);
 
     coro::CoroTask<dstd::Expected<void, dstd::Error>> flush();
     /// Flushes and closes this process's writer. A later write opens a new one.
@@ -391,9 +456,9 @@ class Store {
     /// Closes this process's writer, rewrites the current copies of the chosen
     /// files into one new file, makes them current in one record, then deletes
     /// the files that @ref PackOptions lets go. Never touches a file without a
-    /// footer. Run it with no other writer active in the directory: the caller
-    /// keeps this process from committing, and other processes from writing,
-    /// until it returns.
+    /// footer. A scope that another writer changed while pack ran keeps that
+    /// change and counts as skipped. The caller keeps this process from
+    /// committing until it returns.
     coro::CoroTask<dstd::Expected<PackReport, dstd::Error>> pack(
         PackOptions options = {});
 
@@ -416,12 +481,23 @@ class Store {
 
     /// Moves every data file of `from_dir` into `to_dir` on the same
     /// filesystem and returns the count. Every writer of `from_dir` must be
-    /// closed and no scope may live in both. Files moved before an Io error
-    /// stay moved, so a retry continues.
+    /// closed. InvalidArgument, with nothing moved, when a scope lives in
+    /// both and reads differently in each: another state, params, sources or
+    /// rows. In a shared namespace only a key with two values differs, and the
+    /// keys that one store holds alone join. Files moved before an Io error
+    /// stay moved, so a retry continues. Io, with no `to_dir` made, when
+    /// `from_dir` is not there.
+    /// Timeout, with nothing moved, when a data file of either store cannot
+    /// be read; a retry may succeed. Holds the root lifecycle locks and the
+    /// publish locks of both directories while it runs, so no replace or
+    /// install of either root runs in between. Unsupported without flock
+    /// (DFTRACER_UTILS_STORE_SINGLE_WRITER).
     static dstd::Expected<std::size_t, dstd::Error> adopt(
         dstd::PathView from_dir, dstd::PathView to_dir);
 
    private:
+    friend struct internal::StoreAccess;
+
     struct State;
 
     explicit Store(dstd::SharedPtr<State> state) : state_(std::move(state)) {}

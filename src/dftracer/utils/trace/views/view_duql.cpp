@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -19,11 +20,13 @@
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/source.h>
 #include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_duql_internal.h>
 #include <dftracer/utils/trace/views/view_plan.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scan.h>
+#include <dftracer/utils/trace/views/view_source.h>
 
 #include <algorithm>
 #include <atomic>
@@ -48,6 +51,7 @@ Applier::Applier(
       step_(std::move(step)),
       fields_(std::move(reads.fields)),
       arrays_(std::move(reads.arrays)),
+      scalars_(std::move(reads.scalars)),
       closed_(reads.closed) {
     if (!frame) {
         columns_from_view(true);
@@ -106,12 +110,14 @@ bool Applier::is_array(dstd::StringView field) const {
     return std::find(arrays_.begin(), arrays_.end(), field) != arrays_.end();
 }
 
-bool Applier::is_json(dstd::StringView name) const {
+bool Applier::is_json(dstd::StringView column) const {
+    const dstd::String name = common::decode_column_key(column, false);
+    const dstd::StringView key = name;
     for (const auto& spec : schema_.fields)
         if (spec.type == trace::index::FieldType::Json &&
-            (name == spec.name || name == spec.path ||
-             (schema_.args_fallback && name.starts_with("args.") &&
-              name.substr(5) == spec.name)))
+            (key == spec.name || key == spec.path ||
+             (schema_.args_fallback && key.starts_with("args.") &&
+              key.substr(5) == spec.name)))
             return true;
     return false;
 }
@@ -295,10 +301,152 @@ View detail::view_of(detail::ScanPlan plan) { return View(std::move(plan)); }
 
 detail::ScanPlan detail::scan_plan_of(const View& v) { return v.plan_; }
 
+dstd::Optional<dataframe::LazyFrame> detail::name_scan_columns(
+    const dataframe::LazyFrame& lf, dstd::Span<const dstd::String> asked,
+    bool held_only) {
+    const auto* src = dynamic_cast<const ViewSource*>(
+        dataframe::detail::plan_source(lf).get());
+    if (!src || !src->undeclared_columns()) return dstd::nullopt;
+    const detail::ScanPlan& plan = src->scan_plan();
+    if (plan->table || !plan->select.empty() ||
+        !detail::resolve_record_schema(*plan))
+        return dstd::nullopt;
+    const bool by_path = detail::plan_by_path(*plan);
+    // A held name is read from a catalog, so only a name a scan can give as a
+    // column, and only a plan whose rows can hold one, is worth building it.
+    if (held_only) {
+        if (!dataframe::detail::carries_rest(lf)) return dstd::nullopt;
+        if (std::none_of(
+                asked.begin(), asked.end(), [&](dstd::StringView name) {
+                    return detail::canonical_row_column_name(name, by_path) ==
+                           name;
+                }))
+            return dstd::nullopt;
+    }
+    // A name that ends in the suffix of a join is the column of the right
+    // side that the join renames, so both sides name its base: the indexed
+    // plan lists the base on each side and the suffix takes the right one.
+    // Under a join, a name the left side does not hold is a column of the
+    // right side, as the indexed plan reads it, so the right plan names it.
+    const bool joined =
+        !held_only && dataframe::detail::joins_right_columns(lf);
+    dstd::Vector<dstd::String> names;
+    dstd::Vector<dstd::String> at_right;
+    dstd::Vector<dstd::String> bases;
+    for (const dstd::String& name : asked) {
+        auto base = held_only ? dstd::Optional<dstd::String>{}
+                              : dataframe::detail::join_suffixed_base(lf, name);
+        if (base) {
+            const dstd::Vector<dstd::String> has = lf.schema();
+            if (std::find(has.begin(), has.end(), *base) != has.end())
+                return dstd::nullopt;
+            at_right.push_back(*base);
+            bases.push_back(*base);
+        }
+        // The name itself may also be a column that the right side holds
+        // under that very spelling.
+        for (const dstd::String* put : {base ? &*base : &name, &name})
+            if (std::find(names.begin(), names.end(), *put) == names.end())
+                names.push_back(*put);
+    }
+    // The suffix goes on a right column only where the left side holds the
+    // name, so the catalogs say whether a name is a column of the left side.
+    if ((held_only || joined || !at_right.empty()) &&
+        !scan::ensure_catalog(plan))
+        return dstd::nullopt;
+    const auto bare = scan::file_without_catalog(plan);
+    if (!bare || (held_only && *bare)) return dstd::nullopt;
+    if (*bare && !at_right.empty()) return dstd::nullopt;
+    // An index built since `src` listed its columns lists them now, and a
+    // name it does not hold is no column, as on the indexed scan.
+    const dataframe::Schema now =
+        *bare ? dataframe::Schema{} : ViewSource(plan).schema();
+    dstd::Vector<dataframe::Field> named = plan->named_columns;
+    dstd::Vector<dstd::String> left_names;
+    for (const dstd::String& name : names) {
+        const bool is_base =
+            std::find(bases.begin(), bases.end(), name) != bases.end();
+        if (detail::canonical_row_column_name(name, by_path) != name) {
+            if (held_only) continue;
+            return dstd::nullopt;
+        }
+        if (*bare) {
+            named.push_back(dataframe::Field{
+                name, dataframe::scalar(dataframe::TypeId::Unknown), true});
+            left_names.push_back(name);
+            continue;
+        }
+        const auto listed = std::find_if(
+            now.fields.begin(), now.fields.end(),
+            [&](const dataframe::Field& f) { return f.name == name; });
+        if (listed == now.fields.end()) {
+            if (held_only) continue;
+            if (joined && !is_base) {
+                at_right.push_back(name);
+                continue;
+            }
+            // A base the left side lacks is renamed by nothing.
+            if (is_base) continue;
+            return dstd::nullopt;
+        }
+        named.push_back(*listed);
+        left_names.push_back(name);
+    }
+    const bool left_changed = named.size() != plan->named_columns.size();
+    if (!left_changed && at_right.empty()) return dstd::nullopt;
+    detail::ScanPlan next =
+        left_changed
+            ? scan::name_columns(plan, std::move(named), plan->scalar_columns)
+            : plan;
+    if (next->error) return dstd::nullopt;
+    names = std::move(left_names);
+    // The columns the rebased plan scans, which a concat's other plan names
+    // too. Without a new left column it keeps the source it had, whose list
+    // may be older than the one a catalog built just now gives.
+    dstd::Vector<dstd::String> scanned;
+    if (left_changed) {
+        for (const dataframe::Field& f : ViewSource(next).schema().fields)
+            scanned.push_back(f.name);
+    } else {
+        for (const dataframe::Field& f :
+             dataframe::detail::plan_source(lf)->schema().fields)
+            scanned.push_back(f.name);
+    }
+    // A concat's other plan names the same columns at its own scan. A join's
+    // right plan (`join_right`) names the bases that the join suffixes.
+    const auto widen =
+        [&](const dataframe::LazyFrame& other,
+            bool join_right) -> dstd::Optional<dataframe::LazyFrame> {
+        const dstd::Vector<dstd::String> has = other.schema();
+        dstd::Vector<dstd::String> lacks;
+        const auto want = [&](dstd::Span<const dstd::String> wanted) {
+            for (const dstd::String& name : wanted)
+                if (std::find(has.begin(), has.end(), name) == has.end() &&
+                    std::find(lacks.begin(), lacks.end(), name) == lacks.end())
+                    lacks.push_back(name);
+        };
+        want(join_right ? at_right : scanned);
+        // A join in the other plan reads a name as the main plan does: a
+        // column of its right side, or the right column that takes the
+        // suffix, so it is asked for every name that was asked of the main.
+        if (!join_right && dataframe::detail::joins_right_columns(other))
+            want(asked);
+        if (lacks.empty()) return other;
+        return name_scan_columns(other, lacks, join_right);
+    };
+    return dataframe::detail::rebase_wider(
+        lf,
+        left_changed ? dstd::SharedPtr<const dataframe::Source>(src->over(next))
+                     : dataframe::detail::plan_source(lf),
+        [&](const dataframe::LazyFrame& other) { return widen(other, false); },
+        [&](const dataframe::LazyFrame& other) { return widen(other, true); });
+}
+
 View detail::with_named_columns(const View& v,
-                                dstd::Vector<dataframe::Field> columns) {
+                                dstd::Vector<dataframe::Field> columns,
+                                dstd::Vector<dstd::String> scalar) {
     return v.reshape("select", [&](const detail::ScanPlan& p) {
-        return scan::name_columns(p, std::move(columns));
+        return scan::name_columns(p, std::move(columns), std::move(scalar));
     });
 }
 
@@ -364,8 +512,18 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
     };
     ctx.input = [this](const duql::Input& in) -> View {
         switch (in.kind) {
-            case duql::InputKind::Data:
-                break;
+            case duql::InputKind::Data: {
+                // The query plans over a scan source of its own, so a schema
+                // it reads before the auto index exists stays with it, and
+                // the viewer reads its schema again once the index is there.
+                const auto* src = dynamic_cast<const ViewSource*>(
+                    dataframe::detail::plan_source(lf_).get());
+                if (!src || src->output() != TraceOutput::Events) break;
+                return View(
+                    plan_,
+                    dataframe::detail::rebase(
+                        lf_, dstd::make_shared<ViewSource>(src->scan_plan())));
+            }
             case duql::InputKind::All:
             case duql::InputKind::Side: {
                 auto all = dstd::make_shared<detail::ViewPlan>();

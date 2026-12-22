@@ -13,19 +13,26 @@
  * It counts binds, frees and slow steps, which the test reads by dlsym. */
 
 #include <plugins/c_api_ops_plugin.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_binds(void);
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_frees(void);
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_slow_steps(void);
 
-static int64_t g_binds;
-static int64_t g_frees;
-static int64_t g_slow_steps;
+static atomic_llong g_binds;
+static atomic_llong g_frees;
+static atomic_llong g_slow_steps;
 
-DFTU_PLUGIN_EXPORT int64_t udf_plugin_binds(void) { return g_binds; }
-DFTU_PLUGIN_EXPORT int64_t udf_plugin_frees(void) { return g_frees; }
-DFTU_PLUGIN_EXPORT int64_t udf_plugin_slow_steps(void) { return g_slow_steps; }
+DFTU_PLUGIN_EXPORT int64_t udf_plugin_binds(void) {
+    return atomic_load(&g_binds);
+}
+DFTU_PLUGIN_EXPORT int64_t udf_plugin_frees(void) {
+    return atomic_load(&g_frees);
+}
+DFTU_PLUGIN_EXPORT int64_t udf_plugin_slow_steps(void) {
+    return atomic_load(&g_slow_steps);
+}
 
 typedef struct {
     dftu_dtype t[2];

@@ -808,8 +808,8 @@ class Seeder {
     dataframe::LoweredGroupAggs lowered_;
     dstd::Vector<ValueCol> cols_;
     dstd::Vector<dataframe::DDSketch> sketches_;
-    const dftracer::utils::trace::index::plan::GroupResolver* resolver_ =
-        nullptr;
+    dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
+        resolver_;
 };
 
 void log_answer(const AggQueryStats& st) {

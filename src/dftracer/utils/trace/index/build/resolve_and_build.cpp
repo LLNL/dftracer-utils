@@ -23,7 +23,6 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_drain.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_fold.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/internal/utils.h>
 
@@ -108,8 +107,6 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
     resolve_input.checkpoint_size = input.checkpoint_size;
     resolve_input.aggregation_config = input.aggregation_config;
     resolve_input.schema = input.schema;
-    for (dstd::String& field : input.bloom_config.extra_dimensions)
-        field = extra_dimension_name(field);
     if (input.build_bloom) resolve_input.bloom_config = input.bloom_config;
 
     auto resolved = co_await resolver(std::move(resolve_input));
@@ -320,10 +317,26 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
             agg_run.reset();
             trace::index::release_root(build_index_path);
             trace::index::release_root(staged_final_path);
-            auto published = common::publish_path(
+            auto installed = trace::index::install_store_dir(
                 trace::index::store_dir(build_index_path),
                 trace::index::store_dir(staged_final_path));
-            if (!published) co_return published.error();
+            if (!installed.has_value()) co_return installed.error();
+            if (!*installed) {
+                // Another process installed its store first. Its store is
+                // the one to use: resolve every file again against it, in
+                // place, so only the files it does not hold are built.
+                DFTRACER_UTILS_LOG_INFO(
+                    "Index at {} was installed by another process; resolving "
+                    "again",
+                    staged_final_path.str());
+                scratch.reset();
+                input.files = result.all_files;
+                input.entries.clear();
+                input.directory = {};
+                input.force_rebuild = false;
+                auto again = co_await resolve_and_build_once(std::move(input));
+                co_return again;
+            }
         }
 
         // Refresh_input queries the index for the files just indexed.

@@ -5,12 +5,13 @@
 
 set(MEMORY_TEST_SOURCES test_system_backend.cpp test_heap.cpp
                         test_heap_threads.cpp test_heap_trim.cpp test_heap_thread_footprint.cpp
-                        test_budget.cpp test_pool.cpp
+                        test_budget.cpp test_reading_cache.cpp test_pool.cpp
                         test_pool_threads.cpp test_reclaim.cpp
                         test_pressure.cpp test_debug.cpp test_allocator.cpp
                         test_arena.cpp test_block.cpp test_block_threads.cpp
                         test_reserve_wait.cpp test_global_new.cpp
-                        test_heap_interposed.cpp test_exit_hook_order.cpp)
+                        test_heap_interposed.cpp test_exit_hook_order.cpp
+                        test_cap_charge.cpp test_old_abi_client.cpp)
 
 find_package(Threads REQUIRED)
 
@@ -82,16 +83,26 @@ else()
                        PROPERTIES DISABLED TRUE)
 endif()
 
+# A client built against an older pool.h: its folder comes before the
+# installed headers.
+target_include_directories(memory_test_old_abi_client BEFORE
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/old_abi)
+
 # The pool tests run once per backend: the loop above runs them on the
 # system backend.
 foreach(bin_exec test_heap test_pool test_pool_threads test_reclaim test_pressure
                  test_allocator test_arena test_block test_block_threads
-                 test_reserve_wait)
+                 test_reserve_wait test_old_abi_client)
   add_test(NAME memory/${bin_exec}_page_heap COMMAND memory_${bin_exec})
   set_tests_properties(
     memory/${bin_exec}_page_heap PROPERTIES ENVIRONMENT
                                             "DFTRACER_UTILS_MEMORY_BACKEND=page_heap")
 endforeach()
+
+# The cap charge tests force page backing schedules, so they need the page heap.
+set_tests_properties(
+  memory/test_cap_charge PROPERTIES ENVIRONMENT
+                                    "DFTRACER_UTILS_MEMORY_BACKEND=page_heap")
 
 # test_pool closes scratch pools with live blocks on purpose, which sets the
 # leak flag the exit check reads.

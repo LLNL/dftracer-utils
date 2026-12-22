@@ -3,6 +3,7 @@
 docs/source/guides/plugins/jit-plugins.rst include: each tutorial step prints what
 its expected file holds, and each reference file runs and checks its own results."""
 
+import os
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,7 @@ def trace(tmp_path_factory):
 def _run(name, trace):
     return subprocess.run(
         [sys.executable, str(EXAMPLES / f"{name}.py"), trace],
+        env=dict(os.environ, DFTRACER_UTILS_MEMORY_EXIT_CHECK="1"),
         capture_output=True,
         text=True,
         timeout=600,

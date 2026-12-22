@@ -1289,8 +1289,8 @@ static coro::CoroTask<dstd::Result<void>> index_group_body(
                 pid_tids = std::move(*counts);
             }
             auto cs_result = file_rows_to_statistics(
-                snapshot, *file, &*scalar, pid_tids ? &*pid_tids : nullptr,
-                needs_cats, needs.names);
+                snapshot, *file, scalar ? &*scalar : nullptr,
+                pid_tids ? &*pid_tids : nullptr, needs_cats, needs.names);
             if (!cs_result) co_return cs_result.error();
             auto& cs = *cs_result;
             if (!cs) {

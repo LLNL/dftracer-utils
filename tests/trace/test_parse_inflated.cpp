@@ -94,6 +94,21 @@ TEST_SUITE("parse_buffer") {
         CHECK(has(names, "after"));
     }
 
+    // A JSON-array trace may put the comma between records at the start of
+    // each line instead of the end.
+    TEST_CASE("a record after a leading comma is parsed") {
+        for (const dstd::StringView comma : {",", " , ", ",\t"}) {
+            CAPTURE(comma);
+            dstd::String data = event("a") + "\n";
+            data += dstd::String(comma) + event("b") + "\n";
+            data += dstd::String(comma) + event("c") + "\n";
+            std::size_t carry = 0;
+            const auto names = parse_names(data, carry);
+            CHECK(names == dstd::Vector<dstd::String>{"a", "b", "c"});
+            CHECK(carry == 0);
+        }
+    }
+
     // A buffer cut mid-record (no closing newline) is carried whole into the
     // next chunk, where the completed record parses.
     TEST_CASE("a record split across chunks is carried and recovered") {

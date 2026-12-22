@@ -5,6 +5,7 @@ past Int64 and columns with fewer than two values."""
 
 import math
 import random
+import struct
 
 import pytest
 
@@ -151,3 +152,45 @@ def test_keyless_distinct_past_the_sketch_next_to_a_kernel_spec():
         assert list(got) == [s.replace(":", "_") for s in specs]
         assert got == {k: want[k] for k in got}
         assert got["sum_x"] == [ROWS * (ROWS - 1) // 2]
+
+
+POS_NAN = 0x7FF8000000000001
+NEG_NAN = 0xFFF8000000000000
+
+
+def _bits(x) -> int:
+    return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+
+def _float(b: int) -> float:
+    return struct.unpack("<d", struct.pack("<Q", b))[0]
+
+
+@pytest.mark.parametrize("nulls", [False, True], ids=["flat", "nulls"])
+@pytest.mark.parametrize("flip", [False, True], ids=["pos_first", "neg_first"])
+@pytest.mark.parametrize("rows", [2, 37, 5000])
+def test_keyless_and_series_min_max_keep_the_zero_and_nan_rule(rows, flip, nulls):
+    # Min keeps -0.0, max keeps +0.0, and all NaN gives the NaN with the
+    # smallest bits, in any row order, on every keyless path and Series.
+    first, second = (-0.0, 0.0) if flip else (0.0, -0.0)
+    z = [first if r % 2 == 0 else second for r in range(rows)]
+    nan_first, nan_second = (NEG_NAN, POS_NAN) if flip else (POS_NAN, NEG_NAN)
+    w = [_float(nan_first if r % 2 == 0 else nan_second) for r in range(rows)]
+    if nulls:
+        z.insert(rows // 2, None)
+        w.insert(rows // 2, None)
+    f = DataFrame.from_arrow(
+        pa.table({"z": pa.array(z, pa.float64()), "w": pa.array(w, pa.float64())})
+    )
+    specs = ("min:z", "max:z", "min:w", "max:w")
+    outs = [f.group_by([], *specs).to_arrow().to_pydict()]
+    outs += [f.lazy().group_by([], *specs).collect(b).to_arrow().to_pydict() for b in (0, 1, 4096)]
+    for got in outs:
+        assert _bits(got["min_z"][0]) == _bits(-0.0), got
+        assert _bits(got["max_z"][0]) == _bits(0.0), got
+        assert _bits(got["min_w"][0]) == POS_NAN, got
+        assert _bits(got["max_w"][0]) == POS_NAN, got
+    assert _bits(f["z"].min()) == _bits(-0.0)
+    assert _bits(f["z"].max()) == _bits(0.0)
+    assert _bits(f["w"].min()) == POS_NAN
+    assert _bits(f["w"].max()) == POS_NAN

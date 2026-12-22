@@ -29,11 +29,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -661,6 +663,42 @@ TEST_CASE(
     CHECK(engine::CommitterTestHook::syncs() == 4);
 }
 
+TEST_CASE(
+    "a record of a cutoff leaves later durable items queued and syncs none") {
+    dftu_utils_test::ScopedTestDir dir("store_concurrent_cutoff");
+    engine::CommitterTestHook::reset();
+
+    auto writer = make_writer(dir, manual_options(EXTENT));
+    const engine::NamespaceId durable =
+        require_ns(*writer, durable_spec("durable", true));
+    const ScopeKey scope = file_scope("/data/cutoff.dft");
+    const auto commit_settled = [&](dstd::StringView key) {
+        Batch entries = writer->batch(durable, scope, 0);
+        entries.put(view_of(key), view_of(dstd::String("value")));
+        REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
+        REQUIRE(store_runtime().submit(writer->settle()).get().has_value());
+    };
+
+    commit_settled("d1");
+    const std::uint64_t cutoff = writer->cutoff();
+    REQUIRE(writer->sync_queued(cutoff).has_value());
+    const std::uint64_t synced = engine::CommitterTestHook::syncs();
+    CHECK(synced == 1);
+    // A durable item queued after the sync is not part of this record.
+    commit_settled("d2");
+    REQUIRE(writer->record_shown_presynced(cutoff).has_value());
+    CHECK(engine::CommitterTestHook::syncs() == synced);
+    CHECK_FALSE(writer->shown_pending(cutoff));
+    CHECK(writer->shown_pending());
+    // One sync covers the record, and a second call finds it covered.
+    REQUIRE(writer->sync_recorded().has_value());
+    CHECK(engine::CommitterTestHook::syncs() == synced + 1);
+    REQUIRE(writer->sync_recorded().has_value());
+    CHECK(engine::CommitterTestHook::syncs() == synced + 1);
+    flush_ok(*writer);
+    close_ok(*writer);
+}
+
 TEST_CASE("one publish of several building copies writes one record") {
     dftu_utils_test::ScopedTestDir dir("store_concurrent_publish_many");
     engine::CommitterTestHook::reset();
@@ -674,22 +712,26 @@ TEST_CASE("one publish of several building copies writes one record") {
     const ScopeKey other = file_scope("/data/publish_other.dft");
 
     for (const engine::NamespaceId space : {*first, *second}) {
-        Batch entries = writer->building_batch(space, scope);
+        Batch entries = writer->building_batch(space, scope, 1);
         put_text(entries, "k", "v");
         REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
     }
-    Batch entries = writer->building_batch(*first, other);
+    Batch entries = writer->building_batch(*first, other, 1);
     put_text(entries, "k", "v");
     REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
     flush_ok(*writer);
     const std::uint64_t before = engine::CommitterTestHook::syncs();
 
-    const engine::CopyChange targets[] = {{*first, &scope, 1, nullptr},
-                                          {*second, &scope, 2, nullptr},
-                                          {*first, &other, 3, nullptr}};
+    const engine::ChangeKind ready = engine::ChangeKind::Ready;
+    const engine::CopyChange targets[] = {
+        {*first, &scope, 1, nullptr, ready, false, 1},
+        {*second, &scope, 2, nullptr, ready, false, 1},
+        {*first, &other, 3, nullptr, ready, false, 1}};
     REQUIRE(writer->apply(targets).has_value());
     flush_ok(*writer);
-    CHECK(engine::CommitterTestHook::syncs() - before == 2);
+    // The extents were synced by the first flush, so the one record syncs
+    // once, after it is written.
+    CHECK(engine::CommitterTestHook::syncs() - before == 1);
 
     auto snapshot = open_snapshot(dir.path());
     CHECK(snapshot->copy_info(durable_spec("first", true), scope).state ==
@@ -720,7 +762,7 @@ TEST_CASE("one apply of a drop, a fail and a publish writes one record") {
         put_text(entries, "k", "old");
         REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
     }
-    Batch entries = writer->building_batch(*built, scope);
+    Batch entries = writer->building_batch(*built, scope, 1);
     put_text(entries, "k", "new");
     REQUIRE(commit_waiting(*writer, std::move(entries)).has_value());
     flush_ok(*writer);
@@ -731,10 +773,12 @@ TEST_CASE("one apply of a drop, a fail and a publish writes one record") {
     const engine::CopyChange changes[] = {
         {*dropped, &scope, 0, nullptr, engine::ChangeKind::Dropped},
         {*failed, &scope, 4, nullptr, engine::ChangeKind::Failed},
-        {*built, &scope, 6, nullptr, engine::ChangeKind::Ready}};
+        {*built, &scope, 6, nullptr, engine::ChangeKind::Ready, false, 1}};
     REQUIRE(writer->apply(changes).has_value());
     flush_ok(*writer);
-    CHECK(engine::CommitterTestHook::syncs() - syncs == 2);
+    // The extents were synced by the first flush, so the one record syncs
+    // once, after it is written.
+    CHECK(engine::CommitterTestHook::syncs() - syncs == 1);
 
     auto after = open_snapshot(dir.path());
     CHECK(after->copy_info(durable_spec("dropped", true), scope).state ==
@@ -774,7 +818,7 @@ TEST_CASE("an apply with one bad change applies nothing") {
 
     const engine::CopyChange no_building[] = {
         {*space, &scope, 0, nullptr, engine::ChangeKind::Dropped},
-        {*other, &unbuilt, 0, nullptr, engine::ChangeKind::Ready}};
+        {*other, &unbuilt, 0, nullptr, engine::ChangeKind::Ready, false, 1}};
     CHECK_FALSE(writer->apply(no_building).has_value());
     const engine::CopyChange twice[] = {
         {*space, &scope, 0, nullptr, engine::ChangeKind::Dropped},
@@ -810,7 +854,7 @@ TEST_CASE("a publish with one bad target publishes nothing") {
     const ScopeKey building = file_scope("/data/building.dft");
     const ScopeKey ready = file_scope("/data/ready.dft");
 
-    Batch staged = writer->building_batch(*space, building);
+    Batch staged = writer->building_batch(*space, building, 1);
     put_text(staged, "k", "v");
     REQUIRE(commit_waiting(*writer, std::move(staged)).has_value());
     Batch plain = writer->batch(*space, ready, 0);
@@ -818,11 +862,14 @@ TEST_CASE("a publish with one bad target publishes nothing") {
     REQUIRE(commit_waiting(*writer, std::move(plain)).has_value());
     flush_ok(*writer);
 
-    const engine::CopyChange targets[] = {{*space, &building, 1, nullptr},
-                                          {*space, &ready, 1, nullptr}};
+    const engine::ChangeKind kind = engine::ChangeKind::Ready;
+    const engine::CopyChange targets[] = {
+        {*space, &building, 1, nullptr, kind, false, 1},
+        {*space, &ready, 1, nullptr, kind, false, 1}};
     CHECK_FALSE(writer->apply(targets).has_value());
-    const engine::CopyChange twice[] = {{*space, &building, 1, nullptr},
-                                        {*space, &building, 1, nullptr}};
+    const engine::CopyChange twice[] = {
+        {*space, &building, 1, nullptr, kind, false, 1},
+        {*space, &building, 1, nullptr, kind, false, 1}};
     CHECK_FALSE(writer->apply(twice).has_value());
     flush_ok(*writer);
 
@@ -831,6 +878,85 @@ TEST_CASE("a publish with one bad target publishes nothing") {
           ScopeState::Ready);
     REQUIRE(writer->apply({targets, 1}).has_value());
     close_ok(*writer);
+}
+
+TEST_CASE("two builds of one scope each publish only their own copy") {
+    using Rows = dstd::Vector<dstd::Pair<dstd::String, dstd::String>>;
+    constexpr std::uint64_t FIRST = 11;
+    constexpr std::uint64_t SECOND = 12;
+    constexpr std::uint64_t ABANDONED = 13;
+    dftu_utils_test::ScopedTestDir dir("store_concurrent_owned_builds");
+    auto writer = make_writer(dir, manual_options(EXTENT));
+    auto space = add_ns(*writer, durable_spec("space", true));
+    const NamespaceSpec spec = durable_spec("space", true);
+    const ScopeKey scope = file_scope("/data/owned.dft");
+
+    // The batches of the two builds interleave, as two builds of one file
+    // that stage before they publish do.
+    Batch first = writer->building_batch(*space, scope, FIRST);
+    put_text(first, "a", "first");
+    put_text(first, "both", "first");
+    commit_ok(*writer, std::move(first));
+    Batch second = writer->building_batch(*space, scope, SECOND);
+    put_text(second, "b", "second");
+    put_text(second, "both", "second");
+    commit_ok(*writer, std::move(second));
+    Batch more = writer->building_batch(*space, scope, FIRST);
+    put_text(more, "a2", "first");
+    put_text(more, "gone", "first");
+    commit_ok(*writer, std::move(more));
+    // An erase hides keys of its own build's copy only.
+    auto erased =
+        writer->erase(*space, scope, view_of("gone"), view_of("gonf"), FIRST);
+    REQUIRE(erased.has_value());
+    CHECK(*erased);
+    // A build that staged nothing has nothing to hide.
+    erased = writer->erase(*space, scope, view_of("b"), view_of("c"), 99);
+    REQUIRE(erased.has_value());
+    CHECK(*erased);
+    flush_ok(*writer);
+    CHECK(open_snapshot(dir.path())->copy_info(spec, scope).state ==
+          ScopeState::Absent);
+
+    engine::CopyChange publish_second{*space, &scope, 2, nullptr};
+    publish_second.build = SECOND;
+    REQUIRE(writer->apply({&publish_second, 1}).has_value());
+    flush_ok(*writer);
+    {
+        auto snapshot = open_snapshot(dir.path());
+        CHECK(scan_all(*snapshot, spec, scope) ==
+              Rows{{"b", "second"}, {"both", "second"}});
+        CHECK(snapshot->copy_info(spec, scope).params_hash == 2);
+    }
+
+    // The build that publishes last wins whole, and is not refused.
+    engine::CopyChange publish_first{*space, &scope, 1, nullptr};
+    publish_first.build = FIRST;
+    REQUIRE(writer->apply({&publish_first, 1}).has_value());
+    flush_ok(*writer);
+    const Rows first_rows{{"a", "first"}, {"a2", "first"}, {"both", "first"}};
+    {
+        auto snapshot = open_snapshot(dir.path());
+        CHECK(scan_all(*snapshot, spec, scope) == first_rows);
+        CHECK(snapshot->copy_info(spec, scope).params_hash == 1);
+    }
+    CHECK_FALSE(writer->apply({&publish_first, 1}).has_value());
+
+    // An abandoned build leaves nothing another publish can take.
+    Batch dropped = writer->building_batch(*space, scope, ABANDONED);
+    put_text(dropped, "c", "abandoned");
+    commit_ok(*writer, std::move(dropped));
+    writer->abandon(ABANDONED);
+    engine::CopyChange publish_abandoned{*space, &scope, 3, nullptr};
+    publish_abandoned.build = ABANDONED;
+    CHECK_FALSE(writer->apply({&publish_abandoned, 1}).has_value());
+    close_ok(*writer);
+
+    // A reader of the closed file sees the last published copy, and none of
+    // the building ones.
+    auto reopened = open_snapshot(dir.path());
+    CHECK(scan_all(*reopened, spec, scope) == first_rows);
+    CHECK(reopened->copy_info(spec, scope).params_hash == 1);
 }
 
 TEST_CASE("drops and failures from many threads keep the generation rules") {
@@ -1011,3 +1137,197 @@ TEST_CASE("a failed record write latches for commit, flush and close") {
     REQUIRE_FALSE(closed.has_value());
     CHECK(closed.error().is(dstd::Condition::Io));
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+namespace {
+
+/// Stops the first pass of a committer probe until release, and notes each
+/// wait of an end of the data file for a lock.
+struct EndGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool stopped = false;
+    bool released = false;
+    int waits = 0;
+};
+
+EndGate& end_gate() {
+    static EndGate gate;
+    return gate;
+}
+
+void reset_end_gate() {
+    EndGate& gate = end_gate();
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    gate.stopped = false;
+    gate.released = false;
+    gate.waits = 0;
+}
+
+void stop_at_gate() {
+    EndGate& gate = end_gate();
+    std::unique_lock<std::mutex> lock(gate.mutex);
+    if (gate.stopped) return;
+    gate.stopped = true;
+    gate.changed.notify_all();
+    gate.changed.wait(lock, [&] { return gate.released; });
+}
+
+void note_end_wait() {
+    EndGate& gate = end_gate();
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    ++gate.waits;
+    gate.changed.notify_all();
+}
+
+bool wait_gate(bool EndGate::* flag) {
+    EndGate& gate = end_gate();
+    std::unique_lock<std::mutex> lock(gate.mutex);
+    return gate.changed.wait_for(lock, std::chrono::seconds(60),
+                                 [&] { return gate.*flag; });
+}
+
+bool wait_end_wait() {
+    EndGate& gate = end_gate();
+    std::unique_lock<std::mutex> lock(gate.mutex);
+    return gate.changed.wait_for(lock, std::chrono::seconds(60),
+                                 [&] { return gate.waits > 0; });
+}
+
+void release_gate() {
+    EndGate& gate = end_gate();
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        gate.released = true;
+    }
+    gate.changed.notify_all();
+}
+
+void commit_durable(engine::Writer& writer, engine::NamespaceId space,
+                    dstd::StringView key) {
+    Batch entries = writer.batch(space, file_scope("/data/end.dft"), 0);
+    entries.put(view_of(key), view_of(dstd::String("value")));
+    REQUIRE(commit_waiting(writer, std::move(entries)).has_value());
+}
+
+}  // namespace
+
+TEST_CASE("an abandon of the data file waits for a record in flight") {
+    dftu_utils_test::ScopedTestDir dir("store_concurrent_abandon_waits");
+    engine::CommitterTestHook::reset();
+    auto writer = make_writer(dir, manual_options(EXTENT));
+    const engine::NamespaceId durable =
+        require_ns(*writer, durable_spec("durable", true));
+    commit_durable(*writer, durable, "d1");
+    reset_end_gate();
+    // The flush holds the commit lock between its drain and its record.
+    engine::g_pending_drain_probe.store(&stop_at_gate);
+    engine::g_release_wait_probe.store(&note_end_wait);
+    std::atomic<int> flushed{-1};
+    dstd::Thread flusher(
+        [&] { flushed.store(flush_writer(*writer).has_value() ? 1 : 0); });
+    REQUIRE(wait_gate(&EndGate::stopped));
+    engine::g_pending_drain_probe.store(nullptr);
+    std::atomic<int> abandoned{-1};
+    dstd::Thread abandoner(
+        [&] { abandoned.store(writer->abandon_file().has_value() ? 1 : 0); });
+    CHECK(wait_end_wait());
+    CHECK(abandoned.load() == -1);
+    release_gate();
+    flusher.join();
+    abandoner.join();
+    engine::g_release_wait_probe.store(nullptr);
+    CHECK(flushed.load() == 1);
+    CHECK(abandoned.load() >= 0);
+    close_writer(*writer).discard();
+}
+
+TEST_CASE("the footer blocks wait for the sync of a record") {
+    dftu_utils_test::ScopedTestDir dir("store_concurrent_blocks_wait");
+    engine::CommitterTestHook::reset();
+    auto writer = make_writer(dir, manual_options(EXTENT));
+    const engine::NamespaceId durable =
+        require_ns(*writer, durable_spec("durable", true));
+    commit_durable(*writer, durable, "d1");
+    REQUIRE(store_runtime().submit(writer->settle()).get().has_value());
+    REQUIRE(writer->record_shown_presynced(writer->cutoff()).has_value());
+    reset_end_gate();
+    // The ticket sync of the record holds the sync lock and has not synced.
+    engine::g_ticket_sync_probe.store(&stop_at_gate);
+    engine::g_release_wait_probe.store(&note_end_wait);
+    std::atomic<int> synced{-1};
+    dstd::Thread syncer(
+        [&] { synced.store(writer->sync_recorded().has_value() ? 1 : 0); });
+    REQUIRE(wait_gate(&EndGate::stopped));
+    engine::g_ticket_sync_probe.store(nullptr);
+    std::atomic<int> closed{-1};
+    dstd::Thread closer([&] {
+        auto records = store_runtime().submit(writer->close_records()).get();
+        if (!records) {
+            closed.store(0);
+            return;
+        }
+        closed.store(writer->close_blocks().has_value() ? 1 : 0);
+    });
+    CHECK(wait_end_wait());
+    CHECK(closed.load() == -1);
+    release_gate();
+    syncer.join();
+    closer.join();
+    engine::g_release_wait_probe.store(nullptr);
+    CHECK(synced.load() == 1);
+    CHECK(closed.load() == 1);
+    REQUIRE(writer->close_footer().has_value());
+    writer->close_release();
+}
+
+TEST_CASE("a queued sync that a close covered returns without a sync") {
+    dftu_utils_test::ScopedTestDir dir("store_concurrent_queued_covered");
+    engine::CommitterTestHook::reset();
+    auto writer = make_writer(dir, manual_options(EXTENT));
+    const engine::NamespaceId durable =
+        require_ns(*writer, durable_spec("durable", true));
+    commit_durable(*writer, durable, "d1");
+    REQUIRE(store_runtime().submit(writer->settle()).get().has_value());
+    const std::uint64_t cutoff = writer->cutoff();
+    reset_end_gate();
+    // The queued sync found a durable item and has not taken the sync lock.
+    engine::g_queued_sync_probe.store(&stop_at_gate);
+    std::atomic<int> synced{-1};
+    dstd::Thread syncer(
+        [&] { synced.store(writer->sync_queued(cutoff).has_value() ? 1 : 0); });
+    REQUIRE(wait_gate(&EndGate::stopped));
+    engine::g_queued_sync_probe.store(nullptr);
+    // The whole close runs: its blocks sync the item and the file goes.
+    REQUIRE(store_runtime().submit(writer->close_records()).get().has_value());
+    REQUIRE(writer->close_blocks().has_value());
+    REQUIRE(writer->close_footer().has_value());
+    writer->close_release();
+    const std::uint64_t syncs = engine::CommitterTestHook::syncs();
+    release_gate();
+    syncer.join();
+    CHECK(synced.load() == 1);
+    CHECK(engine::CommitterTestHook::syncs() == syncs);
+}
+
+TEST_CASE("a record after an abandon of the data file is refused") {
+    dftu_utils_test::ScopedTestDir dir("store_concurrent_record_refused");
+    engine::CommitterTestHook::reset();
+    auto writer = make_writer(dir, manual_options(EXTENT));
+    const engine::NamespaceId durable =
+        require_ns(*writer, durable_spec("durable", true));
+    commit_durable(*writer, durable, "first");
+    flush_ok(*writer);
+    // The data of this batch is written and its record is not.
+    commit_durable(*writer, durable, "second");
+    REQUIRE(store_runtime().submit(writer->settle()).get().has_value());
+    REQUIRE(writer->shown_pending());
+    REQUIRE(writer->abandon_file().has_value());
+    // Only the ended file refuses the record, with a typed error. Its
+    // items go with the writer, and nothing latched.
+    auto flushed = flush_writer(*writer);
+    REQUIRE_FALSE(flushed.has_value());
+    CHECK(flushed.error().is_code(engine::WriterErrc::Closed));
+    CHECK(flush_writer(*writer).has_value());
+}
+#endif

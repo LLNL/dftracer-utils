@@ -15,6 +15,8 @@ kinds it has, an aggregate joined back on the keys otherwise."""
 from __future__ import annotations
 
 import copy
+import numbers
+import operator
 import re
 from typing import TYPE_CHECKING, Collection, cast
 
@@ -124,6 +126,21 @@ def _number(value: Scalar | None, op: str) -> Scalar:
     return value
 
 
+def _integer_option(value: Scalar | None, op: str) -> int:
+    """An option that the op reads as an integer, as the native op reads it: a
+    float or text is refused, not cut or parsed."""
+    return operator.index(cast("int", _number(value, op)))
+
+
+def _real_option(value: Scalar | None, op: str) -> float | int:
+    """An option that the op reads as a number: text is refused, not parsed. An
+    integer goes on as it is, so that the op reads it as a plan step does."""
+    number = _number(value, op)
+    if not isinstance(number, numbers.Real):
+        raise TypeError(f"{op}: the operand must be a number, not {type(number).__name__}")
+    return number if isinstance(number, int) else float(number)
+
+
 def run_column_op(series: Series, spec: ColumnOp, series2: Series | None) -> Series:
     """``spec`` over ``series`` through the registry, the operands placed by
     the op's signature tokens exactly as the lazy ``column_op`` step places
@@ -159,11 +176,11 @@ def run_column_op(series: Series, spec: ColumnOp, series2: Series | None) -> Ser
         ):
             if not scalars:
                 raise TypeError(f"{spec.op}: needs a scalar operand")
-            args.append(int(_number(scalars.pop(0), spec.op)))
+            args.append(_integer_option(scalars.pop(0), spec.op))
         elif tok == "f64":
             if not scalars:
                 raise TypeError(f"{spec.op}: needs a scalar operand")
-            args.append(float(_number(scalars.pop(0), spec.op)))
+            args.append(_real_option(scalars.pop(0), spec.op))
         elif tok == "scalar":
             if not scalars:
                 raise TypeError(f"{spec.op}: needs a scalar operand")

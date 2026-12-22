@@ -39,6 +39,7 @@ def _min_times(fn, reps, rounds=10):
     return min_one, min_two, done
 
 
+@pytest.mark.serial
 @pytest.mark.skipif((os.cpu_count() or 1) < 2, reason="needs two cores")
 @pytest.mark.skipif(
     bool(os.environ.get("DFTRACER_UTILS_VALGRIND")),

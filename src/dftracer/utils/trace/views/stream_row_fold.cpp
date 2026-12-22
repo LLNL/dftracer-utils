@@ -43,11 +43,12 @@ dstd::Result<void> StreamRowFold::step(const FoldBatch& batch) {
     kept_.reserve(total);
     for (std::size_t i = 0; i < total; ++i) {
         const FoldEvent& ev = batch.events[i];
-        const bool k = ev.phase != RecordPhase::Unknown &&
-                       (keep_metadata_ || ev.phase != RecordPhase::Metadata) &&
-                       (target == RecordPhase::Unknown || ev.phase == target) &&
-                       (!branch_ || !branch_->query ||
-                        pod_matches(*branch_->query, ev, *intern_, qmap_));
+        const bool k =
+            ev.phase != RecordPhase::Unknown &&
+            (keep_metadata_ || ev.phase != RecordPhase::Metadata) &&
+            (target == RecordPhase::Unknown || ev.phase == target) &&
+            (!branch_ || !branch_->query ||
+             pod_matches(*branch_->query, ev, *intern_, qmap_, qkeys_));
         if (k) kept_.push_back(static_cast<std::uint32_t>(i));
     }
     if (kept_.empty()) return {};
@@ -55,9 +56,24 @@ dstd::Result<void> StreamRowFold::step(const FoldBatch& batch) {
                                  ? EventRows(batch.events)
                                  : EventRows(batch.events, kept_);
 
-    const ColumnSpec spec{select_, time_scale_, emit_dyn_, by_path_, json_};
+    const ColumnSpec spec{select_, time_scale_, emit_dyn_, by_path_,
+                          json_,   named_,      scalar_};
     dataframe::Morsel m = events_to_morsel(events, intern_, spec);
-    if (ordered_) m.batch_index = static_cast<std::int64_t>(batch.unit.seq);
+    if (batch.unit.seq != unit_seq_) {
+        unit_seq_ = batch.unit.seq;
+        unit_rows_ = 0;
+    }
+    // An ordered fold's rows reach the consumer in unit order, which counts
+    // them, so only an unordered one numbers them.
+    if (ordered_) {
+        m.batch_index = static_cast<std::int64_t>(batch.unit.seq);
+    } else {
+        auto id = pack_row_id(unit_seq_, unit_rows_,
+                              static_cast<std::size_t>(m.rows));
+        if (!id) return id.error();
+        m.set_row_id(*id);
+    }
+    unit_rows_ += static_cast<std::size_t>(m.rows);
 
     const std::uint64_t bytes = morsel_bytes(m);
     pending_task_.emplace(send(std::move(m), bytes));

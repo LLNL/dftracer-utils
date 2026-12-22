@@ -64,6 +64,11 @@ CallbackGate &callback_gate() {
 
 }  // namespace
 
+AsyncState::~AsyncState() {
+    if (owned_.empty()) return;
+    with_gil([this] { owned_.release(); });
+}
+
 void AsyncState::wait() {
     std::unique_lock<std::mutex> lock(mutex_);
     ended_.wait(lock, [this] { return done(); });
@@ -158,7 +163,19 @@ PyObject *TaskHandle_cancel(TaskHandleObject *self,
     Py_RETURN_NONE;
 }
 
+int TaskHandle_traverse(TaskHandleObject *self, visitproc visit, void *arg) {
+    Py_VISIT(self->value);
+    return self->state ? self->state->traverse(visit, arg) : 0;
+}
+
+int TaskHandle_clear(TaskHandleObject *self) {
+    Py_CLEAR(self->value);
+    if (self->state) self->state->clear();
+    return 0;
+}
+
 void TaskHandle_dealloc(TaskHandleObject *self) {
+    PyObject_GC_UnTrack(self);
     Py_XDECREF(self->value);
     self->state.~StatePtr();
     Py_TYPE(self)->tp_free(reinterpret_cast<PyObject *>(self));
@@ -263,7 +280,10 @@ int init_task_handle(PyObject *m) {
     TaskHandleType.tp_basicsize = sizeof(TaskHandleObject);
     TaskHandleType.tp_dealloc =
         reinterpret_cast<destructor>(TaskHandle_dealloc);
-    TaskHandleType.tp_flags = Py_TPFLAGS_DEFAULT;
+    TaskHandleType.tp_traverse =
+        reinterpret_cast<traverseproc>(TaskHandle_traverse);
+    TaskHandleType.tp_clear = reinterpret_cast<inquiry>(TaskHandle_clear);
+    TaskHandleType.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC;
     TaskHandleType.tp_doc =
         "Handle to a native task that runs on the Runtime pool.\n"
         "\n"

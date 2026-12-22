@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/hooked_source.h>
+#include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -50,6 +51,9 @@ struct Budget {
     explicit Budget(std::size_t bytes) { set(bytes); }
     ~Budget() { memory::configure(memory::Config{}); }
     static void set(std::size_t bytes) {
+        // The env settings apply once, at the first runtime start; applied
+        // here first, they cannot later replace this budget.
+        REQUIRE(common::configure_memory_from_env());
         memory::Config c;
         c.budget = bytes;
         memory::configure(c);

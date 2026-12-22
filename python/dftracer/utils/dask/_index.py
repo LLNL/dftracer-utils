@@ -7,23 +7,26 @@ import logging
 import os
 import socket
 import time
+import uuid
 import zlib
 from collections import defaultdict
+from functools import partial
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Callable, List, Literal, Sequence, TypedDict
 
 if TYPE_CHECKING:
-    from dask.distributed import Client
+    from dask.distributed import Client, Future
 
 from .._enums import coerce_bytes
 from ..dftracer_utils_ext import (
     INPUT_FILE_PATTERNS,
     build_index_batch,
+    close_index_root,
     consolidate_shard_set,
-    enable_aggregation_deterministic_ids,
-    write_shard_set,
+    discard_shard_run,
+    discard_shard_set,
+    index_root,
 )
-from ..dftracer_utils_ext import Index as _Index
 from ..dftracer_utils_ext import plan_lpt_partition as _plan_lpt_partition
 from ..dftracer_utils_ext import scan_files as _scan_files
 from ..dftracer_utils_ext import tables_among_traces as _tables_among_traces
@@ -89,8 +92,9 @@ def _build_index_task(
 ) -> None:
     """Dask worker task: index `files` as the shard at `shard_root`.
 
-    The shard is a complete index root of its own. The coordinator catalogs the
-    shards and merges them into the index root once every task finished.
+    The shard is a complete index root of its own, with its aggregation config.
+    The coordinator merges the shards into the index root once every task
+    finished.
     """
     _log = logging.getLogger("dftracer.utils.dask._build_index_task")
     _host = socket.gethostname()
@@ -98,22 +102,27 @@ def _build_index_task(
     _progress_cb = worker_progress_forwarder("Indexing", batch_id)
 
     t0 = time.monotonic()
-    # Every shard numbers its aggregation dictionary by content, so the shards
-    # of one root agree on the ids their data files carry.
-    enable_aggregation_deterministic_ids()
-
-    build_index_batch(
-        files,
-        shard_root,
-        checkpoint_size,
-        force,
-        build_bloom,
-        bloom_dimensions,
-        parallelism,
-        None,
-        aggregation_config,
-        progress=_progress_cb,
-    )
+    try:
+        build_index_batch(
+            files,
+            shard_root,
+            checkpoint_size,
+            force,
+            build_bloom,
+            bloom_dimensions,
+            parallelism,
+            None,
+            aggregation_config,
+            progress=_progress_cb,
+        )
+    except BaseException:
+        try:
+            close_index_root(shard_root)
+        except Exception:
+            _log.warning("close of %s failed after a failed build", shard_root, exc_info=True)
+        raise
+    # The coordinator moves only the files of a closed store.
+    close_index_root(shard_root)
     _log.info(
         "build host=%s batch=%s n_files=%d total=%.2fs",
         _host,
@@ -121,6 +130,32 @@ def _build_index_task(
         len(files),
         time.monotonic() - t0,
     )
+
+
+def _make_run_dir(root: str) -> str:
+    """Make the folder for the shards of one call. ``root_layout.h`` knows its
+    name by the ``run-`` prefix."""
+    run_dir = os.path.join(root, "shards", f"run-{uuid.uuid4().hex}")
+    for _ in range(100):
+        try:
+            os.makedirs(run_dir)
+            return run_dir
+        except FileNotFoundError:
+            # The end of another call removed the empty shards folder.
+            continue
+    os.makedirs(run_dir)
+    return run_dir
+
+
+def _discard_run(root: str, run_dir: str) -> None:
+    """Remove the folder of this call, unless its merge is still open."""
+    try:
+        discard_shard_run(root, run_dir)
+    except Exception:
+        # The error of the call says more.
+        logging.getLogger("dftracer.utils.dask.distributed_index").warning(
+            "distributed_index: cannot remove %s", run_dir, exc_info=True
+        )
 
 
 def distributed_index(
@@ -144,15 +179,21 @@ def distributed_index(
          never split across workers: every part of its index is built from the
          whole file, by one worker with its own threads.
       3. Submit one Dask task per non-empty worker. Each task builds its files
-         as the shard `<index_dir>/shards/<worker>`, a complete index root of
-         its own, on node-local scratch when the destination warrants it.
-      4. The coordinator catalogs the arrived shards in `<index_dir>/shards.json`
-         and merges them into `<index_dir>/store` by moving their data files,
-         which leaves the manifest and the shard directories gone. A failed task
-         fails the build and leaves the arrived shards in place, so a later call
-         retries the merge without a rebuild.
-      5. The coordinator writes the aggregation config and refreshes its view of
-         the index.
+         as the shard `<index_dir>/shards/run-<id>/<worker>`, a complete index
+         root of its own with its aggregation config, on node-local scratch when
+         the destination warrants it. The folder `run-<id>` belongs to this call
+         alone, so calls on one `index_dir` can run at once.
+      4. The coordinator catalogs the shards in `<index_dir>/shards.json` and
+         merges them into `<index_dir>/store` by moving their data files, in one
+         locked step, which leaves the manifest and the folder of the call gone.
+         A shard replaces what the index root held for the same file.
+
+    When a task fails, the call waits for the other tasks, removes its folder
+    and raises, so nothing of a failed build is merged later. An interrupt does
+    not wait and leaves the folder, which no later call reads. When the merge
+    fails, the manifest and the shards stay. The next call finishes that merge
+    before it reads its input files, and with `force` removes those shards
+    before it builds.
 
     Args:
         files: A trace file, a directory scanned for trace files, or a list of
@@ -172,11 +213,18 @@ def distributed_index(
     checkpoint_size = coerce_bytes(checkpoint_size, "checkpoint_size")
     if not index_dir:
         raise ValueError("index_dir is required")
+    if partition not in ("lpt", "round_robin"):
+        raise ValueError(f"unknown partition={partition}")
 
     agg_config = aggregation_config if aggregation_config is not None else AggregationConfig()
     _log = logging.getLogger("dftracer.utils.dask.distributed_index")
     if not _log.handlers:
         _log.setLevel(logging.INFO)
+
+    index_dir = index_dir.rstrip("/")
+    root = index_root(index_dir)
+    if not force and consolidate_shard_set(root, []):
+        _log.info("distributed_index: finished the merge of an earlier call")
 
     # 1. Enumerate files + sizes.
     _t0 = time.monotonic()
@@ -204,12 +252,6 @@ def distributed_index(
             "per_worker": [],
             "index_dir": index_dir,
         }
-
-    n_workers = 1
-    if client is not None:
-        _require_workers(client)
-        n_workers = len(client.nthreads())
-    _log.info("distributed_index: %d workers visible", n_workers)
 
     all_paths = [p for (p, _) in entries]
     n_total_files = len(all_paths)
@@ -239,6 +281,12 @@ def distributed_index(
             entries = [(p, s) for (p, s) in entries if p in _needs]
             all_paths = [p for (p, _) in entries]
 
+    n_workers = 1
+    if client is not None:
+        _require_workers(client)
+        n_workers = len(client.nthreads())
+    _log.info("distributed_index: %d workers visible", n_workers)
+
     # A file is never split across workers, since each part of its index is
     # built from the whole file.
     _t3 = time.monotonic()
@@ -248,95 +296,77 @@ def distributed_index(
             [path_index[p] for (p, _sz) in bucket]
             for bucket in _plan_lpt_partition(list(entries), n_workers)
         ]
-    elif partition == "round_robin":
+    else:
         per_worker_files = [[] for _ in range(n_workers)]
         for i in range(len(all_paths)):
             per_worker_files[i % n_workers].append(i)
-    else:
-        raise ValueError(f"unknown partition={partition}")
     _log.info(
         "distributed_index: planned in %.2fs (per-worker files=%s)",
         time.monotonic() - _t3,
         [len(u) for u in per_worker_files],
     )
 
-    index_dir = index_dir.rstrip("/")
     worker_file_lists: list[list[str]] = [
         [all_paths[i] for i in files_w] for files_w in per_worker_files
     ]
-    shard_dirs = [os.path.join(index_dir, "shards", str(w)) for w in range(len(worker_file_lists))]
-
-    _t_build = time.monotonic()
-    worker_ids: list[int] = []
-    if client is None:
-        for w, paths_w in enumerate(worker_file_lists):
-            if not paths_w:
-                continue
-            worker_ids.append(w)
-            _build_index_task(
-                paths_w,
-                f"worker_{w}",
-                shard_dirs[w],
-                checkpoint_size,
-                bloom_dimensions,
-                force,
-                parallelism_per_worker,
-                build_bloom,
-                agg_config,
-            )
-    else:
-        worker_addrs = list(client.nthreads().keys())
-        with ProgressAggregator(client, progress):
-            futures = []
-            for w, paths_w in enumerate(worker_file_lists):
-                if not paths_w:
-                    continue
-                target = [worker_addrs[w % len(worker_addrs)]] if worker_addrs else None
-                worker_ids.append(w)
-                futures.append(
-                    client.submit(
-                        _build_index_task,
-                        paths_w,
-                        f"worker_{w}",
-                        shard_dirs[w],
-                        checkpoint_size,
-                        bloom_dimensions,
-                        force,
-                        parallelism_per_worker,
-                        build_bloom,
-                        agg_config,
-                        workers=target,
-                        pure=False,
-                    )
-                )
-            client.gather(futures)
-    _log.info(
-        "distributed_index: build dispatch+gather done in %.1fs (%d workers)",
-        time.monotonic() - _t_build,
-        len(worker_ids),
+    if force:
+        discard_shard_set(root)
+    run_dir = _make_run_dir(root)
+    builds = [
+        (paths_w, f"worker_{w}", os.path.join(run_dir, str(w)))
+        for w, paths_w in enumerate(worker_file_lists)
+        if paths_w
+    ]
+    build_shard = partial(
+        _build_index_task,
+        checkpoint_size=checkpoint_size,
+        bloom_dimensions=bloom_dimensions,
+        force=force,
+        parallelism=parallelism_per_worker,
+        build_bloom=build_bloom,
+        aggregation_config=agg_config,
     )
 
-    built = bool(worker_ids)
-    if built:
-        _t_merge = time.monotonic()
+    _t_build = time.monotonic()
+    futures: list[Future[None]] = []
+    try:
+        if client is None:
+            for build in builds:
+                build_shard(*build)
+        else:
+            from dask.distributed import as_completed
 
-        arrived = [shard_dirs[w] for w in worker_ids if os.path.isdir(shard_dirs[w])]
-        write_shard_set(index_dir, arrived)
-        consolidate_shard_set(index_dir)
+            worker_addrs = list(client.nthreads())
+            with ProgressAggregator(client, progress):
+                try:
+                    for i, build in enumerate(builds):
+                        target = [worker_addrs[i % len(worker_addrs)]] if worker_addrs else None
+                        futures.append(
+                            client.submit(build_shard, *build, workers=target, pure=False)
+                        )
+                finally:
+                    # A task that still runs writes into the folder of this call.
+                    # wait() asks the default client, which may be another.
+                    for _ in as_completed(futures, loop=client.loop):
+                        pass
+                client.gather(futures)
+        _log.info(
+            "distributed_index: build dispatch+gather done in %.1fs (%d workers)",
+            time.monotonic() - _t_build,
+            len(builds),
+        )
+        _t_merge = time.monotonic()
+        consolidate_shard_set(root, [shard for (_, _, shard) in builds])
         _log.info(
             "distributed_index: merged %d shards into %s in %.1fs",
-            len(arrived),
+            len(builds),
             index_dir,
             time.monotonic() - _t_merge,
         )
-
-        _t_meta = time.monotonic()
-        db = _Index(index_dir)
-        db.write_agg_config(agg_config)
-        _log.info(
-            "distributed_index: agg meta writes done in %.2fs",
-            time.monotonic() - _t_meta,
-        )
+    finally:
+        # Only an interrupted wait leaves a task that may still write there.
+        if all(future.done() for future in futures):
+            _discard_run(root, run_dir)
 
     per_worker_file_counts = [len(set(paths)) for paths in worker_file_lists]
     return {

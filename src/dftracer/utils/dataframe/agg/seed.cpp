@@ -75,7 +75,8 @@ void agg_sort_groups(AggState& st) {
     R(has_fl, nf, &AggState::fl_first, &AggState::fl_last,                  \
       &AggState::fl_first_s, &AggState::fl_last_s, &AggState::fl_first_idx, \
       &AggState::fl_last_idx)                                               \
-    R(has_arg, n_arg, &AggState::arg_by, &AggState::arg_has)                \
+    R(has_arg, n_arg, &AggState::arg_by, &AggState::arg_has,                \
+      &AggState::arg_row)                                                   \
     R(has_arg, n_arg_repr, &AggState::arg_repr)                             \
     R(has_apos, n_apos, &AggState::apos_bits, &AggState::apos_rank,         \
       &AggState::apos_dom)                                                  \
@@ -135,8 +136,6 @@ void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
         permute_blocks(st.group_first_row, perm, heads, 1);
     permute_blocks(st.fstats, perm, heads, st.nf);
     permute_blocks(st.light, perm, heads, st.light_stride);
-    if (st.light_comp_n != 0)
-        permute_blocks(st.light_comp, perm, heads, st.light_comp_n);
 #define DFTRACER_UTILS_PERMUTE_ROW(flag, stride, ...) \
     if (st.flag) permute_members(st, perm, heads, st.stride, __VA_ARGS__);
     DFTRACER_UTILS_AGG_MEMBER_ROWS(DFTRACER_UTILS_PERMUTE_ROW)
@@ -190,26 +189,8 @@ AggStatePtr agg_extract_groups(const AggState& st_in,
     out->dyn_domain = st.dyn_domain;
     out->init_layout();
     out->dyn_light_on = st.dyn_light_on;
-    out->nkeys = st.nkeys;
-    out->key_is_bytes = st.key_is_bytes;
-    out->key_domain = st.key_domain;
-    out->key_type = st.key_type;
-    out->key_json = st.key_json;
-    out->key_time_unit = st.key_time_unit;
-    out->key_timezone = st.key_timezone;
-    out->key_byte_width = st.key_byte_width;
-    out->key_decimal_precision = st.key_decimal_precision;
-    out->key_decimal_scale = st.key_decimal_scale;
-    out->ikey_cols.assign(out->nkeys, {});
-    out->skey_cols.assign(out->nkeys, {});
-    out->nkey_cols.assign(out->nkeys, {});
-    out->field_domain = st.field_domain;
-    out->field_type = st.field_type;
-    out->bw_type = st.bw_type;
-    out->field_time_unit = st.field_time_unit;
-    out->field_timezone = st.field_timezone;
-    out->field_is_str = st.field_is_str;
-    out->set_elem_type = st.set_elem_type;
+    out->adopt_keys(st);
+    out->adopt_forms(st);
     for (std::size_t o = 0; o < groups.size(); ++o) {
         const std::int64_t g = groups[o];
         for (std::size_t k = 0; k < st.nkeys; ++k) {
@@ -312,9 +293,7 @@ void agg_seed_begin(AggState& st, std::size_t nkeys) {
     st.key_is_bytes.assign(nkeys, 1);
     st.key_domain.assign(nkeys, FieldStatDomain::I64);
     st.key_type.assign(nkeys, TypeId::Int64);
-    st.ikey_cols.assign(nkeys, {});
-    st.skey_cols.assign(nkeys, {});
-    st.nkey_cols.assign(nkeys, {});
+    st.clear_keys();
     st.field_domain.assign(st.nf, FieldStatDomain::F64);
     st.field_is_str.assign(st.nf, 0);
     st.inited = true;

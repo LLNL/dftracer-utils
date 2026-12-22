@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -244,11 +245,13 @@ dstd::Result<void> RowSetFold::step(
                                         : rs.filter ? &*rs.filter
                                                     : nullptr;
             if (filter && !trace::views::detail::pod_matches(
-                              *filter, e, *intern_, scratch_))
+                              *filter, e, *intern_, scratch_, keys_))
                 continue;
             auto& cols = pending_[r].columns;
             for (std::size_t c = 0; c < rs.columns.size(); ++c) {
-                Value v = cell(src, rs.columns[c].second);
+                // A path is a column name; events hold its flattened key.
+                Value v = cell(
+                    src, common::flat_key_view(rs.columns[c].second, keys_));
                 bytes_ += value_bytes(v);
                 cols[c].push_back(std::move(v));
             }

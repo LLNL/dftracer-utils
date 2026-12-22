@@ -25,9 +25,11 @@
 #include <dftracer/utils/json/writer.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/write_feed.h>
 #include <dftracer/utils/trace/table/table_header.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/writer/output_writer.h>
 #include <dftracer/utils/trace/writer/trace_writer.h>
 #include <unistd.h>
@@ -743,8 +745,7 @@ struct OutputWriter::Impl {
                                       std::uint64_t first_row,
                                       std::uint64_t row_base,
                                       dstd::Vector<Arg>& args) const;
-    dstd::Result<void> format_events(const dataframe::DataFrame& batch,
-                                     std::size_t begin, std::size_t end,
+    dstd::Result<void> format_events(std::size_t begin, std::size_t end,
                                      dstd::String& out,
                                      dstd::Vector<Arg>& args) const;
     dstd::Result<void> format_rows(const dataframe::DataFrame& batch,
@@ -754,7 +755,7 @@ struct OutputWriter::Impl {
                                    dstd::Vector<Arg>& args) const {
         return records() ? format_records(batch, begin, end, out, first_row,
                                           row_base, args)
-                         : format_events(batch, begin, end, out, args);
+                         : format_events(begin, end, out, args);
     }
     coro::CoroTask<dstd::Result<OutputSummary>> finish_all();
     coro::CoroTask<dstd::Result<void>> drain_feeds();
@@ -785,6 +786,8 @@ struct OutputWriter::Impl {
         std::size_t name = 0, cat = 0, pid = 0, tid = 0, ts = 0, ph = 0;
         dstd::Optional<std::size_t> dur;
         dstd::Vector<std::size_t> args;
+        // The key each args column writes, read back from its name.
+        dstd::Vector<dstd::String> arg_keys;
     };
     EventColumns event_columns;
 };
@@ -801,13 +804,33 @@ dstd::Result<void> OutputWriter::Impl::sweep_leftovers() const {
     auto entries = dir->entries();
     if (!entries) return io_error("cannot list", parent, entries.error());
     dstd::Vector<dstd::String> stale;
+    // Containers of a removal of a leftover that did not finish.
+    dstd::Vector<dstd::String> removals;
     for (const dstd::DirEntry& e : *entries) {
-        if (is_leftover_id(e.name, tmp) || is_leftover_id(e.name, old))
+        if (is_leftover_id(e.name, tmp) || is_leftover_id(e.name, old)) {
             stale.emplace_back(e.name);
+            continue;
+        }
+        const auto removed_tree =
+            dftracer::utils::store::internal::removed_tree_name(e.name);
+        if (removed_tree && (is_leftover_id(*removed_tree, tmp) ||
+                             is_leftover_id(*removed_tree, old))) {
+            removals.emplace_back(e.name);
+        }
     }
     for (const dstd::String& name : stale) {
-        auto removed = dstd::fs::remove_all(parent / name);
+        // A leftover may hold an index store that a writer still has open,
+        // so its stores retire under their locks before it goes.
+        auto removed =
+            dftracer::utils::store::internal::remove_tree(parent / name, {});
         if (!removed)
+            return io_error("cannot remove the leftover", name,
+                            removed.error());
+    }
+    for (const dstd::String& name : removals) {
+        auto removed =
+            dftracer::utils::store::internal::remove_container(parent / name);
+        if (!removed.has_value())
             return io_error("cannot remove the leftover", name,
                             removed.error());
     }
@@ -1002,6 +1025,10 @@ dstd::Result<void> OutputWriter::Impl::prepare_batch(
                     name.size() > ARGS_KEY.size()) ||
                    name == "hhash" || name == "fhash" || name == "shash") {
             ec.args.push_back(i);
+            ec.arg_keys.push_back(
+                name.starts_with(ARGS_KEY)
+                    ? views::detail::column_key(name.substr(ARGS_KEY.size()))
+                    : dstd::String(name));
         } else {
             return common::make_error<
                 "column {} is not part of an event: events carry name, cat, "
@@ -1048,8 +1075,8 @@ dstd::Result<void> OutputWriter::Impl::format_records(
 }
 
 dstd::Result<void> OutputWriter::Impl::format_events(
-    const dataframe::DataFrame& batch, std::size_t begin, std::size_t end,
-    dstd::String& out, dstd::Vector<Arg>& args) const {
+    std::size_t begin, std::size_t end, dstd::String& out,
+    dstd::Vector<Arg>& args) const {
     const EventColumns& ec = event_columns;
     for (std::size_t row = begin; row < end; ++row) {
         auto name = event_text(columns[ec.name], row, "name");
@@ -1076,14 +1103,10 @@ dstd::Result<void> OutputWriter::Impl::format_events(
             }
         }
         args.clear();
-        for (const std::size_t i : ec.args) {
-            const ArgValue v = value_at(columns[i], row);
+        for (std::size_t k = 0; k < ec.args.size(); ++k) {
+            const ArgValue v = value_at(columns[ec.args[k]], row);
             if (v.kind == ArgValue::Kind::Null) continue;
-            const dstd::StringView column(batch.names[i]);
-            args.push_back({column.starts_with(ARGS_KEY)
-                                ? column.substr(ARGS_KEY.size())
-                                : column,
-                            v});
+            args.push_back({ec.arg_keys[k], v});
         }
         switch (*ph) {
             case 1:
@@ -1355,7 +1378,10 @@ dstd::Result<void> OutputWriter::Impl::commit() {
     }
     committed = true;
     auto synced = sync_directory(parent);
-    if (!old_aside.empty()) (void)dstd::fs::remove_all(old_aside);
+    // The old folder may hold an index store that a writer still has open.
+    if (!old_aside.empty()) {
+        (void)dftracer::utils::store::internal::remove_tree(old_aside, {});
+    }
     return synced;
 }
 

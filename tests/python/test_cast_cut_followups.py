@@ -56,6 +56,7 @@ def test_string_constant_on_a_frame_with_no_rows():
     assert len(out) == 0 and "name" in out.columns
 
 
+@pytest.mark.serial
 def test_five_million_row_string_constant_builds_without_a_python_list():
     d = DataFrame.from_dict({"x": np.arange(5_000_000, dtype="float64").tolist()})
     t0 = time.perf_counter()

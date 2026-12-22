@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_READER_INTERNAL_TRACE_READER_SHARED_H
 #define DFTRACER_UTILS_TRACE_READER_INTERNAL_TRACE_READER_SHARED_H
 
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -13,6 +14,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/duql/errc.h>
+#include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/line.h>
@@ -205,10 +207,18 @@ inline bool is_bigint_token(dstd::StringView token) {
 }
 
 // A field's value for the evaluator: JSON null as a null cell, an object or
-// array as its canonical JSON text. False when reading the value hits a
-// syntax error; `out` stays empty for a value that has no cell.
+// array as its canonical JSON text, and a number at a top-level `key` of an
+// unsigned axis as duql::axis_number reads it. False when reading the value
+// hits a syntax error; `out` stays empty for a value that has no cell.
 inline bool ondemand_to_cell(simdjson::ondemand::value val,
-                             dstd::Optional<duql::Cell>& out) {
+                             dstd::Optional<duql::Cell>& out,
+                             dstd::StringView key = {}) {
+    const auto real = [&](double d) {
+        if (key.empty() || !duql::unsigned_axis(key)) return duql::Cell(d);
+        const duql::Number n = duql::axis_number(
+            json::detail::trim_token(val.raw_json_token()), d);
+        return std::visit([](auto v) { return duql::Cell(v); }, n);
+    };
     const auto type = val.type();
     if (type.error()) return false;
     switch (type.value_unsafe()) {
@@ -226,7 +236,7 @@ inline bool ondemand_to_cell(simdjson::ondemand::value val,
                 const auto refused = json::detail::refused_number(
                     json::detail::trim_token(val.raw_json_token()));
                 if (!refused) return false;
-                out = duql::Cell(*refused);
+                out = real(*refused);
                 return true;
             }
             auto n = num.value_unsafe();
@@ -235,7 +245,7 @@ inline bool ondemand_to_cell(simdjson::ondemand::value val,
             } else if (n.is_uint64()) {
                 out = duql::Cell(n.get_uint64());
             } else {
-                out = duql::Cell(n.get_double());
+                out = real(n.get_double());
             }
             return true;
         }
@@ -304,16 +314,18 @@ inline bool store_positions(duql::ValueMap& fields, dstd::StringView key,
 // null cell, so an args value of the same name cannot stand in for it).
 // False when reading the field hits a syntax error: the caller drops the line.
 inline bool store_referenced(duql::ValueMap& fields, const duql::Query& query,
-                             dstd::StringView key,
+                             dstd::StringView raw_key,
                              simdjson::ondemand::value val,
                              simdjson::ondemand::json_type type) {
+    dstd::String scratch;
+    const dstd::StringView key = common::column_name_view(raw_key, scratch);
     if (type == simdjson::ondemand::json_type::array &&
         query_reads_any(query, key)) {
         return store_positions(fields, key, val);
     }
     if (query.references(key)) {
         dstd::Optional<duql::Cell> cell;
-        if (!ondemand_to_cell(val, cell)) return false;
+        if (!ondemand_to_cell(val, cell, key)) return false;
         if (cell) fields[dstd::String(key)] = std::move(*cell);
     }
     return true;
@@ -336,14 +348,17 @@ inline bool query_references_dotted(const duql::Query& query) {
 inline bool store_referenced_nested(duql::ValueMap& fields,
                                     const duql::Query& query, bool check_dotted,
                                     dstd::StringView parent,
-                                    dstd::StringView child,
+                                    dstd::StringView raw_child,
                                     simdjson::ondemand::value val) {
+    dstd::String scratch;
+    const dstd::StringView child = common::column_name_view(raw_child, scratch);
     const bool want_bare = query.references(child);
     dstd::String dotted;
     bool want_dotted = false;
     if (check_dotted) {
         dotted.reserve(parent.size() + 1 + child.size());
-        dotted.append(parent).append(".").append(child);
+        common::append_column_key(dotted, parent);
+        dotted.append(".").append(child);
         want_dotted = query.references(dotted);
     }
     if (!want_bare && !want_dotted) return true;

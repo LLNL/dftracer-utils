@@ -6,6 +6,7 @@
 #include <Python.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/python/core/error_exception.h>
 
 #include <exception>
@@ -47,6 +48,60 @@ void set_typed_py_error(const std::exception &e);
 // Set the current Python error from an error value, with the Python type
 // py_error_type_for chooses for it.
 void set_py_error(const dftracer::utils::dstd::Error &error);
+
+/// An error for the Python exception that is pending on this thread: the
+/// exception is taken and cleared, and its message is the error's. The
+/// exception is kept, so that set_py_error and set_typed_py_error raise it as
+/// it was (its own type, KeyboardInterrupt and SystemExit as themselves, its
+/// traceback) when this error, or a copy of it, reaches Python; each exception
+/// is raised once. An owner that outlives the error claims it with
+/// @ref OwnedException. Of the exceptions that nobody claims, the 32 newest are
+/// kept. `fallback` is the message of an exception that has none to read. The
+/// GIL must be held.
+dftracer::utils::dstd::Error take_py_exception(
+    dftracer::utils::dstd::StringView fallback);
+
+/// The Python exception that one owner keeps for an error that
+/// @ref take_py_exception made: it is moved out of the shared list, so the cap
+/// of that list does not reach it, and it lives as long as its owner. The
+/// owner raises the same exception object as often as it likes.
+class OwnedException {
+   public:
+    OwnedException() = default;
+    OwnedException(const OwnedException &) = delete;
+    OwnedException &operator=(const OwnedException &) = delete;
+    /// The references are not let go here: call @ref release first, or they
+    /// stay until the process ends.
+    ~OwnedException() = default;
+
+    /// Takes the exception that `error`, or a copy of it, stands for out of the
+    /// shared list. False when it stands for none. Call it once on an empty
+    /// object. It needs no GIL, and it does not touch a reference count.
+    bool claim(const dftracer::utils::dstd::Error &error);
+    bool empty() const { return type_ == nullptr; }
+    /// Sets the exception as the pending one, the same object each time. False
+    /// when empty. The GIL must be held.
+    bool raise() const;
+    /// Lets go of the references. The GIL must be held.
+    void release();
+    /// Shows the references to the collector, for the tp_traverse of the owner.
+    int traverse(visitproc visit, void *arg) const {
+        Py_VISIT(type_);
+        Py_VISIT(value_);
+        Py_VISIT(trace_);
+        return 0;
+    }
+
+   private:
+    PyObject *type_ = nullptr;
+    PyObject *value_ = nullptr;
+    PyObject *trace_ = nullptr;
+};
+
+/// Like @ref set_py_error, but raises the exception that `owned` holds in
+/// place of the one in the shared list. An empty `owned` changes nothing.
+void set_py_error(const dftracer::utils::dstd::Error &error,
+                  const OwnedException &owned);
 
 /// Marks that an exit handler on this thread is about to cancel work that
 /// other threads wait for. From then on, both setters above raise a cancelled

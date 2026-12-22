@@ -49,23 +49,34 @@ inline bool parse_event_scalars(simdjson::dom::element root,
                                 EventScalars& out) {
     if (!root.is_object()) return false;
     simdjson::dom::object items = root.get_object().value_unsafe();
+    // A key that repeats keeps its first value, as a key lookup does.
+    bool seen_tid = false, seen_name = false, seen_cat = false;
     for (auto field : items) {
         dstd::StringView k = field.key;
         simdjson::dom::element v = field.value;
         if (k == "ts") {
+            if (out.has_ts) continue;
             out.ts = json::json_number(v);
             out.has_ts = true;
         } else if (k == "dur") {
+            if (out.has_dur) continue;
             out.dur = json::json_number(v);
             out.has_dur = true;
         } else if (k == "pid") {
+            if (out.has_pid) continue;
             out.pid = saturate_i64(json::json_number(v));
             out.has_pid = true;
         } else if (k == "tid") {
+            if (seen_tid) continue;
+            seen_tid = true;
             out.tid = saturate_i64(json::json_number(v));
         } else if (k == "name") {
+            if (seen_name) continue;
+            seen_name = true;
             if (v.is_string()) out.name = v.get_string().value_unsafe();
         } else if (k == "cat") {
+            if (seen_cat) continue;
+            seen_cat = true;
             if (v.is_string()) out.cat = v.get_string().value_unsafe();
         }
     }

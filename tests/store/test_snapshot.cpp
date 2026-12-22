@@ -267,25 +267,6 @@ dstd::String concat_value(int index) {
                                     digits);
 }
 
-class ScopedDefaultRuntime {
-   public:
-    explicit ScopedDefaultRuntime(std::size_t threads)
-        : previous_(dftracer::utils::default_runtime().threads()) {
-        dftracer::utils::configure_default_runtime(
-            {.threads = threads, .eager = true});
-    }
-
-    ~ScopedDefaultRuntime() {
-        dftracer::utils::configure_default_runtime({.threads = previous_});
-    }
-
-    ScopedDefaultRuntime(const ScopedDefaultRuntime&) = delete;
-    ScopedDefaultRuntime& operator=(const ScopedDefaultRuntime&) = delete;
-
-   private:
-    std::size_t previous_;
-};
-
 /// What one open of a root read, and a text of every scope state and row, so
 /// two opens under different runtimes compare with one string.
 struct OpenDump {
@@ -848,7 +829,8 @@ TEST_SUITE("index store snapshot") {
         commit_ok(*writer, std::move(ready));
         flush_ok(*writer);
 
-        Batch first = writer->building_batch(*id, scope);
+        constexpr std::uint64_t BUILD = 1;
+        Batch first = writer->building_batch(*id, scope, BUILD);
         put_text(first, "k1", "new1");
         put_text(first, "k3", "new3");
         commit_ok(*writer, std::move(first));
@@ -867,15 +849,17 @@ TEST_SUITE("index store snapshot") {
 
         const dstd::String begin = "k3";
         const dstd::String end = dstd::fmt<"k3\0">();
-        REQUIRE(writer->erase(*id, scope, view_of(begin), view_of(end))
+        REQUIRE(writer->erase(*id, scope, view_of(begin), view_of(end), BUILD)
                     .has_value());
-        Batch second = writer->building_batch(*id, scope);
+        Batch second = writer->building_batch(*id, scope, BUILD);
         put_text(second, "k4", "new4");
         commit_ok(*writer, std::move(second));
         flush_ok(*writer);
 
         const dstd::Vector<SourceStat> new_sources{SourceStat{4, 5, 6}};
-        const engine::CopyChange target{*id, &scope, 9, &new_sources};
+        const engine::CopyChange target{
+            *id,   &scope, 9, &new_sources, engine::ChangeKind::Ready,
+            false, BUILD};
         REQUIRE(writer->apply({&target, 1}).has_value());
         flush_ok(*writer);
         const auto check_published = [&](const engine::Snapshot& snapshot) {
@@ -910,7 +894,7 @@ TEST_SUITE("index store snapshot") {
         Batch ready = writer->batch(*id, scope, 5);
         put_text(ready, "k1", "old1");
         commit_ok(*writer, std::move(ready));
-        Batch building = writer->building_batch(*id, scope);
+        Batch building = writer->building_batch(*id, scope, 1);
         put_text(building, "k1", "new1");
         commit_ok(*writer, std::move(building));
         close_ok(*writer);
@@ -2918,6 +2902,141 @@ TEST_SUITE("index store snapshot") {
         REQUIRE(loose_found.has_value());
         CHECK(loose_found->has_value());
         CHECK(snapshot->read_stats().commits_verified == 1);
+    }
+
+    TEST_CASE("a durable record marks synced only the extents a sync covered") {
+        dftu_utils_test::ScopedTestDir dir("snapshot_synced_cover");
+        NamespaceSpec durable_spec = put_spec("dftu.test.durable");
+        durable_spec.durable = true;
+        const NamespaceSpec loose_spec = put_spec("dftu.test.loose");
+        const ScopeKey scope = file_scope("/traces/cover.pfw");
+        // A gate that never records keeps the timer to what shows nothing,
+        // so only the calls below write the records that show data.
+        engine::WriterOptions options = small_extents();
+        options.gate =
+            engine::RecordGate{[](void*, coro::Executor&) {}, nullptr};
+        auto writer = make_writer(dir, options);
+        auto durable_id = add_ns(*writer, durable_spec);
+        auto loose_id = add_ns(*writer, loose_spec);
+        Batch first = writer->batch(*durable_id, scope, 0);
+        put_text(first, "d", "1");
+        commit_ok(*writer, std::move(first));
+        flush_ok(*writer);
+        const std::uint64_t syncs = engine::CommitterTestHook::syncs();
+        // An extent with no durable batch, written and queued with no sync.
+        Batch loose = writer->batch(*loose_id, scope, 0);
+        put_text(loose, "l", "2");
+        commit_ok(*writer, std::move(loose));
+        REQUIRE(store_runtime().submit(writer->settle()).get().has_value());
+        // A durable erase joins the same record, which syncs nothing.
+        REQUIRE(writer->erase(*durable_id, scope, view_of("d"), view_of("e"))
+                    .has_value());
+        REQUIRE(writer->record_shown_presynced(writer->cutoff()).has_value());
+        CHECK(engine::CommitterTestHook::syncs() == syncs);
+        {
+            auto open_file =
+                engine::DataFileReader::open(dstd::Path(writer->path()));
+            REQUIRE(open_file.has_value());
+            const auto refs = extent_refs_of(*open_file);
+            REQUIRE(refs.size() == 2);
+            const auto& later =
+                refs[0].sequence < refs[1].sequence ? refs[1] : refs[0];
+            // No sync covered the loose extent, so a reader checks it.
+            CHECK(later.ref.synced == 0);
+        }
+        REQUIRE(writer->sync_recorded().has_value());
+        close_ok(*writer);
+    }
+
+    TEST_CASE(
+        "a checkpoint lists as synced only a commit whose record a sync "
+        "covered") {
+        dftu_utils_test::ScopedTestDir dir("snapshot_synced_summary");
+        dftu_utils_test::ScopedTestDir cut_dir("snapshot_synced_summary_cut");
+        NamespaceSpec durable_spec = put_spec("dftu.test.durable");
+        durable_spec.durable = true;
+        const NamespaceSpec loose_spec = put_spec("dftu.test.loose");
+        const ScopeKey scope = file_scope("/traces/summary.pfw");
+        const ScopeKey later_scope = file_scope("/traces/later.pfw");
+        engine::WriterOptions options = small_extents();
+        options.gate =
+            engine::RecordGate{[](void*, coro::Executor&) {}, nullptr};
+        auto writer = make_writer(dir, options);
+        auto durable_id = add_ns(*writer, durable_spec);
+        auto loose_id = add_ns(*writer, loose_spec);
+        const auto queue = [&](store::engine::NamespaceId id,
+                               const ScopeKey& at, dstd::StringView key) {
+            Batch batch = writer->batch(id, at, 0);
+            put_text(batch, key, "v");
+            commit_ok(*writer, std::move(batch));
+            REQUIRE(store_runtime().submit(writer->settle()).get().has_value());
+        };
+        // Both extents are synced before their record, and no sync covers
+        // the record itself.
+        queue(*loose_id, scope, "first");
+        queue(*durable_id, scope, "durable");
+        REQUIRE(writer->sync_queued(writer->cutoff()).has_value());
+        const std::uint64_t syncs = engine::CommitterTestHook::syncs();
+        REQUIRE(writer->record_shown_presynced(writer->cutoff()).has_value());
+        const dstd::Path path(writer->path());
+        std::uint64_t sequence = 0;
+        {
+            auto opened = engine::DataFileReader::open(path);
+            REQUIRE(opened.has_value());
+            const auto refs = extent_refs_of(*opened);
+            REQUIRE(refs.size() == 2);
+            for (const auto& indexed : refs) CHECK(indexed.ref.synced == 1);
+            sequence = refs[0].sequence;
+        }
+        // Records that sync nothing, past a checkpoint, which lists the
+        // first one by summary.
+        const int later = static_cast<int>(engine::CHECKPOINT_INTERVAL);
+        for (int at = 0; at < later; ++at) {
+            queue(*loose_id, later_scope, dstd::fmt<"later-{}">(key_of(at)));
+            REQUIRE(
+                writer->record_shown_presynced(writer->cutoff()).has_value());
+        }
+        CHECK(engine::CommitterTestHook::syncs() == syncs);
+
+        dstd::Vector<std::uint8_t> bytes = read_file(path);
+        {
+            auto opened = engine::DataFileReader::open(path);
+            REQUIRE(opened.has_value());
+            const engine::CommitRefItem* summary = nullptr;
+            for (const auto& item : opened->index().commit_refs) {
+                if (item.sequence == sequence) summary = &item;
+            }
+            REQUIRE(summary != nullptr);
+            CHECK(summary->synced == 0);
+            // A crash loses the record no sync covered.
+            REQUIRE(summary->record_offset + 64 <= bytes.size());
+            std::fill_n(bytes.begin() +
+                            static_cast<std::ptrdiff_t>(summary->record_offset),
+                        64, std::uint8_t{0});
+        }
+        write_file(cut_dir.file("w-summary.dfs"), bytes);
+        {
+            ScopedDefaultRuntime runtime(1);
+            auto snapshot = open_snapshot(cut_dir.path());
+            const NamespaceSpec* specs[] = {&durable_spec, &loose_spec};
+            for (const NamespaceSpec* spec : specs) {
+                auto cursor = snapshot->scan_all(*spec, {}, {});
+                std::size_t rows = 0;
+                while (!cursor.at_end()) {
+                    CHECK(cursor.value().has_value());
+                    ++rows;
+                    cursor.next();
+                }
+                CHECK_FALSE(cursor.error().has_value());
+                // The copies of the lost record read Bad, the later ones
+                // read whole.
+                CHECK(rows == (spec == &loose_spec
+                                   ? static_cast<std::size_t>(later)
+                                   : 0U));
+            }
+        }
+        REQUIRE(writer->sync_recorded().has_value());
+        close_ok(*writer);
     }
 
     TEST_CASE(

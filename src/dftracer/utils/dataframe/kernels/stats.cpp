@@ -1093,7 +1093,7 @@ Series rolling_window(const Series& v, std::int64_t window, Agg agg,
     if (parallel_backend_installed() && rows > GRAIN) {
         parallel_for(rows, GRAIN, [&](std::int64_t b, std::int64_t e) {
             dstd::Vector<double> buf;
-            buf.reserve(static_cast<std::size_t>(window));
+            buf.reserve(static_cast<std::size_t>(std::min(window, n)));
             for (std::int64_t i = begin + b; i < begin + e; ++i) {
                 buf.clear();
                 for (std::int64_t j = i - window + 1; j <= i; ++j)
@@ -1103,7 +1103,7 @@ Series rolling_window(const Series& v, std::int64_t window, Agg agg,
         });
     } else {
         dstd::Vector<double> buf;
-        buf.reserve(static_cast<std::size_t>(window));
+        buf.reserve(static_cast<std::size_t>(std::min(window, n)));
         for (std::int64_t i = begin; i < n; ++i) {
             buf.clear();
             for (std::int64_t j = i - window + 1; j <= i; ++j)

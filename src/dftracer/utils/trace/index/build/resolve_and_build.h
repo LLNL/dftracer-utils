@@ -40,8 +40,9 @@ struct ResolveAndBuildInput {
     /// Build the bloom/stats/dimension tier. Off for aggregation-only
     /// consumers (dfanalyzer) that never read it.
     bool build_bloom = true;
-    /// The bloom tier's settings. Its extra_dimensions are args fields
-    /// indexed by name besides the path budget's; a file whose index lacks one
+    /// The bloom tier's settings. Its extra_dimensions are args fields as
+    /// @ref extra_dimension_name names them, indexed besides the path
+    /// budget's; a file whose index lacks one
     /// of them, or was built with another budget, is rebuilt when
     /// require_bloom is set.
     ChunkIndexerConfig bloom_config;

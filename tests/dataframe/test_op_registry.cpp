@@ -182,6 +182,20 @@ TEST_SUITE("op_registry") {
         CHECK(!static_cast<bool>(op_at(n)));
     }
 
+    TEST_CASE("a name finds the last row that carries it, and no other") {
+        dstd::Map<dstd::String, const dftu_op_desc*> last;
+        for (std::uint32_t i = 0; i < dftu_op_count(); ++i)
+            last[dftu_op_at(i)->name] = dftu_op_at(i);
+        for (const auto& [name, row] : last) {
+            INFO("op " << name);
+            CHECK(dftu_op_find(name.c_str()) == row);
+        }
+        CHECK(dftu_op_find("") == nullptr);
+        CHECK(dftu_op_find("dftu.series.ad") == nullptr);
+        CHECK(dftu_op_find("dftu.series.add ") == nullptr);
+        CHECK(dftu_op_find("Dftu.series.add") == nullptr);
+    }
+
     TEST_CASE("newly-added column ops and sig shapes run") {
         for (const char* name :
              {"dftu.series.abs", "dftu.series.sqrt", "dftu.series.cumsum",

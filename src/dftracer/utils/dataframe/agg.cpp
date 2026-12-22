@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/partition.h>
@@ -10,6 +11,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +21,92 @@
 namespace dftracer::utils::dataframe {
 
 std::int64_t agg_group_count(const AggState& st) { return st.ngroups(); }
+
+void agg_patch_wide(AggState& into, const AggState& low, const AggState& high,
+                    dstd::Span<const std::int32_t> columns,
+                    dstd::Span<const dstd::StringView> dyn_names) {
+    if (!into.inited || !low.inited || !high.inited) return;
+    into.settle_light();
+    const bool dyn =
+        into.has_dyn && low.has_dyn && high.has_dyn && !dyn_names.empty();
+    if (dyn) into.dyn_settle();
+    // The ids, in `low`, of the names whose input the parts replaced.
+    dstd::Vector<std::uint8_t> patched;
+    if (dyn) {
+        patched.assign(low.dyn_names.size(), 0);
+        for (const dstd::StringView name : dyn_names) {
+            const std::uint32_t id = low.dyn_id_of(name);
+            if (id != AggState::NO_DYN_ID)
+                patched[static_cast<std::size_t>(id)] = 1;
+        }
+    }
+    dstd::Vector<std::size_t> fields;
+    for (std::size_t s = 0; s < into.specs.size(); ++s) {
+        const AggSpec& sp = into.specs[s];
+        const int field = into.spec_field[s];
+        if ((sp.op != AggOp::Sum && sp.op != AggOp::Mean) || field < 0 ||
+            std::find(columns.begin(), columns.end(), sp.value_col) ==
+                columns.end() ||
+            std::find(fields.begin(), fields.end(),
+                      static_cast<std::size_t>(field)) != fields.end())
+            continue;
+        fields.push_back(static_cast<std::size_t>(field));
+    }
+    dstd::Vector<DynCell> held;
+    for (std::int64_t j = 0; j < low.ngroups(); ++j) {
+        const std::int64_t g = into.find_group_of_other(low, j);
+        const std::int64_t h = high.find_group_of_other(low, j);
+        if (g < 0 || h < 0) continue;
+        for (const std::size_t f : fields) {
+            FieldStat& cell =
+                into.fstats[static_cast<std::size_t>(g) * into.nf + f];
+            if (cell.n == 0 || cell.domain != FieldStatDomain::F64) continue;
+            cell.sum =
+                low.field_stat(static_cast<std::size_t>(j) * low.nf + f).sum;
+            cell.set_hi(
+                high.field_stat(static_cast<std::size_t>(h) * high.nf + f).sum);
+        }
+        if (!dyn) continue;
+        held.clear();
+        high.dyn_each_cell(h, [&](std::uint32_t id, const FieldStat& f) {
+            held.push_back(DynCell{f, id});
+        });
+        dstd::Vector<DynCell>& mine = into.dyn_fs[static_cast<std::size_t>(g)];
+        low.dyn_each_cell(j, [&](std::uint32_t id, const FieldStat& lf) {
+            if (patched[static_cast<std::size_t>(id)] == 0 || lf.n == 0 ||
+                lf.domain != FieldStatDomain::F64)
+                return;
+            const dstd::StringView name = low.dyn_name(id);
+            const std::uint32_t mine_id = into.dyn_id_of(name);
+            const std::uint32_t high_id = high.dyn_id_of(name);
+            if (mine_id == AggState::NO_DYN_ID ||
+                high_id == AggState::NO_DYN_ID)
+                return;
+            const auto at = std::lower_bound(mine.begin(), mine.end(), mine_id,
+                                             dyn_cell_before<DynCell>);
+            const DynCell* top = dyn_slot_find(
+                dstd::Span<const DynCell>(held.data(), held.size()), high_id);
+            if (at == mine.end() || at->id != mine_id || top == nullptr ||
+                at->stat.n == 0 || at->stat.domain != FieldStatDomain::F64)
+                return;
+            at->stat.sum = lf.sum;
+            at->stat.set_hi(top->stat.sum);
+        });
+    }
+}
+
+double agg_overlap(const AggState& into, const AggState& other) {
+    constexpr std::int64_t SAMPLE = 256;
+    const std::int64_t groups = other.ngroups();
+    if (!into.inited || !other.inited || groups == 0 || into.ngroups() == 0)
+        return 0.0;
+    if (into.nkeys == 0 || other.nkeys != into.nkeys) return 1.0;
+    const std::int64_t step = std::max<std::int64_t>(1, groups / SAMPLE);
+    std::int64_t seen = 0, held = 0;
+    for (std::int64_t j = 0; j < groups; j += step, ++seen)
+        if (into.find_group_of_other(other, j) >= 0) ++held;
+    return static_cast<double>(held) / static_cast<double>(seen);
+}
 
 const dstd::Vector<AggSpec>& agg_specs(const AggState& st) { return st.specs; }
 
@@ -92,7 +180,6 @@ std::size_t agg_approx_bytes(const AggState& st) {
     total += st.counts.capacity() * sizeof(std::uint64_t);
     total += st.fstats.capacity() * sizeof(FieldStat);
     total += st.light.capacity() * sizeof(std::uint64_t);
-    total += st.light_comp.capacity() * sizeof(double);
     // Each per-group array counts its whole capacity, since a group's slot
     // (a sketch or a map object) can be large before it holds any value.
     if (st.has_fl) {
@@ -111,7 +198,7 @@ std::size_t agg_approx_bytes(const AggState& st) {
     }
     if (st.has_arg) {
         total += cap_bytes(st.arg_by) + cap_bytes(st.arg_has) +
-                 cap_bytes(st.arg_repr);
+                 cap_bytes(st.arg_row) + cap_bytes(st.arg_repr);
         for (const dstd::String& v : st.arg_repr)
             total += heap_bytes(v.capacity());
     }

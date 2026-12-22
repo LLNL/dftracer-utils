@@ -19,11 +19,15 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/store/committer.h>
 #include <dftracer/utils/store/open_count.h>
+#include <dftracer/utils/store/transaction.h>
+#include <dftracer/utils/store/writer.h>
 #include <dftracer/utils/trace/index/build/file_group.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
+#include <dftracer/utils/trace/index/schemas/dft/merged_statistics.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/store/store_layout.h>
@@ -37,6 +41,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <utility>
@@ -454,10 +459,6 @@ TEST_CASE("the typed agg readers read what the aggregation store reads") {
     REQUIRE(opened.has_value());
     const auto snapshot = take(opened->snapshot());
 
-    auto dictionary = schemas::dft::agg::make_intern_table();
-    ok(trace::index::agg_dictionary(snapshot, *dictionary));
-    CHECK(dictionary->intern.size() > 0);
-
     const auto config_read =
         take(schemas::dft::agg::tier::read_config(snapshot));
     REQUIRE(config_read.has_value());
@@ -481,13 +482,16 @@ TEST_CASE("the typed agg readers read what the aggregation store reads") {
     std::size_t partial_count = 0;
     for (const FileRef& file : files) {
         check_file(snapshot, file, false);
-        partial_count += partials(snapshot, file).size();
+        const auto rows = partials(snapshot, file);
+        partial_count += rows.size();
 
         dstd::HashMap<std::uint32_t, dstd::String> texts;
         ok(trace::index::agg_file_texts(snapshot, file, texts));
         REQUIRE(texts.size() > 0);
-        for (const auto& [id, text] : texts)
-            CHECK(dstd::String(dictionary->intern.resolve(id)) == str(text));
+        for (const auto& row : rows)
+            for (const std::uint32_t id :
+                 {row.cat, row.name, row.host, row.extra})
+                CHECK(texts.contains(id));
         ok(trace::index::for_each_agg_chunk_columns(
             snapshot, file,
             [&](std::uint64_t, const schemas::dft::agg::ChunkColumns&) {
@@ -501,28 +505,60 @@ TEST_CASE("the typed agg readers read what the aggregation store reads") {
     CHECK_FALSE(snapshot.file("/no/such/file").has_value());
 }
 
-TEST_CASE("a second dictionary read finds an id below one it already read") {
+TEST_CASE("one dictionary id has the text of its own file") {
     OpenIndex fixture;
     auto& opened = fixture.opened;
 
     const auto commit_entry = [&](dstd::PathView path, std::uint32_t id,
                                   dstd::StringView text) {
         auto build = take(opened->build(path, stat_of(1000, 4000, 9)));
+        put_members(build, 1);
         trace::index::put_agg_dictionary_entry(build, id, text);
         build.finish(trace::index::store::IndexExtension::Agg, 21);
         REQUIRE(run(build.commit()).has_value());
     };
+    const auto texts_of = [&](dstd::StringView path) {
+        const auto snapshot = take(opened->snapshot());
+        const auto file = snapshot.file(path);
+        REQUIRE(file.has_value());
+        dstd::HashMap<std::uint32_t, dstd::String> texts;
+        ok(trace::index::agg_file_texts(snapshot, *file, texts));
+        return texts;
+    };
 
-    auto dictionary = schemas::dft::agg::make_intern_table();
     commit_entry("/traces/two.pfw.gz", 9, "later");
-    ok(trace::index::agg_dictionary(take(opened->snapshot()), *dictionary));
-    CHECK(dictionary->intern.resolve(9) == "later");
+    CHECK(texts_of("/traces/two.pfw.gz").at(9) == "later");
 
-    commit_entry("/traces/one.pfw.gz", 5, "earlier");
-    ok(trace::index::agg_dictionary(take(opened->snapshot()), *dictionary));
-    CHECK(dictionary->intern.resolve(5) == "earlier");
-    CHECK(dictionary->intern.resolve(9) == "later");
+    commit_entry("/traces/one.pfw.gz", 9, "earlier");
+    commit_entry("/traces/three.pfw.gz", 5, "third");
+    CHECK(texts_of("/traces/one.pfw.gz").at(9) == "earlier");
+    CHECK(texts_of("/traces/two.pfw.gz").at(9) == "later");
+    CHECK(texts_of("/traces/three.pfw.gz").at(5) == "third");
+    CHECK(texts_of("/traces/three.pfw.gz").size() == 1);
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a root whose close failed closes on the next call") {
+    IndexRoot fixture;
+    const dstd::Path from = fixture.env.dir() / "from" / ".dftindex";
+    {
+        auto index = take(Index::open(from));
+        commit_members(index, "/traces/closed.pfw.gz", stat_of(1000, 4000, 9),
+                       1);
+    }
+    dftracer::utils::store::internal::set_lock_errno(ENOLCK);
+    const auto failed = run(trace::index::close_root(from));
+    dftracer::utils::store::internal::set_lock_errno(0);
+    REQUIRE_FALSE(failed.has_value());
+
+    const auto closed = run(trace::index::close_root(from));
+    if (!closed.has_value()) FAIL(closed.error().format().c_str());
+    // Only the files of a closed store move.
+    CHECK(take(trace::index::adopt_root(from, fixture.root)) == 1);
+    const auto snapshot = take(take(Index::open(fixture.root)).snapshot());
+    CHECK(snapshot.file("/traces/closed.pfw.gz").has_value());
+}
+#endif
 
 TEST_CASE("a copy at another format version is not current") {
     OpenIndex fixture;
@@ -1132,6 +1168,143 @@ TEST_CASE("agg meta is replaced and deleted in one record at a time") {
         take(schemas::dft::agg::tier::read_config(take(opened->snapshot())))
             .has_value());
     REQUIRE(run(trace::index::delete_agg_meta(*opened, "config")).has_value());
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a build's staged copies go when its commit settles") {
+    using dftracer::utils::store::engine::CommitterTestHook;
+    using dftracer::utils::store::engine::g_owned_copies;
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
+    const dstd::String path = "/traces/settled.pfw.gz";
+    const SourceStat stat = stat_of(1000, 4000, 9);
+    commit_members(*opened, path, stat, 1);
+    const auto held = [] { return g_owned_copies.load(); };
+    const auto before = held();
+
+    SUBCASE("a published commit") {
+        auto build = take(opened->build(path, stat));
+        put_zonemap(build, "ts", 2, 15);
+        stage(build);
+        CHECK(held() == before + 1);
+        REQUIRE(run(build.commit()).has_value());
+        CHECK(held() == before);
+    }
+
+    SUBCASE("a commit whose extension failed after a stage") {
+        auto build = take(opened->build(path, stat));
+        put_zonemap(build, "ts", 2, 15);
+        stage(build);
+        CHECK(held() == before + 1);
+        trace::index::fail_extension(
+            build, trace::index::store::IndexExtension::Zonemap, 15);
+        REQUIRE(run(build.commit()).has_value());
+        CHECK(held() == before);
+    }
+
+    SUBCASE("a commit whose first flush fails") {
+        auto build = take(opened->build(path, stat));
+        put_zonemap(build, "ts", 2, 15);
+        CommitterTestHook::fail_next_record(true);
+        CHECK_FALSE(run(build.commit()).has_value());
+        CommitterTestHook::fail_next_record(false);
+        CHECK(held() == before);
+    }
+
+    SUBCASE("a group commit whose first flush fails") {
+        auto first = take(opened->build(path, stat));
+        auto second = take(opened->build("/traces/settled_b.pfw.gz", stat));
+        put_zonemap(first, "ts", 2, 15);
+        put_zonemap(second, "ts", 2, 15);
+        stage(first);
+        CHECK(held() == before + 1);
+        CommitterTestHook::fail_next_record(true);
+        trace::index::FileBuild* group[] = {&first, &second};
+        auto errors = dftu_utils_test::ok(
+            dftracer::utils::default_runtime()
+                .submit(trace::index::commit_group(
+                    dstd::Span<trace::index::FileBuild* const>(group, 2)))
+                .get());
+        CommitterTestHook::fail_next_record(false);
+        REQUIRE(errors.size() == 2);
+        CHECK(errors[0].has_value());
+        CHECK(errors[1].has_value());
+        CHECK(held() == before);
+    }
+
+    SUBCASE("a build given up without a commit") {
+        {
+            auto build = take(opened->build(path, stat));
+            put_zonemap(build, "ts", 2, 15);
+            stage(build);
+            CHECK(held() == before + 1);
+        }
+        CHECK(held() == before);
+    }
+
+    SUBCASE("an agg record whose publish fails") {
+        CommitterTestHook::fail_next_record(true);
+        const auto put =
+            run(trace::index::put_agg_meta(*opened, "config", "x"));
+        CommitterTestHook::fail_next_record(false);
+        CHECK_FALSE(put.has_value());
+        CHECK(held() == before);
+    }
+}
+#endif
+
+TEST_CASE("readers of scan-built data give nothing for other members") {
+    using trace::index::store::IndexExtension;
+    OpenIndex fixture;
+    auto& opened = fixture.opened;
+    const dstd::String path = "/traces/stale.pfw.gz";
+    {
+        auto build = take(opened->build(path, stat_of(1000, 4000, 9)));
+        put_members(build, 1);
+        schemas::dft::ChunkStatistics total;
+        total.total_events = 11;
+        trace::index::put_file_scalar_stats(build, total, 2);
+        dstd::StringViewMap<std::uint64_t> pid_tids;
+        pid_tids["1:1"] = 11;
+        trace::index::put_file_pid_tid_counts(build, pid_tids);
+        put_stats(build, 2);
+        trace::index::store::ChunkMetadata metadata;
+        metadata.records = 2;
+        trace::index::put_chunk_metadata(build, 0, metadata);
+        build.finish(IndexExtension::Metadata, 14);
+        trace::index::put_rowset(build, "data", "frame");
+        build.finish(IndexExtension::Rowset, 15);
+        trace::index::store::FormatRecord record;
+        record.format = "fmt";
+        trace::index::put_format_record(build, record);
+        build.finish(IndexExtension::Format, 16);
+        REQUIRE(run(build.commit()).has_value());
+    }
+    // Each reader gives the data while its copy is current, and nothing once
+    // the file has other members, so its caller scans.
+    const auto check = [&](bool current) {
+        CAPTURE(current);
+        const auto snapshot = take(opened->snapshot());
+        const auto file = snapshot.file(path);
+        REQUIRE(file.has_value());
+        CHECK(take(trace::index::chunk_stats(snapshot, *file)).empty() ==
+              !current);
+        CHECK(take(trace::index::scalar_stats(snapshot, *file)).has_value() ==
+              current);
+        CHECK(take(trace::index::pid_tid_counts(snapshot, *file)).has_value() ==
+              current);
+        CHECK(take(schemas::dft::merged_statistics(snapshot, *file))
+                  .has_value() == current);
+        CHECK(take(trace::index::chunk_meta(snapshot, *file)).has_value() ==
+              current);
+        CHECK(take(trace::index::rowset(snapshot, *file, "data")).has_value() ==
+              current);
+        CHECK(take(trace::index::format_record(snapshot, *file)).has_value() ==
+              current);
+    };
+    check(true);
+    commit_members(*opened, path, stat_of(2000, 5000, 10), 2);
+    check(false);
 }
 
 TEST_CASE("remove_extension drops one extension of many files in one record") {
@@ -1793,6 +1966,11 @@ TEST_CASE("a view or shard root normalizes to itself") {
           "/d/.dftindex/views/q.x-1a2b");
     CHECK(trace::index::normalize_index_root("/d/.dftindex/shards/3/store") ==
           "/d/.dftindex/shards/3");
+    CHECK(trace::index::normalize_index_root(
+              "/d/.dftindex/shards/run-1a/2/store") ==
+          "/d/.dftindex/shards/run-1a/2");
+    CHECK(trace::index::normalize_index_root("/d/.dftindex/shards/run-1a/2") ==
+          "/d/.dftindex/shards/run-1a/2");
     CHECK(trace::index::normalize_index_root("/d/views/q/t.pfw.gz") ==
           "/d/views/q/.dftindex");
 }
@@ -1829,16 +2007,14 @@ TEST_CASE("an index deleted and built again at one path reads the new index") {
     };
 
     CHECK(build_and_count(dstd::Span<const dstd::String>(traces)) == 3);
-    auto before = take(Index::open(index_path.str()));
-    const std::uint64_t first = take(before.generation());
-    CHECK(first != 0);
+    // Held over each delete, so its store stays open.
+    const auto before = take(Index::open(index_path.str()));
 
     for (int round = 0; round < 3; ++round) {
         REQUIRE(dstd::fs::remove_all(index_path).has_value());
         const std::size_t kept = 1 + static_cast<std::size_t>(round % 2);
         CHECK(build_and_count(
                   dstd::Span<const dstd::String>(traces.data(), kept)) == kept);
-        CHECK(take(take(Index::open(index_path.str())).generation()) != first);
     }
 }
 
@@ -1859,17 +2035,59 @@ TEST_CASE("an index handle kept across a delete is not served again") {
     CHECK_FALSE(snapshot.file("/traces/a.pfw.gz").has_value());
 }
 
-TEST_CASE("reopening an unchanged index keeps its generation and its store") {
+#if DFTRACER_UTILS_TEST_PROBES
+namespace {
+/// Moves the root away when the fence opens its second view.
+struct LostRoot {
+    static inline dstd::Path root;
+    static inline dstd::Path aside;
+    static inline std::atomic<int> views{0};
+
+    static void probe(dftracer::utils::store::internal::FencePoint point) {
+        using dftracer::utils::store::internal::FencePoint;
+        if (point != FencePoint::FencedViewRead || views.fetch_add(1) != 1)
+            return;
+        REQUIRE(dstd::fs::rename(root, aside).has_value());
+    }
+};
+}  // namespace
+
+TEST_CASE("a commit whose second look at the store fails reports it") {
+    IndexRoot fixture;
+    constexpr dstd::StringView TRACE = "/traces/a.pfw.gz";
+    {
+        const Index first = take(Index::open(fixture.root));
+        commit_members(first, TRACE, stat_of(1, 10, 1), 2, 2);
+        REQUIRE(run(trace::index::close_root(fixture.root)).has_value());
+    }
+    const Index index = take(Index::open(fixture.root));
+    auto build = take(index.build(TRACE, stat_of(2, 20, 2)));
+    put_members(build, 3);
+    trace::index::clear_unwritten(build);
+    LostRoot::root = trace::index::store_dir(fixture.root);
+    LostRoot::aside = fixture.env.dir() / "aside";
+    LostRoot::views = 0;
+    dftracer::utils::store::internal::set_fence_probe(&LostRoot::probe);
+    const auto committed = run(build.commit());
+    dftracer::utils::store::internal::set_fence_probe(nullptr);
+    REQUIRE(LostRoot::views == 2);
+    CHECK_FALSE(committed.has_value());
+}
+#endif
+
+TEST_CASE("reopening an unchanged index keeps its store") {
     IndexRoot fixture;
     const dstd::Path& root = fixture.root;
     dstd::Optional<Index> first(take(Index::open(root)));
     commit_members(*first, "/traces/a.pfw.gz", stat_of(1, 10, 1), 2, 2);
-    const std::uint64_t generation = take(first->generation());
     const std::uint64_t opens = dftracer::utils::store::internal::opens();
+    const auto held_files = [&] {
+        return take(take(take(Index::open(root)).snapshot()).files()).size();
+    };
 
-    CHECK(take(take(Index::open(root)).generation()) == generation);
+    CHECK(held_files() == 1);
     first.reset();
-    CHECK(take(take(Index::open(root)).generation()) == generation);
+    CHECK(held_files() == 1);
     CHECK(dftracer::utils::store::internal::opens() == opens);
 }
 

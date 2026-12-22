@@ -15,7 +15,6 @@
 #include <dftracer/utils/dataframe/udaf_registry.h>
 #include <dftracer/utils/dataframe/udf.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
-#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -28,7 +27,6 @@
 #include <dftracer/utils/python/frame/agg_helpers.h>
 #include <dftracer/utils/python/frame/columnar_eval.h>
 #include <dftracer/utils/python/frame/series.h>
-#include <dftracer/utils/runtime/runtime.h>
 
 #include <cstdint>
 #include <utility>
@@ -67,7 +65,9 @@ enum {
     AstStrPredCol = 23,
     AstStrReplaceCol = 24,
     AstLitS = 25,
-    AstUdf = 26,  // (udf capsule, operand count)
+    AstUdf = 26,      // (udf capsule, operand count)
+    AstLitNull = 27,  // a null typed by the select arm or cast around it
+    AstLitB = 28,     // a Bool literal: (value 0 or 1)
 };
 
 const char* const UDF_CAPSULE = "dftu.udf";
@@ -233,6 +233,14 @@ bool build_expr(PyObject* ast, dataframe::Expr* out) {
                 break;
             case AstLitF:
                 stack.push_back(dataframe::expr_lit(PyFloat_AsDouble(arg(1))));
+                break;
+            case AstLitNull:
+                stack.push_back(
+                    dataframe::expr_lit_null(dataframe::TypeId::Unknown));
+                break;
+            case AstLitB:
+                stack.push_back(
+                    dataframe::expr_lit_bool(PyLong_AsLong(arg(1)) != 0));
                 break;
             case AstLitS: {
                 dftracer::utils::dstd::StringView v;
@@ -477,19 +485,6 @@ bool build_expr(PyObject* ast, dataframe::Expr* out) {
     return true;
 }
 
-// The runtime-backed backend for vec's parallel_for seam: fan chunks across the
-// process default runtime (lazily created, so import stays cheap).
-void runtime_backend(void*, std::int64_t n, std::int64_t grain,
-                     void (*body)(void*, std::int64_t, std::int64_t),
-                     void* bctx) {
-    const auto ran = dftracer::utils::default_runtime().parallel_for(
-        n, grain, [&](std::int64_t b, std::int64_t e) { body(bctx, b, e); });
-    if (!ran) {
-        dftracer::utils::dstd::fatal(
-            "parallel_for: the runtime stopped during a fork-join");
-    }
-}
-
 }  // namespace
 
 namespace dftracer::utils::python::frame {
@@ -669,7 +664,7 @@ static PyObject* vec_eval_many(PyObject* /*self*/, PyObject* args) {
 }
 
 int init_columnar_eval(PyObject* m) {
-    dataframe::set_parallel_backend(runtime_backend, nullptr);
+    dataframe::install_runtime_parallel_backend();
     static PyMethodDef defs[] = {
         {"vec_eval", vec_eval, METH_VARARGS,
          "vec_eval(ast, columns) -> Series: compile (type inference + CSE) "

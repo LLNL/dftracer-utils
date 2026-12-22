@@ -1632,9 +1632,55 @@ class LazyFrame:
     def to_dummies(self, column: str) -> Self: ...
     def describe(self) -> Self: ...
     def memory_budget(self, nbytes: int) -> Self: ...
+    def _reads_within(self, outer: PublicLazyFrame, /) -> PublicLazyFrame: ...
     def auto_spill(self) -> Self: ...
     def schema(self) -> list[str]:
         """Output column names without running, or [] when data-dependent."""
+        ...
+    def has_undeclared_columns(self) -> bool:
+        """Whether the plan can return columns its schema does not list."""
+        ...
+    def holds_packed_columns(self) -> bool:
+        """Whether some columns of the plan are named by the data it reads
+        (a pivot, to_dummies or describe, alone or joined or concatenated)."""
+        ...
+    def holds_untyped_columns(self) -> bool:
+        """Whether the plan lists a column whose type only the data it reads
+        settles (a step listed the columns of a pivot, to_dummies or describe
+        without their types)."""
+        ...
+    def _index_unless_waiting(self) -> list[str] | tuple[()] | None:
+        """``index_names()`` (the empty tuple for none), or None when some
+        columns of the plan are named by the data it reads."""
+        ...
+    def _drop_duplicates(self, subset: str | Sequence[str] | None = None) -> Self | None:
+        """``drop_duplicates(subset)``, or None when some columns of the plan
+        are named by the data it reads."""
+        ...
+    def _to_front(self, names: Sequence[str]) -> Self:
+        """The plan with the columns ``names`` first, in that order, and every
+        other column after them in its order, the columns a scan returns beyond
+        its schema among them."""
+        ...
+    def _defer(
+        self, label: str, build: Callable[[Self], Self], names: list[str] | None = None
+    ) -> Self:
+        """The plan followed by an op that runs on the frame its input collects
+        to: when the plan runs, ``build`` gets a plan over that frame and
+        returns the plan of the op. ``names`` are its output columns when they
+        are known before it runs."""
+        ...
+    def _defer_frame(
+        self,
+        label: str,
+        step: Callable[[PublicDataFrame], PublicDataFrame],
+        names: list[str] | None = None,
+    ) -> Self:
+        """The plan followed by an op that runs on the frame its input collects
+        to: when the plan runs, ``step`` gets that frame, with its index, and
+        returns the frame the plan goes on from. ``names`` are its output
+        columns when they are known before it runs; ``step`` gives exactly
+        those."""
         ...
     def output_schema(self) -> list[tuple[str, int, int, str]]:
         """``[(name, dtype id, time unit, timezone)]`` without running; the
@@ -2068,9 +2114,15 @@ def scan_files(
     ...
 
 
-def enable_aggregation_deterministic_ids() -> None:
-    """Flip the global aggregation StringIntern into deterministic-id mode
-    so the same string maps to the same 32-bit id in every worker process."""
+def index_root(index_dir: str) -> str:
+    """The ``.dftindex`` directory that an ``index_dir`` argument names."""
+    ...
+
+
+def close_index_root(index_dir: str) -> None:
+    """Close the store writer that this process holds for the index root, so
+    another process can merge it with :func:`consolidate_shard_set`. Raises when
+    the store cannot close. A later build of the root opens a new writer."""
     ...
 
 
@@ -2080,11 +2132,30 @@ def write_shard_set(index_dir: str, shard_dirs: Sequence[str]) -> None:
     ...
 
 
-def consolidate_shard_set(index_dir: str) -> int:
+def consolidate_shard_set(index_dir: str, shard_dirs: Sequence[str] | None = None) -> int:
     """Merge the shards the root's ``shards.json`` names into the root's own
-    store by moving their data files, then remove the manifest and the shard
-    directories. Returns the number of trace files the shards indexed. A failed
-    move keeps the manifest and the shards for a retry."""
+    store by moving their data files, then remove the manifest and the index of
+    each shard. A shard replaces what the root held for the same trace file.
+    Each process that built a shard must have closed it with
+    :func:`close_index_root`. Returns the number of trace files the shards
+    indexed. A failed merge keeps the manifest and the shards for a retry.
+
+    With ``shard_dirs``, finish the merge of a manifest that is there, then
+    catalog and merge these shards, all under one lock. An empty list only
+    finishes a merge, and gives 0 when there is none."""
+    ...
+
+
+def discard_shard_set(index_dir: str) -> None:
+    """Remove the root's ``shards.json`` and the shards it names without a
+    merge, such as the shards of a merge that failed. No set is no error."""
+    ...
+
+
+def discard_shard_run(index_dir: str, run_dir: str) -> None:
+    """Remove ``run_dir``, the folder below the root's ``shards`` folder that
+    holds the shards of one build. It stays when ``shards.json`` names a shard
+    in it, since a later call merges that one. No folder is no error."""
     ...
 
 
@@ -2134,8 +2205,27 @@ class TraceViewer:
     def lazy(self) -> PublicLazyFrame:
         """The plan as a LazyFrame."""
         ...
+    def _schema_lazy(self) -> PublicLazyFrame:
+        """The plan over a new scan source, whose schema reads the index now."""
+        ...
     def with_lazy(self, plan: PublicLazyFrame) -> Self:
         """This scan with ``plan`` (a LazyFrame over it) as its plan."""
+        ...
+    @staticmethod
+    def _name_scan_columns(
+        plan: PublicLazyFrame,
+        names: Sequence[str],
+        held_only: bool = False,
+        only_missing: bool = False,
+        /,
+    ) -> PublicLazyFrame | None:
+        """``plan`` with its trace scan naming the columns ``names``, or None
+        when the scan cannot: ``plan`` holds more than filters, or every file
+        it reads has an index that lists its columns. With ``held_only`` the
+        files' catalogs are built where missing and only the names they list
+        are named; None when they list none. With ``only_missing`` only the
+        names that the schema of ``plan`` lacks are named; None when it lacks
+        none."""
         ...
     def _collect_counted(
         self, runtime: RuntimeArg = None
@@ -2697,9 +2787,12 @@ _EXPORTS = (
     "plugin_results",
     "tables_among_traces",
     "scan_files",
-    "enable_aggregation_deterministic_ids",
+    "index_root",
+    "close_index_root",
     "write_shard_set",
     "consolidate_shard_set",
+    "discard_shard_set",
+    "discard_shard_run",
     "set_log_level",
     "_LiveTraceViewer",
     "TraceViewer",

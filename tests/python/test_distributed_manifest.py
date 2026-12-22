@@ -5,7 +5,12 @@ Covers per-file AGG markers, ensure no-op after build, and end-to-end
 correctness vs a serial single-node build.
 """
 
+import contextlib
 import os
+import subprocess
+import sys
+import threading
+import time
 
 import pytest
 
@@ -17,7 +22,14 @@ except ImportError:
     DASK_AVAILABLE = False
 
 from dftracer.utils.dask import distributed_index
-from dftracer.utils.index import AggregationConfig, Indexer
+from dftracer.utils.index import (
+    AggregationConfig,
+    Indexer,
+    close_index_root,
+    consolidate_shard_set,
+    discard_shard_set,
+    write_shard_set,
+)
 from dftracer.utils.trace import TraceViewer
 
 from .common import Environment
@@ -249,6 +261,590 @@ class TestDistributedIndexIdempotent:
             self._run(files, index_path)
             forced = self._run(files, index_path, force=True)
             assert sum(forced["per_worker"]) == 2
+
+
+QUERY_SNIPPET = """
+import sys
+from dftracer.utils.trace import TraceViewer
+
+TraceViewer([sys.argv[1]], index_dir=sys.argv[2]).unique("cat").collect()
+"""
+
+
+def _totals(files, index_dir):
+    table = (
+        TraceViewer(files, index_dir=index_dir)
+        .group_by("name", "pid")
+        .agg("count", "sum:dur")
+        .collect()
+        .to_dict()
+    )
+    return sorted(zip(*(table[k] for k in sorted(table))))
+
+
+@pytest.mark.skipif(not DASK_AVAILABLE, reason="Dask not available")
+class TestMergeIntoFilledRoot:
+    """A shard is the newer build, so it wins over what its root held."""
+
+    def _files(self, env, pids):
+        return [env.create_dft_trace_file_with_pid(f"m{p}.pfw.gz", p, 60) for p in pids]
+
+    def _check(self, env, files, index_path, config=AGG_CFG):
+        assert os.path.isdir(os.path.join(index_path, "store"))
+        assert not os.path.exists(os.path.join(index_path, "shards"))
+        assert not os.path.exists(os.path.join(index_path, "shards.json"))
+        status = Indexer(
+            files=files,
+            index_dir=index_path,
+            require_checkpoint=True,
+            require_bloom=True,
+            aggregation_config=config,
+        ).status()
+        assert status.needs_work == []
+        serial = os.path.join(env.temp_dir, "serial")
+        Indexer(files=files, index_dir=serial, aggregation_config=config).build(force=True)
+        got = _totals(files, index_path)
+        assert len(got) > 0
+        assert got == _totals(files, serial)
+
+    @pytest.mark.parametrize("other_process", [False, True])
+    def test_a_query_indexed_the_file_first(self, other_process):
+        with Environment(lines=60) as env:
+            files = self._files(env, [1])
+            index_path = os.path.join(env.temp_dir, ".dftindex")
+            if other_process:
+                subprocess.run(
+                    [sys.executable, "-c", QUERY_SNIPPET, files[0], index_path], check=True
+                )
+            else:
+                TraceViewer(files, index_dir=index_path).unique("cat").collect()
+            assert os.path.isdir(os.path.join(index_path, "store"))
+            distributed_index(files=files, index_dir=index_path, aggregation_config=AGG_CFG)
+            self._check(env, files, index_path)
+
+    def test_another_interval_replaces_the_first(self):
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2])
+            index_path = os.path.join(env.temp_dir, ".dftindex")
+            coarse = AggregationConfig(time_interval_ms=10000)
+            for config in (AggregationConfig(time_interval_ms=1000), coarse):
+                distributed_index(files=files, index_dir=index_path, aggregation_config=config)
+            self._check(env, files, index_path, coarse)
+
+    def test_new_files_join_an_index_that_a_query_built(self):
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2, 3])
+            index_path = os.path.join(env.temp_dir, ".dftindex")
+            subprocess.run([sys.executable, "-c", QUERY_SNIPPET, files[0], index_path], check=True)
+            distributed_index(files=files[:2], index_dir=index_path, aggregation_config=AGG_CFG)
+            distributed_index(files=files, index_dir=index_path, aggregation_config=AGG_CFG)
+            self._check(env, files, index_path)
+
+    @pytest.mark.parametrize("workers", [1, 2, 4])
+    def test_worker_processes_fill_and_refill_a_root(self, workers):
+        from dask.distributed import Client, LocalCluster
+
+        with (
+            LocalCluster(
+                n_workers=workers, threads_per_worker=1, dashboard_address=None, processes=True
+            ) as cluster,
+            Client(cluster) as client,
+            Environment(lines=60) as env,
+        ):
+            files = self._files(env, [1, 2, 3, 4, 5])
+            index_path = os.path.join(env.temp_dir, ".dftindex")
+            TraceViewer(files[:1], index_dir=index_path).unique("cat").collect()
+            for paths, config in (
+                (files[:3], AGG_CFG),
+                (files, AGG_CFG),
+                (files, AggregationConfig(time_interval_ms=10000)),
+            ):
+                distributed_index(
+                    files=paths, index_dir=index_path, client=client, aggregation_config=config
+                )
+                self._check(env, paths, index_path, config)
+
+
+@contextlib.contextmanager
+def _merge_after(monkeypatch, change):
+    """Calls ``change(shard_dirs)`` between the manifest of a call and its
+    merge, and gives the list of the shards of that call."""
+    from dftracer.utils.dask import _index
+
+    consolidate = _index.consolidate_shard_set
+    shards = []
+
+    def change_and_merge(index_dir, shard_dirs):
+        if not shard_dirs:
+            return consolidate(index_dir, shard_dirs)
+        write_shard_set(index_dir, shard_dirs)
+        shards.extend(shard_dirs)
+        change(shard_dirs)
+        return consolidate(index_dir)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_index, "consolidate_shard_set", change_and_merge)
+        yield shards
+
+
+@contextlib.contextmanager
+def _broken_shard(monkeypatch, n):
+    """Puts a plain file in the place of the store of shard ``n`` once the
+    shards are written, so the merge fails there. Undone at the end."""
+    hidden = []
+
+    def break_store(shard_dirs):
+        store = os.path.join(shard_dirs[n], "store")
+        os.rename(store, store + ".held")
+        with open(store, "w") as f:
+            f.write("not a store")
+        hidden.append(store)
+
+    with _merge_after(monkeypatch, break_store) as shards:
+        yield shards
+    assert len(hidden) == 1
+    os.remove(hidden[0])
+    os.rename(hidden[0] + ".held", hidden[0])
+
+
+def _shards_left(root):
+    return os.path.exists(os.path.join(root, "shards.json")), os.path.exists(
+        os.path.join(root, "shards")
+    )
+
+
+def _missing(files, index_dir):
+    return Indexer(
+        files=files,
+        index_dir=index_dir,
+        require_checkpoint=True,
+        require_bloom=True,
+        aggregation_config=AGG_CFG,
+    ).status()
+
+
+@pytest.mark.skipif(not DASK_AVAILABLE, reason="Dask not available")
+class TestFailedMerge:
+    """The next call after a failed merge finishes it, or drops it by force."""
+
+    def _files(self, env, pids):
+        return [env.create_dft_trace_file_with_pid(f"f{p}.pfw.gz", p, 60) for p in pids]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_the_next_call_finishes_the_merge(self, monkeypatch, nested):
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2])
+            index_dir = os.path.join(env.temp_dir, "idx")
+            root = os.path.join(index_dir, ".dftindex")
+            if nested:
+                index_dir = root
+            with _broken_shard(monkeypatch, 0), pytest.raises(Exception):
+                distributed_index(files=files, index_dir=index_dir, aggregation_config=AGG_CFG)
+            assert _shards_left(root) == (True, True)
+            again = distributed_index(files=files, index_dir=index_dir, aggregation_config=AGG_CFG)
+            assert again["per_worker"] == []
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, index_dir).needs_work == []
+            assert _agg_event_count(files, index_dir) == _serial_event_count(env, files)
+
+    def test_a_half_merged_set_is_finished(self, monkeypatch):
+        from dask.distributed import Client, LocalCluster
+
+        with (
+            LocalCluster(
+                n_workers=2, threads_per_worker=1, dashboard_address=None, processes=True
+            ) as cluster,
+            Client(cluster) as client,
+            Environment(lines=60) as env,
+        ):
+            files = self._files(env, [1, 2])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            TraceViewer(files, index_dir=root).unique("cat").collect()
+
+            def build():
+                return distributed_index(
+                    files=files, index_dir=root, client=client, aggregation_config=AGG_CFG
+                )
+
+            with _broken_shard(monkeypatch, 1) as shards, pytest.raises(Exception):
+                build()
+            assert len(shards) == 2
+            assert not os.path.exists(os.path.join(shards[0], "store"))
+            assert _shards_left(root) == (True, True)
+            assert build()["per_worker"] == []
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == []
+            assert _agg_event_count(files, root) == _serial_event_count(env, files)
+
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores folder permissions"
+    )
+    def test_a_copied_set_that_did_not_move_is_finished(self, monkeypatch):
+        """The root shows the files of the shard after the copy, so the files
+        alone do not tell that the merge is open."""
+        with Environment(lines=60) as env:
+            files = self._files(env, [1])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            TraceViewer(files, index_dir=root).unique("cat").collect()
+
+            def lock_store(shard_dirs):
+                os.chmod(os.path.join(shard_dirs[0], "store"), 0o555)
+
+            with _merge_after(monkeypatch, lock_store) as shards, pytest.raises(Exception):
+                distributed_index(files=files, index_dir=root, aggregation_config=AGG_CFG)
+            os.chmod(os.path.join(shards[0], "store"), 0o755)
+            assert _shards_left(root) == (True, True)
+            distributed_index(files=files, index_dir=root, aggregation_config=AGG_CFG)
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == []
+            assert _agg_event_count(files, root) == _serial_event_count(env, files)
+
+    def test_force_leaves_out_the_old_shards(self, monkeypatch):
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            with _broken_shard(monkeypatch, 0), pytest.raises(Exception):
+                distributed_index(files=files, index_dir=root, aggregation_config=AGG_CFG)
+            forced = distributed_index(
+                files=files[:1], index_dir=root, force=True, aggregation_config=AGG_CFG
+            )
+            assert sum(forced["per_worker"]) == 1
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == [files[1]]
+
+
+def _files_of(files, *names):
+    """Whether a build of ``files`` holds one of ``names``."""
+    return any(os.path.basename(f) in names for f in files)
+
+
+@pytest.mark.skipif(not DASK_AVAILABLE, reason="Dask not available")
+class TestOneCallOwnsItsShards:
+    def _files(self, env, pids):
+        return [env.create_dft_trace_file_with_pid(f"o{p}.pfw.gz", p, 60) for p in pids]
+
+    def _leave_pending(self, monkeypatch, files, root):
+        """The manifest and the shards of a call whose merge failed."""
+        with _broken_shard(monkeypatch, 0), pytest.raises(Exception):
+            distributed_index(files=files, index_dir=root, aggregation_config=AGG_CFG)
+        assert _shards_left(root) == (True, True)
+
+    def test_a_failed_build_waits_for_its_siblings_and_leaves_nothing(self, monkeypatch):
+        from dask.distributed import Client, LocalCluster
+
+        from dftracer.utils.dask import _index
+
+        build = _index.build_index_batch
+        failed, ended = threading.Event(), threading.Event()
+
+        def build_or_fail(files, *args, **kwargs):
+            if _files_of(files, "o1.pfw.gz"):
+                failed.set()
+                raise RuntimeError("boom")
+            assert failed.wait(30)
+            time.sleep(0.5)
+            build(files, *args, **kwargs)
+            ended.set()
+
+        with (
+            LocalCluster(
+                n_workers=2, threads_per_worker=1, dashboard_address=None, processes=False
+            ) as cluster,
+            Client(cluster) as client,
+            Environment(lines=60) as env,
+        ):
+            files = self._files(env, [1, 2, 3])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            with monkeypatch.context() as patch:
+                patch.setattr(_index, "build_index_batch", build_or_fail)
+                with pytest.raises(RuntimeError, match="boom"):
+                    distributed_index(
+                        files=files[:2], index_dir=root, client=client, aggregation_config=AGG_CFG
+                    )
+                assert ended.is_set()
+            assert _shards_left(root) == (False, False)
+            again = distributed_index(
+                files=files[2:], index_dir=root, client=client, aggregation_config=AGG_CFG
+            )
+            assert sum(again["per_worker"]) == 1
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == files[:2]
+
+    def test_a_client_that_is_not_the_default_one(self):
+        from dask.distributed import Client, LocalCluster
+
+        with (
+            LocalCluster(
+                n_workers=2, threads_per_worker=1, dashboard_address=None, processes=False
+            ) as cluster,
+            Client(cluster, set_as_default=False) as client,
+            Environment(lines=60) as env,
+        ):
+            files = self._files(env, [1, 2])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            distributed_index(
+                files=files, index_dir=root, client=client, aggregation_config=AGG_CFG
+            )
+            assert _missing(files, root).needs_work == []
+
+    def test_a_merge_that_never_starts_leaves_nothing(self, monkeypatch):
+        """The pending merge of another call fails, so no manifest names the
+        shards of this call."""
+        from dftracer.utils.dask import _index
+
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            build = _index.build_index_batch
+            pending = os.path.join(root, "shards", "run-other", "0")
+
+            def build_and_leave_pending(*args, **kwargs):
+                build(*args, **kwargs)
+                build([files[1]], pending, aggregation_config=AGG_CFG)
+                close_index_root(pending)
+                write_shard_set(root, [pending])
+                store = os.path.join(pending, "store")
+                os.rename(store, store + ".held")
+                with open(store, "w") as f:
+                    f.write("not a store")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(_index, "build_index_batch", build_and_leave_pending)
+                with pytest.raises(Exception):
+                    distributed_index(files=files[:1], index_dir=root, aggregation_config=AGG_CFG)
+            assert os.listdir(os.path.join(root, "shards")) == ["run-other"]
+            os.remove(os.path.join(pending, "store"))
+            os.rename(os.path.join(pending, "store.held"), os.path.join(pending, "store"))
+            assert consolidate_shard_set(root, []) == 1
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == files[:1]
+
+    def test_two_calls_at_once_index_every_file(self, monkeypatch):
+        from dftracer.utils.dask import _index
+
+        build = _index.build_index_batch
+        both = threading.Barrier(2, timeout=60)
+
+        def build_together(*args, **kwargs):
+            both.wait()
+            build(*args, **kwargs)
+            both.wait()
+
+        monkeypatch.setattr(_index, "build_index_batch", build_together)
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2, 3, 4])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            errors = []
+
+            def call(paths):
+                try:
+                    distributed_index(files=paths, index_dir=root, aggregation_config=AGG_CFG)
+                except Exception as error:
+                    errors.append(error)
+
+            calls = [threading.Thread(target=call, args=(p,)) for p in (files[:2], files[2:])]
+            for one in calls:
+                one.start()
+            for one in calls:
+                one.join()
+            assert errors == []
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == []
+            assert _agg_event_count(files, root) == _serial_event_count(env, files)
+
+    def test_a_call_ends_while_another_process_still_builds(self):
+        other = """
+import sys
+from dftracer.utils.dask import _index, distributed_index
+from dftracer.utils.index import AggregationConfig
+
+build = _index.build_index_batch
+
+def build_and_hold(*args, **kwargs):
+    build(*args, **kwargs)
+    print("built", flush=True)
+    sys.stdin.readline()
+
+_index.build_index_batch = build_and_hold
+config = AggregationConfig(time_interval_ms=5000)
+distributed_index(files=sys.argv[2:], index_dir=sys.argv[1], aggregation_config=config)
+"""
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2, 3])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            with subprocess.Popen(
+                [sys.executable, "-c", other, root, *files[:2]],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as child:
+                assert child.stdin is not None and child.stdout is not None
+                assert child.stdout.readline() == "built\n"
+                distributed_index(files=files[2:], index_dir=root, aggregation_config=AGG_CFG)
+                assert _missing(files, root).needs_work == files[:2]
+                child.stdin.write("\n")
+            assert child.returncode == 0
+            assert _shards_left(root) == (False, False)
+            # The held index looks for the files of another process once a second.
+            time.sleep(1.2)
+            assert _missing(files, root).needs_work == []
+            assert _agg_event_count(files, root) == _serial_event_count(env, files)
+
+    def test_a_pending_merge_needs_no_input_file(self, monkeypatch):
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            self._leave_pending(monkeypatch, files, root)
+            missing = os.path.join(env.temp_dir, "missing.pfw.gz")
+            with pytest.raises(FileNotFoundError):
+                distributed_index(files=[missing], index_dir=root, aggregation_config=AGG_CFG)
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == []
+
+    def test_a_pending_merge_needs_no_worker(self, monkeypatch):
+        from dask.distributed import Client, LocalCluster
+
+        monkeypatch.setenv("DFTRACER_UTILS_DASK_WORKER_TIMEOUT", "0")
+        with (
+            LocalCluster(n_workers=0, dashboard_address=None, processes=False) as cluster,
+            Client(cluster) as client,
+            Environment(lines=60) as env,
+        ):
+            files = self._files(env, [1, 2, 3])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            self._leave_pending(monkeypatch, files[:2], root)
+
+            def build(paths):
+                return distributed_index(
+                    files=paths, index_dir=root, client=client, aggregation_config=AGG_CFG
+                )
+
+            assert build(files[:2])["per_worker"] == []
+            assert _shards_left(root) == (False, False)
+            with pytest.raises(TimeoutError):
+                build(files)
+            assert _shards_left(root) == (False, False)
+
+    def test_a_pending_merge_keeps_its_own_config(self, monkeypatch):
+        """The call that finishes a merge fails in its own build, so only the
+        config of the shards may stay in the index."""
+        from dftracer.utils.dask import _index
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            self._leave_pending(monkeypatch, files, root)
+            other = AggregationConfig(time_interval_ms=10000)
+            with monkeypatch.context() as patch:
+                patch.setattr(_index, "build_index_batch", fail)
+                with pytest.raises(RuntimeError, match="boom"):
+                    distributed_index(files=files, index_dir=root, aggregation_config=other)
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == []
+            again = distributed_index(files=files, index_dir=root, aggregation_config=AGG_CFG)
+            assert again["per_worker"] == []
+            rebuilt = distributed_index(files=files, index_dir=root, aggregation_config=other)
+            assert sum(rebuilt["per_worker"]) == 2
+            assert _agg_event_count(files, root) == _serial_event_count(env, files)
+
+    def test_force_leaves_the_shards_of_a_running_call(self, monkeypatch):
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            self._leave_pending(monkeypatch, files, root)
+            running = os.path.join(root, "shards", "run-other", "0")
+            os.makedirs(running)
+            distributed_index(
+                files=files[:1], index_dir=root, force=True, aggregation_config=AGG_CFG
+            )
+            assert _shards_left(root) == (False, True)
+            assert os.listdir(os.path.join(root, "shards")) == ["run-other"]
+            assert os.path.isdir(running)
+
+
+def test_a_task_whose_build_failed_closes_its_shard():
+    builder = """
+import sys
+from dftracer.utils.dask._index import _build_index_task
+
+good, missing, shard = sys.argv[1:]
+try:
+    _build_index_task([good, missing], "worker_0", shard, 1 << 20, None, False, 1)
+except Exception as error:
+    print("failed", "missing.pfw.gz" in str(error), flush=True)
+sys.stdin.readline()
+"""
+    with Environment(lines=60) as env:
+        trace = env.create_dft_trace_file_with_pid("s.pfw.gz", 1, 60)
+        root = os.path.join(env.temp_dir, ".dftindex")
+        shard = os.path.join(root, "shards", "0")
+        missing = os.path.join(env.temp_dir, "missing.pfw.gz")
+        with subprocess.Popen(
+            [sys.executable, "-c", builder, trace, missing, shard],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as child:
+            assert child.stdin is not None and child.stdout is not None
+            assert child.stdout.readline() == "failed True\n"
+            # The builder still runs, as a Dask worker does.
+            write_shard_set(root, [shard])
+            assert consolidate_shard_set(root) == 1
+            child.stdin.write("\n")
+        assert child.returncode == 0
+        assert _agg_event_count([trace], root) == 60
+
+
+def test_discard_shard_set_without_a_set_is_no_error(tmp_path):
+    discard_shard_set(str(tmp_path / ".dftindex"))
+    assert not (tmp_path / ".dftindex").exists()
+
+
+def test_a_shard_open_in_another_process_is_refused_until_it_closes():
+    builder = """
+import sys
+from dftracer.utils.dftracer_utils_ext import build_index_batch
+from dftracer.utils.index import close_index_root
+
+build_index_batch([sys.argv[1]], sys.argv[2])
+print("built", flush=True)
+sys.stdin.readline()
+close_index_root(sys.argv[2])
+print("closed", flush=True)
+sys.stdin.readline()
+"""
+    with Environment(lines=60) as env:
+        trace = env.create_dft_trace_file_with_pid("s.pfw.gz", 1, 60)
+        root = os.path.join(env.temp_dir, ".dftindex")
+        shard = os.path.join(root, "shards", "0")
+        with subprocess.Popen(
+            [sys.executable, "-c", builder, trace, shard],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as child:
+            assert child.stdin is not None and child.stdout is not None
+            assert child.stdout.readline() == "built\n"
+            write_shard_set(root, [shard])
+            with pytest.raises(Exception, match="is not closed"):
+                consolidate_shard_set(root)
+            assert os.path.isdir(shard)
+            child.stdin.write("\n")
+            child.stdin.flush()
+            assert child.stdout.readline() == "closed\n"
+            assert consolidate_shard_set(root) == 1
+            child.stdin.write("\n")
+        assert child.returncode == 0
+        assert not os.path.exists(shard)
+        assert _agg_event_count([trace], root) == 60
+
+
+def test_close_index_root_without_a_store_is_no_error(tmp_path):
+    close_index_root(str(tmp_path / ".dftindex"))
+    assert not (tmp_path / ".dftindex" / "store").exists()
 
 
 class TestStoreSeesOtherProcesses:

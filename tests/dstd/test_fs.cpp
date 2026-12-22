@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -233,6 +234,26 @@ TEST_CASE("rename_no_replace never replaces") {
     dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
+TEST_CASE("rename_exchange swaps two directories in one step") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_rename_exchange");
+    REQUIRE(dstd::fs::create_directory(in(dir, "a").view()).has_value());
+    REQUIRE(dstd::fs::create_directory(in(dir, "b").view()).has_value());
+    dir.create_file("a/x.txt", "from-a");
+    dir.create_file("b/y.txt", "from-b");
+
+    auto swapped =
+        dstd::fs::rename_exchange(in(dir, "a").view(), in(dir, "b").view());
+    if (!swapped && swapped.error().is(dstd::Condition::Unsupported)) return;
+    REQUIRE(swapped.has_value());
+    CHECK(read_text(in(dir, "a/y.txt")) == "from-b");
+    CHECK(read_text(in(dir, "b/x.txt")) == "from-a");
+
+    auto missing =
+        dstd::fs::rename_exchange(in(dir, "a").view(), in(dir, "nope").view());
+    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
+    CHECK(read_text(in(dir, "a/y.txt")) == "from-b");
+}
+
 TEST_CASE("copy_file honours the mode") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_copy");
     dir.create_file("from.txt", "hello");
@@ -310,6 +331,153 @@ TEST_CASE("Dir lists names and kinds without a stat") {
 
     const auto on_file = dstd::Dir::open(in(dir, "root/a.txt").view());
     dftu_utils_test::expect_condition(on_file, dstd::Condition::NotFound);
+}
+
+TEST_CASE("Dir makes directories, a unique one at mode 0700") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_make");
+    dir.create_dir("root");
+    auto handle = dstd::Dir::open(in(dir, "root").view());
+    REQUIRE(handle.has_value());
+
+    const auto made = handle->make_dir("sub", 0755);
+    REQUIRE(made.has_value());
+    CHECK(*made);
+    const auto again = handle->make_dir("sub", 0755);
+    REQUIRE(again.has_value());
+    CHECK_FALSE(*again);
+    CHECK(dstd::fs::is_directory(in(dir, "root/sub").view()).value_or(false));
+
+    const auto one = handle->make_unique_dir(".t.stage.");
+    const auto two = handle->make_unique_dir(".t.stage.");
+    REQUIRE(one.has_value());
+    REQUIRE(two.has_value());
+    CHECK(*one != *two);
+    REQUIRE(one->size() == dstd::StringView(".t.stage.").size() + 6);
+    CHECK(dstd::StringView(*one).starts_with(".t.stage."));
+    for (const char c : dstd::StringView(*one).substr(9)) {
+        CHECK(dstd::is_ascii_alnum(c));
+    }
+    const auto info = handle->stat(*one);
+    REQUIRE(info.has_value());
+    CHECK(info->kind == dstd::fs::FileKind::Directory);
+    CHECK((info->mode & 0777) == 0700);
+}
+
+TEST_CASE("Dir removes a directory only when it is empty, in one step") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_remove");
+    dir.create_file("root/full/a.txt", "a");
+    dir.create_dir("root/empty");
+    auto handle = dstd::Dir::open(in(dir, "root").view());
+    REQUIRE(handle.has_value());
+
+    const auto full = handle->remove_dir("full");
+    REQUIRE(full.has_value());
+    CHECK_FALSE(*full);
+    CHECK(dstd::fs::exists(in(dir, "root/full/a.txt").view()).value_or(false));
+    const auto empty = handle->remove_dir("empty");
+    REQUIRE(empty.has_value());
+    CHECK(*empty);
+    CHECK_FALSE(dstd::fs::exists(in(dir, "root/empty").view()).value_or(true));
+    const auto missing = handle->remove_dir("empty");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().is(dstd::Condition::NotFound));
+}
+
+TEST_CASE("Dir opens its own descriptor and refuses a symlink when asked") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_nofollow");
+    dir.create_file("root/real/a.txt", "a");
+    REQUIRE(::symlink("real", in(dir, "root/alias").c_str()) == 0);
+    auto handle = dstd::Dir::open(in(dir, "root").view());
+    REQUIRE(handle.has_value());
+
+    auto copy = dstd::Dir::open_fd(handle->fd());
+    REQUIRE(copy.has_value());
+    CHECK(copy->fd() != handle->fd());
+    const auto seen = copy->lstat("real");
+    REQUIRE(seen.has_value());
+    CHECK(seen->kind == dstd::fs::FileKind::Directory);
+
+    auto real = handle->open_dir_nofollow("real");
+    REQUIRE(real.has_value());
+    CHECK(real->lstat("a.txt").has_value());
+    CHECK_FALSE(handle->open_dir_nofollow("alias").has_value());
+    CHECK(handle->open_dir("alias").has_value());
+}
+
+TEST_CASE("Dir renames and links by descriptor without replacing an entry") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_move");
+    dir.create_file("from/a.txt", "a");
+    dir.create_file("from/b.txt", "b");
+    dir.create_file("to/b.txt", "old");
+    REQUIRE(::symlink("nowhere", dir.file("to/dangling").c_str()) == 0);
+    auto from = dstd::Dir::open(in(dir, "from").view());
+    auto to = dstd::Dir::open(in(dir, "to").view());
+    REQUIRE(from.has_value());
+    REQUIRE(to.has_value());
+
+    const auto moved = from->rename_no_replace("a.txt", *to, "a.txt");
+    if (moved.has_value()) {
+        CHECK(*moved);
+        CHECK(read_text(in(dir, "to/a.txt")) == "a");
+        CHECK_FALSE(
+            dstd::fs::exists(in(dir, "from/a.txt").view()).value_or(true));
+        const auto kept = from->rename_no_replace("b.txt", *to, "b.txt");
+        REQUIRE(kept.has_value());
+        CHECK_FALSE(*kept);
+        CHECK(read_text(in(dir, "to/b.txt")) == "old");
+        CHECK(read_text(in(dir, "from/b.txt")) == "b");
+    } else {
+        CHECK(moved.error().is(dstd::Condition::Unsupported));
+        REQUIRE(from->rename("a.txt", *to, "a.txt").has_value());
+    }
+
+    // A link refuses any entry at its name, a dangling symlink too.
+    const auto linked = from->link("b.txt", *to, "dangling");
+    if (linked.has_value()) {
+        CHECK_FALSE(*linked);
+        const auto still = to->lstat("dangling");
+        REQUIRE(still.has_value());
+        CHECK(still->kind == dstd::fs::FileKind::Symlink);
+        const auto fresh = from->link("b.txt", *to, "c.txt");
+        REQUIRE(fresh.has_value());
+        CHECK(*fresh);
+        CHECK(read_text(in(dir, "to/c.txt")) == "b");
+        REQUIRE(to->unlink("c.txt").has_value());
+        CHECK_FALSE(
+            dstd::fs::exists(in(dir, "to/c.txt").view()).value_or(true));
+    } else {
+        CHECK(linked.error().is(dstd::Condition::Unsupported));
+    }
+
+    // A plain rename replaces the entry at its name.
+    REQUIRE(from->rename("b.txt", *to, "b.txt").has_value());
+    CHECK(read_text(in(dir, "to/b.txt")) == "b");
+    CHECK_FALSE(to->unlink("nope").has_value());
+}
+
+TEST_CASE("walk_strict works below an open directory") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_walk_at");
+    dir.create_file("root/tree/a.txt", "a");
+    dir.create_file("root/tree/sub/b.txt", "b");
+    auto root = dstd::Dir::open(in(dir, "root").view());
+    REQUIRE(root.has_value());
+    auto tree = root->open_dir("tree");
+    REQUIRE(tree.has_value());
+
+    dstd::Vector<dstd::String> seen;
+    const auto walked =
+        dstd::fs::walk_strict(*tree, dstd::PathView("shown"),
+                              [&](dstd::PathView path, dstd::fs::FileKind) {
+                                  seen.emplace_back(path.str());
+                                  return dstd::fs::WalkAction::Continue;
+                              });
+    REQUIRE(walked.has_value());
+    CHECK(*walked == 3);
+    std::sort(seen.begin(), seen.end());
+    REQUIRE(seen.size() == 3);
+    CHECK(seen[0] == "shown/a.txt");
+    CHECK(seen[1] == "shown/sub");
+    CHECK(seen[2] == "shown/sub/b.txt");
 }
 
 TEST_CASE("walk is depth first and visits a parent before its children") {

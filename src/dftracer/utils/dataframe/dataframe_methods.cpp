@@ -2,11 +2,13 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -38,6 +40,12 @@ DataFrame DataFrame::take(dstd::Span<const std::int64_t> indices) const {
     return dataframe::take(*this, indices);
 }
 DataFrame DataFrame::filter(const Series& mask) const {
+    if (mask.length() != num_rows()) {
+#ifdef DFTRACER_UTILS_EXPECTED_CHECKS
+        dstd::fatal("DataFrame::filter: the mask has no flag for each row");
+#endif
+        return DataFrame{};
+    }
     return dataframe::filter(*this, mask);
 }
 DataFrame DataFrame::slice(std::int64_t offset, std::int64_t len) const {
@@ -92,7 +100,13 @@ dstd::Result<DataFrame> DataFrame::unique(
 }
 dstd::Result<DataFrame> DataFrame::drop_duplicates(
     dstd::Span<const dstd::String> subset) const {
-    return dataframe::unique(*this, subset);
+    if (!subset.empty() || !row_index) return dataframe::unique(*this, subset);
+    const dstd::Span<const dstd::SharedString> index = index_names();
+    dstd::Vector<dstd::String> data;
+    for (const dstd::SharedString& name : names)
+        if (std::find(index.begin(), index.end(), name) == index.end())
+            data.emplace_back(dstd::StringView(name));
+    return dataframe::unique(*this, data);
 }
 DataFrame DataFrame::sample(std::int64_t n, std::uint64_t seed) const {
     return dataframe::sample(*this, n, seed);

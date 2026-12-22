@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/heap_system.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <doctest/doctest.h>
@@ -95,9 +96,49 @@ coro::CoroTask<void> block_then_set(Runtime* rt, coro::AsyncEvent* event,
     co_return;
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+// Leaves its worker with system heap credit, and records the idle parks
+// before the worker can park again.
+coro::CoroTask<void> take_credit(ThreadPoolExecutor* exec,
+                                 std::atomic<std::size_t>* held,
+                                 std::atomic<std::size_t>* parks) {
+    memory::detail::system_deallocate(memory::detail::system_allocate(48, 16),
+                                      48);
+    held->store(memory::detail::system_thread_credit(),
+                std::memory_order_release);
+    parks->store(exec->idle_parks(), std::memory_order_release);
+    co_return;
+}
+#endif
+
 }  // namespace
 
 TEST_SUITE("DynamicWorkers") {
+#if DFTRACER_UTILS_TEST_PROBES
+    // Credit a parked worker kept would stay counted against the cap while it
+    // sleeps.
+    TEST_CASE("a worker gives back its system credit before it parks") {
+        // Only this test's blocks use the system heap here.
+        if (memory::config().backend == memory::Backend::System) return;
+        Runtime rt(1);
+        auto* exec = static_cast<ThreadPoolExecutor*>(rt.executor());
+        const std::size_t before = memory::detail::system_credit_total();
+        std::atomic<std::size_t> held{0};
+        std::atomic<std::size_t> parks{0};
+        rt.submit(take_credit(exec, &held, &parks));
+        rt.wait_all();
+        REQUIRE(held.load() != 0);
+        // The worker's next idle park, before its wait. The bound only ends a
+        // hang.
+        const auto limit = dstd::steady_now() + std::chrono::seconds(30);
+        while (exec->idle_parks() == parks.load(std::memory_order_acquire) &&
+               dstd::steady_now() < limit)
+            std::this_thread::yield();
+        REQUIRE(exec->idle_parks() != parks.load(std::memory_order_acquire));
+        CHECK(memory::detail::system_credit_total() == before);
+    }
+#endif
+
     TEST_CASE("add/retire under a stream of work strands nothing") {
         Runtime rt(4);
         auto* exec = static_cast<ThreadPoolExecutor*>(rt.executor());

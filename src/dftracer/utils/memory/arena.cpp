@@ -4,6 +4,7 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/heap_system.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <limits>
 #include <new>
@@ -59,6 +60,7 @@ void* Arena::allocate_chunk(std::size_t n, std::size_t align) noexcept {
     }
     std::size_t pad = align > alignof(Chunk) ? align - alignof(Chunk) : 0;
     if (n > std::numeric_limits<std::size_t>::max() - sizeof(Chunk) - pad) {
+        detail::note_refused(detail::Refused::Size);
         return nullptr;
     }
     std::size_t need = sizeof(Chunk) + pad + n;

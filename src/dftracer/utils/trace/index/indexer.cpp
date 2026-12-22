@@ -65,7 +65,7 @@ static build::ChunkIndexerConfig make_bloom_config(
     for (const SummaryChoice& choice : options.summaries) {
         build::PathSummaries p;
         p.path = build::extra_dimension_name(choice.path);
-        p.written = choice.path;
+        p.written = build::flat_dimension(choice.path);
         for (const dstd::String& name : choice.summaries)
             if (const auto ext = store::parse_extension(name);
                 ext && store::PRUNING_EXTENSIONS.has(*ext))

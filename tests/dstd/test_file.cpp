@@ -443,6 +443,13 @@ TEST_CASE("storage errors preserve the portable condition") {
           dstd::Condition::OutOfMemory);
 }
 
+TEST_CASE("a full lock table is a later-retry error, not no lock support") {
+    CHECK(dstd::internal::condition_from_errno(ENOLCK) ==
+          dstd::Condition::Timeout);
+    CHECK(dstd::internal::condition_from_errno(ENOTSUP) ==
+          dstd::Condition::Unsupported);
+}
+
 TEST_CASE("buffered reads preserve the cursor after a short view") {
     auto temp = dstd::TempFile::create();
     REQUIRE(temp);

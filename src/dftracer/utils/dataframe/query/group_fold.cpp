@@ -198,8 +198,8 @@ GroupFold::GroupFold(dstd::Vector<dataframe::DataType> key_types,
         dstd::String spec_name(name.data(), name.size());
         specs.push_back({aggs_[a].engine, aggs_[a].in, std::move(spec_name),
                          aggs_[a].param, -1, dataframe::Interpolation::Linear,
-                         dataframe::QuantileForm::PandasGroup,
-                         dataframe::SumOrder::Row, aggs_[a].fn, aggs_[a].args});
+                         dataframe::QuantileForm::PandasGroup, aggs_[a].fn,
+                         aggs_[a].args});
     }
     if (!specs.empty()) engine_ = dataframe::agg_new(std::move(specs));
 }
@@ -297,7 +297,10 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
         dataframe::agg_set_row_base(*engine_, rows_);
         const dataframe::Series* const g_ptr = &g;
         const dstd::Span<const dataframe::Series* const> key_ptr(&g_ptr, 1);
-        if (auto ok = dataframe::agg_accumulate(*engine_, key_ptr, values); !ok)
+        if (auto ok = dataframe::agg_accumulate_exact(
+                *engine_, key_ptr, values,
+                dstd::Span<const dataframe::AggDynInput>{}, n);
+            !ok)
             return ok.error();
     }
     for (std::size_t a = 0; a < aggs_.size(); ++a) {

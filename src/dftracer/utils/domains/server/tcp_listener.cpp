@@ -4,7 +4,9 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/domains/server/signal_handler.h>
 #include <dftracer/utils/domains/server/tcp_listener.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/io/ops.h>
 #include <fcntl.h>
@@ -13,7 +15,6 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstring>
 #include <exception>
 
 namespace dftracer::utils::domains::server {
@@ -35,7 +36,9 @@ bool TcpListener::start(int backlog) {
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
 #endif
     if (listen_fd_ < 0) {
-        DFTRACER_UTILS_LOG_ERROR("socket() failed: {}", std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR(
+            "{}",
+            dstd::internal::errno_error(errno, "socket() failed").message());
         return false;
     }
 #ifndef SOCK_CLOEXEC
@@ -63,15 +66,19 @@ bool TcpListener::start(int backlog) {
 
     if (::bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr),
                sizeof(addr)) < 0) {
-        DFTRACER_UTILS_LOG_ERROR("bind({}:{}) failed: {}", bind_addr_, port_,
-                                 std::strerror(errno));
+        const int error = errno;
+        const auto what = dstd::fmt<"bind({}:{}) failed">(bind_addr_, port_);
+        DFTRACER_UTILS_LOG_ERROR(
+            "{}", dstd::internal::errno_error(error, what).message());
         ::close(listen_fd_);
         listen_fd_ = -1;
         return false;
     }
 
     if (::listen(listen_fd_, backlog) < 0) {
-        DFTRACER_UTILS_LOG_ERROR("listen() failed: {}", std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR(
+            "{}",
+            dstd::internal::errno_error(errno, "listen() failed").message());
         ::close(listen_fd_);
         listen_fd_ = -1;
         return false;

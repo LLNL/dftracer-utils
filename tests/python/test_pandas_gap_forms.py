@@ -1731,8 +1731,35 @@ def test_reverse_uint64_floordiv_and_mod_stay_exact():
     want = np.array([big + 1], dtype=np.uint64) % np.array([big, 3], dtype=np.uint64)
     got = (big + 1) % s
     assert got.dtype == DType.UINT64
-    assert got.to_list() == [int(want[0]), int(want[1]), None]
-    assert ((big + 1) // s).to_list() == [1, (big + 1) // 3, None]
+    # An integer zero divisor gives 0, as numpy and pandas' nullable arrays do.
+    assert got.to_list() == [int(want[0]), int(want[1]), 0]
+    assert ((big + 1) // s).to_list() == [1, (big + 1) // 3, 0]
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int32", "int64", "uint8", "uint64"])
+@pytest.mark.parametrize("op", [operator.floordiv, operator.mod])
+def test_an_integer_series_by_a_zero_is_zero_as_numpy(dtype, op):
+    x = np.array([7, 9, 5, 0], dtype=dtype)
+    y = np.array([0, 2, 0, 3], dtype=dtype)
+    a, b = Series.from_pandas(pd.Series(x)), Series.from_pandas(pd.Series(y))
+    name = "floordiv" if op is operator.floordiv else "mod"
+    with np.errstate(all="ignore"):
+        cases = [
+            (op(a, b), op(x, y)),
+            (getattr(a, name)(b), op(x, y)),
+            (op(a, 0), op(x, np.array(0, dtype=dtype))),
+            (getattr(a, name)(0), op(x, np.array(0, dtype=dtype))),
+            (op(5, b), op(np.array(5, dtype=dtype), y)),
+            (getattr(b, "r" + name)(5), op(np.array(5, dtype=dtype), y)),
+        ]
+    for got, want in cases:
+        assert got.to_list() == want.tolist()
+        assert got.dtype.name.lower() == str(want.dtype)
+    nullable = op(
+        pd.array(x, dtype=dtype.capitalize().replace("Ui", "UI")),
+        pd.array(y, dtype=dtype.capitalize().replace("Ui", "UI")),
+    )
+    assert op(a, b).to_list() == list(nullable)
 
 
 def test_map_matches_float16_keys():
@@ -1922,6 +1949,23 @@ def test_empty_lists_of_every_scalar_item_type():
         Series([[]], dtype="list<int64[us]>")
 
 
+def test_a_bare_list_item_name_keeps_the_column_parameters():
+    # DFAnalyzer casts with f"list<{dtype.name.lower()}>", which names no unit or scale.
+    at = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    stamps = Series([at]).dt.as_unit("ms")
+    money = Series([decimal.Decimal("1.50")])
+    for source in (stamps, stamps.cast("list<timestamp[ms, tz=UTC]>")):
+        items = source.cast("list<timestamp>").child(0)
+        assert (items.time_unit, items.timezone) == (1, "UTC")
+        assert items.to_list() == [at]
+    for source in (money, money.cast("list<decimal128(3, 2)>")):
+        items = source.cast("list<decimal128>").child(0)
+        assert items._decimal == (3, 2)
+        assert items.to_list() == [decimal.Decimal("1.50")]
+    with pytest.raises(ValueError, match="unknown dtype name"):
+        Series([1.5]).cast("list<decimal128>")
+
+
 def test_where_takes_empty_lists_of_another_item_type():
     pa = pytest.importorskip("pyarrow")
     big = Series(pa.array([["a"], None, []], type=pa.list_(pa.large_string())))
@@ -1959,13 +2003,33 @@ def test_float_sum_has_the_bits_of_numpy_pairwise_sum():
     assert Series(np.full(9, -0.0)).sum() == float(np.sum(np.full(9, -0.0)))
 
 
+def _group_scale(values, groups, **by):
+    """Each group's sum of the cells' magnitudes, in pandas' group order."""
+    frame = pd.DataFrame({"g": groups, "a": pd.Series(values).abs()})
+    return frame.groupby("g", sort=False, **by)["a"].sum().to_numpy(dtype=float, na_value=np.nan)
+
+
+def _close_to_pandas(got, want, scale, rel=1e-12):
+    """A group sum or mean is NaN where pandas' is, and within `rel` of the
+    group's total magnitude `scale` elsewhere. Plain adds round differently from
+    pandas' Kahan sum, so the bits differ in the last places."""
+    g = np.asarray(got, dtype=float)
+    w = np.asarray(want, dtype=float)
+    assert np.array_equal(np.isnan(g), np.isnan(w))
+    ok = ~np.isnan(g)
+    with np.errstate(invalid="ignore"):  # inf - inf, where the two are equal
+        gap = np.abs(g[ok] - w[ok])
+    assert np.all((g[ok] == w[ok]) | (gap <= rel * np.asarray(scale, dtype=float)[ok]))
+
+
 @pytest.mark.parametrize(
     ("n", "keys"),
     [(5000, 7), (50000, 300), (70000, 7), (300000, 500), (300000, 60000), (2_000_000, 50)],
 )
 @pytest.mark.parametrize("nullable", [False, True])
-def test_group_by_float_sum_has_the_bits_of_pandas(n, keys, nullable):
-    """pandas groupby sums a float column with Kahan compensation in row order."""
+def test_group_by_float_sum_matches_pandas_to_rounding(n, keys, nullable):
+    """pandas groupby sums a float column with Kahan compensation in row order;
+    plain adds agree to 1e-12 of the group's magnitude."""
     rng = np.random.default_rng(n)
     g = rng.integers(0, keys, n)
     x = rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e12, 1e-12], n)
@@ -1979,11 +2043,13 @@ def test_group_by_float_sum_has_the_bits_of_pandas(n, keys, nullable):
         DataFrame.from_pandas(p).group_by("g").agg(s=col("x").sum(), m=col("x").mean()).to_pandas()
     )
     assert got["g"].tolist() == want.index.tolist()
-    for name, ref in (("s", want), ("m", want_mean)):
-        assert np.array_equal(
+    scale = _group_scale(p["x"], p["g"])
+    count = np.maximum(by.count().to_numpy(), 1)
+    for name, ref, tol in (("s", want, scale), ("m", want_mean, scale / count)):
+        _close_to_pandas(
             got[name].to_numpy(dtype=float, na_value=np.nan),
             ref.to_numpy(dtype=float, na_value=np.nan),
-            equal_nan=True,
+            tol,
         )
 
 
@@ -2013,7 +2079,7 @@ def test_float32_sum_and_mean_add_in_float32_as_pandas(n, nullable):
 
 @pytest.mark.parametrize(("n", "keys"), [(5000, 7), (300000, 60000)])
 @pytest.mark.parametrize("nullable", [False, True])
-def test_group_by_float32_keeps_float32_and_the_bits_of_pandas(n, keys, nullable):
+def test_group_by_float32_keeps_float32_and_matches_pandas(n, keys, nullable):
     rng = np.random.default_rng(n)
     p = pd.DataFrame({"g": rng.integers(0, keys, n), "x": _f32_values(n, n + 1)})
     if nullable:
@@ -2037,18 +2103,23 @@ def test_group_by_float32_keeps_float32_and_the_bits_of_pandas(n, keys, nullable
     checks = [("s", by.sum()), ("m", by.mean()), ("lo", by.min()), ("hi", by.max())]
     checks += [("f", by.first()), ("la", by.last())]
     assert with_skew["s2"].dtype == DType.FLOAT32
-    assert np.array_equal(
-        with_skew["s2"].to_numpy().astype(np.float32),
-        by.sum().to_numpy(dtype=np.float32, na_value=np.nan),
-        equal_nan=True,
-    )
+    # A Float32 cell adds in double and rounds once to Float32; pandas rounds
+    # each add in Float32 (with Kahan compensation): they agree to 1e-6 of the
+    # group's magnitude.
+    scale = _group_scale(p["x"].astype(np.float64), p["g"])
+    count = np.maximum(by.count().to_numpy(), 1)
+    sum_ref = by.sum().to_numpy(dtype=np.float32, na_value=np.nan)
+    _close_to_pandas(with_skew["s2"].to_numpy().astype(np.float32), sum_ref, scale, 1e-6)
     for name, want in checks:
         assert got[name].dtype == DType.FLOAT32, name
-        assert np.array_equal(
-            got[name].to_numpy().astype(np.float32),
-            want.to_numpy(dtype=np.float32, na_value=np.nan),
-            equal_nan=True,
-        ), name
+        ours = got[name].to_numpy().astype(np.float32)
+        ref = want.to_numpy(dtype=np.float32, na_value=np.nan)
+        if name == "s":
+            _close_to_pandas(ours, ref, scale, 1e-6)
+        elif name == "m":
+            _close_to_pandas(ours, ref, scale / count, 1e-6)
+        else:
+            assert np.array_equal(ours, ref, equal_nan=True), name
 
 
 @pytest.mark.skipif(not _PANDAS_21, reason="pandas 2.0 sums a group with an infinity to NaN")
@@ -2062,14 +2133,16 @@ def test_group_by_float_sum_with_text_keys_inf_and_minus_zero_as_pandas(n):
     p = pd.DataFrame({"g": np.concatenate([g, ["z"]]), "x": np.concatenate([x, [-0.0]])})
     by = p.groupby("g", sort=False)["x"]
     got = DataFrame.from_pandas(p).group_by("g").agg(s=col("x").sum(), m=col("x").mean())
-    for name, want in [("s", by.sum()), ("m", by.mean())]:
+    scale = _group_scale(p["x"], p["g"])
+    count = by.count().to_numpy()
+    for name, want, tol in [("s", by.sum(), scale), ("m", by.mean(), scale / count)]:
         a, b = got[name].to_numpy().astype(float), want.to_numpy(dtype=float)
-        assert np.array_equal(a, b, equal_nan=True), name
+        _close_to_pandas(a, b, tol)
         assert np.array_equal(np.signbit(a), np.signbit(b)), name
 
 
 @pytest.mark.parametrize(("n", "keys"), [(200000, 7), (200000, 5000), (300000, 7)])
-def test_group_by_computed_float_sum_has_the_bits_of_pandas(n, keys):
+def test_group_by_computed_float_sum_matches_pandas_to_rounding(n, keys):
     rng = np.random.default_rng(keys)
     x = rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e12, 1e-12], n)
     p = pd.DataFrame({"g": rng.integers(0, keys, n), "x": x})
@@ -2079,12 +2152,14 @@ def test_group_by_computed_float_sum_has_the_bits_of_pandas(n, keys):
         .group_by("g")
         .agg(s=(col("x") * 1.5).sum(), m=(col("x") * 1.5).mean())
     )
-    for name, want in [("s", by.sum()), ("m", by.mean())]:
-        assert np.array_equal(got[name].to_numpy().astype(float), want.to_numpy(dtype=float)), name
+    scale = _group_scale(p["x"] * 1.5, p["g"])
+    count = by.count().to_numpy()
+    for name, want, tol in [("s", by.sum(), scale), ("m", by.mean(), scale / count)]:
+        _close_to_pandas(got[name].to_numpy().astype(float), want.to_numpy(dtype=float), tol)
 
 
 @pytest.mark.parametrize("keys", [7, 5000])
-def test_group_by_computed_float16_sum_has_the_bits_of_a_pandas_float64_sum(keys):
+def test_group_by_computed_float16_sum_matches_a_pandas_float64_sum(keys):
     # The product stays float16 as in pandas (6e4 * 2 is inf); pandas sums a
     # float16 group in float32, we sum it in Float64 (a known difference).
     rng = np.random.default_rng(16)
@@ -2104,11 +2179,12 @@ def test_group_by_computed_float16_sum_has_the_bits_of_a_pandas_float64_sum(keys
         finite = wide.agg(lambda x: bool(np.isfinite(x.to_numpy()).all())).to_numpy()
         plain = wide.agg(lambda x: float(np.sum(x.to_numpy()))).to_numpy()
         theirs = np.where(finite, theirs, plain)
-    assert np.array_equal(got["s"].to_numpy(), theirs, equal_nan=True)
+    scale = _group_scale(product.astype("float64"), p["g"])
+    _close_to_pandas(got["s"].to_numpy(), theirs, scale)
 
 
 @pytest.mark.parametrize("keys", [7, 5000])
-def test_group_by_computed_float32_sum_has_the_bits_of_pandas(keys):
+def test_group_by_computed_float32_sum_matches_pandas(keys):
     n = 200000
     p = pd.DataFrame(
         {
@@ -2120,7 +2196,10 @@ def test_group_by_computed_float32_sum_has_the_bits_of_pandas(keys):
     want = (p["a"] + p["b"]).groupby(p["g"], sort=False).sum()
     got = DataFrame.from_pandas(p).group_by("g").agg(s=(col("a") + col("b")).sum())
     assert got["s"].dtype == DType.FLOAT32
-    assert np.array_equal(got["s"].to_numpy().astype(np.float32), want.to_numpy(dtype=np.float32))
+    scale = _group_scale((p["a"] + p["b"]).astype(np.float64), p["g"])
+    _close_to_pandas(
+        got["s"].to_numpy().astype(np.float32), want.to_numpy(dtype=np.float32), scale, 1e-6
+    )
 
 
 def test_float16_sum_adds_in_float64_as_pandas():
@@ -2988,10 +3067,13 @@ def test_a_lazy_text_plus_text_joins_the_strings():
     assert filtered.collect()["c"].to_list() == ["x1"]
 
 
-def test_a_lazy_floordiv_on_text_keeps_the_declared_input_type():
+def test_a_lazy_floordiv_on_text_declares_no_type_and_fails_when_it_runs():
     df = DataFrame.from_dict({"s": ["a", "b"]})
     lf = df.lazy().with_columns((col("s") // 2).alias("s"))
-    assert dict(lf.collect_schema())["s"] == DType.STRING
+    assert dict(lf.collect_schema())["s"] == DType.UNKNOWN
+    for batch in (0, 1, 4096):
+        with pytest.raises(DFTUtilsError):
+            lf.collect(batch)
 
 
 def test_a_wrapped_temporal_column_keeps_its_unit_and_timezone_in_the_schema():
@@ -4266,7 +4348,8 @@ def test_when_of_a_uint64_column_and_another_int_column_never_wraps(other):
     [("u.where(c)", [1, None, 2**63 + 1]), ("u.mask(c, None)", [None, 2, None])],
 )
 def test_eval_where_on_a_uint64_column_gives_nulls_where_pandas_gives_nan(text, want):
-    # pandas gives float64 NaN, which rounds 2**63 + 1; the engine keeps UInt64.
+    # pandas gives float64 NaN, which rounds 2**63 + 1; a frame with no pandas
+    # dtype keeps the engine's UInt64 and a null.
     u = np.array([1, 2, 2**63 + 1], dtype=np.uint64)
     c = np.array([True, False, True])
     got = DataFrame({"u": Series.from_numpy(u), "c": Series.from_numpy(c)}).eval(text)

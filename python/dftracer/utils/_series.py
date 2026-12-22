@@ -71,6 +71,7 @@ from ._enums import (
     numpy_scalar_type,
     refuse_scan,
     rule_to_units,
+    unit_letters,
 )
 from ._pandas_series import SeriesPandasMixin, differs
 from ._series_index import (
@@ -192,26 +193,30 @@ class _Item(NamedTuple):
     scale: int = 0
 
 
-def _list_element(dtype: object) -> _Item | None:
+def _list_element(dtype: object, like: Series | None = None) -> _Item | None:
     """The item type of a ``list<T>`` dtype name, ``None`` for any other
     dtype. ``T`` is a scalar dtype name, with ``[unit]`` or ``[unit, tz=zone]``
-    after a timestamp, duration or time name (microseconds and no zone by
-    default) and ``(precision, scale)`` after ``decimal128``. ``ValueError``
-    for a ``list<...>`` whose item is nested or of a type a name cannot give."""
+    after a timestamp, duration or time name and ``(precision, scale)`` after
+    ``decimal128``. A bare name of the type of ``like`` takes its unit and
+    zone or its precision and scale; else a timed name is in microseconds with
+    no zone. ``ValueError`` for a ``list<...>`` whose item is nested or of a
+    type a name cannot give."""
     if not isinstance(dtype, str):
         return None
     text = dtype.strip().lower()
     if not (text.startswith("list<") and text.endswith(">")):
         return None
-    item = _item_of(dtype.strip()[5:-1].strip())
+    item = _item_of(dtype.strip()[5:-1].strip(), like)
     if item is None:
         raise ValueError(f"unknown dtype name: {dtype!r}")
     return item
 
 
-def _item_of(name: str) -> _Item | None:
+def _item_of(name: str, like: Series | None = None) -> _Item | None:
     """The list item type ``name`` spells (as in ``list<name>``), ``None`` for
-    a name that is not one."""
+    a name that is not one. A bare timed or decimal name takes its parameters
+    from ``like``, or from its items when it is a list column, when they are
+    of that type."""
     unit, zone, precision, scale = "", "", 0, 0
     timed = _ITEM_UNIT.match(name)
     fixed = _ITEM_DECIMAL.match(name)
@@ -225,7 +230,15 @@ def _item_of(name: str) -> _Item | None:
         return None
     if elem in _NO_LIST_ITEMS or (timed and elem not in _TIMED_ITEMS):
         return None
-    if elem == DType.DECIMAL128 and not (fixed and 0 < precision <= 38):
+    bare = (elem == DType.DECIMAL128 and not fixed) or (elem in _TIMED_ITEMS and not unit)
+    if bare and like is not None and _is_list(like):
+        like = like.child(0)
+    if bare and like is not None and int(like.dtype) == int(elem):
+        if elem == DType.DECIMAL128:
+            precision, scale = like._decimal
+        else:
+            unit, zone = unit_letters(like.time_unit), like.timezone
+    if elem == DType.DECIMAL128 and not 0 < precision <= 38:
         return None
     if elem in _TIMED_ITEMS and not unit:
         unit = _DEFAULT_ITEM_UNIT.get(elem, "us")
@@ -981,11 +994,13 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         bool (zero false, a NaN or null null). A pair the engine does not
         support raises ``TypeError`` naming both types. ``astype`` is the pandas
         name. ``"list<T>"`` (``T`` an integer, float, ``bool`` or ``string``
-        name) casts a list column to lists of ``T``. An integer ``T`` that cannot
+        name) casts a list column to lists of ``T``. A bare ``timestamp``,
+        ``duration``, ``time`` or ``decimal128`` ``T`` keeps the unit and zone
+        or the precision and scale of this column. An integer ``T`` that cannot
         hold a value raises ``ValueError``; a float ``T`` rounds as the scalar
         cast does, and only a finite value that overflows to infinity raises
         ``ValueError``."""
-        elem = _list_element(dtype)
+        elem = _list_element(dtype, self)
         if elem is not None:
             return self._cast_list(elem, cast("builtins.str", dtype))
         target = _resolve_dtype(dtype)

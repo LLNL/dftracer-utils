@@ -182,7 +182,8 @@ out = subprocess.check_output(
     ["ctest", "--test-dir", build_dir, "--show-only=json-v1"])
 data = json.loads(out)
 
-PART_FLAGS = ("--order-by=", "--first=", "--last=")
+PART_FLAGS = ("--order-by=", "--first=", "--last=", "--subcase=",
+              "--subcase-exclude=")
 selected = []
 known = set()                    # every test ctest knows about, before filtering
 for t in data.get("tests", []):

@@ -23,7 +23,7 @@
 
 using namespace dftracer::utils;
 using dftracer::utils::fileio::lines::sources::async_streaming_gz_lines;
-using dftracer::utils::json::trim_and_validate;
+using dftracer::utils::json::trim_and_validate_with_comma;
 using dftracer::utils::trace::index::gzip::CheckpointIndexerFactory;
 
 class ValidateArgParse : public cli::ArgParse {
@@ -95,7 +95,7 @@ coro::CoroTask<dstd::Result<void>> validate_lines(FileValResult* result) {
             co_return dstd::Unexpected<dstd::Error>(line_opt->error());
         const auto& line = **line_opt;
         dstd::StringView trimmed;
-        if (!trim_and_validate(line.content, trimmed)) {
+        if (!trim_and_validate_with_comma(line.content, trimmed)) {
             continue;
         }
         ++result->total_lines;

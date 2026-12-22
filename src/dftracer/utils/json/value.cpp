@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/ascii.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
@@ -36,6 +37,8 @@ struct DocumentState {
     // A value below the root has read since the root last did: the root's
     // iterator no longer sits where its next read expects.
     bool disturbed = false;
+    // The bytes of the line before this one are known to hold no backslash.
+    const char* clean_to = nullptr;
     // Callbacks of for_each_member and for_each_element that are running.
     int walking = 0;
     dstd::UniquePtr<simdjson::ondemand::parser> child_parser;
@@ -384,6 +387,86 @@ bool is_integer_number(dstd::StringView token) {
     return true;
 }
 
+dstd::Optional<WholePart> whole_part(dstd::StringView token) {
+    const std::size_t n = token.size();
+    const auto digit = [&](std::size_t at) {
+        return at < n && token[at] >= '0' && token[at] <= '9';
+    };
+    WholePart out;
+    std::size_t i = 0;
+    out.negative = i < n && token[i] == '-';
+    if (out.negative) ++i;
+    if (!digit(i)) return dstd::nullopt;
+    const std::size_t int_begin = i;
+    while (digit(i)) ++i;
+    const std::size_t int_end = i;
+    std::size_t frac_begin = i, frac_end = i;
+    if (i < n && token[i] == '.') {
+        frac_begin = ++i;
+        if (!digit(i)) return dstd::nullopt;
+        while (digit(i)) ++i;
+        frac_end = i;
+    }
+    // A power of ten past any that can matter, so the sums below cannot wrap.
+    constexpr std::int64_t EXP_CAP = 100000;
+    std::int64_t exp10 = 0;
+    if (i < n && (token[i] == 'e' || token[i] == 'E')) {
+        ++i;
+        const bool down = i < n && token[i] == '-';
+        if (i < n && (token[i] == '-' || token[i] == '+')) ++i;
+        if (!digit(i)) return dstd::nullopt;
+        for (; digit(i); ++i)
+            if (exp10 < EXP_CAP) exp10 = exp10 * 10 + (token[i] - '0');
+        if (down) exp10 = -exp10;
+    }
+    if (i != n) return dstd::nullopt;
+    // The digits as one run, int part then fraction, at position p.
+    const std::size_t int_n = int_end - int_begin;
+    const std::size_t total = int_n + (frac_end - frac_begin);
+    const auto at = [&](std::size_t p) {
+        return token[p < int_n ? int_begin + p : frac_begin + (p - int_n)];
+    };
+    std::size_t lead = 0;
+    while (lead < total && at(lead) == '0') ++lead;
+    if (lead == total) return out;
+    std::size_t end = total;
+    while (at(end - 1) == '0') --end;
+    // The value is digits [lead, end) times 10^scale, with no zero at the end.
+    const std::int64_t scale =
+        exp10 - static_cast<std::int64_t>(frac_end - frac_begin) +
+        static_cast<std::int64_t>(total - end);
+    out.fraction = scale < 0;
+    const std::int64_t int_digits =
+        static_cast<std::int64_t>(end - lead) + scale;
+    if (int_digits <= 0) return out;
+    if (int_digits > 20) {
+        out.saturated = true;
+        out.whole = std::numeric_limits<std::uint64_t>::max();
+        return out;
+    }
+    constexpr std::uint64_t TEN = 10;
+    const std::size_t stop =
+        scale < 0 ? lead + static_cast<std::size_t>(int_digits) : end;
+    std::uint64_t v = 0;
+    bool wide = false;
+    for (std::size_t p = lead; p < stop && !wide; ++p)
+        wide = dstd::bits::mul_overflow(v, TEN, &v) ||
+               dstd::bits::add_overflow(
+                   v, static_cast<std::uint64_t>(at(p) - '0'), &v);
+    for (std::int64_t e = 0; e < scale && !wide; ++e)
+        wide = dstd::bits::mul_overflow(v, TEN, &v);
+    out.saturated = wide;
+    out.whole = wide ? std::numeric_limits<std::uint64_t>::max() : v;
+    return out;
+}
+
+dstd::Optional<std::uint64_t> exact_unsigned(dstd::StringView token) {
+    const dstd::Optional<WholePart> w = whole_part(token);
+    if (!w || w->fraction || w->saturated || (w->negative && w->whole != 0))
+        return dstd::nullopt;
+    return w->whole;
+}
+
 Value ValueAccess::make(DocumentState* owner, OnDemand v, bool root) {
     static_assert(
         sizeof(OnDemand) <= Value::STORAGE_SIZE && alignof(OnDemand) <= 8,
@@ -496,6 +579,8 @@ dstd::Result<Value> open_line(detail::DocumentState& st) {
         detail::repair_line(st.buffer.data(), st.length);
         code = open_document(st, root);
     }
+    // After the repair, which can move the text to the document's buffer.
+    st.clean_to = st.text;
     if (code) return parse_error(code);
     return Access::make(&st, root, true);
 }
@@ -579,8 +664,66 @@ dstd::Optional<Value> Value::find(dstd::StringView key) {
     return Access::make(owner_, child, false);
 }
 
+namespace {
+
+// Whether the bytes of `span` hold a backslash. A line that holds none reads
+// no member under an escaped name, so a plain name found there is the first
+// of its kind.
+bool has_backslash(dstd::StringView span) {
+    return std::memchr(span.data(), '\\', span.size()) != nullptr;
+}
+
+}  // namespace
+
+dstd::Optional<Value> Value::find_first(dstd::StringView key) {
+    if (*start_ != '{' || !usable(*owner_)) return dstd::nullopt;
+    // A lookup resumes where the last one stopped; the first member of a name
+    // is found from the start of the object.
+    if (root_ && (state_ != FRESH || owner_->disturbed) && !restart_root())
+        return dstd::nullopt;
+    const bool again = root_ || state_ == FRESH;
+    auto hit = find(key);
+    // The bytes checked once are not checked again.
+    const char* const upto = hit ? hit->start_ : owner_->end();
+    if (upto <= owner_->clean_to) return hit;
+    if (!has_backslash(dstd::StringView(
+            owner_->clean_to,
+            static_cast<std::size_t>(upto - owner_->clean_to)))) {
+        owner_->clean_to = upto;
+        return hit;
+    }
+    if (!again || !fresh_for_read()) return hit;
+    simdjson::ondemand::object object;
+    if (!note(*owner_, Access::inner(*this).get_object().get(object)))
+        return dstd::nullopt;
+    state_ = SPENT;
+    for (auto field_result : object) {
+        simdjson::ondemand::field field;
+        if (!note(*owner_, std::move(field_result).get(field))) break;
+        const auto name = detail::read_key(
+            field.key(), dstd::StringView(owner_->text, owner_->length),
+            owner_->strings);
+        if (!name || *name != key) continue;
+        return Access::make(owner_, field.value(), false);
+    }
+    return dstd::nullopt;
+}
+
 void Value::for_each_member(
     dstd::FunctionRef<void(dstd::StringView, Value)> fn) {
+    walk_members([&](dstd::StringView name, Value value) {
+        fn(name, std::move(value));
+        return true;
+    });
+}
+
+void Value::for_each_member_while(
+    dstd::FunctionRef<bool(dstd::StringView, Value)> fn) {
+    walk_members(fn);
+}
+
+template <class Fn>
+void Value::walk_members(Fn&& fn) {
     if (*start_ != '{' || !fresh_for_read()) return;
     simdjson::ondemand::object object;
     if (!note(*owner_, Access::inner(*this).get_object().get(object))) return;
@@ -594,11 +737,23 @@ void Value::for_each_member(
             owner_->strings);
         const OnDemand member = field.value();
         if (!name) continue;
-        fn(*name, Access::make(owner_, member, false));
+        if (!fn(*name, Access::make(owner_, member, false))) return;
     }
 }
 
 void Value::for_each_element(dstd::FunctionRef<void(Value)> fn) {
+    walk_elements([&](Value item) {
+        fn(std::move(item));
+        return true;
+    });
+}
+
+void Value::for_each_element_while(dstd::FunctionRef<bool(Value)> fn) {
+    walk_elements(fn);
+}
+
+template <class Fn>
+void Value::walk_elements(Fn&& fn) {
     if (*start_ != '[' || !fresh_for_read()) return;
     simdjson::ondemand::array array;
     if (!note(*owner_, Access::inner(*this).get_array().get(array))) return;
@@ -607,7 +762,7 @@ void Value::for_each_element(dstd::FunctionRef<void(Value)> fn) {
     for (auto element : array) {
         OnDemand item;
         if (!note(*owner_, element.get(item))) break;
-        fn(Access::make(owner_, item, false));
+        if (!fn(Access::make(owner_, item, false))) return;
     }
 }
 

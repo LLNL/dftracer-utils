@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_BUILD_CHUNK_INDEXER_H
 
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -35,8 +36,9 @@ struct PathSummaries {
     /// The path as the index names its dimension: an args key, a dotted path
     /// below args or a fixed dimension.
     dstd::String path;
-    /// The path as the caller wrote it, which names the dimension of a
-    /// path-decoded record, whose dimensions keep any "args." prefix.
+    /// The flattened key of the path as the caller wrote it, which names the
+    /// dimension of a path-decoded record, whose dimensions keep any "args."
+    /// prefix.
     dstd::String written;
     /// Any of Zonemap, Bloom and Counts.
     store::ExtensionMask kinds;
@@ -51,8 +53,8 @@ struct ChunkIndexerConfig {
     bool index_fhash = true;
     bool index_shash = true;
 
-    /// Optional user-specified dimensions (arbitrary dot-paths into args)
-    /// e.g. "args.level", "args.mode", "args.io.size"
+    /// Optional user-specified dimensions as flattened args keys, such as
+    /// "level" or "io.size" (see @ref extra_dimension_name).
     dstd::Vector<dstd::String> extra_dimensions;
 
     /// Also index the other args paths of each file, most frequent first,
@@ -154,12 +156,22 @@ struct ChunkIndexerConfig {
     }
 };
 
-/// A field as the index names its dimension: an args key or a dotted path
-/// below args, without the "args." prefix a query column carries.
-inline dstd::String extra_dimension_name(dstd::StringView field) {
-    if (field.rfind("args.", 0) == 0) field.remove_prefix(5);
-    return dstd::String(field);
+/// The flattened key column `path` spells (`a[0]` as `a.0`, `a\[0\]` as the
+/// key `a[0]`), the name evidence and captures use for a dimension.
+dstd::String flat_dimension(dstd::StringView path);
+
+/// A field as the index names its dimension: the flattened key of an args
+/// field, without the "args." prefix a query column carries.
+dstd::String extra_dimension_name(dstd::StringView field);
+
+/// Whether dimension `dim` is below an args member and needs a capture.
+inline bool is_nested_dimension(dstd::StringView dim) {
+    return dim.find('.') != dstd::StringView::npos;
 }
+
+/// The column below args that captures nested dimension `dim` under the
+/// flattened key `args.<dim>`.
+dstd::String dimension_capture(dstd::StringView dim);
 
 /// Whether `dim` is one of the fixed dimensions of dftracer events, which are
 /// indexed without being named.
@@ -187,8 +199,10 @@ inline ChunkIndexerConfig for_schema(ChunkIndexerConfig config,
             if (config.extensions.has(ext)) kept.add(ext);
         config.extensions = kept;
     }
+    // Schema paths are raw keys, already flat; only "args." goes.
     for (const auto& path : schema.always_index) {
-        dstd::String dim = by_path ? path : extra_dimension_name(path);
+        dstd::String dim(by_path ? dstd::StringView(path)
+                                 : common::strip_args_prefix(path));
         if (std::find(config.extra_dimensions.begin(),
                       config.extra_dimensions.end(),
                       dim) == config.extra_dimensions.end())
@@ -305,6 +319,11 @@ struct ChunkIndexerOutput {
     std::uint64_t checkpoint_idx = 0;
     dstd::StringViewMap<trace::index::extensions::ScalableBloomFilter>
         bloom_filters;
+    /// Dimensions with no bloom here although the config asks for one: a
+    /// value of them is loose (such as pid 77.5) or has no hash (a list, an
+    /// object, null, "" or 1e400), which a scan may match, so no bloom of the
+    /// file may prune it either.
+    dstd::Vector<dstd::String> skipped_blooms;
     trace::index::schemas::dft::ChunkStatistics statistics;
     std::size_t events_processed = 0;
 };

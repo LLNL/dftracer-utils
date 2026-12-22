@@ -410,11 +410,9 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
                     opened.error().message());
             const SourceStat stat{static_cast<std::uint64_t>(st.st_mtime), size,
                                   fileio::calculate_file_hash(*opened, size)};
-            const bool fresh = !snapshot->file(f->logical_path).has_value();
             auto started = index->build(f->logical_path, stat);
             if (!started) co_return started.error();
             build::ParsedIndexJob job;
-            job.fresh = fresh;
             job.file_path = f->final_path;
             job.artifacts = std::move(f->artifacts);
             job.intern = std::move(f->intern);

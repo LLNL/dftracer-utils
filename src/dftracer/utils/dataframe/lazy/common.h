@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/memory_budget.h>
+#include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dataframe/agg.h>        // streaming group-by state
 #include <dftracer/utils/dataframe/batch_ops.h>  // concat_columns, take, concat
@@ -307,8 +308,9 @@ inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
     DataFrame s = tmp.slice(off, len);
     Morsel out;
     out.rows = len;
+    if (m.numbered) out.set_row_id(m.row_id() + off);
     out.columns.reserve(s.columns.size());
-    const bool capped = memory::config().hard_cap != 0;
+    const bool capped = memory::explicit_hard_cap() != 0;
     for (const Series& c : s.columns) {
         // Under the hard cap a text or binary dictionary or view slice is made
         // FLAT only when the room is there; else it stays a slice of the same
@@ -471,7 +473,7 @@ inline std::size_t slice_repack_bytes(const dftu_series& s, std::int64_t off,
 inline dstd::Result<Morsel> try_slice_morsel(const Morsel& m, std::int64_t off,
                                              std::int64_t len) {
     memory::Reservation room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         const std::size_t need = slice_copy_bytes(m, len);
         if (need != 0) {
             room = memory::detail::current_pool().try_reserve(need);
@@ -750,6 +752,9 @@ class MapCursor : public Cursor {
 // reduces to no rows contributed nothing, so both next and try_next go on to
 // the following morsel. try_next returns false the moment upstream cannot
 // answer synchronously, leaving nothing consumed-but-unaccounted-for behind.
+//
+// A step with an `end_check()` runs it once the input has ended, and what it
+// returns (an error, or no morsel) is the end of the stream.
 template <class Derived>
 class RowFilterCursor : public Cursor {
    public:
@@ -762,15 +767,19 @@ class RowFilterCursor : public Cursor {
                 static_cast<Derived*>(this)->apply(std::move(*m));
             if (!filtered || *filtered) co_return filtered;
         }
-        co_return dstd::nullopt;
+        co_return ended();
     }
 
     bool try_next(std::int64_t max_rows, MorselResult& out) override {
         for (;;) {
             MorselResult m;
             if (!in_->try_next(max_rows, m)) return false;
-            if (!m || !*m) {
+            if (!m) {
                 out = std::move(m);
+                return true;
+            }
+            if (!*m) {
+                out = ended();
                 return true;
             }
             MorselResult filtered =
@@ -782,9 +791,20 @@ class RowFilterCursor : public Cursor {
         }
     }
 
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return in_->out_names();
+    }
+
    protected:
     explicit RowFilterCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
     dstd::UniquePtr<Cursor> in_;
+
+   private:
+    MorselResult ended() const {
+        if constexpr (requires(const Derived& d) { d.end_check(); })
+            return static_cast<const Derived*>(this)->end_check();
+        return dstd::nullopt;
+    }
 };
 
 // ---- cursors ----------------------------------------------------------------
@@ -802,7 +822,7 @@ inline std::size_t merge_room_bytes(std::size_t state_bytes,
 
 inline bool admit_merge(memory::Reservation& room, std::size_t state_bytes,
                         std::size_t sketch_growth = 0) {
-    if (memory::config().hard_cap == 0) return true;
+    if (memory::explicit_hard_cap() == 0) return true;
     room = memory::detail::current_pool().try_reserve(
         merge_room_bytes(state_bytes, sketch_growth));
     return static_cast<bool>(room);
@@ -836,6 +856,94 @@ inline std::size_t accumulate_batch(std::uint64_t budget,
                                    1, MAX_ACCUMULATE_BATCH);
 }
 
+// The serial merge folds each of n partials into the state, which holds their
+// groups by then: n * m merges of a group it holds. A merge in pairs puts the
+// partials of one level two by two, `workers` pairs at a time, and a pair
+// makes the union of its sides, so it adds the groups its left side lacks,
+// which cost PAIR_INSERT times a group the side holds; the last partial is
+// then merged into the state. Pairs are a win when the partials share most of
+// their groups, and a loss of up to twice the time when they share few, so the
+// pairs are taken only for a cost below PAIR_MARGIN of the serial one.
+inline constexpr double PAIR_INSERT = 4.0;
+inline constexpr double PAIR_MARGIN = 0.9;
+
+// The cost of merging in pairs, in the unit of the serial merge's: n partials
+// of `m` groups each, drawn from `groups` groups.
+inline double pairs_cost(std::size_t n, double m, double groups,
+                         std::size_t workers) {
+    double cost = 0.0;
+    double side = m;
+    for (std::size_t step = 1; step < n; step *= 2) {
+        const std::size_t pairs = (n + step - 1) / (2 * step);
+        const double rounds = std::ceil(static_cast<double>(pairs) /
+                                        static_cast<double>(workers));
+        const double held = side / groups;
+        cost += rounds * side * (held + PAIR_INSERT * (1.0 - held));
+        side = std::min(groups, 2.0 * side - side * side / groups);
+    }
+    return cost + side;
+}
+
+// True when merging the partials in pairs costs less than merging them one
+// by one. The serial cost is the groups the partials hold in all; the pairs
+// are priced for as many partials of the largest one's size as that makes, so
+// a few large partials among many small ones are not priced as many large
+// ones. The pairs the first level would make at the start, the middle and the
+// end of the batch are sampled for the groups they share, and the groups the
+// partials are drawn from follow from the least share: the rows of a stream
+// need not look alike from one end to the other.
+inline bool pairs_pay(dstd::Span<const AggStatePtr> parts) {
+    dstd::Vector<const AggState*> live;
+    for (const AggStatePtr& p : parts)
+        if (p) live.push_back(p.get());
+    if (live.size() < 3) return false;
+    double held = 0.0, largest = 0.0;
+    for (const AggState* p : live) {
+        const auto groups = static_cast<double>(agg_group_count(*p));
+        held += groups;
+        largest = std::max(largest, groups);
+    }
+    if (largest < 1.0) return false;
+    const std::size_t mid = (live.size() / 2) & ~std::size_t{1};
+    const std::size_t at[3] = {0, mid, (live.size() - 2) & ~std::size_t{1}};
+    double drawn_from = largest;
+    for (const std::size_t i : at) {
+        const double share =
+            std::max(agg_overlap(*live[i], *live[i + 1]), 1e-3);
+        drawn_from = std::max(
+            drawn_from, static_cast<double>(agg_group_count(*live[i])) / share);
+    }
+    const double count = std::max(2.0, std::round(held / largest));
+    // The merge order sets the bits of a float sum: they may change with the
+    // pool's threads, never between runs on the same count.
+    return pairs_cost(static_cast<std::size_t>(count), largest, drawn_from,
+                      parallel_threads()) < PAIR_MARGIN * held;
+}
+
+// Merges neighbouring partials in pairs on the pool, each left one taking its
+// right one, until one partial is left: the merges keep the partials' order,
+// so the result is the serial merge's, with a critical path of log2 merges.
+inline void merge_in_pairs(dstd::Vector<AggStatePtr>& parts) {
+    std::size_t n = 0;
+    for (AggStatePtr& p : parts)
+        if (p) parts[n++] = std::move(p);
+    parts.resize(n);
+    for (std::size_t step = 1; step < n; step *= 2) {
+        const std::size_t pairs = (n + 2 * step - 1) / (2 * step);
+        parallel_for(static_cast<std::int64_t>(pairs), 1,
+                     [&](std::int64_t bi, std::int64_t ei) {
+                         for (std::int64_t j = bi; j < ei; ++j) {
+                             const auto l =
+                                 static_cast<std::size_t>(j) * 2 * step;
+                             const std::size_t r = l + step;
+                             if (r >= n) continue;
+                             agg_merge(*parts[l], *parts[r]);
+                             parts[r].reset();
+                         }
+                     });
+    }
+}
+
 // Cuts batch[at] in two halves that share its buffers, so a morsel the
 // room cannot fold at once folds in parts.
 inline dstd::Result<void> split_morsel(dstd::Vector<Morsel>& batch,
@@ -852,7 +960,7 @@ inline dstd::Result<void> split_morsel(dstd::Vector<Morsel>& batch,
     for (Morsel* part : {&head, &tail}) {
         if (batch[at].dyn)
             part->dyn = dstd::make_unique<MorselDyn>(*batch[at].dyn);
-        part->batch_index = batch[at].batch_index;
+        if (!part->numbered) part->batch_index = batch[at].batch_index;
         part->ordering = batch[at].ordering;
         part->ordered_column = batch[at].ordered_column;
         part->ordered_descending = batch[at].ordered_descending;
@@ -880,15 +988,33 @@ inline dstd::Result<void> split_morsel(dstd::Vector<Morsel>& batch,
 // caller cannot spill; it runs when the hard cap has no room to merge the
 // partials, first on `state` and then, with still no room, on each partial.
 // A spill that also ends `active()` drops the rest of the batch's fold.
+// Once a first batch has sized the partials, a batch of at most
+// TINY_BATCH_ROWS rows folds straight into `state` too: a partial state and
+// its merge cost more than the few rows they split.
 // `fold_need(state, morsel)` is the most a fresh partial of the shape of
 // `state` grows to when it folds `morsel`, asked first under the hard cap.
+// `sum_growth(morsel)` is the most the morsel adds to the magnitude of a float
+// sum cell (@ref agg_float_sum_growth); it runs on the worker that folds the
+// morsel. A morsel folds straight into `state` only while the morsels folded
+// so far add up to less than the largest double, so that no cell passes it on
+// the way. Past that, a morsel folds into a partial of its own and the merge
+// adds the cells so that a sum that passes the largest double on the way
+// still ends where the rows' sum is (@ref FieldStat::merge_sum). A morsel
+// that can pass it alone is folded by `fold_wide(state, morsel, row_base)`
+// instead of `accumulate`: its float sums in two parts (@ref
+// agg_wide_values).
+inline constexpr std::int64_t TINY_BATCH_ROWS = 128;
+
 template <class Make, class Accumulate, class After, class Active, class Cut,
-          class Spill, class Need>
+          class Spill, class Need, class Growth, class Wide>
 inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
     Cursor& in, std::int64_t max_rows, std::uint64_t budget, AggStatePtr& state,
     Make make, Accumulate accumulate, After after, Active active, Cut cut,
-    Spill spill, Need fold_need) {
+    Spill spill, Need fold_need, Growth sum_growth, Wide fold_wide) {
+    constexpr double SUM_LIMIT = std::numeric_limits<double>::max();
     std::size_t cap = accumulate_batch(budget, 0);
+    bool sized = false;
+    double sum_bound = 0.0;
     dstd::Vector<Morsel> batch;
     batch.reserve(MAX_ACCUMULATE_BATCH);
     dstd::Vector<std::int64_t> row_base;
@@ -900,7 +1026,7 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
             // Under the hard cap the batch ends when the room cannot take
             // another morsel like the last one, so the input that makes it
             // is not refused while the batch holds the room.
-            if (b > 0 && memory::config().hard_cap != 0 &&
+            if (b > 0 && memory::explicit_hard_cap() != 0 &&
                 !memory::detail::current_pool().try_reserve(dstd::bits::mul_sat(
                     spill::columns_bytes(batch.back().columns),
                     std::size_t{2})))
@@ -916,28 +1042,43 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
         }
         if (batch.empty()) break;
         row_base.clear();
+        std::int64_t batch_rows = 0;
         for (const Morsel& m : batch) {
-            row_base.push_back(rows_seen);
+            row_base.push_back(m.numbered ? m.row_id() : rows_seen);
             rows_seen += m.rows;
+            batch_rows += m.rows;
         }
         // Under the hard cap even one morsel folds into a fresh partial, so
         // a full state is merged into, or spilled, only after the room is
         // asked; a UDAF that two threads must not feed folds its partials in
         // turn.
         if (active()) {
+            const bool capped = memory::explicit_hard_cap() != 0;
             const bool serial = agg_serial_only(*state);
-            if (memory::config().hard_cap == 0 &&
-                (batch.size() == 1 || serial)) {
+            const bool tiny = sized && batch_rows <= TINY_BATCH_ROWS;
+            if (!capped && (batch.size() == 1 || serial || tiny)) {
                 for (std::size_t z = 0; z < batch.size(); ++z) {
-                    auto folded = accumulate(*state, batch[z], row_base[z]);
+                    const double growth = sum_growth(batch[z]);
+                    if (sum_bound + growth < SUM_LIMIT) {
+                        auto folded = accumulate(*state, batch[z], row_base[z]);
+                        if (!folded) co_return folded.error();
+                        sum_bound += growth;
+                        continue;
+                    }
+                    AggStatePtr part = make();
+                    auto folded =
+                        growth >= SUM_LIMIT
+                            ? fold_wide(*part, batch[z], row_base[z])
+                            : accumulate(*part, batch[z], row_base[z]);
                     if (!folded) co_return folded.error();
+                    agg_merge(*state, *part);
+                    sum_bound = SUM_LIMIT;
                 }
             } else {
                 // Under the hard cap the partials are admitted before they
                 // fold, at a new group a row: a batch the room cannot take
                 // folds in halves, and a lone morsel first spills the state,
                 // then folds in halves too.
-                const bool capped = memory::config().hard_cap != 0;
                 std::size_t lo = 0;
                 while (lo < batch.size() && active()) {
                     std::size_t hi = batch.size();
@@ -973,12 +1114,18 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                     const auto count = static_cast<std::int64_t>(hi - lo);
                     dstd::Vector<AggStatePtr> partials(hi - lo);
                     dstd::Vector<dstd::Optional<dstd::Error>> failed(hi - lo);
+                    dstd::Vector<double> morsel_growth(hi - lo, 0.0);
                     auto fold_range = [&](std::int64_t bi, std::int64_t ei) {
                         for (std::int64_t j = bi; j < ei; ++j) {
                             const auto z = static_cast<std::size_t>(j);
                             AggStatePtr st = make();
-                            auto folded = accumulate(*st, batch[lo + z],
-                                                     row_base[lo + z]);
+                            const double growth = sum_growth(batch[lo + z]);
+                            morsel_growth[z] = growth;
+                            auto folded = growth >= SUM_LIMIT
+                                              ? fold_wide(*st, batch[lo + z],
+                                                          row_base[lo + z])
+                                              : accumulate(*st, batch[lo + z],
+                                                           row_base[lo + z]);
                             if (!folded) failed[z] = folded.error();
                             partials[z] = std::move(st);
                         }
@@ -994,6 +1141,7 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                     fold_room.release();
                     for (auto& f : failed)
                         if (f) co_return *f;
+                    for (const double g : morsel_growth) sum_bound += g;
                     std::uint64_t partial_bytes = 0;
                     std::size_t partial_growth = 0;
                     for (auto& p : partials) {
@@ -1004,6 +1152,7 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                     }
                     cap = accumulate_batch(budget,
                                            partial_bytes / partials.size());
+                    sized = true;
                     // A lone partial into an empty state is taken as it is.
                     if (partials.size() == 1 && partials[0] &&
                         agg_group_count(*state) == 0) {
@@ -1039,6 +1188,9 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                             p.reset();
                         }
                     }
+                    if (!serial && !capped && partials.size() > 2 &&
+                        pairs_pay(partials))
+                        merge_in_pairs(partials);
                     for (auto& p : partials)
                         if (p) agg_merge(*state, *p);
                     lo = hi;
@@ -1171,7 +1323,7 @@ class InMemoryCursor : public Cursor {
         Morsel m;
         m.rows = len;
         // The whole frame is shared, not sliced.
-        if (memory::config().hard_cap == 0 || (off_ == 0 && len == n_)) {
+        if (memory::explicit_hard_cap() == 0 || (off_ == 0 && len == n_)) {
             DataFrame chunk = frame_->slice(off_, len);
             m.columns.reserve(chunk.columns.size());
             for (Series& c : chunk.columns) m.columns.push_back(std::move(c));

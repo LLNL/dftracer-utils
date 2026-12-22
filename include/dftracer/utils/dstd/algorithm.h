@@ -12,6 +12,24 @@
 
 namespace dftracer::utils::dstd {
 
+/// std::sort of [first, last).
+template <class It, class Compare = std::less<>>
+void sort(It first, It last, Compare comp = {}) {
+    std::sort(first, last, comp);
+}
+
+/// std::is_sorted of [first, last).
+template <class It, class Compare = std::less<>>
+bool is_sorted(It first, It last, Compare comp = {}) {
+    return std::is_sorted(first, last, comp);
+}
+
+/// std::lower_bound of value in the sorted [first, last).
+template <class It, class T, class Compare = std::less<>>
+It lower_bound(It first, It last, const T& value, Compare comp = {}) {
+    return std::lower_bound(first, last, value, comp);
+}
+
 /// Sorts [first, last) and keeps the order of equal elements, as
 /// std::stable_sort does. Its merge buffer comes from memory::detail::allocate,
 /// where std::stable_sort takes one from operator new.

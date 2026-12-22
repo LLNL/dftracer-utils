@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/memory_budget.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/channel.h>
@@ -9,6 +10,7 @@
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>  // expr_fingerprint
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/function.h>
@@ -25,6 +27,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/builder.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
@@ -105,6 +108,30 @@ dstd::Vector<dstd::String> trace_names(dstd::Span<const dstd::String> names) {
     return out;
 }
 
+// The select tokens of `names`, columns of `plan`: a column keeps the token
+// its plan selected or named it by, so a bare `b` the scan names `args.b` still
+// reads the root value first and not only the arg.
+dstd::Vector<dstd::String> select_tokens(const detail::ViewPlan& plan,
+                                         dstd::Span<const dstd::String> names) {
+    const bool by_path = detail::plan_by_path(plan);
+    dstd::Vector<dstd::String> out;
+    out.reserve(names.size());
+    for (const auto& n : names) {
+        dstd::StringView token = n;
+        bool found = false;
+        const auto names_it = [&](dstd::StringView sel) {
+            if (found || detail::canonical_row_column_name(sel, by_path) != n)
+                return;
+            token = sel;
+            found = true;
+        };
+        for (const dstd::String& sel : plan.select) names_it(sel);
+        for (const dataframe::Field& f : plan.named_columns) names_it(f.name);
+        out.emplace_back(token);
+    }
+    return out;
+}
+
 bool same_names(dstd::Span<const dstd::String> a,
                 dstd::Span<const dstd::String> b) {
     return std::equal(a.begin(), a.end(), b.begin(), b.end(),
@@ -182,47 +209,16 @@ dstd::Optional<dstd::Vector<std::int64_t>> int_values(
     const dataframe::Series& column) {
     const dataframe::Series values =
         column.is_flat() ? column.share() : column.materialize();
-    switch (values.type()) {
-        case dataframe::TypeId::Int8:
-        case dataframe::TypeId::Int16:
-        case dataframe::TypeId::Int32:
-        case dataframe::TypeId::Int64:
-        case dataframe::TypeId::Uint8:
-        case dataframe::TypeId::Uint16:
-        case dataframe::TypeId::Uint32:
-            break;
-        case dataframe::TypeId::Uint64: {
-            const std::uint64_t* u = values.data<std::uint64_t>();
-            for (std::int64_t i = 0; i < values.length(); ++i)
-                if (u[i] > static_cast<std::uint64_t>(
-                               std::numeric_limits<std::int64_t>::max()))
-                    return dstd::nullopt;
-            break;
-        }
-        case dataframe::TypeId::Unknown:
-        case dataframe::TypeId::Bool:
-        case dataframe::TypeId::Float16:
-        case dataframe::TypeId::Float32:
-        case dataframe::TypeId::Float64:
-        case dataframe::TypeId::String:
-        case dataframe::TypeId::LargeString:
-        case dataframe::TypeId::Binary:
-        case dataframe::TypeId::LargeBinary:
-        case dataframe::TypeId::FixedSizeBinary:
-        case dataframe::TypeId::Date32:
-        case dataframe::TypeId::Date64:
-        case dataframe::TypeId::Timestamp:
-        case dataframe::TypeId::Time32:
-        case dataframe::TypeId::Time64:
-        case dataframe::TypeId::Duration:
-        case dataframe::TypeId::Decimal128:
-        case dataframe::TypeId::Decimal256:
-        case dataframe::TypeId::List:
-        case dataframe::TypeId::LargeList:
-        case dataframe::TypeId::Struct:
-        case dataframe::TypeId::FixedSizeList:
-        case dataframe::TypeId::Map:
-            return dstd::nullopt;
+    const dataframe::TypeId type = values.type();
+    if (!dataframe::is_signed_int_id(type) &&
+        !dataframe::is_unsigned_int_id(type))
+        return dstd::nullopt;
+    if (type == dataframe::TypeId::Uint64) {
+        const std::uint64_t* u = values.data<std::uint64_t>();
+        for (std::int64_t i = 0; i < values.length(); ++i)
+            if (u[i] > static_cast<std::uint64_t>(
+                           std::numeric_limits<std::int64_t>::max()))
+                return dstd::nullopt;
     }
     dataframe::Series as64 = values.type() == dataframe::TypeId::Int64
                                  ? values.share()
@@ -370,6 +366,7 @@ dftracer::utils::dataframe::Morsel slice_morsel(
     dftracer::utils::dataframe::Morsel out;
     out.rows = n;
     out.columns = std::move(s.columns);
+    if (m.numbered) out.set_row_id(m.row_id() + offset);
     if (!m.dyn) return out;
     out.dyn_state().name_ids = m.dyn->name_ids;
     out.dyn->intern = m.dyn->intern;
@@ -424,7 +421,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
     // ViewSource::open_stream / run_folds), so morsels land here in the order
     // workers finish them. Without `gate_` they go out that way, Unordered;
     // with it they go out in unit order (see receive()), a Sequence.
-    // batch_index is this cursor's own hand-out counter.
+    // batch_index is this cursor's own hand-out counter, unless the fold
+    // numbered the rows.
     coro::CoroTask<dftracer::utils::dataframe::MorselResult> next(
         std::int64_t max_rows) override {
         const auto ordering =
@@ -435,7 +433,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
             auto item = co_await receive(owed);
             if (item) {
                 budget_->release(owed);
-                item->batch_index = next_index_++;
+                if (!item->numbered) item->batch_index = next_index_;
+                ++next_index_;
                 item->ordering = ordering;
             } else {
                 const auto& ended = producer_.get();
@@ -467,7 +466,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         const std::int64_t n = std::min(max_rows, pending_->rows - offset_);
         dftracer::utils::dataframe::Morsel out =
             slice_morsel(*pending_, offset_, n);
-        out.batch_index = next_index_++;
+        if (!out.numbered) out.batch_index = next_index_;
+        ++next_index_;
         out.ordering = ordering;
         offset_ += n;
         if (offset_ >= pending_->rows) {
@@ -673,11 +673,8 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::apply_filter(
     if (!pushed) return dstd::nullopt;
     auto built = std::move(pushed->expr).build();
     if (!built.has_value()) return dstd::nullopt;
-    auto next = dstd::make_shared<ViewSource>(
-        detail::scan::filter(plan_, std::move(built.value())), emit_dyn_);
-    next->applied_filters_ = applied_filters_;
+    auto next = over(detail::scan::filter(plan_, std::move(built.value())));
     next->applied_filters_.push_back(fp);
-    next->absorb_aggregation_ = absorb_aggregation_;
     return dataframe::SourceApplication{
         std::move(next), pushed->exact ? dataframe::ApplyStatus::Exact
                                        : dataframe::ApplyStatus::Inexact};
@@ -696,10 +693,7 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::apply_projection(
         cols.push_back(std::move(*c));
     }
     if (cols == current) return dstd::nullopt;
-    auto next = dstd::make_shared<ViewSource>(detail::scan::select(plan_, cols),
-                                              emit_dyn_);
-    next->applied_filters_ = applied_filters_;
-    next->absorb_aggregation_ = absorb_aggregation_;
+    auto next = over(detail::scan::select(plan_, select_tokens(*plan_, cols)));
     if (!same_names(next->names(), cols)) return dstd::nullopt;
     return dataframe::SourceApplication{std::move(next),
                                         dataframe::ApplyStatus::Exact};
@@ -732,24 +726,30 @@ dstd::Optional<detail::ComputedColumn> computed_from(
 
 dstd::Optional<dataframe::SourceApplication> ViewSource::apply_aggregation(
     const dataframe::AggregateSpec& spec) const {
+    return aggregation(spec, true);
+}
+
+dstd::Optional<dataframe::SourceApplication> ViewSource::aggregation(
+    const dataframe::AggregateSpec& spec, bool fixed_keys) const {
     const detail::ViewPlan& p = *plan_;
     if (distinct_ || output_ != TraceOutput::Events || !absorb_aggregation_ ||
         !detail::is_row_query(*plan_) || p.auto_numeric_metrics)
         return dstd::nullopt;
     const dstd::Vector<dstd::String> current = trace_names(names());
-    const dstd::Vector<dstd::String>& tokens =
-        p.select.size() == current.size() ? p.select : current;
+    const dstd::Vector<dstd::String> tokens = select_tokens(p, current);
     dstd::Vector<GroupKey> keys;
     dstd::Vector<detail::ComputedColumn> computed;
     dstd::Vector<dstd::String> raw_reads;
     dstd::Vector<dstd::String> expected;
+    dstd::Vector<dstd::String> fixed;
     for (const dataframe::NamedExpr& k : spec.keys) {
         dstd::Optional<dstd::String> c = column_of(k.expr, current);
-        if (c && dstd::StringView(*c) == dstd::StringView(k.name))
+        if (fixed_keys && c && dstd::StringView(*c) == dstd::StringView(k.name))
             if (dstd::Optional<GroupKey> key = fixed_group_key(*c)) {
                 keys.push_back(std::move(*key));
                 raw_reads.push_back(*c);
                 expected.emplace_back(k.name);
+                fixed.emplace_back(k.name);
                 continue;
             }
         dstd::Optional<detail::ComputedColumn> col =
@@ -806,7 +806,24 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::apply_aggregation(
     grouped = detail::scan::agg(grouped, std::move(aggs));
     if (grouped->error) return dstd::nullopt;
     auto next = dstd::make_shared<ViewSource>(std::move(grouped), emit_dyn_);
+    next->view_budget_ = view_budget_;
     if (!same_names(next->names(), expected)) return dstd::nullopt;
+    // The trace aggregation gives a key a type of its own, such as pid as
+    // text, and the group it stands in for keeps the type of the column, so
+    // such a key reads its column as a computed key instead.
+    if (!fixed.empty()) {
+        const dataframe::Schema before = schema();
+        const dataframe::Schema after = next->schema();
+        const auto type_of = [](const dataframe::Schema& s,
+                                dstd::StringView name) {
+            for (const auto& f : s.fields)
+                if (dstd::StringView(f.name) == name) return f.type.id;
+            return dataframe::TypeId::Unknown;
+        };
+        for (const dstd::String& k : fixed)
+            if (type_of(after, k) != type_of(before, k))
+                return aggregation(spec, false);
+    }
     return dataframe::SourceApplication{std::move(next),
                                         dataframe::ApplyStatus::Exact};
 }
@@ -834,9 +851,7 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::apply_distinct(
         }
     }
     if (!detail::distinct_keyable(p, key_idx)) return dstd::nullopt;
-    auto next = dstd::make_shared<ViewSource>(plan_, emit_dyn_);
-    next->applied_filters_ = applied_filters_;
-    next->absorb_aggregation_ = absorb_aggregation_;
+    auto next = over(plan_);
     next->distinct_ = true;
     next->distinct_key_idx_ = std::move(key_idx);
     return dataframe::SourceApplication{std::move(next),
@@ -885,13 +900,22 @@ dstd::Optional<dstd::String> ViewSource::batch_key() const {
     key += '\0';
     key += p.views_root.str();
     key += '\0';
-    key += dstd::to_string(p.memory_budget);
+    key += dstd::to_string(view_budget_);
     return dstd::String(key);
 }
 
-namespace {}  // namespace
+namespace {
 
-ViewSession ViewSource::base_session(const detail::ViewPlan& p) {
+// The smaller of two budgets, where 0 is the automatic one.
+std::uint64_t smaller_budget(std::uint64_t a, std::uint64_t b) {
+    return a == 0 || b == 0 ? std::max(a, b) : std::min(a, b);
+}
+
+}  // namespace
+
+ViewSession ViewSource::base_session(
+    dstd::Span<const ViewSource* const> members) {
+    const detail::ViewPlan& p = *members.front()->plan_;
     auto base = dstd::make_shared<detail::ViewPlan>();
     base->files = p.files;
     base->all_records = p.all_records;
@@ -899,6 +923,16 @@ ViewSession ViewSource::base_session(const detail::ViewPlan& p) {
     base->rollup_root = p.rollup_root;
     base->views_root = p.views_root;
     base->memory_budget = p.memory_budget;
+    // The automatic budget counts too once a member has one of its own.
+    if (std::any_of(members.begin(), members.end(), [&p](const ViewSource* m) {
+            return m->plan_->memory_budget != p.memory_budget;
+        })) {
+        base->memory_budget = memory::NO_SPILL_BUDGET;
+        for (const ViewSource* const m : members)
+            base->memory_budget = std::min<std::uint64_t>(
+                base->memory_budget,
+                common::compute_memory_budget(m->plan_->memory_budget));
+    }
     base->time_range = p.time_range;
     base->scan_counter = p.scan_counter;
     return ViewSession(std::move(base));
@@ -930,7 +964,7 @@ ViewSource::add_branches(ViewSession& session,
     // Containment members over the same events and fields share one buffered
     // fold, whichever of its outputs each one reads.
     struct Tree {
-        detail::ScanPlan plan;
+        detail::ScanPlan plan, origin;
         const ContainmentArgs* args;
         dstd::SharedPtr<dataframe::DataFrame> call_tree, flamegraph;
         dstd::SharedPtr<dstd::String> partial;
@@ -941,10 +975,11 @@ ViewSource::add_branches(ViewSession& session,
         const ViewSource& m = *members[i];
         if (skip[i] || !is_containment(m.output_)) continue;
         auto it = std::find_if(trees.begin(), trees.end(), [&](const Tree& t) {
-            return t.plan == m.plan_ && *t.args == m.tree_;
+            return t.origin == m.origin_ && *t.args == m.tree_;
         });
         if (it == trees.end()) {
-            trees.push_back(Tree{m.plan_, &m.tree_, nullptr, nullptr, nullptr});
+            trees.push_back(
+                Tree{m.plan_, m.origin_, &m.tree_, nullptr, nullptr, nullptr});
             it = std::prev(trees.end());
         }
         tree_of[i] = static_cast<std::size_t>(it - trees.begin());
@@ -1029,10 +1064,10 @@ coro::CoroTask<dstd::Result<ViewSource::Batch>> ViewSource::run_batch(
     dstd::Vector<dstd::SharedPtr<const ViewSource>> members) {
     Batch out;
     if (members.empty()) co_return out;
-    ViewSession session = base_session(*members.front()->plan_);
     dstd::Vector<const ViewSource*> raw;
     raw.reserve(members.size());
     for (const auto& m : members) raw.push_back(m.get());
+    ViewSession session = base_session(raw);
     dstd::Vector<dstd::Function<dataframe::DataFrame(const ExportStats&)>>
         resolve = add_branches(session, raw,
                                dstd::Vector<std::uint8_t>(raw.size(), 0));
@@ -1136,8 +1171,7 @@ ViewSource::open_batch(
                      [](const ViewSource* v) { return v->can_stream_rows(); }))
         return dstd::nullopt;
 
-    auto session =
-        dstd::make_shared<ViewSession>(base_session(*views.front()->plan_));
+    auto session = dstd::make_shared<ViewSession>(base_session(views));
     dstd::Vector<dstd::SharedPtr<coro::UnboundedChannel<dataframe::Morsel>>>
         channels;
     dstd::Vector<dstd::SharedPtr<coro::AsyncSemaphore>> budgets;
@@ -1223,8 +1257,14 @@ bool ViewSource::can_stream_rows() const {
 // fhash/hhash if present, then sorted args), from index metadata rather than
 // a scan - best-effort, may omit an arg key not yet indexed.
 dstd::Result<dstd::Vector<dstd::String>> ViewSource::row_schema() const {
-    // Path-decoded records: every column is a catalog path, as written.
-    if (detail::plan_by_path(*plan_)) return detail::scan::columns(plan_);
+    // Path-decoded records: every column is a catalog path, named as a
+    // scan names it.
+    if (detail::plan_by_path(*plan_)) {
+        auto paths = detail::scan::columns(plan_);
+        if (!paths) return paths.error();
+        for (dstd::String& p : *paths) p = detail::column_name_of(p);
+        return paths;
+    }
     static const char* const TOP_LEVEL[] = {"name", "cat", "pid", "tid",
                                             "ts",   "dur", "ph"};
     dstd::Vector<dstd::String> out(std::begin(TOP_LEVEL), std::end(TOP_LEVEL));
@@ -1243,16 +1283,17 @@ dstd::Result<dstd::Vector<dstd::String>> ViewSource::row_schema() const {
         if (c == "pid" || c == "tid" || c == "ts" || c == "dur" ||
             c == "name" || c == "cat" || c == "fhash" || c == "hhash")
             continue;
-        // A flattened arg column: build_row_frame's empty-select branch
-        // always names these "args.<key>", so the schemas must match.
-        out.push_back(dstd::String(dftracer::utils::common::ARGS_PREFIX) + c);
+        // A flattened arg column, named by arg_column_name as the scan
+        // names it, so the schemas match.
+        out.push_back(detail::arg_column_name(c));
     }
     return out;
 }
 
 dftracer::utils::dataframe::Schema ViewSource::schema() const {
     std::lock_guard<std::mutex> lock(schema_mu_);
-    if (!schema_) {
+    auto held = schema_.get();
+    if (!held) {
         auto computed = compute_schema();
         if (!computed) {
             // An empty schema, not cached: scan() runs the same work again
@@ -1261,9 +1302,61 @@ dftracer::utils::dataframe::Schema ViewSource::schema() const {
                                     computed.error().message());
             return {};
         }
-        schema_ = std::move(*computed);
+        held = dstd::make_shared<const dataframe::Schema>(std::move(*computed));
+        schema_.set(held);
     }
-    return *schema_;
+    return *held;
+}
+
+dstd::Optional<dstd::Vector<dstd::String>> ViewSource::held_names() const {
+    if (output_ != TraceOutput::Events || plan_->table ||
+        !detail::resolve_record_schema(*plan_))
+        return dstd::nullopt;
+    if (!detail::scan::ensure_catalog(plan_)) return dstd::nullopt;
+    const auto bare = detail::scan::file_without_catalog(plan_);
+    if (!bare || *bare) return dstd::nullopt;
+    dstd::Vector<dstd::String> names;
+    for (const dataframe::Field& f : ViewSource(plan_).schema().fields)
+        names.push_back(f.name);
+    return names;
+}
+
+dstd::SharedPtr<ViewSource> ViewSource::over(detail::ScanPlan plan) const {
+    auto next = dstd::make_shared<ViewSource>(std::move(plan), emit_dyn_);
+    next->view_budget_ = view_budget_;
+    next->output_ = output_;
+    next->tree_ = tree_;
+    next->sink_ = sink_;
+    next->applied_filters_ = applied_filters_;
+    next->absorb_aggregation_ = absorb_aggregation_;
+    return next;
+}
+
+dstd::SharedPtr<const dataframe::Source> ViewSource::with_memory_budget(
+    std::uint64_t bytes) const {
+    // The callback of a branch has one owner.
+    if (output_ == TraceOutput::Branch) return nullptr;
+    const std::uint64_t held = smaller_budget(bytes, view_budget_);
+    if (held == plan_->memory_budget) return nullptr;
+    auto next = over(detail::scan::memory_budget(plan_, held));
+    next->origin_ = origin_;
+    next->distinct_ = distinct_;
+    next->distinct_key_idx_ = distinct_key_idx_;
+    // A scan that indexes a file can change what a new look at its columns
+    // gives, and a plan resolved its names by this one.
+    next->schema_ = schema_;
+    next->buf_ = buf_;
+    return next;
+}
+
+bool ViewSource::named_in_rest(dstd::StringView name) const {
+    if (output_ != TraceOutput::Events) return false;
+    const bool by_path = detail::plan_by_path(*plan_);
+    for (const dataframe::Field& f : plan_->named_columns)
+        if (dstd::StringView(
+                detail::canonical_row_column_name(f.name, by_path)) == name)
+            return true;
+    return false;
 }
 
 namespace {
@@ -1340,10 +1433,13 @@ dstd::Result<dftracer::utils::dataframe::Schema> ViewSource::compute_schema()
                     harvest_failure = types.error();
             }
             dstd::StringView key = detail::window_inner(name);
-            if (!by_path &&
-                key.rfind(dftracer::utils::common::ARGS_PREFIX, 0) == 0)
-                key.remove_prefix(dftracer::utils::common::ARGS_PREFIX.size());
-            auto it = harvested.find(dstd::String(key));
+            dstd::String found{key};
+            if (by_path)
+                found = detail::arg_key_of(key);
+            else if (key.rfind(dftracer::utils::common::ARGS_PREFIX, 0) == 0)
+                found = detail::arg_key_of(
+                    key.substr(dftracer::utils::common::ARGS_PREFIX.size()));
+            auto it = harvested.find(found);
             return it == harvested.end() ? dataframe::scalar(id) : it->second;
         };
         // A non-empty select fixes every streamed morsel's columns to exactly
@@ -1500,11 +1596,18 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
            dstd::SharedPtr<coro::AsyncSemaphore> gt)
         -> coro::CoroTask<dstd::Result<void>> {
         auto json = detail::scan::json_columns(*vv);
-        if (!json) co_return json.error();
-        detail::StreamRowFold fold(ch, sem, iv, vv->select, ts,
-                                   detail::metadata_rows(*vv), emit_dyn,
-                                   nullptr, nullptr, detail::plan_by_path(*vv),
-                                   gt != nullptr, std::move(*json));
+        // No fold holds the channel yet, so the cursor would wait on it.
+        if (!json) {
+            ch->close();
+            co_return json.error();
+        }
+        dstd::Vector<dstd::String> named;
+        for (const dftracer::utils::dataframe::Field& f : vv->named_columns)
+            named.push_back(f.name);
+        detail::StreamRowFold fold(
+            ch, sem, iv, vv->select, ts, detail::metadata_rows(*vv), emit_dyn,
+            nullptr, nullptr, detail::plan_by_path(*vv), gt != nullptr,
+            std::move(*json), std::move(named), vv->scalar_columns);
         std::array<detail::Fold*, 1> folds{&fold};
         auto ran = detail::scan::run_folds(vv, folds, *iv, dp.get(), gt.get());
         auto stats = co_await std::move(ran);
@@ -1564,7 +1667,9 @@ dstd::Result<dftracer::utils::dataframe::ScanResult> ViewSource::scan(
                            ? dftracer::utils::dataframe::Pushed::Exact
                            : dftracer::utils::dataframe::Pushed::Inexact;
     }
-    if (!req.projection.empty()) v = detail::scan::select(v, fnames);
+    if (!req.projection.empty())
+        v = detail::scan::select(v, select_tokens(*plan_, fnames));
+    if (req.ordered) v = detail::scan::ordered(v);
     // The scan's own gate then bounds the units in flight, not the core count.
     if (req.memory_budget != 0 &&
         (v->memory_budget == 0 || req.memory_budget < v->memory_budget))

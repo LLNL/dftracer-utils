@@ -58,7 +58,12 @@ class Sender(Protocol[T_contra]):
     finalize or task) waits for a credit on a ``"block"`` :class:`Channel`. ``try_send(v)``
     never waits and says whether the value was stored. ``close()`` ends the
     sends: a receiver still gets what is queued, then the end of the channel.
-    A plugin's senders close when its ``@jit.finalize`` ends."""
+    A plugin's senders close when its ``@jit.finalize`` ends.
+
+    A send takes effect when it is made, also inside an event body, so a batch
+    that fails later keeps the values it sent. Deferring sends to the end of
+    the batch would change what ``send`` raises and what ``try_send``
+    returns."""
 
     def send(self, value: T_contra, /) -> Awaitable[None]: ...
     def try_send(self, value: T_contra, /) -> bool: ...

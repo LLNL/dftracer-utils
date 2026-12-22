@@ -585,7 +585,11 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor {
             const trace::views::detail::DecodeOptions options{
                 .record_schema = cfg.record_schema,
                 .max_children = trace::views::detail::INDEX_MAX_CHILDREN,
+                .hints = &hints,
                 .skip_never_indexed = cfg.skip_never_indexed};
+            trace::views::detail::DecodeHints refused_hints;
+            trace::views::detail::DecodeOptions refused = options;
+            refused.hints = &refused_hints;
             trace::parse_lines(
                 parser, dstd::StringView(c.buf->data(), total),
                 [&](simdjson::dom::element root, dstd::StringView line) {
@@ -602,9 +606,6 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor {
                     }
                     json::Value& record = *parsed;
                     if (record.type() != json::Value::Type::Object) return;
-                    trace::views::detail::DecodeHints refused_hints;
-                    trace::views::detail::DecodeOptions refused = options;
-                    refused.hints = &refused_hints;
                     trace::views::detail::decode_record_into(
                         c.batch->append(), record, intern, refused, &cache);
                     if (json::detail::ValueAccess::broken(record)) {
@@ -624,7 +625,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor {
                     if (table) table->row(root);
                     if (!trace::views::detail::append_dftracer_record(
                             *c.batch, root, intern, cfg.needs_args,
-                            cfg.capture_schema, hints, &cache))
+                            cfg.capture_schema, hints, &cache, line))
                         return;
                     if (cfg.keep_lines) c.lines.push_back(line);
                     for (const auto& name : cfg.extra_fields)

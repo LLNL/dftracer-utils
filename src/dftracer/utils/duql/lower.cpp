@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/calendar.h>
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
@@ -16,6 +17,7 @@
 #include <dftracer/utils/duql/fields.h>
 #include <dftracer/utils/duql/lower.h>
 #include <dftracer/utils/duql/macros.h>
+#include <dftracer/utils/duql/path_join.h>
 #include <dftracer/utils/duql/pattern.h>
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/pipeline.h>
@@ -1886,6 +1888,7 @@ class Lowering {
             at = dot + 1;
         }
         f.neg_at = f.steps.size();
+        f.join = duql::make_path_join(f.base);
         return make_term(std::move(f));
     }
 
@@ -3127,13 +3130,9 @@ class Lowering {
             const auto& step = p.steps[i];
             if (!step.key.empty() || !step.index) {
                 if (!out.empty()) out += '.';
-                out += step.key;
+                common::append_column_key(out, step.key);
             }
-            if (step.index) {
-                out += '[';
-                out += dstd::int_text(*step.index);
-                out += ']';
-            }
+            if (step.index) common::append_column_index(out, *step.index);
         }
         return out;
     }
@@ -3143,6 +3142,7 @@ class Lowering {
         f.base = dstd::String(name);
         f.steps.push_back({dstd::String(name), false, dstd::nullopt});
         f.neg_at = 1;
+        f.join = duql::make_path_join(f.base);
         return make_term(std::move(f));
     }
 
@@ -3409,10 +3409,11 @@ class Lowering {
         f.base = std::move(*base);
         if (neg < p.steps.size() && !p.steps[neg].key.empty()) {
             if (!f.base.empty()) f.base += '.';
-            f.base += p.steps[neg].key;
+            common::append_column_key(f.base, p.steps[neg].key);
         }
         f.steps = p.steps;
         f.neg_at = neg;
+        f.join = duql::make_path_join(f.base);
         return make_term(std::move(f));
     }
 

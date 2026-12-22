@@ -695,7 +695,9 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
 
     def copy(self, deep: bool = True) -> Self:
         """A new handle on the same immutable columns (nothing is copied)."""
-        return _ext.DataFrame.share(self)
+        from ._dataframe import _carry_marks
+
+        return _carry_marks(cast("DataFrame", self), _ext.DataFrame.share(self))
 
     def convert_dtypes(
         self,
