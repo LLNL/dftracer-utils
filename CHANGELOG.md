@@ -112,7 +112,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a join of a plain plan with a lazy `pivot`, which ignored the memory budget.
 - Fix the first read of the columns of a trace with an index but no list of its fields, which ignored the memory budget of the plan.
 - Fix the right plan of a lazy `concat`, which ignored the memory budget of the whole plan.
-- Fix `explain analyze` and `LazyFrame::collect_group_state`, which counted the memory of their steps outside the memory pool of the query.
+- Fix `explain analyze` and `LazyFrame::collect_group_state`, which read their rows outside the memory pool of the query.
 - Fix a task that runs on after its query ended, which could count its memory in the pool of a later query.
 - Fix a possible crash when two threads collect the same trace plan for the first time at once.
 - Fix a hang when a Python step of a plan runs another plan after the process used a runtime of one thread.
