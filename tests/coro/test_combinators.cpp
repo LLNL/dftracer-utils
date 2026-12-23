@@ -257,6 +257,7 @@ struct BusyWait {
     std::atomic<bool> parked{false};
     std::atomic<bool> held{false};
     std::atomic<bool> refused{false};
+    std::atomic<bool> given_up{false};
     std::atomic<bool> woken{false};
     Executor* executor{nullptr};
     coro::detail::ParkNode* park{nullptr};
@@ -279,9 +280,16 @@ struct BusyWait {
     // The caller holds the lock.
     void hold_until_refused() {
         held.store(true);
-        const auto until = dstd::steady_now() + 5s;
-        while (!refused.load() && dstd::steady_now() < until)
-            std::this_thread::yield();
+        while (!refused.load() && !given_up.load()) std::this_thread::yield();
+    }
+
+    // Wakes the waiter once no holder is left.
+    void wake_lost() {
+        given_up.store(true);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+        }
+        coro::detail::post_resumption(executor, handle);
     }
 };
 
@@ -310,8 +318,8 @@ TEST_CASE("a cancel that finds a waiter's lock busy is not lost") {
     bool in_park = false;
     SUBCASE("the parking worker holds it") { in_park = true; }
     SUBCASE("another thread holds it") {}
-    Runtime runtime(4);
     BusyWait wait;
+    Runtime runtime(4);
     bool lost = false;
     auto waiter = [&]() -> CoroTask<void> {
         BusyWaitAwaiter awaiter{wait, in_park};
@@ -334,7 +342,7 @@ TEST_CASE("a cancel that finds a waiter's lock busy is not lost") {
             co_await sleep(1ms);
         lost = !wait.woken.exchange(true);
         // The wake of a lost cancel, so the test fails and does not hang.
-        if (lost) coro::detail::post_resumption(wait.executor, wait.handle);
+        if (lost) wait.wake_lost();
         auto settled = co_await settle_in_place(waiting);
         CHECK(!settled.error);
         co_await scope.join();
