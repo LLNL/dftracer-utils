@@ -2207,3 +2207,19 @@ TEST_CASE("an eager group-by counts a UDAF state's growth once") {
     REQUIRE(tight.has_value());
     CHECK(column_sums(*tight) == want);
 }
+
+TEST_CASE("value_counts of equal values fits a cap with room for its ids") {
+    // The ids take 4 bytes a row. A count table of 8 more would not fit, and
+    // the cap keeps back at most 64 MiB of the room.
+    constexpr std::int64_t N = 20'000'000;
+    const dstd::Vector<std::int64_t> v(N, 7);
+    const Series s = Series::flat_i64(v.data(), N);
+    const std::size_t base = heap_base();
+    const dstd::Result<DataFrame> out = [&] {
+        const CapGuard cap(base + (std::size_t{184} << 20));
+        return s.value_counts();
+    }();
+    REQUIRE(out.has_value());
+    REQUIRE(out->num_rows() == 1);
+    CHECK(out->column("count").data<std::int64_t>()[0] == N);
+}
