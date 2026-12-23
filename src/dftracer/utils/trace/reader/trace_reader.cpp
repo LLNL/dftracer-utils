@@ -593,7 +593,8 @@ coro::CoroTask<dstd::Result<trace::TimeMetric>> TraceReader::read_time_metric(
         if (!line_opt->has_value()) co_return line_opt->error();
         const Line& line = **line_opt;
         dstd::StringView trimmed;
-        if (!json::trim_and_validate(line.content, trimmed)) continue;
+        if (!json::trim_and_validate_with_comma(line.content, trimmed))
+            continue;
         auto doc = parser.parse(trimmed.data(), trimmed.size());
         if (doc.error()) doc = json::parse_refused(parser, trimmed);
         if (doc.error()) continue;
@@ -702,16 +703,6 @@ coro::AsyncGenerator<dstd::Result<JsonLine>> TraceReader::read_json(
         query = std::move(*parsed);
     }
 
-    // chunk_prune_only path: dim_stats already proved every event with the
-    // predicate field matches; we still need to skip events lacking the
-    // field (e.g., metadata "ph":4 events). Field-presence probe is
-    // cheaper than full ValueMap eval.
-    dstd::Vector<dstd::String> presence_check_paths;
-    if (query && config.chunk_prune_only) {
-        const auto& fset = query->fields();
-        presence_check_paths.assign(fset.begin(), fset.end());
-    }
-
     // Whether any nested field is referenced by dotted path (e.g. "args.ret"),
     // in which case the ValueMap builders store the dotted key too.
     const bool query_has_dotted =
@@ -766,20 +757,7 @@ coro::AsyncGenerator<dstd::Result<JsonLine>> TraceReader::read_json(
                     count_dropped(dropped);
                     continue;
                 }
-                if (query && config.chunk_prune_only) {
-                    bool all_present = true;
-                    for (const auto& path : presence_check_paths) {
-                        auto fld = doc.find_field_unordered(path);
-                        if (fld.error()) {
-                            if (fld.error() != simdjson::NO_SUCH_FIELD)
-                                count_dropped(dropped);
-                            all_present = false;
-                            break;
-                        }
-                    }
-                    if (!all_present) continue;
-                    doc.rewind();
-                } else if (query && query->has_expressions()) {
+                if (query && query->has_expressions()) {
                     event_strings.clear();
                     const duql::OnDemandEvent event(doc, text, event_strings);
                     if (!duql::evaluate(duql::detail::QueryAccess::root(*query),
@@ -866,7 +844,7 @@ coro::AsyncGenerator<dstd::Result<JsonLine>> TraceReader::read_json(
                 doc.rewind();
                 if (internal::is_cropped_object(src)) count_dropped(dropped);
                 yield_parser.set_borrowed_document(
-                    simdjson::ondemand::document_reference(doc));
+                    simdjson::ondemand::document_reference(doc), text);
                 co_yield JsonLine{src, 0, &yield_parser};
             }
             count_dropped(dropped, docs.failed());

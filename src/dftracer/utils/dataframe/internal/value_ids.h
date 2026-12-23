@@ -36,8 +36,11 @@ struct KeyRange {
 };
 
 /// Fills `out` when `h` is a long integer column that key_group_ids would
-/// give raw range ids, the same ids. False for any other column.
-bool key_range(const dftu_series& h, std::int64_t n, KeyRange& out);
+/// give raw range ids, the same ids, and the range with its null id is at
+/// most `most_width` ids wide. False for any other column; a scan that meets
+/// a wider range stops there.
+bool key_range(const dftu_series& h, std::int64_t n, std::size_t most_width,
+               KeyRange& out);
 
 /// The id of each row of a KeyRange column of type T.
 template <class T>
@@ -59,8 +62,6 @@ class RangeIds {
         return static_cast<std::int32_t>(
             static_cast<U>(static_cast<U>(base_[r]) - lo_));
     }
-    /// The ids no row can take: the null id of a column with no null.
-    std::int64_t surely_absent() const { return plain() ? 1 : 0; }
     std::int32_t operator()(std::int64_t r) const {
         const std::int64_t j = idx_ ? idx_[r] : r;
         if (j < 0 || (m_ && !((m_[j >> 3] >> (j & 7)) & 1))) return null_;
@@ -95,6 +96,15 @@ bool value_ids(const dftu_series& v, ValueIds& out);
 /// values are all short, a null counted as one value, with no id per row.
 /// False when the column is short, of another kind, or holds many values.
 bool short_text_distinct(const dftu_series& h, std::size_t& count);
+
+/// Whether every one of the first `n` cells of a FLAT or VIEW string column is
+/// short (SHORT_TEXT_BYTES or less, `view_bytes` for views), found from the
+/// offsets or the view lengths alone, on the pool. False for a long cell, a
+/// null cell with a long span, or any other column. Routes that number short
+/// text call it first, so a long cell shows before they spend a pass on the
+/// rows ahead of it.
+bool all_short_text(const dftu_series& h, std::int64_t n,
+                    std::uint32_t view_bytes);
 
 /// Ids of the pairs (`comb[i]`, `next[i]`) in first-seen order, replacing
 /// `comb`; on entry `first` holds the first row of each id of `comb`, on

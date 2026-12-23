@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 """A group-by over several keys of a long frame, where the pairs of key ids
 are numbered in parallel parts, gives the groups pandas gives, in first-seen
-order, with each group's Float64 sum in pandas' bits and its row count."""
+order, with each group's Float64 sum to 1e-12 of its magnitude and its row
+count."""
 
 import numpy as np
 import pandas as pd
@@ -37,6 +38,13 @@ def _bits(x: np.ndarray) -> np.ndarray:
     return np.asarray(x, dtype=np.float64).view(np.int64)
 
 
+def _sums_close(got, want, p: pd.DataFrame, keys, **by) -> None:
+    """Each group's sum is within 1e-12 of the sum of its cells' magnitudes."""
+    scale = p.assign(mag=p["v"].abs()).groupby(keys, sort=False, **by)["mag"].sum().to_numpy()
+    gap = np.abs(np.asarray(got, dtype=np.float64) - np.asarray(want, dtype=np.float64))
+    assert np.all(gap <= 1e-12 * scale)
+
+
 @pytest.mark.parametrize("distinct", [5_000, 300_000])
 @pytest.mark.parametrize("nulls", [False, True])
 def test_sum_and_size_by_three_keys_match_pandas(distinct: int, nulls: bool) -> None:
@@ -50,7 +58,7 @@ def test_sum_and_size_by_three_keys_match_pandas(distinct: int, nulls: bool) -> 
     )
     assert len(got) == len(want)
     assert _keys(got.index) == _keys(want.index)
-    assert np.array_equal(_bits(got["s"]), _bits(want["s"]))
+    _sums_close(got["s"], want["s"], p, ["a", "b", "c"], dropna=False)
     assert got["n"].tolist() == want["n"].tolist()
 
 
@@ -65,7 +73,7 @@ def test_sum_alone_by_keys_that_split_every_row_matches_pandas() -> None:
         .to_pandas()
     )
     assert _keys(got.index) == _keys(want.index)
-    assert np.array_equal(_bits(got), _bits(want))
+    _sums_close(got, want, p, ["b", "a", "d"])
 
 
 @pytest.mark.parametrize("long_tail", [False, True])
@@ -83,7 +91,7 @@ def test_text_key_of_many_short_values_groups_in_first_seen_order(long_tail: boo
         .to_pandas()
     )
     assert _keys(got.index) == _keys(want.index)
-    assert np.array_equal(_bits(got["s"]), _bits(want["s"]))
+    _sums_close(got["s"], want["s"], p, "b", dropna=False)
     assert got["n"].tolist() == want["n"].tolist()
 
 

@@ -481,3 +481,74 @@ def test_from_pandas_borrows_a_masked_column_and_ignores_the_values_under_nulls(
     parts = native.hash_partition(["x"], 4)
     assert sorted(p["x"].null_count for p in parts) == [0, 0, 0, 2]
     pd.testing.assert_series_equal(native.to_pandas()["x"], s, check_names=False)
+
+
+class _BadOffset(dt.datetime):
+    def utcoffset(self):  # type: ignore[override]
+        return 5
+
+
+class _Index:
+    def __index__(self):
+        return 1
+
+
+def _decimal_with(parts):
+    class Odd(decimal.Decimal):
+        def as_tuple(self):  # type: ignore[override]
+            return parts
+
+    return Odd("1.5")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _BadOffset(2020, 1, 1),
+        _decimal_with("junk"),
+        _decimal_with((0, "ab", -1)),
+        _decimal_with((0, (1, 99), -1)),
+        _decimal_with((0, (1, "5"), -1)),
+        _decimal_with((_Index(), (1, 5), -1)),
+        _decimal_with((10**100, (1, 5), -1)),
+        _decimal_with((2, (1, 5), -1)),
+        _decimal_with((0, (10**100,), -1)),
+        _decimal_with((0, (1, 5))),
+    ],
+)
+def test_a_subclass_that_returns_the_wrong_type_raises_type_error(value):
+    # The reader must check what an override returns, not read it as the base type.
+    with pytest.raises(TypeError):
+        dftu.Series([value])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        decimal.Decimal("1E+3000000000"),
+        decimal.Decimal("1E-3000000000"),
+        decimal.Decimal("1E-39"),
+        decimal.Decimal("0E-50"),
+        _decimal_with((0, (1,), 10**30)),
+        _decimal_with((0, (1,), -(2**63))),
+    ],
+)
+def test_a_decimal_exponent_out_of_range_raises_value_error(value):
+    with pytest.raises(ValueError, match="wider than 38 digits or with a scale above 38"):
+        dftu.Series([value])
+
+
+def test_a_decimal_at_the_edge_of_the_range_is_kept():
+    values = [
+        decimal.Decimal("0E+5"),
+        decimal.Decimal("0.000"),
+        decimal.Decimal("1E-38"),
+        decimal.Decimal("-1E+37"),
+        7,
+    ]
+    for value in values:
+        assert dftu.Series([value]).to_list() == [value]
+    # The scale survives too, not only the number.
+    for text in ("0.000", "1E-38", "-12.50"):
+        got = dftu.Series([decimal.Decimal(text)]).to_list()[0]
+        assert got.as_tuple() == decimal.Decimal(text).as_tuple(), text

@@ -350,6 +350,41 @@ TEST_SUITE("AggExtension") {
         CHECK(same_counters(rebuilt, counters_of({fa, fb})));
     }
 
+    TEST_CASE("a tier stamped with another source is built again") {
+        dftu_utils_test::TestEnvironment env(10);
+        const auto gz = write_trace(env.dir(), "a", 30, 1000);
+        build_agg({gz});
+        {
+            // The tier keeps its settings but says it was built from other
+            // bytes than the members the index holds.
+            const auto opened = dftu_utils_test::open_test_index(index_of(gz));
+            const auto snapshot =
+                dftu_utils_test::index_take(opened.snapshot());
+            const auto file =
+                dftu_utils_test::require_indexed_file(snapshot, gz);
+            const auto state = trace::index::extension_state(
+                snapshot, file, trace::index::store::IndexExtension::Agg);
+            REQUIRE(state.has_value());
+            trace::index::SourceStat other;
+            other.mtime = 1;
+            other.size = 1;
+            other.hash = 1;
+            const auto key = dftu_utils_test::index_key(gz);
+            auto build = dftu_utils_test::index_take(
+                opened.build(dstd::StringView(key), other));
+            build.finish(trace::index::store::IndexExtension::Agg,
+                         state->params_hash);
+            dftu_utils_test::commit_test_build(build);
+        }
+        auto ix = open_agg({gz});
+        REQUIRE(agg_entry(ix, gz));
+        REQUIRE_FALSE(agg_entry(ix, gz)->current);
+        dftu_utils_test::ok(ix.build());
+        REQUIRE(agg_entry(ix, gz));
+        CHECK(agg_entry(ix, gz)->current);
+        CHECK(count_reads({gz}) == 30);
+    }
+
     TEST_CASE("a file without a current entry makes readers scan") {
         dftu_utils_test::TestEnvironment env(10);
         const auto a = write_trace(env.dir(), "a", 30, 1000);

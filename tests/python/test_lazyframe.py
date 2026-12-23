@@ -86,11 +86,13 @@ def test_schema_and_explain():
     assert lf.explain()
 
 
-def test_filter_after_data_dependent_schema_raises():
+def test_filter_after_data_dependent_schema_waits_and_raises_when_it_runs():
     lf = _df({"a": [1, 2, 2]}).lazy().to_dummies("a")
     assert lf.columns == []  # data-dependent until collected
-    with pytest.raises(ValueError):
-        lf.filter(col("a") > 0)
+    # The filter waits for the frame the plan collects to, which has no "a".
+    waiting = lf.filter(col("a") > 0)
+    with pytest.raises(KeyError):
+        waiting.collect()
 
 
 def test_memory_budget_is_chainable():

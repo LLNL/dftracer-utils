@@ -267,6 +267,58 @@ TEST_SUITE("DFTracerEventCount") {
         }
     }
 
+    TEST_CASE("a record with two ph members counts by the first one") {
+        auto binary = find_event_count_binary();
+        auto index_binary = find_index_binary();
+        if (binary.empty() || index_binary.empty()) {
+            MESSAGE("dftracer binaries not found, skipping.");
+            return;
+        }
+
+        // Five lines count: a plain event, and the four whose first "ph" is
+        // not metadata (two of them read on demand, as the DOM parser refuses
+        // the number). The lines whose first "ph" is metadata do not, however
+        // their last "ph" reads.
+        const auto line = [](dstd::CStringView phases, bool refused) {
+            dstd::String text =
+                R"({"id":1,"pid":1,"tid":1,"name":"read","cat":"POSIX",)";
+            text += phases.c_str();
+            text += R"(,"ts":5,"dur":1)";
+            if (refused) text += R"(,"big":1e400)";
+            text += "}\n";
+            return text;
+        };
+        dstd::String fixture = "[\n";
+        fixture += line(R"("ph":"X")", false);
+        fixture += line(R"("ph":"X","ph":"M")", false);
+        fixture += line(R"("ph":"X","ph":"M")", false);
+        fixture += line(R"("ph":"M","ph":"X")", false);
+        fixture += line(R"("ph":"X","ph":"M")", true);
+        fixture += line(R"("ph":"X","ph":"M")", true);
+        fixture += line(R"("ph":"M","ph":"X")", true);
+        fixture += "]\n";
+
+        dftu_utils_test::ScopedTestDir dir("event_count_two_ph");
+        dftu_utils_test::write_gz_trace(dir.file("two.pfw.gz"), fixture);
+        const dstd::String idx_dir = dftu_utils_test::cli_arg(dir.file("idx"));
+
+        auto cold = run_event_count_capture(
+            binary, {dftu_utils_test::cli_arg(dir.path()), "-f"});
+        CHECK(parse_event_count(cold) == 5);
+
+        int exit_code = -1;
+        dftu_utils_test::run_process_capture(
+            index_binary,
+            dftu_utils_test::span_of<dstd::String>(
+                {dftu_utils_test::cli_arg(dir.path()), "--index-dir", idx_dir}),
+            false, &exit_code);
+        REQUIRE(exit_code == 0);
+        auto warm = run_event_count_capture(
+            binary,
+            {dftu_utils_test::cli_arg(dir.path()), "--index-dir", idx_dir});
+        CHECK(parse_event_count(warm) == 5);
+    }
+
     TEST_CASE("cold count without an index dir leaves no index beside inputs") {
         auto binary = find_event_count_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");

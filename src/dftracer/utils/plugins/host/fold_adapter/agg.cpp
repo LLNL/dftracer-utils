@@ -194,8 +194,9 @@ dstd::Result<void> PluginFold::agg_accumulate(::dftu_agg* a,
 
     // Pass the row count explicitly: a zero-key accumulator (the scalar
     // case) has no key column for the engine to size the batch from.
-    const auto accumulated = dataframe::agg_accumulate(
-        *acc.state, keys, values, 0, dftu_dataframe_num_rows(df));
+    const auto accumulated = dataframe::agg_accumulate_exact(
+        *acc.state, keys, values, dstd::Span<const dataframe::AggDynInput>{},
+        dftu_dataframe_num_rows(df));
     if (!accumulated) {
         return dstd::Error::from_format<"plugin '{}' agg '{}' accumulate: {}">(
             accumulated.error().condition(), plugin_label(), acc.name,

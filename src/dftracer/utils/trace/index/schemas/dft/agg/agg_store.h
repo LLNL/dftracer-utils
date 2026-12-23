@@ -14,7 +14,6 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/chunk_columns.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 
@@ -57,6 +56,9 @@ Config make_config(const AggregationConfig& config);
 /// `config.params_hash`.
 AggregationConfig aggregation_config_of(const Config& config);
 
+/// The name of the index-wide record of the time bounds.
+inline constexpr dstd::StringView TIME_BOUNDS_NAME = "time_bounds";
+
 struct TimeBounds {
     std::uint64_t min_bucket = 0;
     std::uint64_t max_bucket = 0;
@@ -80,6 +82,10 @@ dstd::Result<void> write_config(const Index& index, const Config& config);
 /// nullopt when the index holds no time bounds, or ones in another format.
 dstd::Expected<dstd::Optional<TimeBounds>, dstd::Error> read_time_bounds(
     const Snapshot& snapshot);
+/// The value of the time bounds record that covers those of both, when both
+/// hold bounds of one aggregation config.
+dstd::Expected<dstd::Optional<dstd::String>, dstd::Error> joined_time_bounds(
+    const Snapshot& a, const Snapshot& b);
 /// Replaces the index-wide time bounds, blocking until they are published.
 dstd::Result<void> write_time_bounds(const Index& index, TimeBounds bounds);
 

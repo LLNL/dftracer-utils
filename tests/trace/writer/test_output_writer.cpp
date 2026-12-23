@@ -491,6 +491,31 @@ TEST_SUITE("trace.writer.output_writer") {
         CHECK(has_name(env.dir().str(), "t.pfw.gz"));
     }
 
+    TEST_CASE("the next write removes the container of a stopped removal") {
+        TestEnvironment env(0);
+        const std::uint64_t gone = dead_pid();
+        // A removal of a leftover that stopped after its tree moved.
+        const dstd::String name =
+            dstd::fmt<"..t.pfw.gz.tmp-{}-1.removed.AbC123">(gone);
+        const dstd::Path container = env.dir() / dstd::StringView(name);
+        const dstd::Path moved = container / dstd::StringView("tree");
+        REQUIRE(
+            dstd::fs::create_directories(dstd::PathView(moved)).has_value());
+        REQUIRE(dstd::fs::write_file(dstd::PathView(moved) / "x", "x"));
+        // A container of a live writer's leftover stays.
+        const dstd::String live =
+            dstd::fmt<"..t.pfw.gz.tmp-{}-1.removed.AbC123">(
+                static_cast<std::uint64_t>(::getpid()));
+        const dstd::Path kept = env.dir() / dstd::StringView(live);
+        REQUIRE(dstd::fs::create_directories(
+                    dstd::PathView(kept / dstd::StringView("tree")))
+                    .has_value());
+        REQUIRE(run(records_to((env.dir() / "t.pfw.gz").str()), one(ints(0, 2)))
+                    .has_value());
+        CHECK_FALSE(has_name(env.dir().str(), name));
+        CHECK(has_name(env.dir().str(), live));
+    }
+
     TEST_CASE("a failed open leaves nothing behind") {
         TestEnvironment env(0);
         OutputOptions o = records_to((env.dir() / "t.pfw").str());

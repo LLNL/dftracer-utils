@@ -648,7 +648,8 @@ dstd::Expected<void, dstd::Error> ExtentWriter::append(
 
 dstd::Expected<void, dstd::Error> ExtentWriter::append_with(
     std::uint32_t namespace_id, std::size_t segment_size, ExtentSegment info,
-    void* context, PageCodec codec, SegmentWriteFn write, void* write_context) {
+    void* context, PageCodec codec, SegmentWriteFn write, void* write_context,
+    bool own_extent) {
     const int latched = latched_errno_.load(std::memory_order_acquire);
     if (latched != 0) return dstd::Unexpected<dstd::Error>(latched_error());
     if (segment_size == 0 ||
@@ -656,7 +657,7 @@ dstd::Expected<void, dstd::Error> ExtentWriter::append_with(
         return invalid_error();
     }
     const std::size_t capacity = extent_size_ - EXTENT_HEADER_BYTES;
-    if (segment_size >= capacity) {
+    if (own_extent || segment_size >= capacity) {
         dstd::Vector<std::uint8_t> run(segment_size);
         write(write_context, run.data());
         return append_run(
@@ -709,10 +710,15 @@ dstd::Expected<void, dstd::Error> ExtentWriter::append_with(
 }
 
 dstd::Expected<void, dstd::Error> ExtentWriter::seal_all() {
+    return seal_lanes(0);
+}
+
+dstd::Expected<void, dstd::Error> ExtentWriter::seal_lanes(std::uint32_t bits) {
     const int latched = latched_errno_.load(std::memory_order_acquire);
     if (latched != 0) return dstd::Unexpected<dstd::Error>(latched_error());
     for (NamespaceSlot* slot = namespaces_.load(std::memory_order_acquire);
          slot != nullptr; slot = slot->next) {
+        if ((slot->id & bits) != bits) continue;
         OpenExtent* extent = slot->extent.load(std::memory_order_acquire);
         if (extent == nullptr) continue;
         // Sealing an empty extent would only install a fresh buffer.
@@ -720,6 +726,9 @@ dstd::Expected<void, dstd::Error> ExtentWriter::seal_all() {
              OPEN_EXTENT_BUMP_MASK) == 0) {
             continue;
         }
+#if DFTRACER_UTILS_TEST_PROBES
+        g_lane_seals.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (seal_extent(extent)) leave_extent(extent);
         // The next append installs a fresh buffer, so an idle writer holds
         // none.

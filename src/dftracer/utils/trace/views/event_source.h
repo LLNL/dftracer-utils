@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_VIEWS_EVENT_SOURCE_H
 #define DFTRACER_UTILS_TRACE_VIEWS_EVENT_SOURCE_H
 
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -36,23 +37,31 @@ class DomSource {
     explicit DomSource(simdjson::dom::element root) : root_(root) {
         auto obj = root.get_object();
         if (obj.error()) return;
+        // The first member of a name is its value.
+        const auto take = [](Cached& slot, simdjson::dom::element v) {
+            if (!slot.second) slot = {v, true};
+        };
+        bool args_seen = false;
         for (auto kv : obj.value_unsafe()) {
             dstd::StringView k = kv.key;
             if (k == "name") {
-                name_ = {kv.value, true};
+                take(name_, kv.value);
             } else if (k == "cat") {
-                cat_ = {kv.value, true};
+                take(cat_, kv.value);
             } else if (k == "pid") {
-                pid_ = {kv.value, true};
+                take(pid_, kv.value);
             } else if (k == "tid") {
-                tid_ = {kv.value, true};
+                take(tid_, kv.value);
             } else if (k == "ts") {
-                ts_ = {kv.value, true};
+                take(ts_, kv.value);
             } else if (k == "dur") {
-                dur_ = {kv.value, true};
-            } else if (k == "args" && kv.value.is_object()) {
-                args_ = kv.value;
-                has_args_ = true;
+                take(dur_, kv.value);
+            } else if (k == "args" && !args_seen) {
+                args_seen = true;
+                if (kv.value.is_object()) {
+                    args_ = kv.value;
+                    has_args_ = true;
+                }
             }
         }
     }
@@ -82,7 +91,7 @@ class DomSource {
     void append_arg(dstd::String& out, dstd::StringView key) const {
         if (!has_args_) return;
         json::JsonValue av =
-            json::JsonValue(args_).at(common::strip_args_prefix(key));
+            json::JsonValue(args_).at_column(common::strip_args_prefix(key));
         if (av.exists()) append_text(out, av.element());
     }
 
@@ -108,14 +117,24 @@ class DomSource {
     // same-named arg; then the flat arg key (dotted or not, prefix optional);
     // then a genuinely nested non-args path.
     Cached resolve(dstd::StringView field) const {
-        if (auto t = top(field); t.second) return t;
+        // An escaped name spells another raw key and a bare bracket a list
+        // step, so a root walk reads it and stands in for the raw top-level
+        // lookup of a one-key name.
+        const bool escaped =
+            field.find_first_of("\\[") != dstd::StringView::npos;
+        if (escaped && common::column_key_end(field) == field.size()) {
+            json::JsonValue rv = json::JsonValue(root_).at_column(field);
+            if (rv.exists()) return {rv.element(), true};
+        } else if (!escaped) {
+            if (auto t = top(field); t.second) return t;
+        }
         if (has_args_) {
-            json::JsonValue av =
-                json::JsonValue(args_).at(common::strip_args_prefix(field));
+            json::JsonValue av = json::JsonValue(args_).at_column(
+                common::strip_args_prefix(field));
             if (av.exists()) return {av.element(), true};
         }
-        if (is_nested_path(field)) {
-            json::JsonValue rv = json::JsonValue(root_).at(field);
+        if (escaped || is_nested_path(field)) {
+            json::JsonValue rv = json::JsonValue(root_).at_column(field);
             if (rv.exists()) return {rv.element(), true};
         }
         return {{}, false};
@@ -429,8 +448,14 @@ class PodSource {
     const dftracer::utils::dstd::StringIntern& intern_;
 };
 
-/// The array or object at `path` rebuilt from the event's flattened keys
-/// (`path.0`, `path.key`), or nullopt when none lies under it.
+/// The JSON text of the array or object at `path`, rebuilt from the event's
+/// flattened keys (`path.0`, `path.key`) and not canonical, or nullopt when
+/// none lies under it.
+dstd::Optional<dstd::String> container_text(
+    const FoldEvent& ev, const dftracer::utils::dstd::StringIntern& intern,
+    dstd::StringView path);
+
+/// container_text as a canonical JSON cell.
 dstd::Optional<duql::Cell> container_cell(
     const FoldEvent& ev, const dftracer::utils::dstd::StringIntern& intern,
     dstd::StringView path);
@@ -457,30 +482,34 @@ inline duql::Cell special_cell(FoldEvent::Special s) {
 /// Evaluate `q` on a parsed event: a field reads as a number when the event
 /// holds one, else as its string (an empty string included), and a null, a
 /// bool or an array or object as itself; an absent field is left out, so it
-/// is missing, as on the JSON path. `scratch` is reused across calls.
+/// is missing, as on the JSON path. `scratch` and `keys` are reused across
+/// calls.
 inline bool pod_matches(const duql::Query& q, const FoldEvent& ev,
                         const dftracer::utils::dstd::StringIntern& intern,
-                        duql::ValueMap& scratch) {
+                        duql::ValueMap& scratch, dstd::String& keys) {
     using dftracer::utils::dataframe::FieldStatDomain;
     PodSource src(ev, intern);
     scratch.clear();
+    dstd::String& decoded = keys;
     for (dstd::StringView f : q.fields()) {
-        if (const auto* sp = src.special(f)) {
+        // Fields are column names; the event holds the flattened keys.
+        const dstd::StringView key = common::flat_key_view(f, decoded);
+        if (const auto* sp = src.special(key)) {
             if (*sp == FoldEvent::Special::JsonArray ||
                 *sp == FoldEvent::Special::JsonObject)
                 scratch[f] = duql::Cell::json(
-                    src.value(f), *sp == FoldEvent::Special::JsonArray);
+                    src.value(key), *sp == FoldEvent::Special::JsonArray);
             else
                 scratch[f] = special_cell(*sp);
             continue;
         }
-        if (!src.has(f)) {
+        if (!src.has(key)) {
             if (q.has_expressions())
-                if (auto c = container_cell(ev, intern, f))
+                if (auto c = container_cell(ev, intern, key))
                     scratch[f] = std::move(*c);
             continue;
         }
-        if (const auto n = src.number_typed(f)) {
+        if (const auto n = src.number_typed(key)) {
             switch (n->domain) {
                 case FieldStatDomain::I64:
                     scratch[f] = n->i;
@@ -493,21 +522,32 @@ inline bool pod_matches(const duql::Query& q, const FoldEvent& ev,
                     break;
             }
         } else {
-            scratch[f] = src.value(f);
+            scratch[f] = src.value(key);
         }
     }
     // An any() field reads the flattened positions `<path>.<k>`; a dftracer
     // event's args carry no "args." prefix.
-    for (const dstd::String& path : q.any_paths()) {
+    dstd::String position;
+    for (const dstd::String& name : q.any_paths()) {
+        const dstd::StringView path = common::flat_key_view(name, decoded);
         const dstd::StringView bare =
-            dstd::StringView(path).starts_with("args.")
-                ? dstd::StringView(path).substr(5)
-                : dstd::StringView(path);
+            path.starts_with("args.") ? path.substr(5) : path;
+        const dstd::StringView bare_name =
+            dstd::StringView(name).starts_with("args.")
+                ? dstd::StringView(name).substr(5)
+                : dstd::StringView(name);
+        // The evaluator reads the positions under the column name.
+        const auto at = [&](dstd::StringView held) -> const dstd::String* {
+            if (held.size() <= bare.size() || !held.starts_with(bare) ||
+                held[bare.size()] != '.')
+                return nullptr;
+            position.assign(bare_name);
+            position.append(held.substr(bare.size()));
+            return &position;
+        };
         for (const auto& [key, value] : ev.args) {
-            const dstd::StringView name = intern.resolve(key);
-            if (name.size() <= bare.size() || !name.starts_with(bare) ||
-                name[bare.size()] != '.')
-                continue;
+            const dstd::String* slot = at(intern.resolve(key));
+            if (!slot) continue;
             duql::LiteralValue lit = std::visit(
                 [&](auto x) -> duql::LiteralValue {
                     if constexpr (std::is_same_v<decltype(x), std::uint32_t>)
@@ -516,16 +556,14 @@ inline bool pod_matches(const duql::Query& q, const FoldEvent& ev,
                         return x;
                 },
                 value);
-            scratch[name] = std::move(lit);
+            scratch[*slot] = std::move(lit);
         }
         for (const auto& s : ev.specials) {
             if (s.top || s.kind == FoldEvent::Special::JsonArray ||
                 s.kind == FoldEvent::Special::JsonObject)
                 continue;
-            const dstd::StringView name = intern.resolve(s.key);
-            if (name.size() > bare.size() && name.starts_with(bare) &&
-                name[bare.size()] == '.')
-                scratch[name] = special_cell(s.kind);
+            if (const dstd::String* slot = at(intern.resolve(s.key)))
+                scratch[*slot] = special_cell(s.kind);
         }
     }
     return q.evaluate(scratch);

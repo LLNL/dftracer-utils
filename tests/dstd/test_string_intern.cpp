@@ -114,26 +114,67 @@ TEST_SUITE("StringIntern") {
         CHECK(intern.resolve(42) == "loaded");
     }
 
-    TEST_CASE("StringIntern - deterministic ids are content derived") {
-        dstd::StringIntern a, b;
-        a.enable_deterministic_ids();
-        b.enable_deterministic_ids();
-        b.get_or_insert("filler");
-        for (const char* s : {"read", "write", "POSIX", "cat"}) {
-            CHECK(a.get_or_insert(s) == b.get_or_insert(s));
-            CHECK(a.resolve(a.get_or_insert(s)) == s);
+    TEST_CASE("StringIntern - ids loaded near the top leave the space free") {
+        dstd::StringIntern intern;
+        const auto top =
+            static_cast<std::uint32_t>(dstd::StringIntern::FAST_CAPACITY - 1);
+        REQUIRE(intern.insert_at_id(top, "last") == Status::Ok);
+        REQUIRE(intern.insert_at_id(1, "early") == Status::Ok);
+        for (std::uint32_t i = 0; i < 5000; ++i) {
+            const dstd::String text = dstd::fmt<"fresh_{}">(i);
+            const auto id = intern.get_or_insert(text);
+            // Dense but for the loaded one.
+            CHECK(id == (i == 0 ? 0 : i + 1));
+            CHECK(intern.resolve(id) == text);
         }
+        CHECK(intern.resolve(top) == "last");
+        CHECK(intern.resolve(1) == "early");
+        CHECK(intern.size() == 5002);
+        CHECK(intern.entry_count() == 5002);
+    }
+
+    TEST_CASE("StringIntern - inserts pass ids that another thread loads") {
+        constexpr std::uint32_t LOADED = 20000;
+        constexpr int THREADS = 4;
+        constexpr int PER_THREAD = 10000;
+        dstd::StringIntern intern;
+        dstd::Vector<Status> loads(LOADED, Status::Ok);
+        dstd::Vector<dstd::Vector<std::uint32_t>> ids(THREADS);
+        dstd::Vector<dstd::Thread> threads;
+        threads.emplace_back([&] {
+            for (std::uint32_t i = 0; i < LOADED; ++i)
+                loads[i] = intern.insert_at_id(i * 2, dstd::fmt<"l{}">(i));
+        });
+        for (int t = 0; t < THREADS; ++t) {
+            threads.emplace_back([&, t] {
+                for (int i = 0; i < PER_THREAD; ++i)
+                    ids[t].push_back(
+                        intern.get_or_insert(dstd::fmt<"{}_{}">(t, i)));
+            });
+        }
+        for (auto& th : threads) th.join();
+        for (int t = 0; t < THREADS; ++t)
+            for (int i = 0; i < PER_THREAD; ++i)
+                REQUIRE(intern.resolve(ids[t][i]) == dstd::fmt<"{}_{}">(t, i));
+        std::size_t held = 0;
+        for (std::uint32_t i = 0; i < LOADED; ++i) {
+            const bool is_loaded = intern.resolve(i * 2) == dstd::fmt<"l{}">(i);
+            REQUIRE(is_loaded == (loads[i] == Status::Ok));
+            held += is_loaded ? 1 : 0;
+        }
+        CHECK(intern.entry_count() ==
+              held + static_cast<std::size_t>(THREADS) * PER_THREAD);
     }
 
     TEST_CASE("StringIntern - insertion log enumerates only real entries") {
-        // Content-derived ids are sparse over the whole id space, so anything
+        // Loaded ids are sparse over the whole id space, so anything
         // persisting the dictionary must walk the log, not the id range.
         dstd::StringIntern intern;
-        intern.enable_deterministic_ids();
         dstd::Vector<dstd::String> inserted;
-        for (int i = 0; i < 1000; ++i) {
+        for (std::uint32_t i = 0; i < 1000; ++i) {
             inserted.push_back(dstd::fmt<"value_{}">(i));
-            intern.get_or_insert(inserted.back());
+            REQUIRE(intern.insert_at_id(i * 7919, inserted.back()) ==
+                    Status::Ok);
         }
         intern.get_or_insert("value_0");
         REQUIRE(intern.entry_count() == inserted.size());
@@ -290,72 +331,6 @@ TEST_SUITE("StringIntern") {
         CHECK(logged == distinct_ids);
     }
 
-    TEST_CASE("StringIntern - deterministic ids keep their fixed values") {
-        dstd::StringIntern intern;
-        intern.enable_deterministic_ids();
-        const dstd::Pair<const char*, std::uint32_t> expected[] = {
-            {"hello", 207805693},
-            {"world", 138242494},
-            {"read", 32689650},
-            {"write", 9196506},
-            {"args.size", 263050526},
-            {"cat", 18633966},
-            {"POSIX", 209986609},
-            {"/UqBWr9S8D8AAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAA"
-             "AAA",
-             259052688},
-        };
-        for (const auto& [text, id] : expected) {
-            CHECK(intern.get_or_insert(text) == id);
-            CHECK(intern.resolve(id) == text);
-        }
-    }
-
-    TEST_CASE("StringIntern - deterministic ids agree under threads") {
-        dstd::StringIntern intern;
-        intern.enable_deterministic_ids();
-        dstd::StringIntern serial;
-        serial.enable_deterministic_ids();
-        constexpr int N = 20000;
-        dstd::Vector<dstd::Thread> threads;
-        for (int t = 0; t < 8; ++t) {
-            threads.emplace_back([&] {
-                for (int i = 0; i < N; ++i)
-                    intern.get_or_insert(dstd::fmt<"det_{}">(i));
-            });
-        }
-        for (auto& th : threads) th.join();
-        for (int i = 0; i < N; ++i) {
-            const auto key = dstd::fmt<"det_{}">(i);
-            CHECK(intern.get_or_insert(key) == serial.get_or_insert(key));
-        }
-        CHECK(intern.entry_count() == static_cast<std::size_t>(N));
-    }
-
-    TEST_CASE("StringIntern - a deterministic id collision is an error") {
-        dstd::StringIntern intern;
-        intern.enable_deterministic_ids();
-        dstd::Vector<dstd::String> kept;
-        bool collided = false;
-        for (int i = 0; i < 2000000 && !collided; ++i) {
-            const auto key = dstd::fmt<"collide_{}">(i);
-            auto id = intern.try_get_or_insert(key);
-            if (id) {
-                kept.push_back(key);
-                continue;
-            }
-            collided = true;
-            CHECK(id.error().condition() == dstd::Condition::InvalidArgument);
-            CHECK(dstd::StringView(id.error().c_str())
-                      .find("deterministic id collision") !=
-                  dstd::StringView::npos);
-        }
-        REQUIRE(collided);
-        for (const auto& key : kept)
-            CHECK(intern.resolve(*intern.try_get_or_insert(key)) == key);
-        CHECK(intern.entry_count() == kept.size());
-    }
-
     TEST_CASE("StringIntern - insert_at_id aliases a known string") {
         dstd::StringIntern intern;
         const auto first = intern.get_or_insert("shared");
@@ -363,7 +338,7 @@ TEST_SUITE("StringIntern") {
         CHECK(intern.resolve(first) == "shared");
         CHECK(intern.resolve(first + 7) == "shared");
         CHECK(intern.get_or_insert("shared") == first);
-        CHECK(intern.size() == first + 8);
+        CHECK(intern.size() == 2);
         const auto next = intern.get_or_insert("after the loaded id");
         CHECK(next != first);
         CHECK(next != first + 7);

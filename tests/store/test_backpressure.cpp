@@ -1,19 +1,28 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/query_budget.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/store/committer.h>
 #include <dftracer/utils/store/data_file.h>
 #include <dftracer/utils/store/fold.h>
 #include <dftracer/utils/store/io_fault.h>
@@ -23,8 +32,10 @@
 #include <dftracer/utils/store/writer_extents.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <memory/fresh_process.h>
 #include <store/test_support.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
 
 #include <algorithm>
@@ -32,6 +43,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <thread>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -239,12 +252,128 @@ void commit_from_one_coroutine(engine::Writer& writer,
     CHECK(errors.load() == 0);
 }
 
+// The first commit of the process starts its I/O threads, whose blocks stay
+// until exit. A case that closes a pool of its own makes one first, outside
+// that pool, so the pool closes with no blocks left.
+void start_io_threads() {
+    dftu_utils_test::ScopedTestDir dir("store_backpressure_warm");
+    auto writer = make_writer(dir, manual_options(EXTENT_BYTES));
+    const engine::NamespaceId space = require_ns(*writer, put_spec("warm", 0));
+    const auto key_of = [](std::size_t k) { return dstd::fmt<"warm-k{}">(k); };
+    const auto value_of = [](std::size_t k) { return dstd::fmt<"warm-{}">(k); };
+    auto taken =
+        writer->commit(raw_batch(*writer, space, file_scope(scope_path(0)),
+                                 RAW_KEYS, RAW_VALUE_BYTES, key_of, value_of));
+    REQUIRE(taken.has_value());
+    REQUIRE(flush_writer(*writer).has_value());
+    close_ok(*writer);
+}
+
 dstd::UniquePtr<engine::Writer> make_pooled_writer(
     const dftu_utils_test::ScopedTestDir& dir,
     const memory::PoolHandle& budget_pool, std::uint64_t quota) {
     memory::detail::Scope pool_scope(*budget_pool.get());
     return make_writer(dir, manual_options(quota));
 }
+
+/// A hard cap that leaves at most @p left bytes of fallible room beside the
+/// backed bytes, and up to HEADROOM more for the fatal allocations. A
+/// reservation meets the fallible room and is not counted in it. Idle pages
+/// go back first. Call settle() right before the step that must meet the cap:
+/// a thread that gives pages back in between makes room, and settle() sets
+/// the cap again from the bytes backed then.
+class CapFilled {
+   public:
+    explicit CapFilled(std::size_t left) : left_(left) {
+        memory::detail::set_fallible_reserve_max(HEADROOM);
+        settle();
+    }
+    ~CapFilled() { lift(); }
+    CapFilled(const CapFilled&) = delete;
+    CapFilled& operator=(const CapFilled&) = delete;
+
+    /// The fallible room left under the cap.
+    std::size_t room() const noexcept {
+        const std::size_t cap = memory::detail::fallible_cap();
+        const std::size_t backed = memory::detail::backed_total();
+        return backed < cap ? cap - backed : 0;
+    }
+
+    void settle() {
+        for (std::size_t round = 0; round < SETTLE_ROUNDS; ++round) {
+            memory::detail::trim(memory::detail::Mode::All);
+            const std::size_t want = memory::detail::backed_total() + left_;
+            // The fallible cap keeps at most HEADROOM below the hard cap, and
+            // less under a small cap: lower the cap until it fits.
+            std::size_t cap = want + HEADROOM;
+            for (std::size_t step = 0; step < SETTLE_ROUNDS; ++step) {
+                const std::size_t fallible =
+                    memory::detail::fallible_cap_for(cap);
+                if (fallible <= want) break;
+                cap -= fallible - want;
+            }
+            memory::Config c;
+            c.hard_cap = cap;
+            memory::configure(c);
+            if (room() <= left_) return;
+        }
+        FAIL("the room under the hard cap did not settle");
+    }
+
+    void lift() {
+        memory::configure(memory::Config{});
+        memory::detail::set_fallible_reserve_max(std::size_t{64} << 20);
+    }
+
+   private:
+    static constexpr std::size_t SETTLE_ROUNDS = 64;
+    static constexpr std::size_t HEADROOM = std::size_t{8} << 20;
+
+    std::size_t left_;
+};
+
+coro::CoroTask<void> hold_worker(std::atomic<int>* arrived,
+                                 std::atomic<bool>* go) {
+    arrived->fetch_add(1, std::memory_order_acq_rel);
+    while (!go->load(std::memory_order_acquire)) std::this_thread::yield();
+    co_return;
+}
+
+/// Keeps every worker of the store runtime in a task while it lives, so no
+/// idle worker gives pages back and makes room under a cap.
+class WorkersHeld {
+   public:
+    WorkersHeld() {
+        constexpr int workers =
+            static_cast<int>(dftu_utils_test::pool_width(RUNTIME_THREADS));
+        for (int i = 0; i < workers; ++i) {
+            handles_.push_back(
+                store_runtime().submit(hold_worker(&arrived_, &go_), "hold"));
+        }
+        const auto deadline = dstd::steady_now() + WAIT_LIMIT;
+        while (arrived_.load(std::memory_order_acquire) < workers &&
+               dstd::steady_now() < deadline) {
+            std::this_thread::yield();
+        }
+        const int arrived = arrived_.load(std::memory_order_acquire);
+        if (arrived != workers) release();
+        REQUIRE(arrived == workers);
+    }
+    ~WorkersHeld() { release(); }
+    WorkersHeld(const WorkersHeld&) = delete;
+    WorkersHeld& operator=(const WorkersHeld&) = delete;
+
+    void release() {
+        go_.store(true, std::memory_order_release);
+        for (TaskHandle& h : handles_) await_handle(h, TASK_LIMIT);
+        handles_.clear();
+    }
+
+   private:
+    std::atomic<int> arrived_{0};
+    std::atomic<bool> go_{false};
+    dstd::Vector<TaskHandle> handles_;
+};
 
 }  // namespace
 
@@ -508,6 +637,7 @@ TEST_CASE("back pressure: the held extent bytes are reserved in the pool") {
     constexpr int BATCHES = SANITIZED ? 2 : 8;
     constexpr std::uint64_t QUOTA = 8 * EXTENT_BYTES;
 
+    start_io_threads();
     dftu_utils_test::ScopedTestDir dir("store_backpressure_budget");
     memory::PoolHandle budget_pool = child_pool("backpressure budget", 0);
     REQUIRE(static_cast<bool>(budget_pool));
@@ -932,4 +1062,336 @@ TEST_CASE("back pressure keeps extents full under steady load") {
     }
     REQUIRE(written > 0);
     CHECK(raw / written >= EXTENT_BYTES / 2);
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+namespace {
+
+engine::Writer* g_drain_writer = nullptr;
+std::atomic<int> g_shown_at_drain{-1};
+
+void note_shown_at_drain() {
+    if (g_drain_writer != nullptr) {
+        g_shown_at_drain.store(g_drain_writer->shown_pending() ? 1 : 0);
+    }
+}
+
+void ask_nothing(void*, coro::Executor&) {}
+
+engine::Writer* g_erase_writer = nullptr;
+std::atomic<int> g_locked_at_erase{-1};
+
+// Asks from another thread: a try_lock of a mutex this thread holds is
+// undefined.
+void note_locked_at_erase() {
+    engine::Writer* writer = g_erase_writer;
+    if (writer == nullptr) return;
+    dstd::Thread asker([writer] {
+        g_locked_at_erase.store(engine::WriterTestHook::locked(*writer) ? 1
+                                                                        : 0);
+    });
+    asker.join();
+}
+
+}  // namespace
+
+// A publish that ends the building copy waits on the writer lock, so it
+// queues its record after the erase, or the erase finds no copy and goes to
+// the fence.
+TEST_CASE(
+    "store writer: a staged erase picks its copy and queues it under one "
+    "writer lock") {
+    dftu_utils_test::ScopedTestDir dir("writer_staged_erase_lock");
+    auto writer = make_writer(dir, manual_options(8 * EXTENT_BYTES));
+    const auto space = add_ns(*writer, put_spec("dftu.test.staged"));
+    const ScopeKey scope = file_scope("/staged");
+    constexpr std::uint64_t BUILD = 7;
+    Batch batch = writer->building_batch(*space, scope, BUILD);
+    batch.put(view_of("k"), view_of("v"));
+    commit_ok(*writer, std::move(batch));
+
+    g_erase_writer = writer.get();
+    engine::g_staged_erase_probe.store(&note_locked_at_erase);
+    auto erased =
+        writer->erase_staged(*space, scope, view_of("k"), view_of("l"), BUILD);
+    engine::g_staged_erase_probe.store(nullptr);
+    g_erase_writer = nullptr;
+    REQUIRE(erased.has_value());
+    CHECK(*erased);
+    CHECK(g_locked_at_erase.load() == 1);
+
+    auto unstaged = writer->erase_staged(*space, file_scope("/other"),
+                                         view_of("k"), view_of("l"), BUILD);
+    REQUIRE(unstaged.has_value());
+    CHECK_FALSE(*unstaged);
+    REQUIRE(close_writer(*writer).has_value());
+}
+
+// The timer's pass writes only records that show nothing. A flush that
+// checks for shown records while that pass runs must still find them.
+TEST_CASE(
+    "store committer: a flush sees shown records that the timer holds between "
+    "drain and requeue") {
+    dftu_utils_test::ScopedTestDir dir("committer_drain_requeue");
+    engine::WriterOptions options = manual_options(8 * EXTENT_BYTES);
+    options.gate.request = &ask_nothing;
+    auto writer = make_writer(dir, options);
+    const auto space = add_ns(*writer, put_spec("dftu.test.drain"));
+    const ScopeKey scope = file_scope("/drain");
+    Batch batch = writer->batch(*space, scope, 0);
+    batch.put(view_of("k"), view_of("v"));
+    REQUIRE(writer->commit(std::move(batch)).has_value());
+    // The settle writes the extent. Its record shows data, so it waits.
+    REQUIRE(store_runtime().submit(writer->settle()).get().has_value());
+    REQUIRE(writer->shown_pending());
+
+    g_drain_writer = writer.get();
+    engine::g_drain_probe.store(&note_shown_at_drain);
+    // A pass of the hidden records, as the timer runs it.
+    auto pass = store_runtime().submit(writer->settle()).get();
+    engine::g_drain_probe.store(nullptr);
+    g_drain_writer = nullptr;
+    REQUIRE(pass.has_value());
+    CHECK(g_shown_at_drain.load() == 1);
+    CHECK(writer->shown_pending());
+    REQUIRE(writer->record_shown().has_value());
+    CHECK_FALSE(writer->shown_pending());
+    REQUIRE(close_writer(*writer).has_value());
+}
+#endif
+
+// The cases under a hard cap each run in a fresh process: the room the cap
+// leaves must not depend on what the tests before them left in the heap.
+// The extent cases make no runtime, so no worker gives pages back.
+
+TEST_CASE("back pressure: the hard cap's refusal charges no extent bytes" *
+          doctest::skip()) {
+    fresh_process::announce();
+    memory::PoolHandle pool = child_pool("cap extents", 0);
+    REQUIRE(static_cast<bool>(pool));
+    engine::WriterExtents extents(EXTENT_BYTES, *pool);
+    // A first take and release make what a take keeps, before the cap.
+    REQUIRE(extents.take(4 * EXTENT_BYTES) ==
+            engine::WriterExtents::Take::TakenOverQuota);
+    extents.release(4 * EXTENT_BYTES);
+    const engine::WriterExtentsCounters warm = extents.counters();
+    {
+        CapFilled cap(16 * 1024);
+        // Within the quota and past it, nothing is held: both meet the cap.
+        cap.settle();
+        CHECK(extents.take(EXTENT_BYTES / 2) ==
+              engine::WriterExtents::Take::OverCap);
+        cap.settle();
+        CHECK(extents.take(4 * EXTENT_BYTES) ==
+              engine::WriterExtents::Take::OverCap);
+        const engine::WriterExtentsCounters refused = extents.counters();
+        CHECK(refused.held == 0);
+        CHECK(refused.peak_held == warm.peak_held);
+        CHECK(refused.busy == 0);
+        CHECK(refused.over_quota == warm.over_quota);
+        CHECK(refused.reserved == 0);
+    }
+    CHECK(extents.take(4 * EXTENT_BYTES) ==
+          engine::WriterExtents::Take::TakenOverQuota);
+    CHECK(extents.counters().over_quota == warm.over_quota + 1);
+    extents.release(4 * EXTENT_BYTES);
+    CHECK(extents.counters().held == 0);
+}
+
+TEST_CASE("back pressure: a hard cap refuses extent bytes held by none") {
+    CHECK(fresh_process::run(
+              "back pressure: the hard cap's refusal charges no extent bytes")
+              .ok());
+}
+
+TEST_CASE("back pressure: the hard cap's refusal with bytes held is OverCap" *
+          doctest::skip()) {
+    fresh_process::announce();
+    memory::PoolHandle pool = child_pool("cap held extents", 0);
+    REQUIRE(static_cast<bool>(pool));
+    engine::WriterExtents extents(EXTENT_BYTES, *pool);
+    // A first take and release make what a take keeps, before the cap.
+    REQUIRE(extents.take(EXTENT_BYTES / 2) ==
+            engine::WriterExtents::Take::Taken);
+    extents.release(EXTENT_BYTES / 2);
+    REQUIRE(extents.take(EXTENT_BYTES / 4) ==
+            engine::WriterExtents::Take::Taken);
+    const engine::WriterExtentsCounters held = extents.counters();
+    {
+        CapFilled cap(16 * 1024);
+        // Within the quota, past the cap's room. A release need not make
+        // room under the cap, so no Busy retry.
+        cap.settle();
+        REQUIRE(cap.room() < EXTENT_BYTES / 2);
+        CHECK(extents.take(EXTENT_BYTES / 2) ==
+              engine::WriterExtents::Take::OverCap);
+        const engine::WriterExtentsCounters refused = extents.counters();
+        CHECK(refused.held == held.held);
+        CHECK(refused.peak_held == held.peak_held);
+        CHECK(refused.busy == held.busy);
+        CHECK(refused.over_quota == held.over_quota);
+        CHECK(refused.reserved == held.reserved);
+        // Past the quota a held writer is Busy: a release makes quota room.
+        CHECK(extents.take(EXTENT_BYTES) == engine::WriterExtents::Take::Busy);
+    }
+    extents.release(EXTENT_BYTES / 4);
+    CHECK(extents.counters().held == 0);
+}
+
+TEST_CASE("back pressure: a hard cap refuses extent bytes beside held ones") {
+    CHECK(
+        fresh_process::run(
+            "back pressure: the hard cap's refusal with bytes held is OverCap")
+            .ok());
+}
+
+TEST_CASE("back pressure: a commit the hard cap refuses changes nothing" *
+          doctest::skip()) {
+    fresh_process::announce();
+    constexpr std::size_t BIG_KEYS = 8;
+    constexpr std::size_t BIG_VALUE_BYTES = 9000;
+
+    dftu_utils_test::ScopedTestDir dir("store_backpressure_cap");
+    auto writer = make_writer(dir, manual_options(EXTENT_BYTES));
+    const engine::NamespaceId space = require_ns(*writer, put_spec("cap", 0));
+    const ScopeKey scope = file_scope(scope_path(0));
+    const auto key_of = [](std::size_t k) { return dstd::fmt<"cap-k{}">(k); };
+    const auto value_of = [](std::size_t k) { return dstd::fmt<"cap-{}">(k); };
+
+    // A commit that is taken and flushed makes what a commit keeps, before
+    // the cap.
+    {
+        const auto warm_key = [](std::size_t k) {
+            return dstd::fmt<"warm-k{}">(k);
+        };
+        auto warm = writer->commit(raw_batch(
+            *writer, space, scope, 1, RAW_VALUE_BYTES, warm_key, value_of));
+        REQUIRE(warm.has_value());
+        REQUIRE(flush_writer(*writer).has_value());
+    }
+    const engine::WriterExtentsCounters warm =
+        engine::WriterTestHook::extents(*writer);
+    REQUIRE(warm.held == 0);
+
+    {
+        WorkersHeld held;
+        CapFilled cap(16 * 1024);
+        Batch batch = raw_batch(*writer, space, scope, BIG_KEYS,
+                                BIG_VALUE_BYTES, key_of, value_of);
+        cap.settle();
+        REQUIRE(cap.room() < EXTENT_BYTES);
+        auto refused = writer->commit(std::move(batch));
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().is(dstd::Condition::OutOfMemory));
+        const engine::WriterExtentsCounters counters =
+            engine::WriterTestHook::extents(*writer);
+        CHECK(counters.held == 0);
+        CHECK(counters.peak_held == warm.peak_held);
+        CHECK(counters.busy == warm.busy);
+        CHECK(counters.over_quota == warm.over_quota);
+        CHECK(counters.reserved == 0);
+    }
+
+    auto taken = writer->commit(raw_batch(*writer, space, scope, BIG_KEYS,
+                                          BIG_VALUE_BYTES, key_of, value_of));
+    REQUIRE(taken.has_value());
+    CHECK(engine::WriterTestHook::extents(*writer).over_quota ==
+          warm.over_quota + 1);
+    close_ok(*writer);
+
+    auto snapshot = open_snapshot(dir.path());
+    for (std::size_t k = 0; k < BIG_KEYS; ++k) {
+        check_text(*snapshot, put_spec("cap", 0), scope, key_of(k),
+                   padded(value_of(k), BIG_VALUE_BYTES));
+    }
+}
+
+TEST_CASE("back pressure: a commit past the hard cap changes nothing") {
+    CHECK(fresh_process::run(
+              "back pressure: a commit the hard cap refuses changes nothing")
+              .ok());
+}
+
+TEST_CASE(
+    "back pressure: two query budgets and a writer stay under their pool") {
+    constexpr std::uint64_t QUOTA = 8 * EXTENT_BYTES;
+    constexpr std::size_t MIB = std::size_t{1} << 20;
+    constexpr std::size_t STEP = common::QUERY_ROOM_STEP;
+    constexpr std::size_t STATE = 40 * MIB;
+    // Each budget's first step and room for the writer, which the pool above
+    // counts in whole mebibytes.
+    constexpr std::size_t LIMIT = 2 * STEP + 4 * MIB;
+
+    start_io_threads();
+    dftu_utils_test::ScopedTestDir dir("store_backpressure_budgets");
+    memory::PoolHandle parent = child_pool("budgets and writer", LIMIT);
+    REQUIRE(static_cast<bool>(parent));
+    {
+        dstd::Optional<memory::detail::Scope> pool_scope;
+        pool_scope.emplace(*parent);
+        auto left = common::QueryBudget::open(0, 1);
+        auto right = common::QueryBudget::open(0, 1);
+        REQUIRE(left.has_value());
+        REQUIRE(right.has_value());
+        auto left_grant = (*left)->grant("left", nullptr);
+        auto right_grant = (*right)->grant("right", nullptr);
+        REQUIRE(left_grant.has_value());
+        REQUIRE(right_grant.has_value());
+        CHECK(parent->reserved() == 2 * STEP);
+
+        // State on real blocks: the budget rooms count it once and the
+        // blocks are not counted again.
+        dstd::Vector<common::Charge> charges;
+        dstd::Vector<void*> blocks;
+        for (common::Grant* g : {left_grant->get(), right_grant->get()}) {
+            auto charge = g->worker(0).try_grow(STATE);
+            REQUIRE(charge.has_value());
+            auto block = charge->allocate(64);
+            REQUIRE(block.has_value());
+            std::memset(*block, 1, STATE);
+            blocks.push_back(*block);
+            charges.push_back(std::move(*charge));
+        }
+        CHECK(parent->reserved() == 2 * STEP);
+        CHECK(parent->live() >= 2 * STATE);
+        // The writer keeps the pool it was made in; its commits run outside
+        // the scope, so blocks the store keeps for the process stay out.
+        pool_scope.reset();
+
+        auto writer = make_pooled_writer(dir, parent, QUOTA);
+        const engine::NamespaceId space =
+            require_ns(*writer, put_spec("budgets", 0));
+        const ScopeKey scope = file_scope(scope_path(0));
+        const auto key_of = [](std::size_t k) {
+            return dstd::fmt<"budgets-k{}">(k);
+        };
+        const auto value_of = [](std::size_t k) {
+            return dstd::fmt<"budgets-{}">(k);
+        };
+        auto taken =
+            writer->commit(raw_batch(*writer, space, scope, RAW_KEYS,
+                                     RAW_VALUE_BYTES, key_of, value_of));
+        REQUIRE(taken.has_value());
+        // The writer holds its extents beside both rooms, all under the
+        // limit.
+        CHECK(engine::WriterTestHook::extents(*writer).held > 0);
+        CHECK(parent->reserved() > 2 * STEP);
+        CHECK(parent->reserved() <= LIMIT);
+
+        // A second step for either budget does not fit beside the others.
+        auto more = (*left_grant)->worker(0).try_grow(STEP);
+        REQUIRE_FALSE(more.has_value());
+        CHECK(more.error() == common::Refusal::PoolFailure);
+        CHECK((*left)->total() == STATE);
+        CHECK(parent->reserved() <= LIMIT);
+
+        REQUIRE(flush_writer(*writer).has_value());
+        close_ok(*writer);
+        for (std::size_t i = 0; i < blocks.size(); ++i)
+            memory::detail::deallocate(blocks[i], STATE);
+        charges.clear();
+        CHECK((*left)->total() == 0);
+        CHECK((*right)->total() == 0);
+    }
+    CHECK(parent->reserved() == 0);
 }

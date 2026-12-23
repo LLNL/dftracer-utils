@@ -7,6 +7,8 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/combinators.h>
 #include <dftracer/utils/coro/detail/coro.h>
+#include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -16,15 +18,20 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
+#include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <dftracer/utils/runtime/scheduler/watchdog.h>
 #include <dftracer/utils/runtime/spawn_detached.h>
 #include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 
@@ -193,6 +200,8 @@ void Runtime::wait_all() {
         futures = std::move(outstanding_futures_);
         outstanding_futures_.clear();
     }
+    // Waits only: a task that a shutdown dropped left its future with no value.
+    coro::BlockingRegion block;
     for (auto& f : futures) {
         f.wait();
     }
@@ -305,16 +314,34 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void unlock_default_after_fork() {
     g_default_mtx.unlock();
 }
 DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void drop_inherited_default() {
+    // Parked in static storage and never destroyed. Allocates nothing: the
+    // heap's own child handlers can still have to run.
     if (g_default_runtime) {
-        static auto* inherited = new dstd::Vector<dstd::SharedPtr<Runtime>>();
-        inherited->push_back(std::move(g_default_runtime));
+        alignas(dstd::SharedPtr<Runtime>) static std::byte
+            inherited[sizeof(dstd::SharedPtr<Runtime>)];
+        std::construct_at(
+            reinterpret_cast<dstd::SharedPtr<Runtime>*>(inherited),
+            std::move(g_default_runtime));
     }
+    // The child of a worker is no worker: nothing runs the pool it names.
+    coro::Executor::set_current(nullptr);
+    set_current_worker_context(nullptr);
     g_default_mtx.unlock();
 }
 
-[[maybe_unused]] const bool FORK_HANDLER_REGISTERED =
-    ::pthread_atfork(lock_default_for_fork, unlock_default_after_fork,
-                     drop_inherited_default) == 0;
+// A holder of the runtime lock allocates, so a fork takes that lock before the
+// heap's: the heap registers first, and prepare handlers run last registered
+// first. At load, so no fork meets a half-made registration.
+[[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
+    memory::detail::install_fork_hooks();
+    if (::pthread_atfork(lock_default_for_fork, unlock_default_after_fork,
+                         drop_inherited_default) != 0) {
+        DFTRACER_UTILS_LOG_ERROR("{}",
+                                 "runtime: cannot register the fork handler");
+        std::abort();
+    }
+    return true;
+}();
 
 ExecutorConfig config_of(const RuntimeSettings& settings) {
     ExecutorConfig cfg;
@@ -410,6 +437,12 @@ dstd::SharedPtr<Runtime> peek_default_runtime() {
     return g_default_runtime;
 }
 
+std::size_t default_runtime_threads() {
+    std::lock_guard<std::mutex> lock(g_default_mtx);
+    return g_default_runtime ? g_default_runtime->threads()
+                             : resolve_threads(0);
+}
+
 namespace {
 
 bool executor_stopping(coro::Executor* executor) noexcept {
@@ -443,6 +476,16 @@ bool spawn_detached(coro::Executor* executor, coro::CoroTask<void> task) {
 bool& detail::parallel_region_flag() {
     thread_local bool flag = false;
     return flag;
+}
+
+void detail::post_helper(coro::Executor& executor,
+                         std::coroutine_handle<> helper) {
+    if (const coro::CoroutineHooks* hooks = coro::coroutine_hooks())
+        [[unlikely]] {
+        hooks->enqueue(hooks->user, helper.address(),
+                       coro::CoroutineOrigin::Spawn);
+    }
+    executor.post_yield(helper);
 }
 
 }  // namespace dftracer::utils

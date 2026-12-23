@@ -119,14 +119,13 @@ class JsonParser {
     void rewind();
 
     /**
-     * @brief The text of the parsed line, as the document holds it.
+     * @brief The text of the document, the bytes its values point into.
      *
-     * Points into the parser's own padded copy, the buffer that the values of
-     * the document point into. Valid until the next parse() call.
+     * The parser's own padded copy of a parsed line, or the text a borrowed
+     * document was read from. Valid until the next parse() or
+     * set_borrowed_document() call.
      */
-    dstd::StringView text() const noexcept {
-        return dstd::StringView(padbuf_.data(), length_);
-    }
+    dstd::StringView text() const noexcept { return text_; }
 
     /**
      * @brief Get raw document for advanced usage.
@@ -137,16 +136,17 @@ class JsonParser {
      * @brief Borrow an externally-owned parsed document.
      *
      * After this call, for_each_field/rewind/get_* operate on the borrowed
-     * reference. The caller must keep the underlying document alive until
-     * another parse() / set_borrowed_document() call. Intended for bridging
-     * a document_reference from a line-by-line read to consumers that accept a
-     * JsonParser&.
+     * reference. `text` is the text the document was read from, the bytes its
+     * values point into, so a lookup can find a name spelled with an escape.
+     * The caller must keep both alive until another parse() /
+     * set_borrowed_document() call. Intended for bridging a document_reference
+     * from a line-by-line read to consumers that accept a JsonParser&.
      */
-    void set_borrowed_document(
-        simdjson::ondemand::document_reference ref) noexcept {
+    void set_borrowed_document(simdjson::ondemand::document_reference ref,
+                               dstd::StringView text) noexcept {
         active_ = ref;
+        text_ = text;
         valid_ = true;
-        borrowed_ = true;
     }
 
    private:
@@ -155,9 +155,13 @@ class JsonParser {
         padbuf_;  ///< reused across parse() calls; grows to fit + padding
     simdjson::ondemand::document doc_;
     simdjson::ondemand::document_reference active_;
-    std::size_t length_ = 0;
+    dstd::StringView text_;
     bool valid_ = false;
-    bool borrowed_ = false;
+
+    // The first member of the root named `key` once its name is unescaped, as
+    // a DOM parse picks it.
+    simdjson::simdjson_result<simdjson::ondemand::value> field(
+        dstd::StringView key);
 
     // A read error abandons the document, and any later read of it would crash.
     bool readable() {
@@ -192,7 +196,7 @@ template <typename Fn>
 bool JsonParser::for_each_field(dstd::StringView object_key, Fn&& fn) {
     if (!readable()) return false;
 
-    auto nested_result = active_[object_key].get_object();
+    auto nested_result = field(object_key).get_object();
     if (nested_result.error()) return false;
 
     for (auto field : nested_result.value_unsafe()) {

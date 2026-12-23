@@ -5,6 +5,8 @@ raw scan, and name, percentile, skew and group-key resolution."""
 
 import dataclasses
 import gzip
+import subprocess
+import sys
 
 import pytest
 
@@ -518,3 +520,55 @@ def test_group_key_transform_applies_on_both_read_paths(tmp_path):
         return sorted(df[df.columns[0]].tolist()), int(df["count"].sum())
 
     assert group(scan_idx) == group(tier_idx)
+
+
+# Eight traces whose dur ties often; the first row of the top dur in input
+# order is the answer, read cold and from an index, three times each.
+_TRANSFORM_ARGMAX = """
+import gzip, os, shutil, sys
+from dftracer.utils.trace import TraceViewer
+
+root = sys.argv[1]
+os.makedirs(root)
+DIRS = ["/data/a", "/data/b", "/data/c"]
+best = {}
+paths = []
+for fi in range(8):
+    p = os.path.join(root, "t%d.pfw.gz" % fi)
+    with gzip.open(p, "wt") as f:
+        f.write("[\\n")
+        for i, d in enumerate(DIRS):
+            f.write('{"name":"FH","ph":"M","pid":%d,"tid":1,"args":{"name":"%s/f%d.npz",'
+                    '"value":"h%d_%d"}}\\n' % (fi, d, fi, fi, i))
+        for j in range(20000):
+            i = (j * 7 + fi) % 3
+            dur = 13 if j % 997 == 5 else 1 + j % 12
+            k = fi * 100000 + j
+            f.write('{"id":%d,"name":"read","cat":"POSIX","pid":%d,"tid":1,"ts":%d,"dur":%d,'
+                    '"ph":"X","args":{"fhash":"h%d_%d","k":%d}}\\n' % (j, fi, j, dur, fi, i, k))
+            if DIRS[i] not in best or dur > best[DIRS[i]][0]:
+                best[DIRS[i]] = (dur, k)
+    paths.append(p)
+want = {d: str(v[1]) for d, v in best.items()}
+for idx in (None, os.path.join(root, "idx")):
+    for _ in range(3):
+        tv = TraceViewer(paths, index_dir=idx) if idx else TraceViewer(paths)
+        rows = tv.group_by("dirname(file_path)").agg("argmax:args.k:dur").collect().to_dicts()
+        got = {r["file_path"]: str(r["argmax_args.k"]) for r in rows}
+        assert got == want, (idx, got, want)
+        if idx is None:
+            shutil.rmtree(os.path.join(root, ".dftindex"), ignore_errors=True)
+"""
+
+
+def test_a_row_pick_on_a_transformed_key_takes_the_first_tied_row_in_input_order(tmp_path):
+    # In a child process, so a crash fails the test and not the run.
+    script = tmp_path / "probe.py"
+    script.write_text(_TRANSFORM_ARGMAX)
+    run = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "t")],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert run.returncode == 0, run.stderr[-3000:]

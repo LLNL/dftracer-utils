@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
@@ -424,7 +425,8 @@ class MetadataRecords final : public Condition {
         for (auto c : candidates) {
             const auto it = meta_.find(c);
             if (it == meta_.end() ||
-                may_hold(it->second, leaf, dstd::String(field->path)))
+                may_hold(it->second, leaf,
+                         common::decode_column_key(field->path, true)))
                 out.insert(c);
         }
         return out;
@@ -523,14 +525,7 @@ dstd::Optional<dstd::String> exists_path(const duql::detail::QueryNode& node) {
     if (!call || call->fn != duql::Fn::Exists) return dstd::nullopt;
     const auto* field = std::get_if<duql::TField>(&call->args[0]->node);
     if (!field) return dstd::nullopt;
-    dstd::String out;
-    for (const char c : field->base) {
-        if (c == '[')
-            out += '.';
-        else if (c != ']')
-            out += c;
-    }
-    return out;
+    return common::decode_column_key(field->base, true);
 }
 
 // Whether `p` lies below `base`.

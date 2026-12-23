@@ -22,7 +22,9 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
@@ -48,9 +50,12 @@ constexpr std::int64_t ROWS = std::int64_t{1} << 21;
 constexpr std::int64_t GROUPS = 300;
 // Each capped run raises the budget to the cap, so the cap alone refuses: the
 // default budget, a third of the available memory, is below the larger caps on
-// a small host. A cap sweep ends this many folds after the first: a larger cap
-// folds the same way and only runs the whole op again. Valgrind, many times
-// slower, ends at the first fold.
+// a small host. A cap adds to backed_total(), the count it is checked against.
+// The system backend's stats leave out the header of each block.
+
+// A cap sweep ends this many folds after the first: a larger cap folds the same
+// way and only runs the whole op again. Valgrind, many times slower, ends at
+// the first fold.
 constexpr std::size_t FOLDS_PAST = DFTRACER_UTILS_VALGRIND_SCALE_MIN(3, 3, 1);
 // Valgrind runs the sweeps that allocate a lot on an eighth of the rows.
 #ifdef DFTRACER_UTILS_VALGRIND_MODE
@@ -104,10 +109,7 @@ dstd::Vector<AggSpec> chunked_specs() {
     specs[0].out = "sum_v";
     specs[1].op = AggOp::Mean;
     specs[1].out = "mean_v";
-    for (AggSpec& sp : specs) {
-        sp.value_col = 0;
-        sp.sum_order = SumOrder::Chunked;
-    }
+    for (AggSpec& sp : specs) sp.value_col = 0;
     return specs;
 }
 
@@ -121,31 +123,18 @@ dstd::Result<dstd::Optional<DataFrame>> try_kept(const Series& key,
     return group_agg_kept(keys, values, std::move(specs), names, mask);
 }
 
-DataFrame kept(const Series& mask, const Series* key = nullptr) {
-    const Input& in = input();
-    auto out = dftu_utils_test::ok(
-        try_kept(key ? *key : in.k, in.v, chunked_specs(), mask));
-    REQUIRE(out.has_value());
-    return std::move(*out);
-}
-
 // The fold of a filtered frame, whose columns are views of the kept rows.
-DataFrame filtered_fold(const Series& key, const Series& mask) {
+DataFrame filtered_fold(const Series& key, const Series& mask,
+                        const Series& value = input().v) {
     DataFrame frame;
     frame.names = dstd::make_shared_strings({"k", "v"});
     frame.columns.push_back(key.share());
-    frame.columns.push_back(input().v.share());
+    frame.columns.push_back(value.share());
     const DataFrame filtered = frame.filter(mask);
     const dstd::Vector<const Series*> keys{&filtered.columns[0]};
     const dstd::Vector<const Series*> values{&filtered.columns[1]};
     const dstd::Vector<dstd::String> names{"k"};
     return dftu_utils_test::ok(group_agg(keys, values, chunked_specs(), names));
-}
-
-// The fused fold of a frame that has the memory it needs.
-template <class... A>
-dstd::Optional<DataFrame> fused(A&&... a) {
-    return dftu_utils_test::ok(group_agg_where(std::forward<A>(a)...));
 }
 
 // Whether two columns hold the same cells, bit for bit: the same nulls, the
@@ -180,9 +169,6 @@ bool same_bits(const Series& x, const Series& y) {
                                  static_cast<std::size_t>(n) * *w) == 0;
 }
 
-// The groups of `want` (keyed by its first column, Int64 or text) in `got`,
-// in any row order, with each Float64 equal to a few units in its last
-// place: a plan that spills adds its parts in another order.
 dstd::String key_text(const Series& k, std::int64_t r) {
     if (k.type() == TypeId::Int64)
         return dstd::to_string(k.data<std::int64_t>()[r]);
@@ -203,6 +189,31 @@ dstd::Vector<dstd::String> list_items(const Series& list, std::int64_t r) {
     return out;
 }
 
+// The row of `want` with the key of each row of `got`, two key readers of `n`
+// rows each. None when a key is missing or comes twice, which would hide one
+// that is missing.
+template <class Got, class Want>
+dstd::Optional<dstd::Vector<std::int64_t>> match_rows(std::int64_t n, Got got,
+                                                      Want want) {
+    dstd::HashMap<decltype(want(n)), std::int64_t> row_of;
+    row_of.reserve(static_cast<std::size_t>(n));
+    for (std::int64_t r = 0; r < n; ++r) row_of[want(r)] = r;
+    dstd::Vector<std::uint8_t> seen(static_cast<std::size_t>(n), 0);
+    dstd::Vector<std::int64_t> rows(static_cast<std::size_t>(n));
+    for (std::int64_t r = 0; r < n; ++r) {
+        const auto at = row_of.find(got(r));
+        if (at == row_of.end()) return {};
+        const auto q = static_cast<std::size_t>(at->second);
+        if (seen[q]) return {};
+        seen[q] = 1;
+        rows[static_cast<std::size_t>(r)] = at->second;
+    }
+    return rows;
+}
+
+// The groups of `want` (keyed by its first column, Int64 or text) in `got`,
+// in any row order, with each Float64 equal to a few units in its last
+// place: a plan that spills adds its parts in another order.
 bool same_to_rounding(const DataFrame& got, const DataFrame& want) {
     const std::int64_t n = want.num_rows();
     if (got.num_rows() != n || got.columns.size() != want.columns.size())
@@ -210,24 +221,27 @@ bool same_to_rounding(const DataFrame& got, const DataFrame& want) {
     const Series gk = got.columns[0].materialize();
     const Series wk = want.columns[0].materialize();
     if (gk.type() != wk.type()) return false;
-    dstd::HashMap<dstd::String, std::int64_t> row_of;
-    for (std::int64_t r = 0; r < n; ++r) row_of[key_text(wk, r)] = r;
-    // Each group once: a key twice would hide one that is missing.
-    dstd::Vector<std::uint8_t> seen(static_cast<std::size_t>(n), 0);
-    for (std::int64_t r = 0; r < n; ++r) {
-        const auto at = row_of.find(key_text(gk, r));
-        if (at == row_of.end() || seen[static_cast<std::size_t>(at->second)])
-            return false;
-        seen[static_cast<std::size_t>(at->second)] = 1;
-    }
+    const auto rows = [&] {
+        if (wk.type() == TypeId::Int64)
+            return match_rows(
+                n,
+                [keys = gk.data<std::int64_t>()](std::int64_t r) {
+                    return keys[r];
+                },
+                [keys = wk.data<std::int64_t>()](std::int64_t r) {
+                    return keys[r];
+                });
+        return match_rows(
+            n, [&gk](std::int64_t r) { return gk.string_at(r); },
+            [&wk](std::int64_t r) { return wk.string_at(r); });
+    }();
+    if (!rows) return false;
     for (std::size_t c = 1; c < want.columns.size(); ++c) {
         const Series g = got.columns[c].materialize();
         const Series w = want.columns[c].materialize();
         if (g.type() != w.type()) return false;
         for (std::int64_t r = 0; r < n; ++r) {
-            const auto at = row_of.find(key_text(gk, r));
-            if (at == row_of.end()) return false;
-            const std::int64_t q = at->second;
+            const std::int64_t q = (*rows)[static_cast<std::size_t>(r)];
             if (g.is_null(r) != w.is_null(q)) return false;
             if (g.is_null(r)) continue;
             if (g.type() == TypeId::Float64) {
@@ -254,86 +268,18 @@ bool same_to_rounding(const DataFrame& got, const DataFrame& want) {
 
 }  // namespace
 
-// First in the file, so no earlier fold left a slab in the heap's cache.
-TEST_CASE("a fold with the compare inside gives way when the heap is capped") {
-    constexpr std::int64_t N = std::int64_t{1} << 21;
-    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(N));
-    dstd::Vector<double> v(static_cast<std::size_t>(N), 1.0);
-    for (std::int64_t r = 0; r < N; ++r) k[static_cast<std::size_t>(r)] = r % 7;
-    const Series key = Series::flat_i64(k.data(), N);
-    const Series value = Series::flat_f64(v.data(), N);
-    const dstd::Vector<const Series*> keys{&key};
-    const dstd::Vector<const Series*> values{&value};
-    const dstd::Vector<dstd::String> names{"k"};
-    dstd::Vector<AggSpec> specs(1);
-    specs[0].op = AggOp::Sum;
-    specs[0].out = "sum_v";
-    specs[0].value_col = 0;
-    specs[0].sum_order = SumOrder::Chunked;
-    // The slab asks the system for new memory, which the cap refuses even
-    // for one chunk: the fold says so and the process goes on.
-    memory::Config capped;
-    capped.hard_cap = 1;
-    memory::configure(capped);
-    const auto refused =
-        group_agg_where(keys, values, specs, names, value, CmpOp::Gt,
-                        Scalar{dataframe::detail::expr_scalar_d(0.0)});
-    memory::configure(memory::Config{});
-    REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().condition() == dstd::Condition::OutOfMemory);
-    CHECK(fused(keys, values, specs, names, value, CmpOp::Gt,
-                Scalar{dataframe::detail::expr_scalar_d(0.0)})
-              .has_value());
-}
-
-TEST_CASE("a group fold over kept rows has the bits of a filter first") {
+TEST_CASE("a group fold over kept rows gives way to a filter first") {
+    // No route folds over kept rows: a mask and key that once fit take the
+    // filter route too. The lazy cases below check its values bit for bit.
     const Input& in = input();
-    for (const Series* key : {&in.k, &in.kn}) {
+    const Series narrow = in.kn.cast(TypeId::Int32);
+    for (const Series* key : {&in.k, &in.kn, &narrow}) {
         for (double cut : {0.3, 0.9}) {
             CAPTURE(cut);
-            CAPTURE(key == &in.kn);
-            const Series mask = in.w.lt(cut);
-            const DataFrame got = kept(mask, key);
-            const DataFrame want = filtered_fold(*key, mask);
-            REQUIRE(got.num_rows() == want.num_rows());
-            CHECK(got.num_rows() >= GROUPS);
-            for (std::size_t c = 0; c < 3; ++c) {
-                CAPTURE(c);
-                CHECK(same_bits(got.columns[c], want.columns[c]));
-            }
+            auto got = dftu_utils_test::ok(
+                try_kept(*key, in.v, chunked_specs(), in.w.lt(cut)));
+            CHECK_FALSE(got.has_value());
         }
-    }
-}
-
-TEST_CASE("a group fold over kept rows keeps a narrow key's type") {
-    const Input& in = input();
-    const Series key = in.kn.cast(TypeId::Int32);
-    REQUIRE(key.type() == TypeId::Int32);
-    const Series mask = in.w.lt(0.5);
-    auto got = dftu_utils_test::ok(try_kept(key, in.v, chunked_specs(), mask));
-    REQUIRE(got.has_value());
-    const DataFrame want = filtered_fold(key, mask);
-    CHECK(got->columns[0].type() == TypeId::Int32);
-    CHECK(want.columns[0].type() == TypeId::Int32);
-    REQUIRE(got->num_rows() == want.num_rows());
-    for (std::size_t c = 0; c < 3; ++c) {
-        CAPTURE(c);
-        CHECK(same_bits(got->columns[c], want.columns[c]));
-    }
-}
-
-TEST_CASE("a group fold over kept rows gives the same bits each run") {
-    // The chunks follow the rows and groups, not the scheduling.
-    const Series mask = input().w.lt(0.5);
-    const DataFrame first = kept(mask);
-    for (int run = 0; run < 4; ++run) {
-        const DataFrame again = kept(mask);
-        REQUIRE(first.num_rows() == again.num_rows());
-        for (std::size_t c = 0; c < 3; ++c)
-            CHECK(std::memcmp(first.columns[c].data<std::uint8_t>(),
-                              again.columns[c].data<std::uint8_t>(),
-                              static_cast<std::size_t>(first.num_rows()) * 8) ==
-                  0);
     }
 }
 
@@ -346,10 +292,6 @@ TEST_CASE("a mask or a value the route does not fit takes the filter route") {
     const Series nullable = in.v.lt(0.0);
     REQUIRE(nullable.null_count() > 0);
     CHECK(refused(try_kept(in.k, in.v, chunked_specs(), nullable)));
-    // A row-order sum keeps the pandas bits of the filtered frame.
-    dstd::Vector<AggSpec> row_order = chunked_specs();
-    for (AggSpec& sp : row_order) sp.sum_order = SumOrder::Row;
-    CHECK(refused(try_kept(in.k, in.v, std::move(row_order), in.w.lt(0.5))));
     // No mask, no row kept, a mask that is no Bool, or one of another length.
     CHECK(refused(try_kept(in.k, in.v, chunked_specs(), Series{})));
     CHECK(refused(try_kept(in.k, in.v, chunked_specs(), in.w.lt(-1.0))));
@@ -362,18 +304,35 @@ TEST_CASE("a mask or a value the route does not fit takes the filter route") {
 
 namespace {
 
-dstd::Optional<DataFrame> where(const Series& key, const Series& x, CmpOp op,
-                                double rhs, dstd::Vector<AggSpec> specs) {
-    const dstd::Vector<const Series*> keys{&key};
-    const dstd::Vector<const Series*> values{&input().v};
-    const dstd::Vector<dstd::String> names{"k"};
-    return fused(keys, values, specs, names, x, op,
-                 Scalar{dataframe::detail::expr_scalar_d(rhs)});
+// The lazy plan of a compare filter that a group sum and mean by `key` read
+// next, its columns materialized.
+DataFrame lazy_where(const Series& key, const Series& value, const Series& x,
+                     CmpOp op, Scalar rhs) {
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "v", "w"});
+    frame.columns.push_back(key.share());
+    frame.columns.push_back(value.share());
+    frame.columns.push_back(x.share());
+    dstd::Vector<GroupAgg> aggs(2);
+    aggs[0] = GroupAgg{Agg::Sum, "v", "sum_v"};
+    aggs[1] = GroupAgg{Agg::Mean, "v", "mean_v"};
+    const LazyFrame plan = frame.lazy()
+                               .filter(expr_cmp(op, col(2), rhs))
+                               .group_by("k", std::move(aggs));
+    DataFrame out = dftu_utils_test::ok(
+        dftracer::utils::default_runtime().submit(plan.collect()).get());
+    for (Series& c : out.columns) c = c.materialize();
+    return out;
+}
+
+DataFrame lazy_where(const Series& key, const Series& x, CmpOp op, double rhs) {
+    return lazy_where(key, input().v, x, op,
+                      Scalar{dataframe::detail::expr_scalar_d(rhs)});
 }
 
 }  // namespace
 
-TEST_CASE("a fold with the compare inside matches a filter first") {
+TEST_CASE("a lazy compare filter into a group sum matches a filter first") {
     const Input& in = input();
     struct Case {
         CmpOp op;
@@ -387,90 +346,28 @@ TEST_CASE("a fold with the compare inside matches a filter first") {
         for (const Case& cs : cases) {
             CAPTURE(key == &in.kn);
             CAPTURE(static_cast<int>(cs.op));
-            const auto got = where(*key, in.w, cs.op, 0.3, chunked_specs());
-            REQUIRE(got.has_value());
-            const DataFrame want = filtered_fold(*key, cs.mask);
-            REQUIRE(got->num_rows() == want.num_rows());
-            for (std::int64_t r = 0; r < want.num_rows(); ++r) {
-                CAPTURE(r);
-                CHECK(got->columns[0].is_null(r) == want.columns[0].is_null(r));
-                if (!want.columns[0].is_null(r))
-                    CHECK(got->columns[0].data<std::int64_t>()[r] ==
-                          want.columns[0].data<std::int64_t>()[r]);
-                for (std::size_t c = 1; c < 3; ++c) {
-                    CHECK(got->columns[c].is_null(r) ==
-                          want.columns[c].is_null(r));
-                    const double g = got->columns[c].data<double>()[r];
-                    const double w = want.columns[c].data<double>()[r];
-                    CHECK(std::fabs(g - w) <= 1e-9 * std::fabs(w) + 1e-9);
-                }
-            }
+            const DataFrame got = lazy_where(*key, in.w, cs.op, 0.3);
+            const DataFrame want = filtered_fold(*key, cs.mask, in.v);
+            REQUIRE(got.num_rows() == want.num_rows());
+            for (std::size_t c = 0; c < 3; ++c)
+                CHECK(same_bits(got.columns[c], want.columns[c]));
         }
 }
 
-TEST_CASE("a fold with the compare inside gives the same bits each run") {
+TEST_CASE("a lazy compare filter into a group sum gives the same bits") {
     const Input& in = input();
     for (const Series* key : {&in.k, &in.kn}) {
         CAPTURE(key == &in.kn);
-        const auto first = where(*key, in.w, CmpOp::Ge, 0.5, chunked_specs());
-        REQUIRE(first.has_value());
+        const DataFrame first = lazy_where(*key, in.w, CmpOp::Ge, 0.5);
         for (int run = 0; run < 4; ++run) {
-            const auto again =
-                where(*key, in.w, CmpOp::Ge, 0.5, chunked_specs());
-            REQUIRE(again.has_value());
+            const DataFrame again = lazy_where(*key, in.w, CmpOp::Ge, 0.5);
             for (std::size_t c = 0; c < 3; ++c)
-                CHECK(same_bits(first->columns[c], again->columns[c]));
+                CHECK(same_bits(first.columns[c], again.columns[c]));
         }
     }
 }
 
-TEST_CASE("a fold with the compare inside grows its windows down and up") {
-    // Keys that fall row by row move each window down in large steps, and a
-    // high key on every seventh row then grows it up.
-    const Input& in = input();
-    constexpr std::int64_t KEYS = 40000;
-    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(ROWS));
-    for (std::int64_t r = 0; r < ROWS; ++r)
-        k[static_cast<std::size_t>(r)] =
-            r % 7 == 6 ? KEYS + 10000 + r % 10 : KEYS - 1 - r % KEYS;
-    const Series key = Series::flat_i64(k.data(), ROWS);
-    const auto got = where(key, in.w, CmpOp::Lt, 0.5, chunked_specs());
-    REQUIRE(got.has_value());
-    const DataFrame want = filtered_fold(key, in.w.lt(0.5));
-    REQUIRE(got->num_rows() == want.num_rows());
-    for (std::int64_t r = 0; r < want.num_rows(); ++r) {
-        CAPTURE(r);
-        CHECK(got->columns[0].data<std::int64_t>()[r] ==
-              want.columns[0].data<std::int64_t>()[r]);
-        for (std::size_t c = 1; c < 3; ++c) {
-            CHECK(got->columns[c].is_null(r) == want.columns[c].is_null(r));
-            if (want.columns[c].is_null(r)) continue;
-            const double g = got->columns[c].data<double>()[r];
-            const double w = want.columns[c].data<double>()[r];
-            CHECK(std::fabs(g - w) <= 1e-9 * std::fabs(w) + 1e-9);
-        }
-    }
-}
-
-TEST_CASE("a fold with the compare inside refuses what it does not fold") {
-    const Input& in = input();
-    // An equality compare, a Float64 key, a row-order sum.
-    CHECK_FALSE(where(in.k, in.w, CmpOp::Eq, 0.5, chunked_specs()).has_value());
-    CHECK_FALSE(where(in.w, in.w, CmpOp::Lt, 0.5, chunked_specs()).has_value());
-    dstd::Vector<AggSpec> row_order = chunked_specs();
-    for (AggSpec& sp : row_order) sp.sum_order = SumOrder::Row;
-    CHECK_FALSE(
-        where(in.k, in.w, CmpOp::Lt, 0.5, std::move(row_order)).has_value());
-    // Keys spread past a chunk's share of the table bound.
-    dstd::Vector<std::int64_t> wide(static_cast<std::size_t>(ROWS));
-    for (std::int64_t r = 0; r < ROWS; ++r)
-        wide[static_cast<std::size_t>(r)] = r * 1000;
-    const Series spread = Series::flat_i64(wide.data(), ROWS);
-    CHECK_FALSE(
-        where(spread, in.w, CmpOp::Lt, 0.5, chunked_specs()).has_value());
-}
-
-TEST_CASE("a fold with the compare inside keeps null groups and drops NaN") {
+TEST_CASE("a lazy compare filter into a group sum keeps null groups") {
     // Group 49 has no value on any row, group 48 has x on the bound itself,
     // and a NaN or null x fails the compare.
     constexpr std::int64_t KEYS = 50;
@@ -497,13 +394,6 @@ TEST_CASE("a fold with the compare inside keeps null groups and drops NaN") {
     const Series key = Series::flat_i64(k.data(), ROWS);
     const Series value = Series::flat_f64(v.data(), ROWS, v_ok.data());
     const Series xs = Series::flat_f64(x.data(), ROWS, x_ok.data());
-    const dstd::Vector<const Series*> keys{&key};
-    const dstd::Vector<const Series*> values{&value};
-    const dstd::Vector<dstd::String> names{"k"};
-    DataFrame frame;
-    frame.names = dstd::make_shared_strings({"k", "v"});
-    frame.columns.push_back(key.share());
-    frame.columns.push_back(value.share());
 
     struct Case {
         CmpOp op;
@@ -516,14 +406,11 @@ TEST_CASE("a fold with the compare inside keeps null groups and drops NaN") {
                           {CmpOp::Ge, xs.ge(BOUND), true}};
     for (const Case& cs : cases) {
         CAPTURE(static_cast<int>(cs.op));
-        const auto got = fused(keys, values, chunked_specs(), names, xs, cs.op,
-                               Scalar{dataframe::detail::expr_scalar_d(BOUND)});
-        REQUIRE(got.has_value());
-        const DataFrame filtered = frame.filter(cs.mask);
-        const dstd::Vector<const Series*> fk{&filtered.columns[0]};
-        const dstd::Vector<const Series*> fv{&filtered.columns[1]};
-        const DataFrame want =
-            dftu_utils_test::ok(group_agg(fk, fv, chunked_specs(), names));
+        const DataFrame lazy =
+            lazy_where(key, value, xs, cs.op,
+                       Scalar{dataframe::detail::expr_scalar_d(BOUND)});
+        const DataFrame* got = &lazy;
+        const DataFrame want = filtered_fold(key, cs.mask, value);
         const std::int64_t groups = cs.takes_bound ? KEYS : KEYS - 1;
         REQUIRE(got->num_rows() == groups);
         REQUIRE(want.num_rows() == groups);
@@ -551,47 +438,8 @@ TEST_CASE("a fold with the compare inside keeps null groups and drops NaN") {
     }
 }
 
-TEST_CASE(
-    "a fold with the compare inside refuses a merge span past its bound") {
-    // One key a chunk, each far from the next: every chunk fits its share,
-    // but the span all chunks met passes the merge bound, under the rows.
-    constexpr std::int64_t N = std::int64_t{1} << 22;
-    constexpr std::int64_t STEP = 100000;
-    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(N));
-    dstd::Vector<double> v(static_cast<std::size_t>(N), 1.0);
-    for (std::int64_t r = 0; r < N; ++r)
-        k[static_cast<std::size_t>(r)] = r * 32 / N * STEP;
-    const Series value = Series::flat_f64(v.data(), N);
-    const dstd::Vector<const Series*> values{&value};
-    const dstd::Vector<dstd::String> names{"k"};
-    // The key column holds a copy, so each run reads `k` as it is then.
-    auto run = [&] {
-        const Series key = Series::flat_i64(k.data(), N);
-        const dstd::Vector<const Series*> keys{&key};
-        return fused(keys, values, chunked_specs(), names, value, CmpOp::Gt,
-                     Scalar{dataframe::detail::expr_scalar_d(0.0)});
-    };
-    CHECK_FALSE(run().has_value());
-    {
-        // Refused, not out of memory, with no room for even one table.
-        memory::PoolHandle pool = memory::detail::current_pool().child(
-            "fold", memory::PoolKind::Scratch,
-            memory::Limits{std::size_t{1} << 16});
-        REQUIRE(pool);
-        memory::detail::Scope scope{*pool};
-        CHECK_FALSE(run().has_value());
-    }
-    // The same chunks over a short span fold.
-    for (std::int64_t r = 0; r < N; ++r)
-        k[static_cast<std::size_t>(r)] = r * 32 / N;
-    const auto near = run();
-    REQUIRE(near.has_value());
-    CHECK(near->num_rows() == 32);
-}
-
-TEST_CASE("a fold with the compare inside refuses edge keys and wide bounds") {
+TEST_CASE("a lazy compare filter into a group sum takes keys at Int64 ends") {
     const Input& in = input();
-    // Keys at the ends of Int64 would overflow a window edge.
     dstd::Vector<std::int64_t> ends(static_cast<std::size_t>(ROWS));
     for (std::int64_t r = 0; r < ROWS; ++r)
         ends[static_cast<std::size_t>(r)] =
@@ -602,18 +450,13 @@ TEST_CASE("a fold with the compare inside refuses edge keys and wide bounds") {
         for (std::int64_t r = 1; r < ROWS; r += 2)
             ends[static_cast<std::size_t>(r)] = end;
         const Series edge = Series::flat_i64(ends.data(), ROWS);
-        CHECK_FALSE(
-            where(edge, in.w, CmpOp::Lt, 0.5, chunked_specs()).has_value());
+        const DataFrame got = lazy_where(edge, in.w, CmpOp::Lt, 0.5);
+        const DataFrame want = filtered_fold(edge, in.w.lt(0.5), in.v);
+        REQUIRE(got.num_rows() == 2);
+        for (std::size_t c = 0; c < 3; ++c)
+            CHECK(same_bits(got.columns[c], want.columns[c]));
     }
-    // An integer bound a Float64 does not hold exactly.
-    const dstd::Vector<const Series*> keys{&in.k};
-    const dstd::Vector<const Series*> values{&in.v};
-    const dstd::Vector<dstd::String> names{"k"};
-    const std::int64_t past = (std::int64_t{1} << 53) + 1;
-    CHECK_FALSE(fused(keys, values, chunked_specs(), names, in.w, CmpOp::Lt,
-                      Scalar{dataframe::detail::expr_scalar_i(past)})
-                    .has_value());
-    // An exact integer bound folds as its Float64 does, with x on, under
+    // An integer bound takes the rows its Float64 takes, with x on, under
     // and over it.
     dstd::Vector<double> steps(static_cast<std::size_t>(ROWS));
     for (std::int64_t r = 0; r < ROWS; ++r)
@@ -621,75 +464,24 @@ TEST_CASE("a fold with the compare inside refuses edge keys and wide bounds") {
     const Series x = Series::flat_f64(steps.data(), ROWS);
     for (const CmpOp op : {CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge}) {
         CAPTURE(static_cast<int>(op));
-        const auto by_int = fused(keys, values, chunked_specs(), names, x, op,
-                                  Scalar{dataframe::detail::expr_scalar_i(1)});
-        const auto by_double = where(in.k, x, op, 1.0, chunked_specs());
-        REQUIRE(by_int.has_value());
-        REQUIRE(by_double.has_value());
+        const DataFrame by_int = lazy_where(
+            in.k, in.v, x, op, Scalar{dataframe::detail::expr_scalar_i(1)});
+        const DataFrame by_double = lazy_where(in.k, x, op, 1.0);
         for (std::size_t c = 0; c < 3; ++c)
-            CHECK(same_bits(by_int->columns[c], by_double->columns[c]));
+            CHECK(same_bits(by_int.columns[c], by_double.columns[c]));
     }
 }
 
-TEST_CASE("a fold with the compare inside takes a merge span under its bound") {
-    // One key a chunk, so the first and the last key set the span the merge
-    // holds.
-    constexpr std::int64_t N = std::int64_t{1} << 22;
-    constexpr std::int64_t BOUND = (std::int64_t{64} << 20) / 32;
-    dstd::Vector<double> v(static_cast<std::size_t>(N), 1.0);
-    const Series value = Series::flat_f64(v.data(), N);
-    const dstd::Vector<const Series*> values{&value};
-    const dstd::Vector<dstd::String> names{"k"};
-    auto run = [&](std::int64_t span) {
-        dstd::Vector<std::int64_t> k(static_cast<std::size_t>(N));
-        for (std::int64_t r = 0; r < N; ++r) {
-            const std::int64_t c = r * 32 / N;
-            k[static_cast<std::size_t>(r)] = c == 31 ? span - 1 : c;
-        }
-        const Series key = Series::flat_i64(k.data(), N);
-        const dstd::Vector<const Series*> keys{&key};
-        return fused(keys, values, chunked_specs(), names, value, CmpOp::Gt,
-                     Scalar{dataframe::detail::expr_scalar_d(0.0)});
-    };
-    CHECK_FALSE(run(BOUND).has_value());
-    const auto under = run(BOUND - 1);
-    REQUIRE(under.has_value());
-    CHECK(under->num_rows() == 32);
-}
-
-TEST_CASE("a lazy filter into a group sum runs the fold with the compare") {
-    // The fused bits differ from a filter first in some group, so the lazy
-    // plan proves which route it took.
+TEST_CASE("a lazy compare filter into a group sum has the bits of a filter") {
     const Input& in = input();
-    DataFrame frame;
-    frame.names = dstd::make_shared_strings({"k", "v", "w"});
-    frame.columns.push_back(in.k.share());
-    frame.columns.push_back(in.v.share());
-    frame.columns.push_back(in.w.share());
-    dstd::Vector<GroupAgg> aggs(2);
-    aggs[0] = GroupAgg{Agg::Sum, "v", "sum_v"};
-    aggs[1] = GroupAgg{Agg::Mean, "v", "mean_v"};
-    const LazyFrame plan =
-        frame.lazy()
-            .filter(expr_cmp(CmpOp::Lt, col(2),
-                             Scalar{dataframe::detail::expr_scalar_d(0.3)}))
-            .group_by("k", std::move(aggs));
-    DataFrame lazy = dftu_utils_test::ok(
-        dftracer::utils::default_runtime().submit(plan.collect()).get());
-    for (Series& c : lazy.columns) c = c.materialize();
-    const auto fused = where(in.k, in.w, CmpOp::Lt, 0.3, chunked_specs());
-    REQUIRE(fused.has_value());
-    const DataFrame first = filtered_fold(in.k, in.w.lt(0.3));
-    REQUIRE(lazy.num_rows() == fused->num_rows());
-    bool differs = false;
-    for (std::size_t c = 0; c < 3; ++c) {
-        CHECK(same_bits(lazy.columns[c], fused->columns[c]));
-        differs = differs || !same_bits(first.columns[c], fused->columns[c]);
-    }
-    CHECK(differs);
+    const DataFrame lazy = lazy_where(in.k, in.w, CmpOp::Lt, 0.3);
+    const DataFrame first = filtered_fold(in.k, in.w.lt(0.3), in.v);
+    REQUIRE(lazy.num_rows() == first.num_rows());
+    for (std::size_t c = 0; c < 3; ++c)
+        CHECK(same_bits(lazy.columns[c], first.columns[c]));
 }
 
-TEST_CASE("a fold with the compare inside orders groups first seen past 2^22") {
+TEST_CASE("a lazy compare filter into a group sum orders groups past 2^22") {
     // The first rows of groups 8 to 11 need the third digit of the order.
     constexpr std::int64_t HEAD = std::int64_t{1} << 22;
     constexpr std::int64_t N = HEAD + (std::int64_t{1} << 20);
@@ -699,272 +491,35 @@ TEST_CASE("a fold with the compare inside orders groups first seen past 2^22") {
         k[static_cast<std::size_t>(r)] = r < HEAD ? r % 8 : 8 + (r - HEAD) % 4;
     const Series key = Series::flat_i64(k.data(), N);
     const Series value = Series::flat_f64(v.data(), N);
-    const dstd::Vector<const Series*> keys{&key};
-    const dstd::Vector<const Series*> values{&value};
-    const dstd::Vector<dstd::String> names{"k"};
-    const auto got =
-        fused(keys, values, chunked_specs(), names, value, CmpOp::Gt,
-              Scalar{dataframe::detail::expr_scalar_d(0.0)});
-    REQUIRE(got.has_value());
-    REQUIRE(got->num_rows() == 12);
+    const DataFrame got =
+        lazy_where(key, value, value, CmpOp::Gt,
+                   Scalar{dataframe::detail::expr_scalar_d(0.0)});
+    REQUIRE(got.num_rows() == 12);
     for (std::int64_t r = 0; r < 12; ++r) {
         CAPTURE(r);
-        CHECK(got->columns[0].data<std::int64_t>()[r] == r);
+        CHECK(got.columns[0].data<std::int64_t>()[r] == r);
     }
 }
 
-TEST_CASE("a fold with the compare inside gives no groups when no row passes") {
+TEST_CASE("a lazy compare filter into a group sum of no rows has no groups") {
     const Input& in = input();
-    const auto none = where(in.k, in.w, CmpOp::Gt, 2.0, chunked_specs());
-    REQUIRE(none.has_value());
-    CHECK(none->num_rows() == 0);
-    CHECK(none->columns.size() == 3);
+    const DataFrame none = lazy_where(in.k, in.w, CmpOp::Gt, 2.0);
+    CHECK(none.num_rows() == 0);
+    CHECK(none.columns.size() == 3);
     // All keys null: one null group.
     dstd::Vector<std::int64_t> k(static_cast<std::size_t>(ROWS), 0);
     dstd::Vector<std::uint8_t> no_key(static_cast<std::size_t>(ROWS + 7) / 8,
                                       0);
     const Series nulls = Series::flat_i64(k.data(), ROWS, no_key.data());
-    const auto one = where(nulls, in.w, CmpOp::Lt, 0.5, chunked_specs());
-    REQUIRE(one.has_value());
-    REQUIRE(one->num_rows() == 1);
-    CHECK(one->columns[0].is_null(0));
+    const DataFrame one = lazy_where(nulls, in.w, CmpOp::Lt, 0.5);
+    REQUIRE(one.num_rows() == 1);
+    CHECK(one.columns[0].is_null(0));
 }
 
-TEST_CASE("a fold with the compare inside gives the same bits on any budget") {
-    // A budget below the tables of all chunks folds them in waves; the
-    // chunks and their merge order stay, so the bits do too.
-    const Input& in = input();
-    const auto free = where(in.k, in.w, CmpOp::Lt, 0.5, chunked_specs());
-    REQUIRE(free.has_value());
-    for (const std::size_t limit :
-         {std::size_t{16} << 20, std::size_t{4} << 20, std::size_t{2} << 20}) {
-        CAPTURE(limit);
-        memory::PoolHandle pool = memory::detail::current_pool().child(
-            "fold", memory::PoolKind::Scratch, memory::Limits{limit});
-        REQUIRE(pool);
-        dstd::Optional<DataFrame> tight;
-        {
-            memory::detail::Scope scope{*pool};
-            tight = where(in.k, in.w, CmpOp::Lt, 0.5, chunked_specs());
-        }
-        REQUIRE(tight.has_value());
-        REQUIRE(tight->num_rows() == free->num_rows());
-        for (std::size_t c = 0; c < 3; ++c)
-            CHECK(same_bits(tight->columns[c], free->columns[c]));
-    }
-    // Under a budget too small for one chunk's table the fold says so.
-    memory::PoolHandle pool = memory::detail::current_pool().child(
-        "fold", memory::PoolKind::Scratch,
-        memory::Limits{std::size_t{1} << 16});
-    REQUIRE(pool);
-    memory::detail::Scope scope{*pool};
-    const dstd::Vector<const Series*> keys{&in.k};
-    const dstd::Vector<const Series*> values{&in.v};
-    const dstd::Vector<dstd::String> names{"k"};
-    const auto none =
-        group_agg_where(keys, values, chunked_specs(), names, in.w, CmpOp::Lt,
-                        Scalar{dataframe::detail::expr_scalar_d(0.5)});
-    REQUIRE_FALSE(none.has_value());
-    CHECK(none.error().condition() == dstd::Condition::OutOfMemory);
-    // The same when no row passes, so the keys meet no span at all.
-    const auto empty =
-        group_agg_where(keys, values, chunked_specs(), names, in.w, CmpOp::Lt,
-                        Scalar{dataframe::detail::expr_scalar_d(-1.0)});
-    REQUIRE_FALSE(empty.has_value());
-    CHECK(empty.error().condition() == dstd::Condition::OutOfMemory);
-}
-
-TEST_CASE("a fold in waves grows its merged keys down and up the same") {
-    // Each chunk meets its own keys, below and above the ones before, with
-    // null keys, so the merged states move on both sides as waves come.
-    constexpr std::int64_t SPAN = 1000;
-    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(ROWS));
-    dstd::Vector<std::uint8_t> ok(static_cast<std::size_t>(ROWS + 7) / 8, 0);
-    for (std::int64_t r = 0; r < ROWS; ++r) {
-        const std::int64_t c = r * 16 / ROWS;
-        const std::int64_t base =
-            c % 2 == 0 ? 100000 - c * SPAN : 100000 + c * SPAN;
-        k[static_cast<std::size_t>(r)] = base + r % SPAN;
-        if (r % 29 != 5)
-            ok[static_cast<std::size_t>(r) >> 3] |=
-                static_cast<std::uint8_t>(1u << (r & 7));
-    }
-    const Series key = Series::flat_i64(k.data(), ROWS, ok.data());
-    const Input& in = input();
-    const auto free = where(key, in.w, CmpOp::Lt, 0.5, chunked_specs());
-    REQUIRE(free.has_value());
-    for (const std::size_t limit :
-         {std::size_t{8} << 20, std::size_t{4} << 20}) {
-        CAPTURE(limit);
-        memory::PoolHandle pool = memory::detail::current_pool().child(
-            "fold", memory::PoolKind::Scratch, memory::Limits{limit});
-        REQUIRE(pool);
-        dstd::Optional<DataFrame> tight;
-        {
-            memory::detail::Scope scope{*pool};
-            tight = where(key, in.w, CmpOp::Lt, 0.5, chunked_specs());
-        }
-        REQUIRE(tight.has_value());
-        REQUIRE(tight->num_rows() == free->num_rows());
-        for (std::size_t c = 0; c < 3; ++c)
-            CHECK(same_bits(tight->columns[c], free->columns[c]));
-    }
-}
-
-TEST_CASE("a fold out of memory still refuses keys it would refuse") {
-    // Keys spread past a chunk's bound refuse the fold by their shape, also
-    // when the budget has no room for one table.
-    const Input& in = input();
-    dstd::Vector<std::int64_t> wide(static_cast<std::size_t>(ROWS));
-    for (std::int64_t r = 0; r < ROWS; ++r)
-        wide[static_cast<std::size_t>(r)] = r * 1000;
-    const Series spread = Series::flat_i64(wide.data(), ROWS);
-    memory::PoolHandle pool = memory::detail::current_pool().child(
-        "fold", memory::PoolKind::Scratch,
-        memory::Limits{std::size_t{1} << 16});
-    REQUIRE(pool);
-    memory::detail::Scope scope{*pool};
-    const dstd::Vector<const Series*> keys{&spread};
-    const dstd::Vector<const Series*> values{&in.v};
-    const dstd::Vector<dstd::String> names{"k"};
-    const auto r =
-        group_agg_where(keys, values, chunked_specs(), names, in.w, CmpOp::Lt,
-                        Scalar{dataframe::detail::expr_scalar_d(0.5)});
-    REQUIRE(r.has_value());
-    CHECK_FALSE(r->has_value());
-}
-
-TEST_CASE("a fold in waves of tables that do not divide the chunks") {
-    // Ten chunks in waves of three leave a last wave of one.
-    constexpr std::int64_t N = std::int64_t{10} << 17;
-    const Input& in = input();
-    const Series key = in.kn.slice(0, N);
-    const Series x = in.w.slice(0, N);
-    const dstd::Vector<const Series*> keys{&key};
-    const Series value = in.v.slice(0, N);
-    const dstd::Vector<const Series*> values{&value};
-    const dstd::Vector<dstd::String> names{"k"};
-    auto run = [&] {
-        return fused(keys, values, chunked_specs(), names, x, CmpOp::Lt,
-                     Scalar{dataframe::detail::expr_scalar_d(0.5)});
-    };
-    const auto free = run();
-    REQUIRE(free.has_value());
-    // A table is 1.5 MiB: room for three, not five, with the merge.
-    memory::PoolHandle pool = memory::detail::current_pool().child(
-        "fold", memory::PoolKind::Scratch,
-        memory::Limits{std::size_t{5} << 20});
-    REQUIRE(pool);
-    dstd::Optional<DataFrame> tight;
-    {
-        memory::detail::Scope scope{*pool};
-        tight = run();
-    }
-    REQUIRE(tight.has_value());
-    REQUIRE(tight->num_rows() == free->num_rows());
-    for (std::size_t c = 0; c < 3; ++c)
-        CHECK(same_bits(tight->columns[c], free->columns[c]));
-}
-
-TEST_CASE("a key near the end of Int64 refuses the fold on any budget") {
-    // The second key sits inside the first key's window, one past the edge
-    // bound: refused with room and with none.
-    constexpr std::int64_t CAP = std::int64_t{1} << 16;
-    const Input& in = input();
-    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(ROWS));
-    for (std::int64_t r = 0; r < ROWS; ++r)
-        k[static_cast<std::size_t>(r)] =
-            std::numeric_limits<std::int64_t>::max() - CAP + (r % 2);
-    const Series key = Series::flat_i64(k.data(), ROWS);
-    CHECK_FALSE(where(key, in.w, CmpOp::Lt, 0.5, chunked_specs()).has_value());
-    memory::PoolHandle pool = memory::detail::current_pool().child(
-        "fold", memory::PoolKind::Scratch,
-        memory::Limits{std::size_t{1} << 16});
-    REQUIRE(pool);
-    memory::detail::Scope scope{*pool};
-    CHECK_FALSE(where(key, in.w, CmpOp::Lt, 0.5, chunked_specs()).has_value());
-}
-
-TEST_CASE("a fold short of room for its waves takes the keys first") {
-    // Four chunks, one key each, far apart, and one key all chunks share so
-    // the merge order shows in the bits: the waves would hold the old and
-    // the new merged states at once, past the budget, while one table and
-    // the final merged states fit.
-    constexpr std::int64_t N = std::int64_t{4} << 17;
-    const Input& in = input();
-    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(N));
-    for (std::int64_t r = 0; r < N; ++r)
-        k[static_cast<std::size_t>(r)] = r % 64 == 0 ? 5 : r * 4 / N * 10000;
-    const Series key = Series::flat_i64(k.data(), N);
-    const Series x = in.w.slice(0, N);
-    const Series value = in.v.slice(0, N);
-    const dstd::Vector<const Series*> keys{&key};
-    const dstd::Vector<const Series*> values{&value};
-    const dstd::Vector<dstd::String> names{"k"};
-    auto run = [&] {
-        return fused(keys, values, chunked_specs(), names, x, CmpOp::Lt,
-                     Scalar{dataframe::detail::expr_scalar_d(0.5)});
-    };
-    const auto free = run();
-    REQUIRE(free.has_value());
-    REQUIRE(free->num_rows() == 5);
-    memory::PoolHandle pool = memory::detail::current_pool().child(
-        "fold", memory::PoolKind::Scratch,
-        memory::Limits{std::size_t{5} << 19});
-    REQUIRE(pool);
-    dstd::Optional<DataFrame> tight;
-    {
-        memory::detail::Scope scope{*pool};
-        tight = run();
-    }
-    REQUIRE(tight.has_value());
-    for (std::size_t c = 0; c < 3; ++c)
-        CHECK(same_bits(tight->columns[c], free->columns[c]));
-}
-
-TEST_CASE("a fold short of room for its sort folds again into the exact keys") {
-    // The first half of the chunks meets the low keys and the second half the
-    // high keys, so with fewer slots than chunks the merged states grow by
-    // half again; the sort then does not fit beside them, while it fits
-    // beside the exact span.
-    constexpr std::int64_t N = std::int64_t{16} << 17;
-    constexpr std::int64_t HALF = 60000;
-    const Input& in = input();
-    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(N));
-    for (std::int64_t r = 0; r < N; ++r)
-        k[static_cast<std::size_t>(r)] = (r < N / 2 ? 0 : HALF) + r % HALF;
-    const Series key = Series::flat_i64(k.data(), N);
-    const Series x = in.w.slice(0, N);
-    const Series value = in.v.slice(0, N);
-    const dstd::Vector<const Series*> keys{&key};
-    const dstd::Vector<const Series*> values{&value};
-    const dstd::Vector<dstd::String> names{"k"};
-    auto run = [&] {
-        return fused(keys, values, chunked_specs(), names, x, CmpOp::Lt,
-                     Scalar{dataframe::detail::expr_scalar_d(2.0)});
-    };
-    const auto free = run();
-    REQUIRE(free.has_value());
-    REQUIRE(free->num_rows() == 2 * HALF);
-    memory::PoolHandle pool = memory::detail::current_pool().child(
-        "fold", memory::PoolKind::Scratch, memory::Limits{11300000});
-    REQUIRE(pool);
-    dstd::Optional<DataFrame> tight;
-    {
-        memory::detail::Scope scope{*pool};
-        tight = run();
-    }
-    REQUIRE(tight.has_value());
-    REQUIRE(tight->num_rows() == free->num_rows());
-    for (std::size_t c = 0; c < 3; ++c)
-        CHECK(same_bits(tight->columns[c], free->columns[c]));
-}
-
-TEST_CASE("a chunk sum that overflows on finite values refuses the fold") {
-    // First a filter first gives -DBL_MAX and the second chunk alone
-    // overflows. Then the second chunk cancels to zero, so the chunk sums
-    // stay at DBL_MAX where a filter first gives +inf. Both refuse the fold,
-    // with room and with none.
+TEST_CASE("a lazy compare filter into a group sum keeps a finite overflow") {
+    // A filter first gives -DBL_MAX, though the second chunk alone
+    // overflows; then the second chunk cancels to zero and a filter first
+    // gives +inf. The plan gives the bits of a filter first.
     constexpr std::int64_t N = std::int64_t{2} << 17;
     constexpr std::int64_t CHUNK = std::int64_t{1} << 17;
     constexpr double BIG = std::numeric_limits<double>::max();
@@ -979,28 +534,19 @@ TEST_CASE("a chunk sum that overflows on finite values refuses the fold") {
         const Series key = Series::flat_i64(k.data(), N);
         const Series value = Series::flat_f64(v.data(), N);
         const Series x = in.w.slice(0, N);
-        const dstd::Vector<const Series*> keys{&key};
-        const dstd::Vector<const Series*> values{&value};
-        const dstd::Vector<dstd::String> names{"k"};
-        const Scalar cut{dataframe::detail::expr_scalar_d(2.0)};
-        CHECK_FALSE(
-            fused(keys, values, chunked_specs(), names, x, CmpOp::Lt, cut)
-                .has_value());
-        memory::PoolHandle pool = memory::detail::current_pool().child(
-            "fold", memory::PoolKind::Scratch,
-            memory::Limits{std::size_t{1} << 16});
-        REQUIRE(pool);
-        memory::detail::Scope scope{*pool};
-        const auto r = group_agg_where(keys, values, chunked_specs(), names, x,
-                                       CmpOp::Lt, cut);
-        REQUIRE(r.has_value());
-        CHECK_FALSE(r->has_value());
+        const DataFrame got =
+            lazy_where(key, value, x, CmpOp::Lt,
+                       Scalar{dataframe::detail::expr_scalar_d(2.0)});
+        const DataFrame want = filtered_fold(key, x.lt(2.0), value);
+        REQUIRE(got.num_rows() == 1);
+        for (std::size_t c = 0; c < 3; ++c)
+            CHECK(same_bits(got.columns[c], want.columns[c]));
     }
 }
 
 TEST_CASE("a lazy filter into a group by streams under a hard cap") {
-    // Keys the fold refuses take the filter and the group by, which admit
-    // their memory first and stream when the whole frame does not fit: under
+    // A filter and the group by that reads it admit their memory first and
+    // stream when the whole frame does not fit: under
     // any cap the plan gives the groups of a run with none, to the rounding
     // of a sum in another order, or says it is out of memory, and the
     // process goes on.
@@ -1016,8 +562,8 @@ TEST_CASE("a lazy filter into a group by streams under a hard cap") {
         v_w[static_cast<std::size_t>(r)] =
             static_cast<double>((s >> 7) & 0xffff) / 65536.0;
     }
-    // Keys spread wide, unique keys, keys of a short range that a mask (not
-    // a compare the fold takes) sends to the fold over kept rows, spread
+    // Keys spread wide, unique keys, keys of a short range that a mask
+    // sends to the fold over kept rows, spread
     // keys over Int64 values, which leave the routes by row ids, a mask
     // with nulls, which copies the kept rows before the group by, and short
     // range keys over Int64 values, whose means alone sum exact integers.
@@ -1033,7 +579,11 @@ TEST_CASE("a lazy filter into a group by streams under a hard cap") {
     // after the whole frame ran out of memory, and still gave the groups of
     // the run with no cap.
     std::size_t streamed = 0;
-    for (const int shape : {0, 1, 2, 3, 4, 5}) {
+    dstd::Vector<int> shapes;
+    SUBCASE("spread and unique keys") { shapes = {0, 1}; }
+    SUBCASE("short range and spread integer keys") { shapes = {2, 3}; }
+    SUBCASE("null masks and integer means") { shapes = {4, 5}; }
+    for (const int shape : shapes) {
         const bool unique = shape == 1;
         const bool short_range = shape == 2 || shape == 5;
         const bool ints = shape == 3 || shape == 5;
@@ -1084,8 +634,7 @@ TEST_CASE("a lazy filter into a group by streams under a hard cap") {
             REQUIRE(free.has_value());
             for (Series& c : free->columns) c = c.materialize();
             memory::detail::trim(memory::detail::Mode::All);
-            const std::size_t base =
-                memory::detail::Manager::get().stats().reserved;
+            const std::size_t base = memory::detail::backed_total();
             std::size_t folded = 0;
             // One collect under `room` more than now: false when out of
             // memory, else checks the groups and counts a run that streamed.
@@ -1172,7 +721,7 @@ TEST_CASE("a lazy group by with more groups than a hard cap holds spills") {
     REQUIRE(free->num_rows() == N);
     for (Series& c : free->columns) c = c.materialize();
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t spilled = 0;
     std::size_t folded = 0;
     // Fine steps: under load the caps that spill can span less than 32 MiB.
@@ -1237,7 +786,7 @@ TEST_CASE("a lazy group by of named percentiles spills and reads back") {
     REQUIRE(free->column_index("p_x") >= 0);
     for (Series& c : free->columns) c = c.materialize();
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t spilled = 0;
     std::size_t folded = 0;
     const std::size_t step = std::size_t{8} << 20;
@@ -1309,8 +858,7 @@ TEST_CASE("a lazy group by whose groups come late admits each fold") {
         REQUIRE(free->num_rows() == 16 + (N - FEW));
         for (Series& c : free->columns) c = c.materialize();
         memory::detail::trim(memory::detail::Mode::All);
-        const std::size_t base =
-            memory::detail::Manager::get().stats().reserved;
+        const std::size_t base = memory::detail::backed_total();
         std::size_t folded = 0;
         for (std::size_t room = std::size_t{8} << 20;
              room <= (std::size_t{1} << 30); room += std::size_t{16} << 20) {
@@ -1385,7 +933,7 @@ TEST_CASE(
     REQUIRE(free->num_rows() == 16 + (N - FEW));
     for (Series& c : free->columns) c = c.materialize();
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{8} << 20;
          room <= (std::size_t{3} << 30); room += std::size_t{32} << 20) {
@@ -1439,7 +987,7 @@ TEST_CASE("a lazy duplicate flag over a struct admits its field names") {
     REQUIRE(free->num_rows() == N);
     for (Series& c : free->columns) c = c.materialize();
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t folded = 0;
     constexpr auto SHRUNK = static_cast<std::size_t>(SHRINK);
     for (std::size_t room = (std::size_t{8} << 20) / SHRUNK;
@@ -1471,6 +1019,22 @@ TEST_CASE("a lazy duplicate flag over a struct admits its field names") {
     }
     CHECK(folded > 0);
 }
+
+namespace {
+// Four sweeps share the steps of a case whose runs are too slow for one test.
+// Each ends at its first fold, so together they fold at four rooms.
+constexpr std::size_t SWEEPS = 4;
+
+std::size_t first_step() {
+    std::size_t first = SWEEPS;
+    SUBCASE("rooms from the first step") { first = 0; }
+    SUBCASE("rooms from the second step") { first = 1; }
+    SUBCASE("rooms from the third step") { first = 2; }
+    SUBCASE("rooms from the fourth step") { first = 3; }
+    REQUIRE(first < SWEEPS);
+    return first;
+}
+}  // namespace
 
 TEST_CASE("a lazy group by of sets and value lists under a hard cap") {
     // Long text keys, sets, kept values and sketches hold heap bytes the
@@ -1538,13 +1102,13 @@ TEST_CASE("a lazy group by of sets and value lists under a hard cap") {
     REQUIRE(free.has_value());
     const DataFrame want = numbers(*free);
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t folded = 0;
     std::size_t spilled = 0;
     const std::size_t step = std::size_t{4} << 20;
     const std::size_t last = std::size_t{1} << 30;
-    for (std::size_t room = step; room <= last && folded < FOLDS_PAST;
-         room += step) {
+    for (std::size_t room = (first_step() + 1) * step;
+         room <= last && folded == 0; room += SWEEPS * step) {
         CAPTURE(room);
         memory::Config capped;
         capped.hard_cap = base + room;
@@ -1614,52 +1178,49 @@ TEST_CASE("a lazy group by dynamic out of memory as one frame streams") {
             out.columns.push_back(f.columns[c].materialize());
         return out;
     };
-    // A tumbling window, then sliding ones: each row opens 3 windows.
-    for (const std::int64_t period : {std::int64_t{1}, std::int64_t{3}}) {
-        CAPTURE(period);
-        auto free = collect(period);
-        REQUIRE(free.has_value());
-        REQUIRE(free->num_rows() >= N);
-        const DataFrame want = numbers(*free);
-        const Series want_text = free->columns[3].materialize();
-        memory::detail::trim(memory::detail::Mode::All);
-        const std::size_t base =
-            memory::detail::Manager::get().stats().reserved;
-        std::size_t streamed = 0;
-        std::size_t folded = 0;
-        const std::size_t step = std::size_t{32} << 20;
-        const std::size_t last = std::size_t{1} << 30;
-        for (std::size_t room = step; room <= last && streamed == 0;
-             room += step) {
-            CAPTURE(room);
-            memory::Config capped;
-            capped.hard_cap = base + room;
-            capped.budget = capped.hard_cap;
-            memory::configure(capped);
-            const std::uint64_t streams = lazy_internal::group_by_streams();
-            auto tight = collect(period);
-            const bool streams_now =
-                lazy_internal::group_by_streams() != streams;
-            memory::configure(memory::Config{});
-            if (!tight) {
-                CHECK(tight.error().condition() ==
-                      dstd::Condition::OutOfMemory);
-                continue;
-            }
-            ++folded;
-            // Windows leave in time order, so row r is window r on both runs.
-            const Series text = tight->columns[3].materialize();
-            bool same_text = text.length() == want_text.length();
-            for (std::int64_t r = 0; same_text && r < text.length(); ++r)
-                same_text = text.string_at(r) == want_text.string_at(r);
-            const bool close =
-                same_to_rounding(numbers(*tight), want) && same_text;
-            CHECK(close);
-            streamed += close && streams_now ? 1 : 0;
+    std::int64_t period = 0;
+    SUBCASE("a tumbling window") { period = 1; }
+    // Each row opens 3 windows.
+    SUBCASE("sliding windows") { period = 3; }
+    REQUIRE(period > 0);
+    CAPTURE(period);
+    auto free = collect(period);
+    REQUIRE(free.has_value());
+    REQUIRE(free->num_rows() >= N);
+    const DataFrame want = numbers(*free);
+    const Series want_text = free->columns[3].materialize();
+    memory::detail::trim(memory::detail::Mode::All);
+    const std::size_t base = memory::detail::backed_total();
+    std::size_t streamed = 0;
+    std::size_t folded = 0;
+    const std::size_t step = std::size_t{32} << 20;
+    const std::size_t last = std::size_t{1} << 30;
+    for (std::size_t room = step; room <= last && streamed == 0; room += step) {
+        CAPTURE(room);
+        memory::Config capped;
+        capped.hard_cap = base + room;
+        capped.budget = capped.hard_cap;
+        memory::configure(capped);
+        const std::uint64_t streams = lazy_internal::group_by_streams();
+        auto tight = collect(period);
+        const bool streams_now = lazy_internal::group_by_streams() != streams;
+        memory::configure(memory::Config{});
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            continue;
         }
-        CHECK(folded > 0);
-        CHECK(streamed > 0);
+        ++folded;
+        // Windows leave in time order, so row r is window r on both runs.
+        const Series text = tight->columns[3].materialize();
+        bool same_text = text.length() == want_text.length();
+        for (std::int64_t r = 0; same_text && r < text.length(); ++r)
+            same_text = text.string_at(r) == want_text.string_at(r);
+        const bool close = same_to_rounding(numbers(*tight), want) && same_text;
+        CHECK(close);
+        streamed += close && streams_now ? 1 : 0;
     }
+    CHECK(folded > 0);
+    CHECK(streamed > 0);
 }
 
 TEST_CASE("a group by dynamic with gaps or null times admits its pairs") {
@@ -1738,14 +1299,23 @@ TEST_CASE("a group by dynamic with gaps or null times admits its pairs") {
         CHECK(same(*streamed));
     }
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t eager_refused = 0;
     std::size_t eager_done = 0;
     std::size_t lazy_done = 0;
     const std::size_t step = std::size_t{1} << 20;
     const std::size_t last = std::size_t{1} << 30;
-    for (std::size_t room = step; room <= last && eager_done == 0;
-         room += step) {
+    // The room where each run first fits depends on the state of the
+    // allocator and on how the run's threads interleave, so the loop goes on
+    // until both have fit once, or to the last room, and checks every run.
+    // The least room is what the heaps of the pool's threads back with no
+    // reservation: an allocation that a cap below it refuses ends the process.
+    const std::size_t heaps = (dftracer::utils::default_runtime_threads() + 3) *
+                              memory::detail::HEAP_FATAL_PAGES *
+                              memory::detail::HEAP_PAGE_SIZE;
+    for (std::size_t room = heaps + (first_step() + 1) * step;
+         room <= last && (eager_done == 0 || lazy_done == 0);
+         room += SWEEPS * step) {
         CAPTURE(room);
         memory::Config capped;
         capped.hard_cap = base + room;
@@ -1845,8 +1415,7 @@ TEST_CASE("a lazy filter that copies long text admits the copy first") {
             REQUIRE(free->num_rows() == static_cast<std::int64_t>(KEYS));
         for (Series& c : free->columns) c = c.materialize();
         memory::detail::trim(memory::detail::Mode::All);
-        const std::size_t base =
-            memory::detail::Manager::get().stats().reserved;
+        const std::size_t base = memory::detail::backed_total();
         std::size_t refused = 0;
         std::size_t folded = 0;
         for (std::size_t room = std::size_t{16} << 20;
@@ -1882,11 +1451,10 @@ TEST_CASE("a lazy filter that copies long text admits the copy first") {
     }
 }
 
-TEST_CASE("integer means by a key range give way under a hard cap") {
-    // Exact integer sums keep a table of the groups a part, as do the
-    // range's first rows: both are admitted with the rest of the fold.
-    // Narrow columns keep the frame, and so the cap's reserve, small next
-    // to those tables.
+TEST_CASE("integer means of many groups give way under a hard cap") {
+    // The drivers' tables are admitted with the rest of the fold. Narrow
+    // columns keep the frame, and so the cap's reserve, small next to those
+    // tables.
     constexpr std::int64_t N = std::int64_t{1} << 24;
     constexpr std::int32_t KEYS = 60000;
     DataFrame frame;
@@ -1909,7 +1477,7 @@ TEST_CASE("integer means by a key range give way under a hard cap") {
     REQUIRE(free.has_value());
     REQUIRE(free->num_rows() == KEYS);
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{1} << 20;
@@ -1977,8 +1545,7 @@ TEST_CASE("a group by of many long text keys admits their copy first") {
             REQUIRE(free.has_value());
             REQUIRE(free->num_rows() == N / 2);
             memory::detail::trim(memory::detail::Mode::All);
-            const std::size_t base =
-                memory::detail::Manager::get().stats().reserved;
+            const std::size_t base = memory::detail::backed_total();
             std::size_t refused = 0;
             std::size_t folded = 0;
             for (std::size_t room = std::size_t{16} << 20;
@@ -2048,8 +1615,7 @@ TEST_CASE("a group by whose groups come late admits a group a row") {
         REQUIRE(free->num_rows() == N - PAIRED / 2);
         for (Series& c : free->columns) c = c.materialize();
         memory::detail::trim(memory::detail::Mode::All);
-        const std::size_t base =
-            memory::detail::Manager::get().stats().reserved;
+        const std::size_t base = memory::detail::backed_total();
         std::size_t refused = 0;
         std::size_t folded = 0;
         for (std::size_t room = std::size_t{8} << 20;
@@ -2114,7 +1680,7 @@ TEST_CASE("a group by of long text keys under a selection admits the gather") {
     REQUIRE(free.has_value());
     REQUIRE(free->num_rows() == N / 2);
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{16} << 20;
@@ -2197,8 +1763,7 @@ TEST_CASE("a group by of a large text dictionary admits each row's value") {
                                 free->columns[c].materialize()));
         }
         memory::detail::trim(memory::detail::Mode::All);
-        const std::size_t base =
-            memory::detail::Manager::get().stats().reserved;
+        const std::size_t base = memory::detail::backed_total();
         std::size_t refused = 0;
         std::size_t folded = 0;
         std::size_t first_fold = 0;
@@ -2259,7 +1824,7 @@ void sweep_caps(const DataFrame& frame, dstd::Span<const GroupAgg> aggs,
                 const DataFrame& want,
                 std::size_t most = std::size_t{2} << 30) {
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{16} << 20; room <= most;
@@ -2542,7 +2107,7 @@ TEST_CASE("a large text dictionary next to another key admits each row") {
     REQUIRE(free.has_value());
     REQUIRE(free->num_rows() == N);
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{16} << 20;
@@ -2603,7 +2168,7 @@ TEST_CASE("a text view key next to another key admits each row's text") {
     REQUIRE(free.has_value());
     REQUIRE(free->num_rows() == N);
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{16} << 20;
@@ -2722,8 +2287,7 @@ TEST_CASE("a computed text value or key admits its text") {
             REQUIRE(free.has_value());
             REQUIRE(free->num_rows() == rows);
             memory::detail::trim(memory::detail::Mode::All);
-            const std::size_t base =
-                memory::detail::Manager::get().stats().reserved;
+            const std::size_t base = memory::detail::backed_total();
             std::size_t refused = 0;
             std::size_t folded = 0;
             for (std::size_t room = std::size_t{16} << 20;
@@ -2831,7 +2395,7 @@ TEST_CASE("a lazy filter that casts numbers to text admits the text first") {
     REQUIRE(free.has_value());
     for (Series& c : free->columns) c = c.materialize();
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{16} << 20;
@@ -2860,21 +2424,26 @@ TEST_CASE("a lazy filter that casts numbers to text admits the text first") {
 
 namespace {
 // Groups by computed `keys` under hard caps from 16 MiB to `most` over the
-// heap in use, as sweep_caps does.
+// heap in use, as sweep_caps does. With more `sweeps` than one it takes every
+// `sweeps`-th step from step `first` on, up to its first fold.
 void sweep_expr_caps(dstd::Span<const Expr> keys,
                      dstd::Span<const AggExprSpec> specs,
                      dstd::Span<const Series* const> inputs,
                      dstd::Span<const dstd::String> names,
-                     std::size_t most = std::size_t{2} << 30) {
+                     std::size_t most = std::size_t{2} << 30,
+                     std::size_t first = 0, std::size_t sweeps = 1) {
+    const std::size_t folds = sweeps == 1 ? FOLDS_PAST : 1;
+    constexpr std::size_t STEP = std::size_t{64} << 20;
+    // The sweeps that miss the last step up to `most` go on to the next one.
+    most += (sweeps - 1) * STEP;
     auto free = group_agg_expr(keys, specs, inputs, names);
     REQUIRE(free.has_value());
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
-    for (std::size_t room = std::size_t{16} << 20; room <= most;
-         room += std::size_t{64} << 20) {
-        if (folded == FOLDS_PAST) break;
+    for (std::size_t room = (std::size_t{16} << 20) + first * STEP;
+         room <= most && folded < folds; room += sweeps * STEP) {
         CAPTURE(room);
         memory::Config capped;
         capped.hard_cap = base + room;
@@ -2951,13 +2520,20 @@ TEST_CASE("a computed op over a dictionary admits the whole dictionary") {
     const dstd::Vector<const Series*> inputs{&k, &d};
     const dstd::Vector<dstd::String> names{"k"};
     const dstd::Vector<Expr> keys{col(0)};
-    // The length alone, and the last row: a dictionary made flat.
-    const dstd::Vector<AggExprSpec> lengths{
-        agg_sum(expr_str_size(expr_lower(col(1)), false), "n")};
-    const dstd::Vector<AggExprSpec> lasts{
-        AggExprSpec{AggOp::Last, expr_lower(col(1)), "v"}};
-    for (const dstd::Vector<AggExprSpec>* specs : {&lengths, &lasts})
-        sweep_expr_caps(keys, *specs, inputs, names, std::size_t{3} << 30);
+    dstd::Vector<AggExprSpec> specs;
+    std::size_t first = 0;
+    SUBCASE("the length of each value") {
+        specs.push_back(agg_sum(expr_str_size(expr_lower(col(1)), false), "n"));
+        first = first_step();
+    }
+    // A dictionary made flat.
+    SUBCASE("the last value") {
+        specs.push_back(AggExprSpec{AggOp::Last, expr_lower(col(1)), "v"});
+        first = first_step();
+    }
+    REQUIRE(!specs.empty());
+    sweep_expr_caps(keys, specs, inputs, names, std::size_t{3} << 30, first,
+                    SWEEPS);
 }
 
 TEST_CASE("first of one text column under many names admits each output") {
@@ -3060,9 +2636,10 @@ TEST_CASE("a computed op admits what each kernel makes") {
         const dstd::Vector<const Series*> inputs{&some, &s};
         const Expr wrap = expr_str_fn(StrFn::Wrap, col(1), nullptr, {}, {}, 80,
                                       DFTU_WRAP_EXPAND_TABS);
+        const std::size_t first = first_step();
         // The bound allows a line a codepoint, as at width one.
         sweep_expr_caps(keys, length_of(wrap), inputs, names,
-                        std::size_t{4} << 30);
+                        std::size_t{4} << 30, first, SWEEPS);
     }
     SUBCASE("translate by a table of one-character values") {
         // The table's size does not bound the output: each codepoint becomes
@@ -3244,8 +2821,7 @@ TEST_CASE("a UDF inside an admitted window keeps its work on its thread") {
     if (dftracer::utils::default_runtime().threads() > 1)
         CHECK(NESTED_AWAY.load() > 0);
     memory::Config capped;
-    capped.hard_cap = memory::detail::Manager::get().stats().reserved +
-                      (std::size_t{256} << 20);
+    capped.hard_cap = memory::detail::backed_total() + (std::size_t{256} << 20);
     memory::configure(capped);
     NESTED_AWAY = 0;
     auto got = group_agg_expr((*reg)(col(0)), counts, inputs, "g");
@@ -3315,8 +2891,7 @@ TEST_CASE("a group a UDF runs on its own thread ends with a clean refusal") {
     const dstd::Vector<AggExprSpec> counts{agg_count("c")};
     memory::detail::trim(memory::detail::Mode::All);
     memory::Config capped;
-    capped.hard_cap = memory::detail::Manager::get().stats().reserved +
-                      (std::size_t{128} << 20);
+    capped.hard_cap = memory::detail::backed_total() + (std::size_t{128} << 20);
     memory::configure(capped);
     auto got = group_agg_expr((*reg)(col(0)), counts, inputs, "g");
     memory::configure(memory::Config{});
@@ -3387,7 +2962,7 @@ TEST_CASE("a lazy filter over dictionary text admits each value a row") {
     REQUIRE(free->num_rows() == 64);
     for (Series& c : free->columns) c = c.materialize();
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{8} << 20;
@@ -3455,7 +3030,7 @@ TEST_CASE(
     REQUIRE(free->num_rows() == 16 + LATE_GROUPS);
     for (Series& c : free->columns) c = c.materialize();
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t folded = 0;
     for (std::size_t room = std::size_t{8} << 20;
          room <= (std::size_t{1} << 30); room += std::size_t{16} << 20) {
@@ -3512,7 +3087,7 @@ TEST_CASE("a group by of a decimal value admits its float copy") {
     auto free_lazy = lazy();
     REQUIRE(free_lazy.has_value());
     memory::detail::trim(memory::detail::Mode::All);
-    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     std::size_t lazy_folded = 0;

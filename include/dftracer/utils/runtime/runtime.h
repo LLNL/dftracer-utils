@@ -79,6 +79,9 @@ void attach_executor(const Task& task, coro::Executor* executor) {
 /// of data parallelism, no fork-join inside a fork-join). Defined out of line
 /// so every library sees one flag per thread.
 bool& parallel_region_flag();
+/// Queues a fork-join helper where idle workers steal it. A plain post from a
+/// worker puts it in that worker's LIFO slot, which no other worker takes.
+void post_helper(coro::Executor& executor, std::coroutine_handle<> helper);
 inline bool in_parallel_region() { return parallel_region_flag(); }
 struct ParallelRegionGuard {
     bool prev;
@@ -181,8 +184,6 @@ class Runtime {
     /// worker's run slot for the wait, so the pool keeps its capacity.
     template <typename T>
     coro::TaskResult<T> block_on(coro::Named<coro::CoroTask<T>> task) {
-        const bool reentrant = coro::Executor::current() == executor_.get();
-        coro::BlockingRegion block(reentrant ? executor_.get() : nullptr);
         return submit(std::move(task.value), task.name).get();
     }
 
@@ -304,7 +305,7 @@ class Runtime {
                 coro::detail::Coro helper =
                     detail::fork_join_helper<Work>(state, &work, h);
                 helper.handle().promise().executor = executor_.get();
-                executor_->post(helper.release());
+                detail::post_helper(*executor_, helper.release());
             }
         }
         std::int64_t first;
@@ -357,6 +358,9 @@ Runtime& configure_default_runtime(const RuntimeSettings& settings);
 bool elastic_default_enabled();
 /// The process runtime, or null before its first use.
 dstd::SharedPtr<Runtime> peek_default_runtime();
+/// The worker cap of the process runtime, or the cap it takes when it is made,
+/// read without making it.
+std::size_t default_runtime_threads();
 
 template <typename T>
 TypedTaskHandle<T> Runtime::submit(coro::CoroTask<T> task,

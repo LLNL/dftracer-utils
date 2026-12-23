@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/trace/event.h>
 #include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/extensions/scalable_bloom_filter.h>
 #include <dftracer/utils/trace/index/schemas/dft/bloom_core.h>
@@ -41,6 +42,15 @@ constexpr std::array<dstd::StringView, BloomCore::FdCount> FIXED_DIM_NAMES = {
     DIM_HHASH, DIM_FHASH, DIM_SHASH, DIM_TS,  DIM_DUR};
 
 using trace::index::store::IndexExtension;
+
+// A named dimension that is a fixed one writes nothing: the fixed dimension
+// holds the field and an empty extra would replace its evidence.
+bool shadows_fixed(const BloomCore::ChunkIndexerConfig& config,
+                   dstd::StringView dim) {
+    return config.fixed_dimensions &&
+           std::find(FIXED_DIM_NAMES.begin(), FIXED_DIM_NAMES.end(), dim) !=
+               FIXED_DIM_NAMES.end();
+}
 
 // The build a file's tier records go into.
 class Tier {
@@ -130,7 +140,8 @@ void put_dimension(Tier& t, std::uint64_t checkpoint_idx,
                    const BloomCore::ChunkStatistics& stats, bool extra) {
     const bool zones = config.builds(ds.dimension, IndexExtension::Zonemap);
     const bool counts = config.builds(ds.dimension, IndexExtension::Counts);
-    if (!zones && !counts) return;
+    // A chunk with no zone or counts for the dimension may match any value.
+    if ((!zones && !counts) || ds.opaque) return;
     // dftracer's ts and dur are on every data event; other dimensions count.
     const bool always_present =
         config.fixed_dimensions &&
@@ -178,6 +189,10 @@ void write_chunk_to(Tier& t, std::uint64_t checkpoint_idx,
     for (std::size_t b = 0; fixed && blooms && b < BloomCore::BfCount; ++b) {
         if (!config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom))
             continue;
+        if (chunk.fixed_bloom_skip[b]) {
+            acc.fixed_bloom_skip[b] = true;
+            continue;
+        }
         put_bloom(t, checkpoint_idx, FIXED_BLOOM_NAMES[b],
                   chunk.fixed_blooms[b]);
         acc.fixed_blooms[b].merge_from(chunk.fixed_blooms[b]);
@@ -185,10 +200,13 @@ void write_chunk_to(Tier& t, std::uint64_t checkpoint_idx,
     for (std::size_t e = 0;
          blooms && e < extra_dims.size() && e < chunk.extra_dim_stats.size();
          ++e) {
-        if (!config.builds(extra_dims[e], IndexExtension::Bloom)) continue;
+        if (!config.builds(extra_dims[e], IndexExtension::Bloom) ||
+            shadows_fixed(config, extra_dims[e]))
+            continue;
         if (chunk.extra_dim_stats[e].present == 0) continue;
         auto& file_bloom = acc.extra(extra_dims[e]);
-        if (e < chunk.extra_bloom_skip.size() && chunk.extra_bloom_skip[e]) {
+        if (chunk.extra_dim_stats[e].opaque ||
+            (e < chunk.extra_bloom_skip.size() && chunk.extra_bloom_skip[e])) {
             file_bloom.skip = true;
             continue;
         }
@@ -215,11 +233,12 @@ void write_chunk_to(Tier& t, std::uint64_t checkpoint_idx,
             put_dimension(t, checkpoint_idx, ds, observed, config,
                           chunk.statistics, false);
     for (auto& ds : chunk.extra_dim_stats)
-        put_dimension(t, checkpoint_idx, ds, observed, config, chunk.statistics,
-                      true);
+        if (!shadows_fixed(config, ds.dimension))
+            put_dimension(t, checkpoint_idx, ds, observed, config,
+                          chunk.statistics, true);
     // Event end (ts + dur): the time bounds a time range prunes with. Its
     // min is the first start, a lower bound of every end.
-    if (zones && observed > 0 &&
+    if (zones && observed > 0 && !chunk.te_opaque &&
         chunk.statistics.min_timestamp_us <=
             chunk.statistics.max_timestamp_us) {
         ZonemapBuilder te;
@@ -253,7 +272,7 @@ BloomCore::ChunkStatistics finish_file_to(
     Tier& t, BloomCore::FileAccumulator& acc,
     const BloomCore::ChunkIndexerConfig& config,
     dstd::Span<const dstd::String> extra_dims,
-    const BloomCore::Catalog& catalog) {
+    const BloomCore::Catalog* catalog) {
     const auto& m = config.extensions;
     const bool blooms = m.has(IndexExtension::Bloom);
     const bool zones = m.has(IndexExtension::Zonemap);
@@ -262,11 +281,14 @@ BloomCore::ChunkStatistics finish_file_to(
     for (std::size_t b = 0; fixed && blooms && b < BloomCore::BfCount; ++b) {
         if (!config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom))
             continue;
-        put_file_bloom(t, FIXED_BLOOM_NAMES[b], acc.fixed_blooms[b]);
+        if (!acc.fixed_bloom_skip[b])
+            put_file_bloom(t, FIXED_BLOOM_NAMES[b], acc.fixed_blooms[b]);
         t.path(IndexExtension::Bloom, FIXED_BLOOM_NAMES[b]);
     }
     for (std::size_t e = 0; blooms && e < extra_dims.size(); ++e) {
-        if (!config.builds(extra_dims[e], IndexExtension::Bloom)) continue;
+        if (!config.builds(extra_dims[e], IndexExtension::Bloom) ||
+            shadows_fixed(config, extra_dims[e]))
+            continue;
         auto& file_bloom = acc.extra(extra_dims[e]);
         if (!file_bloom.skip)
             put_file_bloom(t, extra_dims[e], file_bloom.bloom);
@@ -278,7 +300,8 @@ BloomCore::ChunkStatistics finish_file_to(
         for (auto dim : FIXED_DIM_NAMES)
             if (fixed && config.builds(dim, ext)) t.path(ext, dim);
         for (const auto& dim : extra_dims)
-            if (config.builds(dim, ext)) t.path(ext, dim);
+            if (config.builds(dim, ext) && !shadows_fixed(config, dim))
+                t.path(ext, dim);
     }
 
     t.scalar_stats(acc.statistics, acc.chunks);
@@ -291,9 +314,11 @@ BloomCore::ChunkStatistics finish_file_to(
             t.posting(DIM_NAME, h);
     }
 
-    for (const auto& [path, stat] : catalog) t.catalog_path(path, stat);
+    if (catalog != nullptr)
+        for (const auto& [path, stat] : *catalog) t.catalog_path(path, stat);
     for (auto ext : BloomCore::tier_extensions(config))
-        t.finish(ext, config.params_hash(ext));
+        if (catalog != nullptr || ext != IndexExtension::Catalog)
+            t.finish(ext, config.params_hash(ext));
     return acc.statistics;
 }
 
@@ -338,7 +363,11 @@ dstd::Result<dstd::Vector<dstd::String>> BloomCore::seed_accumulator(
     for (std::size_t b = 0; config.fixed_dimensions && b < BfCount; ++b) {
         auto bloom = file_bloom(FIXED_BLOOM_NAMES[b]);
         if (failed) return *failed;
-        if (bloom) acc.fixed_blooms[b].filter() = std::move(*bloom);
+        if (bloom)
+            acc.fixed_blooms[b].filter() = std::move(*bloom);
+        else if (acc.chunks > 0 &&
+                 config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom))
+            acc.fixed_bloom_skip[b] = true;
     }
     dstd::Set<dstd::String> dims;
     for (auto ext : {IndexExtension::Zonemap, IndexExtension::Bloom,
@@ -414,7 +443,7 @@ void BloomCore::write_absent_extra(trace::index::FileBuild& build,
 BloomCore::ChunkStatistics BloomCore::finish_file(
     trace::index::FileBuild& build, FileAccumulator& acc,
     const ChunkIndexerConfig& config, dstd::Span<const dstd::String> extra_dims,
-    const Catalog& catalog) {
+    const Catalog* catalog) {
     Tier tier(build);
     return finish_file_to(tier, acc, config, extra_dims, catalog);
 }
@@ -605,9 +634,26 @@ void BloomCore::observe_data(ChunkState& chunk, EventCache& cache,
     chunk.events_processed++;
 }
 
+void BloomCore::observe_loose(ChunkState& chunk, std::uint8_t loose) {
+    auto& dims = chunk.fixed_dim_stats;
+    if (is_loose(loose, LooseAxis::Pid)) {
+        dims[FdPid].opaque = dims[FdPidTid].opaque = true;
+        chunk.fixed_bloom_skip[BfPid] = true;
+    }
+    if (is_loose(loose, LooseAxis::Tid)) {
+        dims[FdTid].opaque = dims[FdPidTid].opaque = true;
+        chunk.fixed_bloom_skip[BfTid] = true;
+    }
+    if (is_loose(loose, LooseAxis::Ts)) dims[FdTs].opaque = true;
+    if (is_loose(loose, LooseAxis::Dur)) dims[FdDur].opaque = true;
+    if (is_loose(loose, LooseAxis::Ts) || is_loose(loose, LooseAxis::Dur))
+        chunk.te_opaque = true;
+}
+
 void BloomCore::merge_dimension_stats(ChunkDimensionStats& dst,
                                       ChunkDimensionStats& src) {
     dst.present += src.present;
+    dst.opaque |= src.opaque;
     dst.counts.merge_from(src.counts);
     dst.zone.merge_from(src.zone);
 }
@@ -636,6 +682,9 @@ void BloomCore::merge_chunk_state(ChunkState& dst, ChunkState& src) {
          e < src.extra_bloom_skip.size() && e < dst.extra_bloom_skip.size();
          ++e)
         dst.extra_bloom_skip[e] |= src.extra_bloom_skip[e];
+    for (std::size_t b = 0; b < BfCount; ++b)
+        dst.fixed_bloom_skip[b] |= src.fixed_bloom_skip[b];
+    dst.te_opaque |= src.te_opaque;
 
     dst.statistics.merge_from(src.statistics);
 

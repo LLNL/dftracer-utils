@@ -28,6 +28,7 @@ using dftracer::utils::store::Cursor;
 using dftracer::utils::store::FoldKind;
 using dftracer::utils::store::Namespace;
 using dftracer::utils::store::NamespaceSpec;
+using dftracer::utils::store::OwnedPublish;
 using dftracer::utils::store::PackOptions;
 using dftracer::utils::store::Publish;
 using dftracer::utils::store::ScopeKey;
@@ -67,7 +68,12 @@ static_assert(static_cast<int>(Publish::Change::Dropped) ==
 
 struct dftu_store_s : dstd::HeapObject {
     explicit dftu_store_s(Store s) : store(std::move(s)) {}
+    ~dftu_store_s() { store.abandon(build); }
+    dftu_store_s(const dftu_store_s&) = delete;
+    dftu_store_s& operator=(const dftu_store_s&) = delete;
     Store store;
+    /// Owns the building copies of this handle's building batches.
+    const std::uint64_t build = Store::new_build();
 };
 
 struct dftu_store_ns_s : dstd::HeapObject {
@@ -208,7 +214,7 @@ dftu_status make_batch(dftu_store_t* store, const dftu_store_ns_t* ns,
     auto stats = sources_of(sources, source_count);
     if (!stats) return common::fill_error(err, stats.error());
     Batch batch =
-        building ? store->store.building_batch(ns->ns, *key)
+        building ? store->store.building_batch(ns->ns, *key, store->build)
                  : store->store.batch(ns->ns, *key, params_hash,
                                       source_count > 0 ? &*stats : nullptr);
     *out = new dftu_store_batch_s(store->store, std::move(batch));
@@ -359,7 +365,7 @@ dftu_status dftu_store_publish(dftu_store_t* store,
     const auto count = static_cast<std::size_t>(n);
     dstd::Vector<ScopeKey> scopes;
     dstd::Vector<dstd::Vector<SourceStat>> stats;
-    dstd::Vector<Publish> changes;
+    dstd::Vector<OwnedPublish> changes;
     if (n > scopes.max_size() || n > stats.max_size() ||
         n > changes.max_size()) {
         return invalid_argument(err, "target count is too large");
@@ -387,10 +393,10 @@ dftu_status dftu_store_publish(dftu_store_t* store,
         change.sources = stats.back().empty() ? nullptr : &stats.back();
         change.change = static_cast<Publish::Change>(target.change);
         change.replaces_older = target.replaces_older != 0;
-        changes.push_back(change);
+        changes.push_back(OwnedPublish{change, store->build});
     }
-    auto published = block(store->store.publish(
-        dstd::Span<const Publish>(changes.data(), changes.size())));
+    auto published = block(store->store.publish_owned(
+        dstd::Span<const OwnedPublish>(changes.data(), changes.size())));
     if (!published) return common::fill_error(err, published.error());
     return DFTU_OK;
 }
@@ -401,7 +407,7 @@ dftu_status dftu_store_fail(dftu_store_t* store, const dftu_store_ns_t* ns,
     if (!store || !ns) return invalid_argument(err, "store or ns is NULL");
     auto key = scope_of(scope);
     if (!key) return common::fill_error(err, key.error());
-    auto marked = store->store.fail(ns->ns, *key, params_hash);
+    auto marked = store->store.fail(ns->ns, *key, params_hash, store->build);
     if (!marked) return common::fill_error(err, marked.error());
     return DFTU_OK;
 }
@@ -411,7 +417,7 @@ dftu_status dftu_store_drop(dftu_store_t* store, const dftu_store_ns_t* ns,
     if (!store || !ns) return invalid_argument(err, "store or ns is NULL");
     auto key = scope_of(scope);
     if (!key) return common::fill_error(err, key.error());
-    auto dropped = store->store.drop(ns->ns, *key);
+    auto dropped = store->store.drop(ns->ns, *key, store->build);
     if (!dropped) return common::fill_error(err, dropped.error());
     return DFTU_OK;
 }

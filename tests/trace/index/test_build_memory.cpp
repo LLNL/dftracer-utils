@@ -21,10 +21,13 @@
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/build/file_admission.h>
 #include <dftracer/utils/trace/index/build/index_fold_driver.h>
+#include <dftracer/utils/trace/index/extensions/bloom_fold.h>
 #include <dftracer/utils/trace/index/store/layout.h>
+#include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
+#include <runtime/cap_wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/index/build_batch_helpers.h>
@@ -117,9 +120,67 @@ memory::Status ask_for_budget() {
         .status();
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+// Publishes another build's bloom copy of `trace` once, right after the first
+// spilled run of a build of it staged.
+struct PublishAtRun {
+    static inline dstd::Path trace;
+    static inline dstd::Path index_path;
+    static inline std::atomic<int> fired{0};
+
+    static void probe(dstd::StringView) {
+        if (fired.fetch_add(1) != 0) return;
+        // The commit blocks on the runtime, so it runs off its workers.
+        dstd::Thread publisher([] {
+            auto opened = dftu_utils_test::open_test_index(index_path);
+            auto build = dftu_utils_test::index_take(opened.build(
+                dftu_utils_test::index_key(trace), SourceStat{1, 2, 3}));
+            put_path(build, trace::index::store::IndexExtension::Bloom,
+                     "other.path");
+            build.finish(trace::index::store::IndexExtension::Bloom, 0);
+            dftu_utils_test::ok(default_runtime().submit(build.commit()).get());
+        });
+        publisher.join();
+    }
+};
+#endif
+
+coro::CoroTask<void> admit_one(trace::index::build::FileAdmission* admission,
+                               std::uint64_t plaintext,
+                               std::atomic<int>* admitted) {
+    auto ticket = co_await admission->admit(plaintext);
+    admitted->store(ticket ? 1 : -1, std::memory_order_release);
+}
+
 }  // namespace
 
 TEST_SUITE("IndexBuildMemory") {
+    TEST_CASE("a file waits for a full cap and small-block frees admit it") {
+        Runtime rt(2);
+        cap_wait::StepThread holder;
+        cap_wait::Blocks blocks;
+        holder.run([&] { blocks.add(20 * cap_wait::KIB, 4 * cap_wait::KIB); });
+        trace::index::build::FileAdmission admission(512 * MIB, 2, 0, 1);
+        const std::uint64_t want =
+            trace::index::build::FileAdmission::estimate(MIB).total;
+        REQUIRE(want > MIB);
+        REQUIRE(want < 64 * MIB);
+        std::atomic<int> admitted{0};
+        TaskHandle task;
+        {
+            cap_wait::CapRoom cap(MIB);
+            task = rt.submit(admit_one(&admission, MIB, &admitted));
+            CHECK(cap_wait::until(
+                [] { return memory::detail::cap_wait_parked(); }));
+            CHECK(admitted.load() == 0);
+            holder.run([&] { blocks.free_all(); });
+            CHECK(cap_wait::until([&] { return admitted.load() != 0; },
+                                  std::chrono::seconds(10)));
+            CHECK(admitted.load() == 1);
+        }
+        dftu_utils_test::ok(task.get());
+    }
+
     TEST_CASE("files are admitted by the bytes they hold, not one per worker") {
         dftu_utils_test::TestEnvironment env(10);
         // Sinks of 32 MiB leave the tight budget room for fewer files than
@@ -237,6 +298,43 @@ TEST_SUITE("IndexBuildMemory") {
               common::constants::file_admission::MIN_SPILL_RUN_BYTES);
         CHECK(extensions::BloomFold::run_limit(64 * MIB, 0) == 16 * MIB);
     }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE(
+        "a publish between the spilled runs of a rebuild leaves it whole") {
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Vector<dstd::Path> files = {
+            write_trace(env.dir(), "raced", 6000, 12)};
+        const auto big_dir = env.dir() / "big";
+        const auto small_dir = env.dir() / "small";
+        REQUIRE(run_build(files, big_dir, memory::NO_SPILL_BUDGET).indexed ==
+                1);
+        REQUIRE(run_build(files, small_dir, memory::NO_SPILL_BUDGET).indexed ==
+                1);
+        PublishAtRun::trace = files[0];
+        PublishAtRun::index_path = index_of(files[0], small_dir);
+        PublishAtRun::fired = 0;
+        extensions::g_bloom_run_staged_probe = &PublishAtRun::probe;
+        const auto small = build_batch_helpers::run_batch_build(
+            4, "test-build-memory", files, small_dir,
+            [](trace::index::build::IndexBuildBatchConfig& config) {
+                config.parallelism = 4;
+                config.memory_budget = 64 * 1024;
+                config.force_rebuild = true;
+            });
+        extensions::g_bloom_run_staged_probe = nullptr;
+        // A run was staged before the other publish.
+        REQUIRE(PublishAtRun::fired.load() >= 1);
+        REQUIRE(small.indexed == 1);
+        CHECK(small.metrics.files_spilled == 1);
+        // The build that published last, whole: no path of the other copy
+        // and none of its runs missing.
+        const auto a = contents(index_of(files[0], big_dir));
+        const auto b = contents(index_of(files[0], small_dir));
+        CHECK(a.size() == b.size());
+        CHECK(a == b);
+    }
+#endif
 
     TEST_CASE("a spilled build writes the same index as an unbounded one") {
         dftu_utils_test::TestEnvironment env(10);

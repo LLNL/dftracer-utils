@@ -3,7 +3,6 @@
 #define DFTRACER_UTILS_DSTD_STRING_INTERN_H
 
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <array>
@@ -87,16 +86,9 @@ class StringIntern {
     StringIntern(StringIntern&&) = delete;
     StringIntern& operator=(StringIntern&&) = delete;
 
-    /// The id of `sv`, inserting it when new. Ends the process on a
-    /// deterministic id collision, so a table with deterministic ids takes
-    /// @ref try_get_or_insert. Also ends the process when the chunk table or
-    /// the id space is exhausted.
+    /// The id of `sv`, inserting it when new. Ends the process when the chunk
+    /// table or the id space is exhausted.
     std::uint32_t get_or_insert(StringView sv);
-
-    /// Like @ref get_or_insert, but a deterministic id collision, which the
-    /// strings cause, comes back as an error. Without deterministic ids it
-    /// never fails.
-    [[nodiscard]] Result<std::uint32_t> try_get_or_insert(StringView sv);
 
     /// The id of `sv`, or NO_ID when the table does not hold it. Takes no
     /// lock.
@@ -104,7 +96,8 @@ class StringIntern {
 
     /// Insert at a specific id, for loading a persisted dictionary. A
     /// conflicting id is reported, not rebound, and `resolve(id)` names the
-    /// string it holds. Must precede any `resolve(id)` at that id.
+    /// string it holds. Must precede any `resolve(id)` at that id. Later
+    /// strings take the lowest ids left, whatever ids are loaded.
     [[nodiscard]] InsertStatus insert_at_id(std::uint32_t id, StringView sv);
 
     /// Empty means no string at this id. An id past the table's reach ends the
@@ -117,24 +110,19 @@ class StringIntern {
     /// intern while the returned pointer is held.
     SharedPtr<Chunk> chunk(std::uint32_t i) const;
 
-    /// Number of strings interned, and the id of the n-th in insertion order.
-    /// Content-derived ids are sparse, so walk these rather than the id range.
+    /// Number of ids that hold a string, and the n-th one in insertion order.
+    /// Loaded ids may be sparse, so walk these rather than the id range.
     std::size_t entry_count() const;
 
     std::uint32_t entry_id(std::size_t n) const;
 
     StringView intern(StringView sv);
 
-    std::size_t size() const {
-        return string_count_.load(std::memory_order_acquire);
-    }
+    std::size_t size() const { return entry_count(); }
 
-    /// Derive ids from string content instead of a counter, so ids match across
-    /// MPI ranks. A hash collision is an error of @ref try_get_or_insert, so
-    /// use it for small dictionaries. Must precede any `get_or_insert`.
-    void enable_deterministic_ids() noexcept {
-        deterministic_ids_.store(true, std::memory_order_release);
-    }
+    /// A number that no other intern of the process has, also one made later
+    /// at the same address, so a cache of ids can tell which intern made them.
+    std::uint64_t identity() const noexcept { return identity_; }
 
    private:
     using ChunkRef = SharedPtr<Chunk>;
@@ -216,7 +204,6 @@ class StringIntern {
     static std::uint32_t record_chunk(const void* rec);
     const ChunkRef* chunk_ref(std::uint32_t i) const;
     static std::size_t shard_of(std::size_t h);
-    static Error collision(const void* existing, StringView sv);
     std::uint32_t add_chunk(std::size_t bytes);
     const char* write_record(Shard& sh, StringView sv);
     Index* make_index(std::size_t slots);
@@ -224,9 +211,9 @@ class StringIntern {
     std::uint32_t lookup(std::size_t h, StringView sv) const;
     void index_insert(Shard& sh, std::size_t h, std::uint32_t id);
     Index* grow_index(Shard& sh);
-    void advance_string_count(std::uint32_t id);
     void log_entry(std::uint32_t id);
-    bool bind_slot(std::uint32_t id, const void* record, bool cas);
+    /// False when the id holds a string already.
+    bool bind_slot(std::uint32_t id, const void* record);
     std::size_t hash(StringView sv) const;
     template <class T>
     T* make_array(std::size_t n) const;
@@ -254,8 +241,8 @@ class StringIntern {
     std::atomic<std::size_t> chunk_count_{0};
     std::atomic<std::size_t> log_next_{0};
     mutable std::atomic<std::size_t> entry_count_{0};
-    std::atomic<std::size_t> string_count_{0};
-    std::atomic<bool> deterministic_ids_{false};
+    std::atomic<std::size_t> next_id_{0};
+    std::uint64_t identity_;
 };
 
 }  // namespace dftracer::utils::dstd

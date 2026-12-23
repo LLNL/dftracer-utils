@@ -4,6 +4,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -12,8 +13,10 @@
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -22,6 +25,8 @@
 #include <task_result.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
@@ -340,6 +345,22 @@ TEST_CASE("a lazy plan carries the index through the same rules") {
     SUBCASE("an unindexed plan stays unindexed") {
         CHECK(run(make_frame().lazy().head(2).collect()).index_names().empty());
     }
+    SUBCASE("a registry frame op follows its own rule") {
+        dftu_window_spec spec{};
+        spec.func = DFTU_WINDOW_ROW_NUMBER;
+        spec.out = "rn";
+        const char* part[] = {"k1"};
+        const char* order[] = {"k2"};
+        OpArgs args;
+        args.strlist(1, {part, 1})
+            .strlist(2, {order, 1})
+            .winlist(3, {&spec, 1});
+        const dstd::Vector<dstd::String> names = {K1, K2, v, "rn"};
+        LazyFrame plan =
+            ix.lazy().frame_op("dftu.frame.window", args, {}, names);
+        CHECK(index_is(run(plan.collect()), {"k1", "k2"}));
+        CHECK(plan.index_names().size() == 2);
+    }
 }
 
 TEST_CASE("the C ABI reads and sets the index") {
@@ -461,4 +482,116 @@ TEST_CASE("without_hidden_index_columns drops only __index_level_<digits>__") {
     CHECK(dstd::StringView(bare.names[0]) == "user");
     CHECK(dstd::StringView(bare.names[1]) == "__index_level_x");
     CHECK(dstd::StringView(bare.names[2]) == "m");
+}
+
+TEST_CASE("drop_duplicates compares the data columns and not the index") {
+    // k is the index and v repeats: rows 0 and 1 are the same data.
+    const DataFrame frame =
+        test_types::frame({"k", "v"}, i64s({1, 2, 3}), i64s({4, 4, 5}));
+    const dstd::StringView index[] = {"k"};
+    const DataFrame ix = ok(frame.with_index(index));
+
+    SUBCASE("C++, eager and lazy") {
+        const DataFrame eager = ok(ix.drop_duplicates());
+        CHECK(eager.num_rows() == 2);
+        CHECK(index_is(eager, {"k"}));
+        CHECK(eager.column("k").data<std::int64_t>()[1] == 3);
+        const DataFrame lazy = run(ix.lazy().drop_duplicates().collect());
+        CHECK(lazy.num_rows() == 2);
+        CHECK(lazy.column("k").data<std::int64_t>()[1] == 3);
+        // unique() compares every column, the index included.
+        CHECK(ok(ix.unique()).num_rows() == 3);
+        // A subset is the key, as it is.
+        const dstd::String subset[] = {"k"};
+        CHECK(ok(ix.drop_duplicates(subset)).num_rows() == 3);
+        // A frame with no index compares every column.
+        CHECK(ok(frame.drop_duplicates()).num_rows() == 3);
+    }
+    SUBCASE("a frame whose columns are all index columns compares them all") {
+        const dstd::StringView both[] = {"k", "v"};
+        const DataFrame all = ok(frame.with_index(both));
+        CHECK(ok(all.drop_duplicates()).num_rows() == 3);
+        CHECK(run(all.lazy().drop_duplicates().collect()).num_rows() == 3);
+    }
+    SUBCASE("C ABI, eager and lazy") {
+        dftu_dataframe* handle =
+            dataframe_handle_wrap(ok(frame.with_index(index)));
+        dftu_dataframe* eager = dftu_dataframe_drop_duplicates(handle);
+        dftu_lazyframe* plan = dftu_dataframe_lazy(handle);
+        dftu_lazyframe* deduped = dftu_lazyframe_drop_duplicates(plan);
+        dftu_dataframe* lazy = dftu_lazyframe_collect(deduped, 0);
+        dftu_dataframe* unique = dftu_dataframe_unique(handle);
+        REQUIRE(eager != nullptr);
+        REQUIRE(lazy != nullptr);
+        REQUIRE(unique != nullptr);
+        CHECK(dftu_dataframe_num_rows(eager) == 2);
+        CHECK(dftu_dataframe_num_rows(lazy) == 2);
+        CHECK(dftu_dataframe_num_rows(unique) == 3);
+        dftu_dataframe_free(unique);
+        dftu_dataframe_free(lazy);
+        dftu_lazyframe_free(deduped);
+        dftu_lazyframe_free(plan);
+        dftu_dataframe_free(eager);
+        dftu_dataframe_free(handle);
+    }
+}
+
+TEST_CASE("the C ABI filter logs why it returned NULL") {
+    dftu_dataframe* frame = dataframe_handle_wrap(make_frame());
+    const std::uint8_t bits[] = {0x1F};
+    const Series short_mask = Series::flat(TypeId::Bool, bits, 5);
+    const Series not_bool = i64s({1, 0, 1, 0, 1, 0});
+
+    char* buf = nullptr;
+    std::size_t size = 0;
+    std::FILE* sink = ::open_memstream(&buf, &size);
+    REQUIRE(sink != nullptr);
+    common::logger::init({.level = common::logger::Level::Error,
+                          .color = common::logger::ColorMode::Never,
+                          .sink = sink});
+    CHECK(dftu_dataframe_filter(frame, short_mask.handle()) == nullptr);
+    CHECK(dftu_dataframe_filter(frame, not_bool.handle()) == nullptr);
+    std::fflush(sink);
+    const dstd::String logged(buf, size);
+    common::logger::init({});
+    std::fclose(sink);
+    std::free(buf);
+    dftu_dataframe_free(frame);
+
+    CHECK(logged.find("the mask has 5 flags for 6 rows") != dstd::String::npos);
+    CHECK(logged.find("the mask must be a Bool Series, not") !=
+          dstd::String::npos);
+}
+
+TEST_CASE("the C ABI filter refuses a mask that is not one flag per row") {
+    dftu_dataframe* frame = dataframe_handle_wrap(make_frame());
+    REQUIRE(dftu_dataframe_num_rows(frame) == 6);
+    const std::uint8_t bits[] = {0x3F, 0xFF};
+    const auto mask = [&](std::int64_t n) {
+        return Series::flat(TypeId::Bool, bits, n);
+    };
+
+    dftu_dataframe* kept = dftu_dataframe_filter(frame, mask(6).handle());
+    REQUIRE(kept != nullptr);
+    CHECK(dftu_dataframe_num_rows(kept) == 6);
+    CHECK(dftu_dataframe_num_columns(kept) == 3);
+    dftu_dataframe_free(kept);
+
+    for (const std::int64_t length : {0, 2, 5, 7, 13})
+        CHECK(dftu_dataframe_filter(frame, mask(length).handle()) == nullptr);
+    CHECK(dftu_dataframe_filter(frame, nullptr) == nullptr);
+    CHECK(dftu_dataframe_filter(nullptr, mask(6).handle()) == nullptr);
+    CHECK(dftu_dataframe_filter(frame, i64s({1, 0, 1, 0, 1, 0}).handle()) ==
+          nullptr);
+    dftu_dataframe_free(frame);
+
+    // A frame of no rows takes a mask of no rows.
+    dftu_dataframe* empty = dataframe_handle_wrap(make_frame().head(0));
+    dftu_dataframe* none = dftu_dataframe_filter(empty, mask(0).handle());
+    REQUIRE(none != nullptr);
+    CHECK(dftu_dataframe_num_rows(none) == 0);
+    CHECK(dftu_dataframe_num_columns(none) == 3);
+    dftu_dataframe_free(none);
+    CHECK(dftu_dataframe_filter(empty, mask(1).handle()) == nullptr);
+    dftu_dataframe_free(empty);
 }

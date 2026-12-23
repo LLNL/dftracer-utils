@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/domains/workload/replay/replay.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -9,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <domains/workload/replay/gz_trace_writer.h>
+#include <task_result.h>
 #include <testing_utilities.h>
 
 #include <chrono>
@@ -367,5 +369,48 @@ TEST_CASE("DFTracer Replay - Call tree integration") {
         std::cout << "Call tree replay: " << result.total_nodes << " nodes, "
                   << result.executed_events << " executed in "
                   << duration.count() << " ms" << std::endl;
+    }
+}
+
+namespace {
+
+dftracer::utils::coro::CoroTask<dstd::Vector<Trace>> streamed_traces(
+    ReplayEngine& engine, dstd::Path file) {
+    dstd::Vector<Trace> out;
+    auto gen = engine.stream_traces(std::move(file));
+    for (;;) {
+        auto opt = co_await gen.next();
+        if (!opt || !*opt) break;
+        out.push_back(**opt);
+    }
+    co_return out;
+}
+
+}  // namespace
+
+TEST_CASE("DFTracer Replay - a field is read by its unescaped name") {
+    // Each escaped name comes before a plain one of the same name, and the
+    // first member of a name is the one an event takes.
+    const dstd::Path dir = dftu_utils_test::make_unique_test_path("replay_esc");
+    REQUIRE(dstd::fs::create_directories(dir).has_value());
+    const dstd::Path gz = dir / "trace.pfw.gz";
+    dftu_utils_test::write_gz_trace(
+        gz,
+        "{\"id\":0,\"n\\u0061me\":\"read\",\"name\":\"x\",\"cat\":\"POSIX\","
+        "\"p\\u0069d\":7,\"pid\":8,\"tid\":1,\"\\u0074s\":100,\"ts\":200,"
+        "\"d\\u0075r\":5,\"dur\":6,\"ph\":\"X\",\"args\":{\"si\\u007ae\":3}}"
+        "\n");
+    for (bool indexed : {false, true}) {
+        CAPTURE(indexed);
+        if (indexed) REQUIRE(dftu_utils_test::build_index(gz));
+        ReplayEngine engine(tuned_config([](ReplayConfig&) {}));
+        const dstd::Vector<Trace> traces =
+            dftu_utils_test::ok(streamed_traces(engine, gz).get());
+        REQUIRE(traces.size() == 1);
+        CHECK(traces[0].func_name == "read");
+        CHECK(traces[0].pid == 7);
+        CHECK(traces[0].time_start == 100);
+        CHECK(traces[0].duration == 5.0);
+        CHECK(traces[0].size == 3);
     }
 }

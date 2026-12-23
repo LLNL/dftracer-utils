@@ -2,7 +2,9 @@
 #ifndef DFTRACER_UTILS_STORE_SNAPSHOT_H
 #define DFTRACER_UTILS_STORE_SNAPSHOT_H
 
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -20,6 +22,7 @@
 #include <dftracer/utils/store/scope_directory.h>
 #include <dftracer/utils/store/segment.h>
 #include <dftracer/utils/store/store.h>
+#include <dftracer/utils/store/transaction.h>
 
 #include <atomic>
 #include <cstddef>
@@ -29,6 +32,14 @@
 namespace dftracer::utils::store::engine {
 
 class Snapshot;
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// While true, every Snapshot::highest_generation fails with an I/O error.
+/// For tests.
+inline std::atomic<bool> g_fail_floor_reads{false};
+/// The count of Snapshot::highest_generation calls. For tests.
+inline std::atomic<std::uint64_t> g_floor_reads{0};
+#endif
 
 /// The highest generation a scope has in one directory, over copies and drops.
 struct ScopeGeneration {
@@ -286,6 +297,8 @@ struct ScopeGroup {
     dstd::Vector<HiddenRange> hidden;
     dstd::Vector<dstd::UniquePtr<LazyBlock>> segments;
     std::uint64_t highest_generation = 0;
+    /// The newest drop of any range, 0 for none.
+    std::uint64_t drop_generation = 0;
     bool dropped = false;
     /// In a shared namespace, reads use the copies from first_visible to
     /// current, the newest last. Otherwise only current.
@@ -689,9 +702,12 @@ class Snapshot {
     /// calling thread when a fork-join could not finish there (worker, fork).
     /// `verified`, when given, is shared by the snapshots of one store, so each
     /// commit that is not synced is checked once and not once per snapshot.
+    /// With `base`, the open directory `dir`, every file opens by its name in
+    /// `base`, so the snapshot reads that directory whatever `dir` names.
     static dstd::Expected<Snapshot, dstd::Error> open(
         dstd::PathView dir,
-        dstd::SharedPtr<detail::VerifiedCommits> verified = nullptr);
+        dstd::SharedPtr<detail::VerifiedCommits> verified = nullptr,
+        dstd::SharedPtr<const dstd::Dir> base = nullptr);
 
     Snapshot(const Snapshot&) = delete;
     Snapshot& operator=(const Snapshot&) = delete;
@@ -756,6 +772,45 @@ class Snapshot {
     ScanCursor scan_all(const NamespaceSpec& spec, dstd::ByteView begin,
                         dstd::ByteView end) const;
 
+    /// get() in the current copy alone, so a shared namespace never gives
+    /// the key of an older copy.
+    dstd::Expected<dstd::Optional<Value>, dstd::Error> get_current(
+        const NamespaceSpec& spec, const ScopeKey& scope,
+        dstd::ByteView key) const;
+    /// scan() of the current copy alone.
+    ScanCursor scan_current(const NamespaceSpec& spec, const ScopeKey& scope,
+                            dstd::ByteView begin, dstd::ByteView end) const;
+
+    /// Words that name what a read of `scope` uses: the file, id,
+    /// generation, state, commits and erases of each copy it sees, and the
+    /// drops. Two views give equal words only when such a read sees the same
+    /// data. Reads no data page.
+    dstd::Expected<dstd::Vector<std::uint64_t>, dstd::Error> scope_mark(
+        const NamespaceSpec& spec, const ScopeKey& scope) const;
+    /// The highest generation of `scope` over copies and drops, 0 for none.
+    dstd::Expected<std::uint64_t, dstd::Error> highest_generation(
+        const NamespaceSpec& spec, const ScopeKey& scope) const;
+    /// Whether `scope` has no published copy and no drop here, such as after a
+    /// build that was given up. Its data files change nothing of the scope.
+    dstd::Expected<bool, dstd::Error> is_unpublished(
+        const NamespaceSpec& spec, const ScopeKey& scope) const;
+    /// Whether no copy of `scope` at or below `generation` can show here, so
+    /// data files that hold only such copies change nothing of it.
+    dstd::Expected<bool, dstd::Error> shows_only_above(
+        std::uint64_t generation, const NamespaceSpec& spec,
+        const ScopeKey& scope) const;
+    /// Whether a drop of `scope` here hides a copy that `other` shows, once the
+    /// data files of both views are in one directory.
+    dstd::Expected<bool, dstd::Error> hides_copy_of(
+        const Snapshot& other, const NamespaceSpec& spec,
+        const ScopeKey& scope) const;
+
+    /// True when the current copy of `scope` is the Ready copy `local_id` of
+    /// the data file named `file`, and no drop hides it.
+    dstd::Expected<bool, dstd::Error> is_current_copy(
+        const NamespaceSpec& spec, const ScopeKey& scope, dstd::StringView file,
+        std::uint32_t local_id) const;
+
     /// Every scope of the namespace and version that has a current copy, in
     /// ScopeKey order, read from the scope directories alone. The error is the
     /// one a directory block failed to read with.
@@ -766,6 +821,11 @@ class Snapshot {
     /// (name, version) in name then version order. A file that declares the
     /// same namespace at two versions appears twice.
     dstd::Expected<dstd::Vector<NamespaceDecl>, dstd::Error> namespaces() const;
+
+    /// The whole spec of a namespace as the first data file that declares this
+    /// version has it. Only the name and the version when none does.
+    NamespaceSpec declared_spec(dstd::StringView name,
+                                std::uint32_t format_version) const;
 
    private:
     friend class ScanCursor;
@@ -781,6 +841,11 @@ class Snapshot {
     template <typename Range, typename Visit>
     dstd::Expected<void, dstd::Error> walk_directory(
         const detail::FileData& file, Range&& range, Visit&& visit) const;
+
+    ScanCursor scan_scopes(const NamespaceSpec& spec,
+                           dstd::Span<const ScopeKey> scopes,
+                           dstd::ByteView begin, dstd::ByteView end,
+                           bool current_only) const;
 
     dstd::Expected<dstd::Optional<Value>, dstd::Error> get_in_copy(
         const detail::CopyData& copy, const detail::ScopeGroup& group,
@@ -893,7 +958,8 @@ class Snapshot {
         std::size_t file_index, BigRef ref, dstd::ByteView& view,
         dstd::Vector<std::uint8_t>& owned) const;
 
-    dstd::Expected<void, dstd::Error> load(dstd::PathView dir);
+    dstd::Expected<void, dstd::Error> load(
+        dstd::PathView dir, const dstd::SharedPtr<const dstd::Dir>& base);
 
     /// The scopes of the namespace and version in any file's directory, sorted
     /// and without duplicates. The error is the one a block failed to read
@@ -910,6 +976,29 @@ class Snapshot {
     dstd::UniquePtr<PageCache> pages_;
     dstd::UniquePtr<detail::GroupIndex> groups_;
 };
+
+/// Up to `limit` scopes that both views published and that lose data when the
+/// files of both share one directory: another state, params, sources or stamp,
+/// other rows, or a drop of one side that hides keys of the other. A key that
+/// only one side of a shared namespace holds is a clash only with
+/// `whole_builds` and owns_stamp(), since the keys of two builds of a file do
+/// not mix. A scope of `settled` is no clash while `right` hides all that
+/// `left` holds of it. Reads the directory of both and the rows of each other
+/// scope. A data file that a view could not open is a Condition::Timeout error.
+dstd::Expected<dstd::Vector<internal::ScopeCopy>, dstd::Error> clashing_scopes(
+    const Snapshot& left, const Snapshot& right, std::size_t limit,
+    dstd::Span<const internal::ScopeCopy> settled = {},
+    bool whole_builds = false);
+
+/// The namespace of the first of the clashing_scopes() of two directories, or
+/// nothing.
+/// With `a_dir` and `b_dir`, the open directories, each view reads its
+/// directory by descriptor.
+dstd::Expected<dstd::Optional<dstd::String>, dstd::Error> conflicting_scope(
+    dstd::PathView a, dstd::PathView b,
+    dstd::Span<const internal::ScopeCopy> settled = {},
+    bool whole_builds = false, dstd::SharedPtr<const dstd::Dir> a_dir = nullptr,
+    dstd::SharedPtr<const dstd::Dir> b_dir = nullptr);
 
 }  // namespace dftracer::utils::store::engine
 

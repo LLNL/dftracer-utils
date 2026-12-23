@@ -4,6 +4,7 @@
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/fields.h>
 #include <dftracer/utils/duql/parser.h>
+#include <dftracer/utils/duql/path_join.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
@@ -15,7 +16,9 @@ Query::Query(detail::QueryNodePtr root, dstd::String source)
       source_(std::move(source)),
       fields_(collect_fields(*root_)),
       any_paths_(collect_any_paths(*root_)),
-      has_expressions_(has_expression_leaf(*root_)) {}
+      has_expressions_(has_expression_leaf(*root_)) {
+    join_field_paths(*root_);
+}
 
 Query::Query(const Query& other)
     : root_(clone(*other.root_)),

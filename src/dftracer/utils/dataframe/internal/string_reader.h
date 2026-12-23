@@ -69,6 +69,11 @@ inline bool str_flat_at(const dftu_series* c, std::int64_t row,
     return true;
 }
 
+/// The most bytes of a @ref ShortText, and of a text key in a packed group row.
+inline constexpr std::uint32_t SHORT_TEXT_BYTES = 16;
+/// The most bytes a 16-byte view holds inline, after its length.
+inline constexpr std::uint32_t SHORT_VIEW_BYTES = 12;
+
 /// A string cell of up to 16 bytes as its length and two words of its bytes.
 struct ShortText {
     std::uint64_t len, a, b;
@@ -90,7 +95,7 @@ DFTRACER_UTILS_ALWAYS_INLINE inline bool short_text(const dftu_series& h,
         const std::uint8_t* v = views + static_cast<std::size_t>(r) * 16;
         std::uint32_t len = 0, tail = 0;
         std::memcpy(&len, v, 4);
-        if (len > 12) return false;
+        if (len > SHORT_VIEW_BYTES) return false;
         std::memcpy(&a, v + 4, 8);
         std::memcpy(&tail, v + 12, 4);
         if (len < 8)
@@ -102,7 +107,7 @@ DFTRACER_UTILS_ALWAYS_INLINE inline bool short_text(const dftu_series& h,
     dstd::StringView sv;
     if (!str_flat_at(&h, r, sv)) return false;
     const std::size_t len = sv.size();
-    if (len > 16) return false;
+    if (len > SHORT_TEXT_BYTES) return false;
     const auto* p = reinterpret_cast<const std::uint8_t*>(sv.data());
     if (p != nullptr && h.data.data() + h.data.size() - p >= 16) {
         // Two whole words inside the buffer, the bytes past the length

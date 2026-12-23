@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
@@ -298,21 +299,14 @@ dataframe::Series column_of(dstd::Span<const Scalar> vals, char kind) {
                                       vbits.empty() ? nullptr : vbits.data());
 }
 
-// The array at `path` as JSON text, or nullopt when the event holds no
-// array there.
-// `a[0].b` as the flattened key `a.0.b` events store it under.
+// `a[0].b` as the flattened key `a.0.b` events store it under, with the
+// escapes of a column name read back.
 dstd::String flat_key(dstd::StringView path) {
-    dstd::String out;
-    out.reserve(path.size());
-    for (const char c : path) {
-        if (c == '[')
-            out += '.';
-        else if (c != ']')
-            out += c;
-    }
-    return out;
+    return common::decode_column_key(path, true);
 }
 
+// The array at `path` as JSON text, or nullopt when the event holds no
+// array there.
 dstd::Optional<dstd::String> array_text(
     const FoldEvent& ev, const dftracer::utils::dstd::StringIntern& intern,
     dstd::StringView at) {
@@ -324,9 +318,10 @@ dstd::Optional<dstd::String> array_text(
         return dstd::nullopt;
     }
     if (src.has(path)) return dstd::nullopt;
-    auto cell = container_cell(ev, intern, path);
-    if (!cell || cell->kind != duql::Cell::Kind::Array) return dstd::nullopt;
-    return std::get<dstd::String>(std::move(cell->value));
+    // The caller parses the text, so it needs no canonical form.
+    dstd::Optional<dstd::String> text = container_text(ev, intern, path);
+    if (!text || text->front() != '[') return dstd::nullopt;
+    return text;
 }
 
 dataframe::Series list_column(EventRows evs,
@@ -818,7 +813,7 @@ void append_all_arg_columns(EventRows evs,
     std::sort(order.begin(), order.end());
     for (const auto& [name, idx] : order) {
         dstd::String column{prefix};
-        column.append(name);
+        common::append_column_key(column, name);
         out.names.emplace_back(dstd::StringView{column});
         out.columns.push_back(typed_arg_column(
             cols[idx].vals, cols[idx].kinds.kind(), cols[idx].present, intern));
@@ -1177,6 +1172,24 @@ bool query_field_is_arg_free(dstd::StringView f) {
     return is_top_level(f) || is_hash_field(f);
 }
 
+dstd::String arg_column_name(dstd::StringView key) {
+    dstd::String out{dftracer::utils::common::ARGS_PREFIX};
+    common::append_column_key(out, key);
+    return out;
+}
+
+dstd::String column_name_of(dstd::StringView key) {
+    dstd::String out;
+    common::append_column_key(out, key);
+    return out;
+}
+
+dstd::String arg_key_of(dstd::StringView name) { return flat_key(name); }
+
+dstd::String column_key(dstd::StringView name) {
+    return common::decode_column_key(name, false);
+}
+
 dstd::String canonical_row_column_name(dstd::StringView sel, bool by_path) {
     if (sel.starts_with(WINDOW_PREFIX) || is_clip_token(sel))
         return dstd::String(sel);
@@ -1261,7 +1274,14 @@ dataframe::Series select_column(
     dstd::StringView num_arg_name;
     dstd::StringView deriv_name;
     if (is_agg_key_field(sel, agg_key_f, agg_key_arg_only)) {
-        return group_key_str_column(evs, intern, agg_key_f, agg_key_arg_only,
+        // An arg key is the raw key; a field key is a column name, and events
+        // hold the flattened key it spells. A json key is a column name too:
+        // by-path plans turn an Arg key into a Field key.
+        dstd::String flat;
+        const dstd::StringView key =
+            agg_key_arg_only ? agg_key_f
+                             : common::flat_key_view(agg_key_f, flat);
+        return group_key_str_column(evs, intern, key, agg_key_arg_only,
                                     sel.starts_with(AGG_KEY_JSON_PREFIX));
     } else if (is_num_arg_field(sel, num_arg_name)) {
         return num_arg_column(evs, num_arg_name, intern);

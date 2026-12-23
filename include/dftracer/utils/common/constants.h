@@ -164,6 +164,13 @@ inline constexpr std::uint32_t STORE_MAX_EXTENT_BYTES = std::uint32_t{16} << 20;
 /// 1 reads the closed data files of a store past the operating system's page
 /// cache (O_DIRECT on Linux, F_NOCACHE on macOS); 0, the default, reads
 /// through it. A file system that refuses direct reads gets cached reads.
+/// 1 says that one process writes the store, so a file system without flock
+/// may hold it. The publish lock then orders the threads of that process
+/// only.
+inline constexpr const char* STORE_SINGLE_WRITER_ENV =
+    "DFTRACER_UTILS_STORE_SINGLE_WRITER";
+/// The lock file of a store directory that every visible change holds.
+inline constexpr const char* STORE_PUBLISH_LOCK_NAME = ".publish.lock";
 inline constexpr const char* STORE_DIRECT_READS_ENV =
     "DFTRACER_UTILS_STORE_DIRECT_READS";
 /// The most bytes of decoded pages one store snapshot keeps for its queries.
@@ -292,6 +299,12 @@ namespace scan {
 /// rest grows with the rows the span builds.
 static constexpr std::uint64_t UNIT_FIXED_BYTES = std::uint64_t{20} << 20;
 static constexpr std::uint64_t UNIT_BYTES_PER_SPAN_BYTE = 1;
+/// Bytes a scan reads per batch when its folds all read schema leaves. An
+/// event takes a few KiB with its leaves and builds no rows there, so a small
+/// batch loses nothing and keeps the events of a worker near 1 MiB.
+static constexpr std::size_t SCHEMA_BATCH_BYTES = std::size_t{64} << 10;
+/// UNIT_FIXED_BYTES of such a scan: read buffers and small batches, no rows.
+static constexpr std::uint64_t SCHEMA_UNIT_FIXED_BYTES = std::uint64_t{4} << 20;
 }  // namespace scan
 
 }  // namespace dftracer::utils::common::constants

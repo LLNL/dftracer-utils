@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import ast
 import datetime
+import functools
 import operator
 import pickle
 import sys
+import weakref
 from types import ModuleType
 from typing import (
     TYPE_CHECKING,
@@ -30,6 +32,7 @@ from typing import (
     Sequence,
     SupportsIndex,
     Tuple,
+    TypeVar,
     Union,
     cast,
     get_args,
@@ -52,7 +55,7 @@ from ._convert import (
 )
 from ._enums import DType, rule_to_units
 from ._eval import Columnar
-from ._expr import Agg, Expr, Lit, Named, SelectItem, col, resolve_selectors, when
+from ._expr import Agg, Col, Expr, Lit, Named, SelectItem, col, resolve_selectors, when
 from ._label_join import LABEL_HOWS, Suffixes, check_how, index_merge, label_join
 from ._levels import LevelArg, pick_levels
 from ._pandas_frame import FramePandasMixin
@@ -286,16 +289,198 @@ def _value_kind(dtype: DType) -> str | None:
     return "text" if dtype.is_text else None
 
 
+_T = TypeVar("_T")
+_M = TypeVar("_M", bound=Callable[..., object])
+_NA_DTYPES = ("Int", "UInt", "Float", "boolean", "string")
+_NUMPY_DTYPES = ("int", "uint", "float")
+
+
+def _marks_of(theirs: pd.DataFrame, frame: DataFrame) -> dict[str, tuple[str, DType]]:
+    """The kind pandas holds each column of ``theirs`` with, with the type the
+    column has in ``frame``: ``"na"`` for a nullable or Arrow dtype, which reads a
+    null as NA, ``"numpy"`` for a numpy number dtype, which reads it as a NaN and
+    has no null in an integer. Another dtype has none."""
+    marks: dict[str, tuple[str, DType]] = {}
+    have = set(frame._names())
+    for name, dtype in theirs.dtypes.items():
+        text = str(dtype)
+        if str(name) not in have:
+            continue
+        if "pyarrow" in text or text.startswith(_NA_DTYPES):
+            kind = "na"
+        elif text.startswith(_NUMPY_DTYPES):
+            kind = "numpy"
+        else:
+            continue
+        marks[str(name)] = (kind, frame[str(name)].dtype)
+    return marks
+
+
+def _written_marks(
+    marks: Mapping[str, Any],
+    frame: DataFrame,
+    written: Collection[str],
+    kinds: Mapping[str, str] | None = None,
+) -> dict[str, tuple[str, DType]]:
+    """``marks`` for a ``frame`` that rewrote the columns ``written``, for the
+    columns the frame holds. A column written from a known column (``kinds``
+    names that column's kind) takes that kind; any other that had a kind keeps
+    it with its new type when that type is a number, and has none otherwise.
+    A name the frame does not hold has no kind, whatever it had once."""
+    have = set(frame._names())
+    out = {n: m for n, m in marks.items() if n not in written and n in have}
+    for name in written:
+        if name not in have:
+            continue
+        kind = (kinds or {}).get(name) or (marks[name][0] if name in marks else None)
+        if kind is None:
+            continue
+        dtype = frame[name].dtype
+        if dtype.is_numeric:
+            out[name] = (kind, dtype)
+    return out
+
+
+# The kind pandas held a column with, by the Series that a frame gave when it
+# was read by name: the Series itself (by identity, so that a computed Series
+# of equal values has none). An entry goes with its Series.
+_READ_KINDS: dict[int, tuple[weakref.ref[Any], str]] = {}
+
+
+def _note_kind(column: object, kind: str) -> None:
+    key = id(column)
+
+    def gone(_ref: object) -> None:
+        _READ_KINDS.pop(key, None)
+
+    try:
+        _READ_KINDS[key] = (weakref.ref(column, gone), kind)
+    except TypeError:  # a value that holds no weak reference has no kind
+        return
+
+
+def _source_kind(marks: Mapping[str, Any], value: object) -> str | None:
+    """The kind of the column ``value`` is: the Series read from a column that
+    has one by name, or a bare column expression naming such a column. Any
+    other value (a scalar, a computed Series) has none, whatever its values."""
+    if isinstance(value, Series):
+        held = _READ_KINDS.get(id(value))
+        return held[1] if held and held[0]() is value else None
+    if type(value) is Col and value.name in marks:
+        return str(marks[value.name][0])
+    return None
+
+
+def _moved_marks(marks: Mapping[str, Any], mapping: Mapping[str, str]) -> dict[str, Any]:
+    """``marks`` after the columns are renamed by ``mapping``: a kind goes with
+    its column to the new name, and a column the rename covers is gone."""
+    covered = set(mapping) | set(mapping.values())
+    out = {n: m for n, m in marks.items() if n not in covered}
+    for old, new in mapping.items():
+        if old in marks:
+            out[new] = marks[old]
+    return out
+
+
+def _carry_marks(
+    src: DataFrame,
+    out: _T,
+    skip: Collection[str] = (),
+    rewritten: Collection[str] = (),
+    kinds: Mapping[str, str] | None = None,
+) -> _T:
+    """``out``, made from ``src`` by an op that keeps its columns as they are,
+    with the kinds ``src`` has for the columns ``skip`` leaves out. A column in
+    ``rewritten`` keeps its kind when it is still a number (see
+    :func:`_written_marks`)."""
+    marks = getattr(src, "_marks", None)
+    if marks and out is not src and isinstance(out, DataFrame):
+        if rewritten or kinds:
+            out._marks = _written_marks(marks, out, rewritten, kinds)
+        else:
+            have = set(out._names())
+            out._marks = {n: m for n, m in marks.items() if n not in skip and n in have}
+    return out
+
+
+def _joined_marks(parts: Sequence[DataFrame], out: DataFrame) -> DataFrame:
+    """``out``, the rows of ``parts`` one after the other, with the kind of each
+    column that every part holds with the same kind, as pandas keeps a dtype
+    only when the parts agree."""
+    kept = _agreed_marks(parts)
+    have = set(out._names())
+    kept = {n: m for n, m in kept.items() if n in have}
+    if kept:
+        out._marks = kept
+    return out
+
+
+def _agreed_marks(parts: Sequence[Any]) -> dict[str, Any]:
+    """The kinds every one of ``parts`` (frames or plans) holds a column with."""
+    first = getattr(parts[0], "_marks", None)
+    if not first:
+        return {}
+    return {
+        n: m
+        for n, m in first.items()
+        if all((getattr(p, "_marks", None) or {}).get(n) == m for p in parts[1:])
+    }
+
+
+def _keeps_marks(method: _M) -> _M:
+    """``method`` of a frame, whose result keeps the columns as they are."""
+
+    @functools.wraps(method)
+    def wrapper(self: DataFrame, *args: object, **kwargs: object) -> object:
+        return _carry_marks(self, method(self, *args, **kwargs))
+
+    return cast("_M", wrapper)
+
+
+def _pandas_columns(frame: DataFrame) -> tuple[set[str], set[str]]:
+    """The columns of ``frame`` that came from pandas as a nullable dtype, which
+    reads a null as NA, and as a numpy number dtype, which reads it as a NaN
+    and has no null in an integer. A frame made elsewhere has neither. The kinds
+    come from the table header a read gave it, or from the marks `from_pandas`
+    set, which the ops that keep a column pass on while it keeps its type."""
+    header = getattr(frame, "_table_header", None)
+    fields = header["fields"] if header else ()
+    nullable = {f["name"] for f in fields if str(f.get("dtype", "")).startswith(_NA_DTYPES)}
+    numpy_made = {f["name"] for f in fields if str(f.get("dtype", "")).startswith(_NUMPY_DTYPES)}
+    for name, (kind, dtype) in (getattr(frame, "_marks", None) or {}).items():
+        if name in frame and frame[name].dtype == dtype:
+            (nullable if kind == "na" else numpy_made).add(name)
+    return nullable, numpy_made
+
+
+def _pandas_marks(frame: DataFrame) -> dict[str, tuple[str, DType]]:
+    """The kinds of :func:`_pandas_columns` as marks on the columns' types."""
+    nullable, numpy_made = _pandas_columns(frame)
+    return {
+        **{n: ("numpy", frame[n].dtype) for n in numpy_made},
+        **{n: ("na", frame[n].dtype) for n in nullable},
+    }
+
+
 def _lower_line(
     frame: DataFrame,
     line: str,
     variables: dict[str, Any],
     shown: dict[str, str],
     whole_line: bool = False,
+    null_made: list[str] | None = None,
+    null_cols: Collection[str] = (),
+    na_cols: Collection[str] = (),
+    numpy_cols: Collection[str] = (),
+    value_reads: list[str] | None = None,
 ) -> tuple[str | None, Expr, DataFrame]:
     """The target and the column expression of one eval line, or of a call
     argument when not ``whole_line``, and the frame to apply it to: ``frame``
-    plus an all-null column when the expression reads one."""
+    plus an all-null column when the expression reads one. ``null_made``
+    receives the target when its line makes a null in a numpy integer column
+    (a ``where``, ``mask``, ``%`` or ``//``) or reads a column of ``null_cols``,
+    which an earlier line made so: pandas holds it as float64, as the lowering
+    does."""
     from ._transpile import NULL_COLUMN, transpile_expr
 
     names = frame._names()
@@ -305,9 +490,61 @@ def _lower_line(
     wide = [c for c, t in dtypes.items() if t == DType.LARGE_STRING]
     # A narrower unsigned column fits an Int64 null, as a signed one does.
     unsigned = [c for c, t in dtypes.items() if t == DType.UINT64]
-    int64 = [c for c, t in dtypes.items() if t == DType.INT64]
+    int_types = {c: t for c, t in dtypes.items() if t.is_integer}
+    # pandas holds a column that has a null, or one imported from a nullable
+    # integer dtype, with room for a null; any other integer column it holds as
+    # numpy does.
+    header = getattr(frame, "_table_header", None)
+    nullable = {
+        f["name"]
+        for f in (header["fields"] if header else ())
+        if str(f.get("dtype", "")).startswith(("Int", "UInt"))
+    }
+    # A nullable dtype reads a null as NA; a numpy float column holds it as a
+    # NaN, which compares False.
+    from_na, from_numpy = _pandas_columns(frame)
+    na_dtypes = set(na_cols) | from_na
+    numpy_made = (set(numpy_cols) | from_numpy) - na_dtypes
+    # A numpy integer column that holds a null was made by a write of a
+    # `where` or the like: pandas holds it as float64 with a NaN.
+    held_null = {c for c in int_types if c in numpy_made and frame[c].null_count > 0}
+    masked = [
+        c for c in int_types if (frame[c].null_count > 0 and c not in held_null) or c in nullable
+    ]
+    nans = [
+        c for c, t in dtypes.items() if t.is_float and c in numpy_made and frame[c].null_count > 0
+    ]
+    checks: list[tuple[Expr, Exception]] = []
+
+    def with_null(e: Expr) -> Series:
+        # An expression that reads the all-null column is applied to a frame that has it.
+        if NULL_COLUMN not in Columnar(e).columns:
+            return e.apply(frame)
+        both = frame.with_columns(
+            **{NULL_COLUMN: _ext._series_nulls(int(DType.FLOAT64), len(frame))}
+        )
+        return e.apply(both)
+
     target, column_expr = transpile_expr(
-        line, names, int_inputs, variables, kinds, shown, wide, unsigned, whole_line, int64=int64
+        line,
+        names,
+        int_inputs,
+        variables,
+        kinds,
+        shown,
+        wide,
+        unsigned,
+        whole_line,
+        int_types,
+        masked,
+        checks,
+        lambda e: bool(with_null(e).any()),
+        null_made,
+        [*null_cols, *held_null],
+        sorted(na_dtypes),
+        nans,
+        sorted(numpy_made),
+        value_reads,
     )
     # `where` / `mask` without a replacement read an all-null column (the
     # expression language has no null literal).
@@ -315,6 +552,9 @@ def _lower_line(
         frame = frame.with_columns(
             **{NULL_COLUMN: _ext._series_nulls(int(DType.FLOAT64), len(frame))}
         )
+    for check, error in checks:
+        if bool(check.apply(frame).any()):
+            raise error
     return target, column_expr, frame
 
 
@@ -675,8 +915,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
 
     # The header a table file gave this frame; only a table read sets it, and
     # to_pandas() reads it (see _table.py).
-    __slots__ = ("_table_header",)
+    __slots__ = ("_table_header", "_marks")
     _table_header: Mapping[str, Any]
+    # The kind pandas holds each column with (see _marks_of), carried through
+    # the ops that keep a column as it is.
+    _marks: Mapping[str, Any]
     # Above an ndarray's, so a numpy scalar or an array on the left
     # (``np.int64(3) // df``) hands the op to this frame. A frame has no
     # ``__array__`` for numpy to read, unlike a Series.
@@ -702,6 +945,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         pass
 
     # -- the index: named columns, or the row position -------------------------
+    @_keeps_marks
     def _labelled(self) -> DataFrame:
         """This frame with the row positions as its index when it has none:
         what a pandas op that selects rows keeps, so the rows it keeps say
@@ -713,6 +957,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         with_labels = _ext.DataFrame.select(numbered, *self._names(), first)
         return _bound(_ext.DataFrame.with_index(with_labels, [first]))
 
+    @_keeps_marks
     def _masked(self, mask: Series) -> DataFrame:
         """The rows the Bool ``mask`` keeps, labelled as :meth:`_selecting`
         labels a filter: the kept positions are both the take and the index,
@@ -724,6 +969,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             return _bound(_ext.DataFrame.share(self))
         return self._labelled_by(taken, positions)
 
+    @_keeps_marks
     def _taking(self, positions: Series) -> DataFrame:
         """The rows at the Int64 ``positions`` of this frame with no index,
         labelled by those positions (what :meth:`_labelled` then a take
@@ -749,6 +995,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         ordered = _ext.DataFrame.sort_by_multi(numbered, list(by), list(descending), nulls_last)
         return _ext.DataFrame.__getitem__(ordered, label)
 
+    @_keeps_marks
     def _selecting(
         self, run: Callable[[DataFrame], DataFrame], in_order: bool = False
     ) -> DataFrame:
@@ -821,6 +1068,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         frame = _ext.DataFrame.with_row_index(self, first)
         return _bound(_ext.DataFrame.with_index(frame, [first, *keys]))
 
+    @_keeps_marks
     def reset_index(self, level: LevelArg = None, *, drop: bool = False) -> DataFrame:
         """The index levels ``level`` (a name, a position or a list; all by
         default) back to plain columns, in front of the others and named as
@@ -984,6 +1232,8 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             frame = _bound(_ext.DataFrame.with_index(frame, names))
         if header is not None:
             frame._table_header = header
+        if marks := _marks_of(df, frame):
+            frame._marks = marks
         return frame
 
     @classmethod
@@ -1236,6 +1486,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         """A column by name, a frame of the listed columns or a frame of the
         rows a Bool Series keeps. As pandas, a list takes the columns of
         :attr:`columns` and the frame keeps its index."""
+        if isinstance(key, str):
+            column = _ext.DataFrame.__getitem__(self, key)
+            if (marks := getattr(self, "_marks", None)) and key in marks:
+                _note_kind(column, marks[key][0])
+            return column
         if isinstance(key, (list, tuple)):
             index = _ext.DataFrame.index_names(self)
             if index:
@@ -1243,12 +1498,14 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
                 missing = [c for c in key if c not in shown]
                 if missing:
                     raise KeyError(f"None of {missing} are in the columns")
-                return cast("Self", _bound(_ext.DataFrame.select(self, *key, *index)))
+                return _carry_marks(
+                    self, cast("Self", _bound(_ext.DataFrame.select(self, *key, *index)))
+                )
         if isinstance(key, Series) and not _ext.DataFrame.index_names(self):
             if _keeps_every_row(key, len(self)):
-                return cast("Self", _bound(_ext.DataFrame.share(self)))
+                return _carry_marks(self, cast("Self", _bound(_ext.DataFrame.share(self))))
             return cast("Self", self._masked(key))
-        return _ext.DataFrame.__getitem__(self, key)
+        return _carry_marks(self, _ext.DataFrame.__getitem__(self, key))
 
     def query(
         self,
@@ -1351,6 +1608,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     def schema(self) -> dict[str, DType]:
         return {name: self[name].dtype for name in self._polars_names()}
 
+    @_keeps_marks
     def drop(
         self,
         *names: str | Sequence[str],
@@ -1416,14 +1674,18 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         ``None`` (or ``lit(None)``) gives an all-null String column."""
 
         out = self
+        kinds: dict[str, str] = {}
+        marks = getattr(self, "_marks", None)
         for name, value in columns.items():
             if isinstance(value, Lit) and value.value is None:
                 value = None  # lit(None) is the null constant, as a bare None is
             if value is None or isinstance(value, (bool, int, float, str)):
                 value = out._constant_column(value)
             col = value if isinstance(value, Series) else value.apply(out)
+            if marks and (kind := _source_kind(marks, value)):
+                kinds[name] = kind
             out = _ext.DataFrame.with_column(out, name, col)
-        return out
+        return _carry_marks(self, out, rewritten=columns, kinds=kinds)
 
     def with_columns(
         self, *named: Named, **columns: Series | Expr | bool | int | float | str | None
@@ -1456,7 +1718,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         out = self
         for name, column in casted.items():
             out = _ext.DataFrame.with_column(out, name, column)
-        return out
+        return _carry_marks(self, out, rewritten=casted)
 
     def duplicated(
         self,
@@ -1985,6 +2247,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         ``bottom_k``): :meth:`top_k` with ``reverse`` flipped."""
         return self.top_k(k, by=by, reverse=not reverse)
 
+    @_keeps_marks
     def sort_values(
         self,
         by: str | Sequence[str],
@@ -2039,6 +2302,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             descending = [not a for a in ascending]
         return self.sort(by, descending=descending, nulls_last=na_position == "last")
 
+    @_keeps_marks
     def sort(
         self,
         by: str | Sequence[str],
@@ -2063,6 +2327,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         return self.concat(*others).unique()
 
     # -- native engine ops (SIMD/relational kernels, wrapped from the C extension) --
+    @_keeps_marks
     def filter(
         self,
         predicate: Series | Expr | None = None,
@@ -2152,7 +2417,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         out = self
         for name, column in computed.items():
             out = out.assign(**{name: column})
-        return _ext.DataFrame.select(out, *[name for name, _ in pairs])
+        return _carry_marks(out, _ext.DataFrame.select(out, *[name for name, _ in pairs]))
 
     def rename(
         self,
@@ -2165,14 +2430,24 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             mapping = columns
         if mapping is None:
             raise TypeError("rename() needs a {old: new} mapping")
-        return _bound(_ext.DataFrame.rename(self, mapping))
+        out = _bound(_ext.DataFrame.rename(self, mapping))
+        if marks := getattr(self, "_marks", None):
+            out._marks = _moved_marks(marks, mapping)
+        return out
 
     def with_column(self, name: str, col: Series | Expr) -> DataFrame:
         """Add or replace column ``name``. An ``Expr`` is evaluated on this
         frame and must give one value per row."""
         if isinstance(col, Expr):
             return self.assign(**{name: col})
-        return _bound(_ext.DataFrame.with_column(self, name, col))
+        marks = getattr(self, "_marks", None)
+        kind = _source_kind(marks, col) if marks else None
+        return _carry_marks(
+            self,
+            _bound(_ext.DataFrame.with_column(self, name, col)),
+            rewritten=(name,),
+            kinds={name: kind} if kind else None,
+        )
 
     def gather(self, indices: Series | Sequence[int]) -> DataFrame:
         """The rows at ``indices`` (a Series or a list; any order, repeats
@@ -2184,9 +2459,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         there."""
         return _bound(_ext.DataFrame.take(self, _row_indices(indices)))
 
+    @_keeps_marks
     def head(self, n: int = 5) -> DataFrame:
         return _bound(_ext.DataFrame.head(self, n))
 
+    @_keeps_marks
     def tail(self, n: int = 5) -> DataFrame:
         """The last ``n`` rows (all but the first ``-n`` for a negative ``n``).
         The rows keep their labels; a frame with no index is labelled by the
@@ -2200,6 +2477,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             _ext.DataFrame.with_index(_ext.DataFrame.with_column(out, first, kept), [first])
         )
 
+    @_keeps_marks
     def take(self, indices: Sequence[int] | Series) -> DataFrame:
         """The pandas ``take``: :meth:`gather`. The rows keep their labels; a
         frame with no index is labelled by the positions taken."""
@@ -2213,15 +2491,18 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             return self._selecting(lambda f: f.gather(order))
         return self._selecting(lambda f: f.gather(indices))
 
+    @_keeps_marks
     def reverse(self) -> DataFrame:
         return _bound(_ext.DataFrame.reverse(self))
 
+    @_keeps_marks
     def drop_nulls(self) -> DataFrame:
         return _bound(_ext.DataFrame.drop_nulls(self))
 
     def fill_null(self, value: int | float) -> DataFrame:
         return _bound(_ext.DataFrame.fill_null(self, value))
 
+    @_keeps_marks
     def unique(self, subset: str | Sequence[str] | None = None) -> DataFrame:
         """Distinct rows, keeping the first occurrence, keyed on every column
         (the index columns included) or on ``subset``. The pandas name is
@@ -2241,6 +2522,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             raise KeyError(f"{who}: no column named {missing[0]!r} in the columns")
         return names
 
+    @_keeps_marks
     def drop_duplicates(self, subset: str | Sequence[str] | None = None) -> DataFrame:
         """The pandas ``drop_duplicates``: distinct rows keyed on ``subset`` or
         on :attr:`columns` (the index columns are not compared), keeping the
@@ -2264,6 +2546,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
 
         return self._selecting(run, True)
 
+    @_keeps_marks
     def dropna(
         self,
         axis: int | Literal["index", "columns"] = 0,
@@ -2355,6 +2638,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         body = _ext.DataFrame.with_column(self, first, positions)
         return _bound(_ext.DataFrame.with_index(body.filter(mask), [first]))
 
+    @_keeps_marks
     def fillna(
         self,
         value: bool | int | float | str | Mapping[str, bool | int | float | str] | None = None,
@@ -2394,8 +2678,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     def lazy(self) -> LazyFrame:
         """Start a deferred query over this batch. Ops are recorded and nothing
         runs until :meth:`LazyFrame.collect`."""
-        return _ext.DataFrame.lazy(self)
+        out = _ext.DataFrame.lazy(self)
+        out._st = (None, getattr(self, "_marks", None))
+        return out
 
+    @_keeps_marks
     def sort_by_multi(
         self,
         names: list[str],
@@ -2407,6 +2694,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         nulls of each key."""
         return _bound(_ext.DataFrame.sort_by_multi(self, names, descending, nulls_last))
 
+    @_keeps_marks
     def sample(self, n: int, seed: int = 0, *, random_state: int | None = None) -> DataFrame:
         """A deterministic ``n``-row sample (``random_state`` is the pandas
         spelling of ``seed``)."""
@@ -2436,12 +2724,15 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     def is_unique(self) -> Series:
         return _ext.DataFrame.is_unique(self)
 
+    @_keeps_marks
     def slice(self, offset: int, length: int) -> DataFrame:
         return _bound(_ext.DataFrame.slice(self, offset, length))
 
+    @_keeps_marks
     def sort_by(self, name: str, descending: bool = False, nulls_last: bool = True) -> DataFrame:
         return _bound(_ext.DataFrame.sort_by(self, name, descending, nulls_last))
 
+    @_keeps_marks
     def topk(self, name: str, k: int, largest: bool = True) -> DataFrame:
         return _bound(_ext.DataFrame.topk(self, name, k, largest))
 
@@ -2454,7 +2745,9 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         parts = [self, *others]
         if any(_ext.DataFrame.index_names(p) for p in parts):
             parts = [p._labelled() for p in parts]
-        return _bound(_ext.DataFrame.concat(parts[0], *parts[1:], how=how))
+        return _joined_marks(
+            [self, *others], _bound(_ext.DataFrame.concat(parts[0], *parts[1:], how=how))
+        )
 
     def unpivot(
         self,
@@ -2613,7 +2906,20 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         ``pd.NA`` matches them on another column. An ``in`` list gives the
         answer of ``isin`` where pandas 3 gives another. A list value of another
         type than the column's matches nothing. ``&``, ``|`` and ``~`` combine
-        and negate masks (comparisons), as ``and``, ``or`` and ``not`` do. An
+        and negate masks (comparisons), as ``and``, ``or`` and ``not`` do. One
+        answer differs: a number ``//`` or ``%`` an integer column, such as
+        ``7 // y``, is ``Int64`` when no divisor is 0, as pandas gives for an
+        integer column, and ``Float64`` with a null where a divisor is 0 on a
+        frame made by ``from_dict``, where pandas gives inf or NA (a column from
+        ``from_pandas`` with a numpy dtype gives inf and NaN as pandas does; on
+        data with no 0 the two agree). On an integer column,
+        ``fillna``, ``clip``, ``where`` and ``mask`` keep its type. When the
+        column holds a null, as a pandas nullable column does, a value the type
+        cannot hold (``x.fillna(0.5)``, ``u.fillna(-1)`` on a UInt64 column)
+        raises pandas' error and message when it replaces a row, and a call
+        that replaces no row keeps the column, as pandas does. With no null the
+        column widens as a numpy one does in pandas, and only when the value
+        replaces a row. An
         unknown column raises ``KeyError``; anything else raises
         ``DFTUtilsTranspileError`` naming the first unsupported construct
         (attribute access, ...)."""
@@ -2653,15 +2959,43 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         if predicate and len(statements) != 1:
             raise TypeError("query takes one expression, not several lines")
         frame = self
+        null_cols: set[str] = set()
+
+        na_cols, numpy_cols = _pandas_columns(self)
         for i, line in enumerate(statements):
             if predicate and isinstance(ast.parse(line.strip()).body[0], ast.Assign):
                 raise TypeError("query takes an expression, not an assignment")
             lifted, with_calls, names, lifted_shown = _lift_calls(
                 frame, line, variables, shown, originals
             )
+            made: list[str] = []
+            reads: list[str] = []
             target, column_expr, work = _lower_line(
-                with_calls, lifted, names, lifted_shown, whole_line=True
+                with_calls,
+                lifted,
+                names,
+                lifted_shown,
+                whole_line=True,
+                null_made=made,
+                null_cols=null_cols,
+                na_cols=na_cols,
+                numpy_cols=numpy_cols,
+                value_reads=reads,
             )
+            if target is not None:
+                null_cols.discard(target)
+                null_cols.update(made)
+                # A column made from a nullable one holds an NA. The marks are
+                # read before the line's own column replaces one of its name.
+                read = set(reads)
+                from_na = bool(na_cols & read)
+                from_numpy = bool(read) and read <= numpy_cols
+                na_cols.discard(target)
+                numpy_cols.discard(target)
+                if from_na:
+                    na_cols.add(target)
+                elif from_numpy:
+                    numpy_cols.add(target)
             if target is None:
                 if i != len(statements) - 1:
                     raise DFTUtilsTranspileError("only the last line of eval can be an expression")
@@ -2672,6 +3006,12 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             out = work.with_columns(**{target: column_expr})
             extra = (set(work._names()) - set(frame._names())) - {target}
             frame = out.select(*[c for c in out._names() if c not in extra]) if extra else out
+        # The result is a new frame: the lines' kinds are the kinds a second eval reads.
+        have = set(frame._names())
+        frame._marks = {
+            **{n: ("numpy", frame[n].dtype) for n in numpy_cols if n in have},
+            **{n: ("na", frame[n].dtype) for n in na_cols if n in have},
+        }
         return frame
 
     @overload

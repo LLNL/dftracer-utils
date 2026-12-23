@@ -5,6 +5,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <sys/wait.h>
@@ -266,7 +267,23 @@ TEST_CASE("the hard cap makes try_allocate return null") {
         blocks.push_back(p);
         REQUIRE(blocks.size() <= 8);
     }
-    CHECK(!blocks.empty());
+    REQUIRE(!blocks.empty());
+
+    // A refusal charges nothing: the counter reads the same after it, before
+    // any block goes back. The trim first leaves the refusal no idle memory
+    // to give back on its own.
+    trim(Mode::All);
+    const std::size_t backed = backed_total();
+    void* refused = try_allocate(8 * MIB, 16);
+    const std::size_t backed_after = backed_total();
+    CHECK(refused == nullptr);
+    CHECK(backed_after == backed);
+    if (refused != nullptr) deallocate(refused);
+
+    // The room the refusal leaves can be anything below a block, even none,
+    // so one block goes back first.
+    deallocate(blocks.back());
+    blocks.pop_back();
     void* small = try_allocate(64, 16);
     CHECK(small != nullptr);
     deallocate(small);
@@ -321,8 +338,10 @@ TEST_CASE("allocate with the cap spent by live blocks aborts") {
 TEST_CASE("a reservation past the fallible cap is refused") {
     trim(Mode::All);
     const std::size_t base = Manager::get().stats().reserved;
+    // The fallible cap is the cap less an eighth of it, here at most 8 MiB:
+    // the room for every thread heap would grow with the processors.
+    set_fallible_reserve_max(8 * MIB);
     Settings settings(0, base + 64 * MIB);
-    // The fallible cap is the cap less an eighth of it.
     Reservation big = root().try_reserve(60 * MIB);
     CHECK_FALSE(big);
     CHECK(big.status() == Status::OverCap);
@@ -332,15 +351,22 @@ TEST_CASE("a reservation past the fallible cap is refused") {
     Reservation more = root().try_reserve(48 * MIB);
     CHECK_FALSE(more);
     fits.release();
+    // Backed blocks count: the room left beside them is refused past.
+    void* block = allocate(40 * MIB, 16);
+    touch(static_cast<char*>(block), 40 * MIB);
+    Reservation past = root().try_reserve(48 * MIB);
+    CHECK_FALSE(past);
+    CHECK(past.status() == Status::OverCap);
+    deallocate(block);
+    trim(Mode::All);
     Reservation after = root().try_reserve(48 * MIB);
     CHECK(after);
+    set_fallible_reserve_max(64 * MIB);
 }
 
-TEST_CASE("a reservation leaves a span for each thread heap") {
-    // Each thread heap can map a span past what it was admitted for. With
-    // many heaps a reservation leaves a span a heap beyond the cap's spare
-    // room, at most an eighth of the cap.
-    constexpr std::size_t SPAN = 4 * MIB;
+TEST_CASE("a reservation leaves room for each thread heap") {
+    // Each thread heap backs pages for the fatal allocations no reservation
+    // admits. With many heaps that room is more than an eighth of the cap.
     constexpr int THREADS = 48;
     // All alive at once, so none takes another's returned heap.
     std::atomic<int> ready{0};
@@ -353,17 +379,18 @@ TEST_CASE("a reservation leaves a span for each thread heap") {
             deallocate(p);
         });
     for (auto& t : threads) t.join();
-    // The system backend has no thread heaps and leaves no span.
+    // The system backend has no thread heaps.
     if (page_heap_count() == 0) return;
     REQUIRE(page_heap_count() >= static_cast<std::size_t>(THREADS));
     trim(Mode::All);
     const std::size_t base = Manager::get().stats().reserved;
-    const std::size_t cap = base + 512 * MIB;
+    const std::size_t cap = base + 64 * MIB;
     Settings settings(0, cap);
-    const std::size_t spare = std::min(cap / 8, 64 * MIB);
-    const std::size_t slack =
-        std::min(page_heap_count() * SPAN - spare, cap / 8);
-    const std::size_t room = cap - spare - base - slack;
+    const std::size_t heaps =
+        page_heap_count() * HEAP_FATAL_PAGES * HEAP_PAGE_SIZE;
+    REQUIRE(heaps > cap / 8);
+    CHECK(cap - fallible_cap() >= heaps);
+    const std::size_t room = fallible_cap() - base;
     Reservation past = root().try_reserve(room + 8 * MIB);
     CHECK_FALSE(past);
     Reservation within = root().try_reserve(room - 8 * MIB);

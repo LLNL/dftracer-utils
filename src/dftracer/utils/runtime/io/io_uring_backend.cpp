@@ -7,6 +7,8 @@
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/runtime/io/io_uring_backend.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -186,19 +188,30 @@ bool Ring::map_own_memory(unsigned entries, const RingOptions& options,
     if ((options.flags & IORING_SETUP_NO_SQARRAY) == 0) {
         ring_bytes += sq_entries * sizeof(unsigned);
     }
+    // Each region counts against the hard cap until it is unmapped.
     const auto map_region = [&](std::size_t bytes, std::size_t& mapped) {
         const bool is_huge = bytes > page;
         mapped = is_huge ? HUGE_PAGE_BYTES : page;
-        if (bytes > mapped) return MAP_FAILED;
-        return ::mmap(nullptr, mapped, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | (is_huge ? MAP_HUGETLB : 0),
-                      -1, 0);
+        if (bytes > mapped || !memory::detail::try_charge_mapped(mapped)) {
+            mapped = 0;
+            return MAP_FAILED;
+        }
+        void* region = ::mmap(
+            nullptr, mapped, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | (is_huge ? MAP_HUGETLB : 0), -1, 0);
+        if (region == MAP_FAILED) {
+            memory::detail::uncharge_mapped(mapped);
+            mapped = 0;
+        }
+        return region;
     };
     void* const sqes = map_region(sqes_bytes, sqes_size_);
     if (sqes == MAP_FAILED) return false;
     void* const rings = map_region(ring_bytes, own_ring_size_);
     if (rings == MAP_FAILED) {
         ::munmap(sqes, sqes_size_);
+        memory::detail::uncharge_mapped(sqes_size_);
+        sqes_size_ = 0;
         return false;
     }
     sqes_ = static_cast<struct io_uring_sqe*>(sqes);
@@ -218,8 +231,10 @@ bool Ring::map_own_memory(unsigned entries, const RingOptions& options,
 void Ring::unmap_own_memory() {
     if (sqes_ != nullptr) ::munmap(sqes_, sqes_size_);
     if (sq_ring_ptr_ != nullptr) ::munmap(sq_ring_ptr_, own_ring_size_);
+    memory::detail::uncharge_mapped(sqes_size_ + own_ring_size_);
     sqes_ = nullptr;
     sq_ring_ptr_ = nullptr;
+    own_ring_size_ = 0;
 }
 
 void Ring::enter_through_index(unsigned index) {
@@ -235,6 +250,11 @@ int Ring::register_call(unsigned opcode, void* arg, unsigned count) {
 }
 
 void Ring::destroy() {
+    // Only memory of our own is charged; the kernel's rings are not. The
+    // charge goes back once the mappings and the ring are gone.
+    const std::size_t own_bytes =
+        own_ring_size_ != 0 ? sqes_size_ + own_ring_size_ : 0;
+    own_ring_size_ = 0;
     if (cq_ring_ptr_ && cq_ring_ptr_ != MAP_FAILED &&
         cq_ring_ptr_ != sq_ring_ptr_) {
         ::munmap(cq_ring_ptr_, cq_ring_size_);
@@ -264,6 +284,7 @@ void Ring::destroy() {
         }
         ring_fd_ = -1;
     }
+    if (own_bytes != 0) memory::detail::uncharge_mapped(own_bytes);
 }
 
 struct io_uring_sqe* Ring::get_sqe() {
@@ -1012,8 +1033,10 @@ dstd::Result<void> IoUringBackend::start() {
                    IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
                        IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_R_DISABLED);
     if (!is_sq_polled_ && !should_enable_ring_ && !ring_.init(RING_ENTRIES)) {
-        return common::make_error<"io_uring setup failed: {}">(
-            common::ErrorCode::Internal, std::strerror(errno));
+        return common::make_error<"{}">(
+            common::ErrorCode::Internal,
+            dstd::internal::errno_error(errno, "io_uring setup failed")
+                .message());
     }
     timed_enter_ =
         (ring_.features() & ~masked_features_ & IORING_FEAT_EXT_ARG) != 0;
@@ -1032,8 +1055,9 @@ dstd::Result<void> IoUringBackend::start() {
     if (!wake_fd_.valid()) {
         const int error = errno;
         ring_.destroy();
-        return common::make_error<"eventfd failed: {}">(
-            common::ErrorCode::Internal, std::strerror(error));
+        return common::make_error<"{}">(
+            common::ErrorCode::Internal,
+            dstd::internal::errno_error(error, "eventfd failed").message());
     }
     if (auto started = pool_.start(); !started) {
         stop();
@@ -1053,8 +1077,10 @@ dstd::Result<void> IoUringBackend::start() {
     }
     if (enabled < 0) {
         stop();
-        return common::make_error<"io_uring enable failed: {}">(
-            common::ErrorCode::Internal, std::strerror(-enabled));
+        return common::make_error<"{}">(
+            common::ErrorCode::Internal,
+            dstd::internal::errno_error(-enabled, "io_uring enable failed")
+                .message());
     }
     return {};
 }
@@ -1217,8 +1243,10 @@ void IoUringBackend::flush_worker(WorkerRing& worker) noexcept {
         // What it did not take stays pending for the next flush or the park.
         if (entered < 0 && entered != -EAGAIN && entered != -EBUSY &&
             entered != -EINTR) {
-            DFTRACER_UTILS_LOG_ERROR("io_uring_enter failed: {}",
-                                     std::strerror(-entered));
+            DFTRACER_UTILS_LOG_ERROR(
+                "{}",
+                dstd::internal::errno_error(-entered, "io_uring_enter failed")
+                    .message());
         }
     }
     worker.ring.flush_completions();
@@ -1582,8 +1610,10 @@ void IoUringBackend::ring_loop() noexcept {
             // for that, so this retries.
             std::this_thread::yield();
         } else if (entered < 0 && entered != -EINTR) {
-            DFTRACER_UTILS_LOG_ERROR("io_uring_enter failed: {}",
-                                     std::strerror(-entered));
+            DFTRACER_UTILS_LOG_ERROR(
+                "{}",
+                dstd::internal::errno_error(-entered, "io_uring_enter failed")
+                    .message());
             std::this_thread::yield();
         }
     }

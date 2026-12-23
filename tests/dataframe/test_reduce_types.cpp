@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/reduce_simd.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -12,9 +13,11 @@
 #include <span_list.h>
 #include <task_result.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 
 using namespace dftracer::utils;
 
@@ -174,4 +177,48 @@ TEST_CASE("numeric reductions, and an empty column has no extreme or mean") {
     CHECK(std::isnan(dftu_utils_test::ok(none.mean())));
     CHECK(dftu_utils_test::ok(none.min()).tag() == DFTU_SCALAR_TAG_NULL);
     CHECK(dftu_utils_test::ok(none.max()).tag() == DFTU_SCALAR_TAG_NULL);
+}
+
+TEST_CASE("the finite peak of a float column leaves out infinities and NaN") {
+    constexpr double INF = std::numeric_limits<double>::infinity();
+    constexpr double NAN_VALUE = std::numeric_limits<double>::quiet_NaN();
+    constexpr double BIGGEST = std::numeric_limits<double>::max();
+    auto reference = [](dstd::Span<const double> cells) {
+        double peak = 0.0;
+        for (const double c : cells)
+            if (std::isfinite(c)) peak = std::max(peak, std::fabs(c));
+        return peak;
+    };
+    CHECK(dataframe::finite_abs_max(nullptr, 0) == 0.0);
+    for (std::int64_t n = 1; n <= 130; ++n) {
+        for (std::int64_t at = 0; at < n; ++at) {
+            dstd::Vector<double> cells(static_cast<std::size_t>(n));
+            for (std::int64_t i = 0; i < n; ++i)
+                cells[static_cast<std::size_t>(i)] =
+                    (i % 2 == 0 ? 1.0 : -1.0) * static_cast<double>(i % 7);
+            for (const double planted : {-BIGGEST, INF, -INF, NAN_VALUE}) {
+                cells[static_cast<std::size_t>(at)] = planted;
+                CHECK(dataframe::finite_abs_max(cells.data(), n) ==
+                      reference(cells));
+            }
+        }
+    }
+    dstd::Vector<double> nothing(37, INF);
+    nothing[5] = NAN_VALUE;
+    CHECK(dataframe::finite_abs_max(nothing.data(), 37) == 0.0);
+    // A NaN or an infinity next to a finite cell that is larger than the rest.
+    for (std::int64_t n = 2; n <= 70; ++n) {
+        for (std::int64_t at = 0; at < n; ++at) {
+            for (std::int64_t big = 0; big < n; big += 3) {
+                if (big == at) continue;
+                for (const double planted : {INF, NAN_VALUE}) {
+                    dstd::Vector<double> cells(static_cast<std::size_t>(n),
+                                               2.0);
+                    cells[static_cast<std::size_t>(big)] = -1e300;
+                    cells[static_cast<std::size_t>(at)] = planted;
+                    CHECK(dataframe::finite_abs_max(cells.data(), n) == 1e300);
+                }
+            }
+        }
+    }
 }

@@ -423,6 +423,7 @@ def test_a_stale_missing_or_other_index_scans(tmp_path, full_table):
     assert counters()["indexed_files"] == 0
 
 
+@pytest.mark.serial
 def test_a_filtered_read_streams_in_bounded_memory(tmp_path):
     n = 1_200_000
     df = pd.DataFrame(
@@ -618,6 +619,7 @@ def _compressible_table(path, rows, member_rows=50_000):
             left -= n
 
 
+@pytest.mark.serial
 @pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_very_compressible_table_stays_under_the_budget(tmp_path):
     rows = 4_000_000

@@ -375,7 +375,7 @@ add_test(
   NAME one_json_escape
   COMMAND
     sh -c
-    "bad=$(grep -rnF '\\u00' \"$0/include\" \"$0/src\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v -e 'dftracer/utils/dstd/vendor/' -e 'dftracer/utils/json/json_escape.h' -e 'dftracer/utils/arrow/index_metadata.cpp' -e 'dftracer/utils/duql/detail/string_literal.h' -e 'dftracer/utils/yaml/escape.h'); if [ -n \"$bad\" ]; then echo \"JSON control-byte escapes belong in src/dftracer/utils/json/json_escape.h; allow behavior-specific escapers:\"; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnF '\\u00' \"$0/include\" \"$0/src\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v -e 'dftracer/utils/dstd/vendor/' -e 'dftracer/utils/json/json_escape.h' -e 'dftracer/utils/common/column_name.cpp' -e 'dftracer/utils/arrow/index_metadata.cpp' -e 'dftracer/utils/duql/detail/string_literal.h' -e 'dftracer/utils/yaml/escape.h'); if [ -n \"$bad\" ]; then echo \"JSON control-byte escapes belong in src/dftracer/utils/json/json_escape.h; allow behavior-specific escapers:\"; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 add_test(
   NAME one_hex_table
@@ -569,6 +569,7 @@ set(TEST_CPP_SOURCES
     runtime/test_frame_heap.cpp
     runtime/test_io_backend_env.cpp
     runtime/test_io_op.cpp
+    runtime/test_io_uring_charge.cpp
     runtime/test_io_uring_ring.cpp
     runtime/test_io_uring_setup.cpp
     runtime/test_io_thread_pool.cpp
@@ -583,12 +584,14 @@ set(TEST_CPP_SOURCES
     common/test_logging.cpp
     common/test_error.cpp
     common/test_intern_table.cpp
+    common/test_column_name.cpp
     dstd/test_hash_partition.cpp
     dstd/test_hex64.cpp
     dstd/test_xxh3.cpp
     dstd/test_fmt.cpp
     dstd/test_ascii.cpp
     dstd/test_bits.cpp
+    dstd/test_simd.cpp
     dstd/test_big_endian.cpp
     dstd/test_little_endian.cpp
     dstd/test_string_intern.cpp
@@ -613,6 +616,7 @@ set(TEST_CPP_SOURCES
     dstd/test_std_extras.cpp
     common/test_filesystem_info.cpp
     common/test_memory_budget.cpp
+    common/test_query_budget.cpp
     common/test_memory_config.cpp
     common/test_memory_report.cpp
     runtime/test_async_semaphore.cpp
@@ -704,6 +708,7 @@ set(TEST_CPP_SOURCES
     domains/workload/genesis/test_genesis.cpp
     domains/analysis/provenance/test_provenance_graph.cpp
     trace/index/test_index_api.cpp
+    trace/index/test_index_fence.cpp
     trace/index/test_indexer.cpp
     trace/index/test_exit_shutdown.cpp
     trace/index/test_store_key.cpp
@@ -725,6 +730,7 @@ set(TEST_CPP_SOURCES
     store/test_store_fork.cpp
     store/test_store_pack.cpp
     store/test_adopt.cpp
+    store/test_publish_fence.cpp
     trace/index/test_agg_extension.cpp
     trace/index/test_counters_columns.cpp
     trace/index/test_chunk_columns.cpp
@@ -873,6 +879,11 @@ foreach(test_file ${TEST_CPP_SOURCES})
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
+  # Measures how fast a parked worker wakes, which other tests slow down.
+  if(bin_exec STREQUAL "runtime/test_executor_wakeups")
+    set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+
   # Eight forked writers, each with an I/O pool of one thread per hardware
   # thread, can pass the per-user thread limit when other tests run beside them.
   if(bin_exec STREQUAL "store/test_processes")
@@ -889,7 +900,7 @@ foreach(test_file ${TEST_CPP_SOURCES})
     if(DFTRACER_UTILS_COVERAGE)
       set(slow_serial_timeout 900)
     endif()
-    if(DFTRACER_UTILS_ENABLE_TSAN)
+    if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN)
       set(slow_serial_timeout 1800)
     endif()
     set_tests_properties(${bin_exec} PROPERTIES TIMEOUT ${slow_serial_timeout}
@@ -917,6 +928,21 @@ foreach(test_file ${TEST_CPP_SOURCES})
       DFTRACER_UTILS_TEST_INTERPOSE_PATH="$<TARGET_FILE:input_syscalls_interpose>"
       DFTRACER_UTILS_TEST_BIN_DIR="$<TARGET_FILE_DIR:dftracer_index>")
     set_tests_properties(${bin_exec} PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+  endif()
+
+  # On the system backend every block meets the cap, so the memory of a wait
+  # can be refused.
+  if(bin_exec MATCHES "^runtime/test_reserve_async$")
+    add_test(NAME ${bin_exec}_system COMMAND ${target_name})
+    set_tests_properties(${bin_exec}_system PROPERTIES
+      TIMEOUT ${default_test_timeout} RUN_SERIAL TRUE
+      ENVIRONMENT "DFTRACER_UTILS_MEMORY_BACKEND=system")
+  endif()
+
+  # Both check times of a few milliseconds.
+  if(bin_exec STREQUAL "runtime/test_reserve_async"
+     OR bin_exec STREQUAL "coro/test_process_timers")
+    set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
   if(bin_exec STREQUAL "comm/test_observe")
@@ -949,8 +975,34 @@ foreach(test_file ${TEST_CPP_SOURCES})
   endif()
 endforeach()
 
+# One store process of store/test_publish_fence and trace/index/
+# test_index_fence, which start it by fork and exec, so the processes of a
+# test share only the store directory.
+add_executable(store_publish_fence_helper store/publish_fence_helper.cpp)
+target_include_directories(store_publish_fence_helper
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(store_publish_fence_helper PRIVATE testing_utilities)
+target_set_warnings(store_publish_fence_helper)
+target_enable_coroutine(store_publish_fence_helper)
+target_add_rpath(store_publish_fence_helper)
+set_target_properties(store_publish_fence_helper PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/store"
+  OUTPUT_NAME publish_fence_helper)
+# The publish fence test runs many forced-order cases, each with its own
+# processes; a Debug build needs more than the default timeout.
+if(NOT DFTRACER_UTILS_COVERAGE AND NOT DFTRACER_UTILS_ENABLE_TSAN
+   AND NOT DFTRACER_UTILS_ENABLE_ASAN)
+  set_tests_properties(store/test_publish_fence PROPERTIES TIMEOUT 600)
+endif()
+foreach(fence_test store_test_publish_fence trace_index_test_index_fence)
+  add_dependencies(${fence_test} store_publish_fence_helper)
+  target_compile_definitions(${fence_test} PRIVATE
+    DFTRACER_UTILS_TEST_FENCE_HELPER="$<TARGET_FILE:store_publish_fence_helper>")
+endforeach()
+
 if(DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_op PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
+  target_compile_definitions(runtime_test_io_uring_charge PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_uring_ring PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_uring_setup PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
 endif()
@@ -1883,8 +1935,15 @@ endif()
 # tests count blocks and bytes exactly, so they keep the C library's operator
 # new; memory_test_global_new links the replacement itself.
 function(dftu_link_global_new_to_tests)
-  if(NOT TARGET dftracer_utils_global_new)
-    return()
+  set(startup dftracer_utils_global_new)
+  if(NOT TARGET ${startup})
+    # A sanitizer build keeps its own operator new; the exit check still has to
+    # run after the executable's static destructors.
+    set(startup dftu_test_rearm_exit_check)
+    add_library(${startup} OBJECT
+                ${CMAKE_SOURCE_DIR}/tests/rearm_exit_check.cpp)
+    target_include_directories(${startup} PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_set_warnings(${startup})
   endif()
   set(pending ${CMAKE_SOURCE_DIR}/tests)
   set(targets "")
@@ -1914,7 +1973,7 @@ function(dftu_link_global_new_to_tests)
       endif()
     endforeach()
     if(has_cxx)
-      target_link_libraries(${target} PRIVATE dftracer_utils_global_new)
+      target_link_libraries(${target} PRIVATE ${startup})
     endif()
   endforeach()
 endfunction()

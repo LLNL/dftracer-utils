@@ -71,7 +71,9 @@ typedef struct dftu_udf_desc {
        by the host from then on. Poll dftu_check in a long loop and return its
        status: a cancelled query stops within one batch. Without
        DFTU_FN_NULL_AWARE the host replaces the result of a row with a null
-       argument by null, so the UDF may compute anything for that row. */
+       argument by null, so the UDF may compute anything for that row. Under a
+       hard memory cap the host can run a batch again and drop the first
+       result, so exec must not count its calls. */
     dftu_status (*exec)(dftu_ctx* ctx, void* bound,
                         const dftu_series* const* args, uint32_t n,
                         uint64_t rows, dftu_series** out);

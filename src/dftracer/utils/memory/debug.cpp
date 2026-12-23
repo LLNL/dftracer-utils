@@ -311,8 +311,10 @@ std::uint64_t debug_allocation_count() noexcept {
 }
 
 void* debug_allocate(std::size_t size, std::size_t align, void* site) {
+    const CapSnapshot snapshot;
     g_allocations.fetch_add(1, std::memory_order_relaxed);
     if (size > std::numeric_limits<std::size_t>::max() - DEBUG_REDZONE_BYTES) {
+        note_refused(Refused::Size);
         return nullptr;
     }
     void* p = base_allocate(size + DEBUG_REDZONE_BYTES, align);
@@ -390,7 +392,9 @@ void* debug_reallocate(void* p, std::size_t old_size, std::size_t new_size,
     }
     void* moved;
     {
-        ScopeOverride scope{attrib_local(),
+        // A cold thread's heap or cache and the moved block meet one limit.
+        const CapSnapshot snapshot;
+        ScopeOverride scope{attrib_local(new_size),
                             s->pool.load(std::memory_order_relaxed)};
         moved = debug_allocate(new_size, align, site);
     }

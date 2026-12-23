@@ -7,6 +7,9 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
@@ -179,5 +182,33 @@ TEST_SUITE("PoolScheduling") {
         }
         for (auto& sender : senders) sender.join();
         CHECK(ran.load() == SENDERS * TASKS);
+    }
+
+    TEST_CASE(
+        "a pool wider than the processors keeps cap room for each worker") {
+        // An elastic pool starts its workers when work comes, so data the cap
+        // admits first must leave the room their heaps back later.
+#ifdef DFTRACER_UTILS_VALGRIND_MODE
+        const std::size_t threads = 2;  // the most a pool has there
+#else
+        const std::size_t threads =
+            2 * dstd::Thread::hardware_concurrency() + 64;
+#endif
+        Runtime rt(
+            ExecutorConfig{
+                .thread_count = threads, .min_workers = 1, .io_pool_size = 1},
+            false);
+        const std::size_t need = (threads + 1) *
+                                 memory::detail::HEAP_FATAL_PAGES *
+                                 memory::detail::HEAP_PAGE_SIZE;
+        const std::size_t old_cap = memory::detail::hard_cap();
+        const std::size_t cap =
+            memory::detail::Manager::get().stats().reserved + 2 * need;
+        memory::detail::set_fallible_reserve_max(std::size_t{1} << 30);
+        memory::detail::set_hard_cap(cap);
+        const std::size_t room = cap - memory::detail::fallible_cap();
+        memory::detail::set_hard_cap(old_cap);
+        memory::detail::set_fallible_reserve_max(std::size_t{64} << 20);
+        CHECK(room >= need);
     }
 }

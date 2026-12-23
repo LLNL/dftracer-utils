@@ -19,6 +19,7 @@ tests/memory/test_pool.cpp | string | memory tests link only memory
 tests/memory/test_pool_threads.cpp | deque | memory tests link only memory
 tests/memory/test_pressure.cpp | string | memory tests link only memory
 tests/memory/test_system_backend.cpp | set | memory tests link only memory
+tests/memory/old_abi/dftracer/utils/memory/pool.h | string, string_view | a copy of an older pool.h, kept as it was, for the ABI test
 
 # These headers and sources define the dstd type on top of the std one.
 include/dftracer/utils/dstd/deque.h | deque | defines dstd::Deque
@@ -59,5 +60,5 @@ include/dftracer/utils/dataframe/agg.h | unique_ptr | dstd::UniquePtr takes no c
 tests/trace/index/input_syscalls_interpose.cpp | map, pair, string | the interposer library links no dstd
 
 # Registries that must outlive the memory exit check.
-src/dftracer/utils/dataframe/op_registry.cpp | make_shared, shared_ptr, string, vector | registered at static init, before the exit check
+src/dftracer/utils/dataframe/op_registry.cpp | make_shared, shared_ptr, string, unordered_map, vector | registered at static init, before the exit check, and the built-in index is never freed
 tests/testing_utilities.cpp | string, vector | test bookkeeping that outlives the exit check

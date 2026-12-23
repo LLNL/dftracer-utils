@@ -30,7 +30,7 @@ coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> whole_member_end(
     }
     struct End {
         zng_stream* zs;
-        ~End() { zng_inflateEnd(zs); }
+        ~End() { fileio::compress::close_inflate_stream(*zs); }
     } end{&zs};
     const auto in = dstd::make_unique_for_overwrite<unsigned char[]>(CHUNK);
     const auto out = dstd::make_unique_for_overwrite<unsigned char[]>(CHUNK);
@@ -51,7 +51,7 @@ coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> whole_member_end(
         do {
             zs.next_out = out.get();
             zs.avail_out = static_cast<std::uint32_t>(CHUNK);
-            const int rc = zng_inflate(&zs, Z_NO_FLUSH);
+            const int rc = fileio::compress::run_inflate_stream(zs, Z_NO_FLUSH);
             if (rc == Z_STREAM_END)
                 co_return dstd::Optional<std::uint64_t>(pos - zs.avail_in);
             if (rc != Z_OK && rc != Z_BUF_ERROR)

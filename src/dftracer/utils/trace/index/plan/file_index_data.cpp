@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/dstd/big_endian.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -58,17 +59,21 @@ const dstd::Optional<dstd::String>& FileIndexData::evidence_name(
     auto it = evidence_names_.find(path);
     if (it != evidence_names_.end()) return it->second;
     dstd::Optional<dstd::String> name;
-    if (by_path || fixed_field(path)) {
+    // The index records the flattened keys a column name spells.
+    if (fixed_field(path)) {
         name = path;
+    } else if (by_path) {
+        name = common::decode_column_key(path, true);
     } else if (path.starts_with("args.")) {
         if (!fixed_field(dstd::StringView(path).substr(5)))
-            name = path.substr(5);
+            name = common::decode_column_key(path.substr(5), true);
     } else if (!unrecorded(path) && !catalog().empty()) {
-        name = path;
+        name = common::decode_column_key(path, true);
+        const dstd::StringView key = *name;
         for (const auto& [p, stat] : catalog())
-            if (dstd::StringView(p) == path ||
-                (p.size() > path.size() && p.starts_with(path) &&
-                 p[path.size()] == '.')) {
+            if (dstd::StringView(p) == key ||
+                (p.size() > key.size() && p.starts_with(key) &&
+                 p[key.size()] == '.')) {
                 name.reset();
                 break;
             }

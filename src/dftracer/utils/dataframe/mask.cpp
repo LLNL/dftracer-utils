@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -140,7 +141,13 @@ dstd::Result<Series> field_mask(const DataFrame& b,
                                 const duql::detail::FieldNode& field,
                                 Leaf&& leaf) {
     if (field.any) return unsupported("any() has no dataframe-mask lowering");
-    const std::int64_t i = b.column_index(field.path);
+    std::int64_t i = b.column_index(field.path);
+    // A plain frame names a column by its raw name, such as size[B]; a raw
+    // name with a backslash may spell another key's column name.
+    if (i < 0 && field.path.find('\\') != dstd::String::npos) {
+        const dstd::String raw = common::decode_column_key(field.path, false);
+        if (raw.find('\\') == dstd::String::npos) i = b.column_index(raw);
+    }
     if (i < 0) return unknown(b.num_rows());
     return leaf(b.columns[static_cast<std::size_t>(i)]);
 }

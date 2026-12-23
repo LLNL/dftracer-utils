@@ -6,6 +6,7 @@ the nrows slot, parts, events output, the index and crash behavior."""
 import gzip
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -22,6 +23,7 @@ import dftracer.utils as dft  # noqa: E402
 from dftracer.utils import DataFrame, SinkSummary, TraceWriteOptions, col  # noqa: E402
 from dftracer.utils import dftracer_utils_ext as ext  # noqa: E402
 from dftracer.utils.index import Indexer  # noqa: E402
+from dftracer.utils.runtime import worker_share  # noqa: E402
 from dftracer.utils.trace import TraceViewer  # noqa: E402
 
 
@@ -549,6 +551,7 @@ def _run_stream(kind, path, out):
     return int(got[0]), got[1], int(got[2]), int(got[3])
 
 
+@pytest.mark.serial
 @pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_records_sink_holds_memory_bounded_by_the_budget(tmp_path):
     from .test_table_viewer import _compressible_table, _row
@@ -599,6 +602,7 @@ def _write_events_trace(path, rows, member_lines=50_000):
 _EVENTS_PEAK_FACTOR = 10
 
 
+@pytest.mark.serial
 @pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_an_events_sink_holds_memory_bounded_by_the_budget(tmp_path):
     rows = 3_000_000
@@ -635,6 +639,7 @@ _SLOW_STREAM_SCRIPT = textwrap.dedent(
 )
 
 
+@pytest.mark.serial
 @pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_stream_held_by_a_slow_consumer_stays_bounded_by_the_budget(tmp_path):
     rows = 3_000_000
@@ -654,49 +659,105 @@ def test_a_stream_held_by_a_slow_consumer_stays_bounded_by_the_budget(tmp_path):
 
 _COLLECT_SCRIPT = textwrap.dedent(
     """
-    import resource, sys
+    import ctypes, resource, sys
+    if sys.platform == "linux":
+        # PR_SET_THP_DISABLE: a huge page counts 2 MiB for the first byte used.
+        ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)
     from dftracer.utils import DataFrame, col
     from dftracer.utils.trace import TraceViewer
-    path, budget = sys.argv[1:3]
+    path, budget, how = sys.argv[1:4]
     def peak():
-        if sys.platform == "darwin":
-            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        with open("/proc/self/status") as status:
-            return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     DataFrame.from_dict({"i": [1]}).to_pandas()
-    before = peak()
-    plan = TraceViewer(path).lazy().memory_budget(int(budget))
-    rows = len(plan.filter(col("name") == "no such event").collect())
-    print(rows, before, peak())
+    print(peak(), flush=True)
+    sys.stdin.readline()
+    if how == "join":
+        left = DataFrame.from_dict({"name": ["no such event"]}).lazy()
+        plan = left.memory_budget(int(budget)).join(TraceViewer(path).lazy(), on="name")
+        assert "dur" in plan.schema
+        rows = 0
+    elif how == "asof":
+        left = DataFrame.from_dict({"ts": [1]}).lazy().cast({"ts": "uint64"})
+        left = left.memory_budget(int(budget))
+        assert "dur" in left.asof(TraceViewer(path).lazy().head(1), on="ts").schema
+        rows = 0
+    else:
+        plan = TraceViewer(path).lazy().memory_budget(int(budget))
+        if how == "head":
+            plan = plan.head(0)
+        else:
+            plan = plan.filter(col("name") == "no such event")
+        rows = sum(map(len, plan.stream())) if how == "stream" else len(plan.collect())
+    print(rows, peak(), flush=True)
+    sys.stdin.readline()
     """
 )
+
+
+def _anon_bytes(pid: int) -> int:
+    # Without the pages of the library's own code that the scan loads.
+    with open(f"/proc/{pid}/status") as status:
+        return next(int(x.split()[1]) for x in status if x.startswith("RssAnon:")) * 1024
+
+
+def _collect_peak(src: str, how: str) -> tuple[int, int]:
+    """The rows of the child's plan, and the memory it took above its start."""
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", _COLLECT_SCRIPT, src, str(_SINK_BUDGET), how],
+        # Without the budget on it, a first scan holds more with each thread.
+        env={**os.environ, "DFTRACER_UTILS_THREADS": "24"},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as child:
+        assert child.stdin is not None and child.stdout is not None
+        before = int(child.stdout.readline())
+        if sys.platform != "linux":
+            child.stdin.write("\n\n")
+            child.stdin.flush()
+            rows, after = map(int, child.stdout.readline().split())
+            return rows, after - before
+        before = top = _anon_bytes(child.pid)
+        child.stdin.write("\n")
+        child.stdin.flush()
+        # This process reads it: the child holds its interpreter lock.
+        while not select.select([child.stdout], [], [], 0.0005)[0]:
+            top = max(top, _anon_bytes(child.pid))
+        top = max(top, _anon_bytes(child.pid))
+        rows = int(child.stdout.readline().split()[0])
+        child.stdin.write("\n")
+        child.stdin.flush()
+        return rows, top - before
+
 
 # A unit holds read buffers, a batch of parsed events and row builders however
 # small its span, so many small units in flight pass the budget unless each is
 # admitted by that fixed cost. The budget bounds the scan, not the frame it
 # builds, so the child collects a filter that matches no row and the peak is the
 # scan alone.
-_SMALL_UNIT_PEAK_FACTOR = 2
+#
+# The child has 24 threads. On fewer CPUs a thread that waits for its turn keeps
+# the pages it freed.
+def _small_unit_peak_factor() -> float:
+    if sys.platform != "linux":
+        return 2
+    return 0.75 if worker_share(1).threads >= 24 else 1.5
 
 
+@pytest.mark.serial
 @pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
-def test_a_collect_of_small_units_stays_bounded_by_the_budget(tmp_path):
+@pytest.mark.parametrize("how", ["collect", "stream", "head", "join", "asof"])
+def test_a_scan_of_small_units_stays_bounded_by_the_budget(how, tmp_path):
     rows = 3_000_000
     src = str(tmp_path / "ev.pfw.gz")
     line_size = _write_events_trace(src, rows, member_lines=4_000)
     # Index in this process, so the child measures the scan alone.
     TraceViewer(src).lazy().head(1).collect()
-    got = subprocess.run(
-        [sys.executable, "-I", "-c", _COLLECT_SCRIPT, src, str(_SINK_BUDGET)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.split()
-    count, before, after = int(got[0]), int(got[1]), int(got[2])
+    count, grown = _collect_peak(src, how)
     assert count == 0
     assert 4_000 * line_size < _SINK_BUDGET // 32
     assert rows * line_size > 8 * _SINK_BUDGET
-    assert after - before < _SMALL_UNIT_PEAK_FACTOR * _SINK_BUDGET
+    assert grown < _small_unit_peak_factor() * _SINK_BUDGET
 
 
 def test_a_plan_with_no_schema_before_it_runs_streams_without_collecting(tmp_path):
@@ -1128,6 +1189,7 @@ _PARTITION_SCRIPT = textwrap.dedent(
 )
 
 
+@pytest.mark.serial
 @pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_partitioned_sink_larger_than_the_budget_stays_bounded(tmp_path):
     rows = 1_500_000

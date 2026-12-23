@@ -27,6 +27,7 @@
 #include <testing_utilities.h>
 
 #include <atomic>
+#include <chrono>
 #include <thread>
 
 using namespace dftracer::utils;
@@ -87,6 +88,12 @@ trace::index::build::IndexBuildBatchResult run_build(
     return out;
 }
 
+/// A poll with no pause keeps the lock that the publish needs, for minutes
+/// under a thread sanitizer.
+void pause_poll() {
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+}
+
 dstd::Path index_root(dstd::PathView file, dstd::PathView dir) {
     return trace::index::normalize_index_root(
         trace::internal::determine_index_path(file, dir));
@@ -118,7 +125,7 @@ TEST_SUITE("SpillPublish") {
                         if (!stats || stats->empty()) without_tier.fetch_add(1);
                     }
                 }
-                std::this_thread::yield();
+                pause_poll();
             }
         });
         const auto built = run_build(file, dir, 1 * MIB);
@@ -180,7 +187,7 @@ TEST_SUITE("SpillPublish") {
                         if (!scanned || rows == 0) without_rows.fetch_add(1);
                     }
                 }
-                std::this_thread::yield();
+                pause_poll();
             }
         });
         const auto built =

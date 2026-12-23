@@ -246,13 +246,7 @@ static PyObject *CheckpointIndexer_build_async(CheckpointIndexerObject *self,
         PyErr_SetString(PyExc_RuntimeError, "Indexer not initialized");
         return NULL;
     }
-    auto convert = [](dstd::Result<void> &result) -> PyObject * {
-        if (!result) {
-            dftracer::utils::python::core::set_py_error(result.error());
-            return NULL;
-        }
-        Py_RETURN_NONE;
-    };
+    auto convert = [](dstd::Result<void> &) -> PyObject * { Py_RETURN_NONE; };
     if (self->build_bloom) {
         auto config = bloom_build_config(self);
         if (!config) return NULL;

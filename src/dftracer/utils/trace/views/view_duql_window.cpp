@@ -282,7 +282,8 @@ Status Applier::window_framed(WindowPasses& p, WinSpec s,
 
 dstd::Result<dstd::String> Applier::call_input(bool count_if, duql::TermRef arg,
                                                dstd::StringView text,
-                                               std::size_t i) {
+                                               std::size_t i,
+                                               bool skip_nested) {
     dstd::String in;
     if (count_if) {
         in = dstd::fmt<"__duql_in_{}">(i);
@@ -301,8 +302,47 @@ dstd::Result<dstd::String> Applier::call_input(bool count_if, duql::TermRef arg,
             source({"", arg, dstd::String(text)}, dstd::fmt<"__duql_in_{}">(i));
         if (!column) return column.error();
         in = std::move(*column);
+        const dataframe::TypeId t = type_of(in).id;
+        if (skip_nested &&
+            (t == dataframe::TypeId::List || t == dataframe::TypeId::Struct)) {
+            in = dstd::fmt<"__duql_skip_{}">(i);
+            if (auto done = with_column(
+                    in, dataframe::expr_lit_null(dataframe::TypeId::Int64),
+                    text);
+                !done)
+                return done.error();
+        } else if (skip_nested && t == dataframe::TypeId::Unknown &&
+                   std::find(scalar_reads_.begin(), scalar_reads_.end(), in) ==
+                       scalar_reads_.end()) {
+            dstd::String skipped = dstd::fmt<"__duql_skip_{}">(i);
+            skip_nested_rows(in, skipped, text);
+            in = std::move(skipped);
+        }
     }
     return in;
+}
+
+void Applier::skip_nested_rows(dstd::StringView in, dstd::String out,
+                               dstd::StringView text) {
+    const std::size_t at = *index(in);
+    dstd::Vector<dataframe::query::VectorColumn> next = cols_;
+    next.push_back({out, dataframe::scalar(dataframe::TypeId::Unknown), false});
+    map_rows(
+        [at,
+         out](dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+            const dataframe::Series& c = f.columns[at];
+            const dataframe::TypeId t = c.type();
+            f.names.emplace_back(out);
+            f.columns.push_back(t == dataframe::TypeId::List ||
+                                        t == dataframe::TypeId::LargeList ||
+                                        t == dataframe::TypeId::Struct
+                                    ? dataframe::Series::nulls(
+                                          dataframe::TypeId::Int64, c.length())
+                                    : c.share());
+            return f;
+        },
+        std::move(next),
+        dstd::fmt<"per batch {} = {} without lists">(out, text));
 }
 
 Status Applier::window_arg(WindowPasses& p, const duql::PipelineWinCall& c,
@@ -313,13 +353,76 @@ Status Applier::window_arg(WindowPasses& p, const duql::PipelineWinCall& c,
     auto by = source({"", c.by, c.text}, dstd::fmt<"__duql_by_{}">(i));
     if (!by) return by.error();
     s.by = std::move(*by);
+    // A list or object compares as no value, as in a group.
+    const dataframe::TypeId t = type_of(s.by).id;
+    if (t == dataframe::TypeId::List || t == dataframe::TypeId::Struct) {
+        s.by = dstd::fmt<"__duql_skip_by_{}">(i);
+        if (auto done = with_column(
+                s.by, dataframe::expr_lit_null(dataframe::TypeId::Int64),
+                c.text);
+            !done)
+            return done.error();
+    } else if (t == dataframe::TypeId::Unknown) {
+        dstd::String skipped = dstd::fmt<"__duql_skip_by_{}">(i);
+        skip_nested_rows(s.by, skipped, c.text);
+        s.by = std::move(skipped);
+    }
     return window_framed(p, std::move(s), c);
 }
+
+namespace {
+
+// Whether a window call aggregates the values of its frame, so it skips a list
+// or object value as a group aggregate does. A call that passes the value on,
+// such as lag, keeps it.
+bool reads_values(duql::WinFn fn) {
+    using enum duql::WinFn;
+    switch (fn) {
+        case Count:
+        case Sum:
+        case Min:
+        case Max:
+        case Mean:
+        case First:
+        case Last:
+        case Nth:
+        case Var:
+        case Std:
+        case Quantile:
+        case Histogram:
+        case RunningSum:
+        case RunningMin:
+        case RunningMax:
+        case RunningMean:
+        case CountDistinct:
+        case Collect:
+        case Argmax:
+        case Argmin:
+            return true;
+        case RowNumber:
+        case Rank:
+        case DenseRank:
+        case Lag:
+        case Lead:
+        case RunningCount:
+        case Ntile:
+        case PercentRank:
+        case CumeDist:
+        case FillForward:
+        case CountIf:
+        case Udaf:
+            return false;
+    }
+    return false;
+}
+
+}  // namespace
 
 Status Applier::window_call(WindowPasses& p, const duql::PipelineWinCall& c,
                             std::size_t i) {
     const dataframe::DataType i64 = dataframe::scalar(dataframe::TypeId::Int64);
-    auto input = call_input(c.fn == duql::WinFn::CountIf, c.arg, c.text, i);
+    auto input = call_input(c.fn == duql::WinFn::CountIf, c.arg, c.text, i,
+                            reads_values(c.fn));
     if (!input) return input.error();
     const dstd::String in = std::move(*input);
     const dstd::String tmp = dstd::fmt<"__duql_fill_{}">(i);

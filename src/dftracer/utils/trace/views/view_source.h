@@ -62,7 +62,9 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     /// feed); it is independent of the plan's row-query classification.
 
     explicit ViewSource(detail::ScanPlan plan, bool emit_dyn = false)
-        : plan_(std::move(plan)), emit_dyn_(emit_dyn) {}
+        : plan_(std::move(plan)),
+          view_budget_(plan_->memory_budget),
+          emit_dyn_(emit_dyn) {}
 
     /// A trace terminal over `view` as a plan leaf. A containment output
     /// takes `tree`; ExportJson writes to `sink` and yields its ExportStats as
@@ -73,6 +75,7 @@ class ViewSource : public dftracer::utils::dataframe::Source {
                ContainmentArgs tree = {},
                dstd::SharedPtr<ExportSink> sink = nullptr)
         : plan_(std::move(plan)),
+          view_budget_(plan_->memory_budget),
           output_(output),
           tree_(std::move(tree)),
           sink_(std::move(sink)) {}
@@ -80,6 +83,7 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     /// A caller branch of the scan as a plan leaf that yields no columns.
     ViewSource(detail::ScanPlan plan, SessionBranch branch)
         : plan_(std::move(plan)),
+          view_budget_(plan_->memory_budget),
           output_(TraceOutput::Branch),
           branch_(std::move(branch)) {}
 
@@ -99,6 +103,18 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     bool undeclared_columns() const override {
         return output_ == TraceOutput::Events;
     }
+    /// A column named at the scan that no index typed yet.
+    bool named_in_rest(dstd::StringView name) const override;
+    /// The columns the indexes of the files list, built first when a file has
+    /// none; dstd::nullopt for a scan that is no event scan or an index that
+    /// cannot be built.
+    dstd::Optional<dstd::Vector<dstd::String>> held_names() const override;
+    /// A source over `plan`, made from this one's, that absorbed as much.
+    dstd::SharedPtr<ViewSource> over(detail::ScanPlan plan) const;
+
+    /// The smaller of `bytes` and the budget of the view holds.
+    dstd::SharedPtr<const dftracer::utils::dataframe::Source>
+    with_memory_budget(std::uint64_t bytes) const override;
 
     /// A row query absorbs a filter (the same translation scan() applies, run
     /// at plan time), a plain column projection, and a group-by on fixed
@@ -171,8 +187,9 @@ class ViewSource : public dftracer::utils::dataframe::Source {
 
    private:
     /// The session every member of a batch shares: their files and scan
-    /// settings, with no member's own shape.
-    static ViewSession base_session(const detail::ViewPlan& p);
+    /// settings, with the smallest budget and no member's own shape.
+    static ViewSession base_session(
+        dstd::Span<const ViewSource* const> members);
 
     /// Register each member not in `skip` as a branch of `session`; the i-th
     /// call reads member i's frame once the session has executed.
@@ -183,6 +200,12 @@ class ViewSource : public dftracer::utils::dataframe::Source {
                  dstd::Span<const std::uint8_t> skip);
 
     dstd::Result<dftracer::utils::dataframe::Schema> compute_schema() const;
+
+    /// apply_aggregation, with `fixed_keys` grouping an event field such as
+    /// pid by the trace aggregation's own key.
+    dstd::Optional<dftracer::utils::dataframe::SourceApplication> aggregation(
+        const dftracer::utils::dataframe::AggregateSpec& spec,
+        bool fixed_keys) const;
 
     /// A row query with no sort/topk/pagination/select - the post-scan ops
     /// run_collect_rows applies after the fuse, which streaming cannot.
@@ -210,14 +233,21 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     /// error is not kept, so the next call runs the scan again.
     dstd::Result<dstd::SharedPtr<const dftracer::utils::dataframe::DataFrame>>
     buffer() const {
-        if (!buf_) {
+        auto held = buf_.get();
+        if (!held) {
             auto frame = run_alone().get();
             if (!frame) return frame.error();
-            buf_ =
+            dstd::SharedPtr<const dftracer::utils::dataframe::DataFrame> read =
                 dstd::make_shared<const dftracer::utils::dataframe::DataFrame>(
                     std::move(*frame));
+            // The first of two reads at once stays: as_frame() handed out a
+            // plain pointer to it.
+            buf_.update([&](const auto& kept) {
+                held = kept ? kept : read;
+                return held;
+            });
         }
-        return buf_;
+        return held;
     }
 
     /// This source's frame from a scan of its own.
@@ -225,6 +255,11 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     run_alone() const;
 
     detail::ScanPlan plan_;
+    /// The plan that with_memory_budget() made `plan_` from, else `plan_`.
+    detail::ScanPlan origin_ = plan_;
+    /// The budget of the plan before with_memory_budget() changed it. Plans
+    /// over one view share a scan whatever their own budgets are.
+    std::uint64_t view_budget_ = 0;
     TraceOutput output_ = TraceOutput::Events;
     ContainmentArgs tree_;
     dstd::SharedPtr<ExportSink> sink_;
@@ -238,11 +273,14 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     // (empty when not a distinct scan). Set once by apply_distinct().
     bool distinct_ = false;
     dstd::Vector<std::int64_t> distinct_key_idx_;
-    mutable dstd::SharedPtr<const dftracer::utils::dataframe::DataFrame> buf_;
+    mutable detail::LockedSharedPtr<const dftracer::utils::dataframe::DataFrame>
+        buf_;
     // The source never changes, so its schema (index metadata reads for a row
     // query, the buffered result otherwise) is computed once.
     mutable std::mutex schema_mu_;
-    mutable dstd::Optional<dftracer::utils::dataframe::Schema> schema_;
+    /// Set under schema_mu_, and read without it.
+    mutable detail::LockedSharedPtr<const dftracer::utils::dataframe::Schema>
+        schema_;
 };
 
 namespace detail {

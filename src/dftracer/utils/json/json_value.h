@@ -92,6 +92,10 @@ class JsonValue {
 
     JsonValue at(dstd::StringView path) const;
 
+    /// @brief @ref at for a column name: an escaped NUL or bracket in a key
+    /// reads as that byte, not as a list index.
+    JsonValue at_column(dstd::StringView name) const;
+
     template <typename T>
     T get(const T& default_val = T{}) const {
         if (!valid_) return default_val;

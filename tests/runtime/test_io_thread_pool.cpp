@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/heap_system.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/runtime/io/io_thread_pool.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
@@ -116,6 +118,27 @@ TEST_CASE("blocked requests grow the pool to the cap and no further") {
     CHECK(pool.live_threads() == CAP);
     release = true;
     REQUIRE(wait_until([&] { return done.load() == JOBS; }));
+    pool.stop();
+}
+
+// Credit an idle thread kept would stay counted against the cap while it
+// waits.
+TEST_CASE("an idle thread gives back its system credit before it waits") {
+    // Only this test's blocks use the system heap here.
+    if (memory::config().backend == memory::Backend::System) return;
+    runtime::io::IoThreadPool pool(1, 0, elastic(10s));
+    REQUIRE(pool.start().has_value());
+    const std::size_t before = memory::detail::system_credit_total();
+    std::atomic<std::size_t> held{0};
+    pool.submit([&] {
+        memory::detail::system_deallocate(
+            memory::detail::system_allocate(48, 16), 48);
+        held.store(memory::detail::system_thread_credit());
+    });
+    REQUIRE(wait_until([&] { return held.load() != 0; }));
+    // Inside the idle trim delay, after which a trim returns it too.
+    CHECK(wait_until(
+        [&] { return memory::detail::system_credit_total() == before; }, 40ms));
     pool.stop();
 }
 

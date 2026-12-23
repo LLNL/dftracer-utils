@@ -132,6 +132,12 @@ class Columnar:
             self._serialize(self._expr, ast)
             inputs = [cols[name] for name in self._columns]
             return _ext.vec_eval(ast, inputs)
+        if _holds_null(self._expr):
+            # The engine types the null (a cast or a select arm); one column
+            # gives the row count, never its values.
+            null_ast: list[tuple[object, ...]] = []
+            self._serialize(self._expr, null_ast)
+            return _ext.vec_eval(null_ast, list(_sizing_column(source).values()))
         # Constant expression (no columns): broadcast to the row count.
         out_float = _is_float(self._expr, cols)
         result = _eval(self._expr, cols, out_float)
@@ -168,12 +174,38 @@ def _arrow_frame(table: object) -> _ext.DataFrame:
     return frame
 
 
+def _holds_null(expr: Expr) -> bool:
+    """Whether ``expr`` holds a ``lit(None)``, which only the engine types."""
+    if isinstance(expr, Lit):
+        return expr.value is None
+    for part in vars(expr).values():
+        parts = part if isinstance(part, (list, tuple)) else (part,)
+        if any(isinstance(p, Expr) and _holds_null(p) for p in parts):
+            return True
+    return False
+
+
 def _first_column(source: Source) -> dict[str, Series]:
     """One column of ``source`` to give a constant expression its length (empty
     when the source has no column)."""
     native = source
     names = list(native)[:1] if isinstance(native, dict) else list(native.column_names)[:1]
     return _import_vec_columns(names, source) if names else {}
+
+
+def _sizing_column(source: Source) -> dict[str, Series]:
+    """One column of ``source`` for its row count: its first column, or a null
+    column of its row count when it has no column."""
+    sized = _first_column(source)
+    if sized:
+        return sized
+    if isinstance(source, dict):
+        rows = 0
+    elif isinstance(source, _ext.DataFrame):
+        rows = source.num_rows
+    else:
+        rows = _arrow_frame(source).num_rows
+    return {"": _ext._series_nulls(_INT64, rows)}
 
 
 def _import_vec_columns(names: list[str], source: Source) -> dict[str, Series]:
@@ -245,6 +277,10 @@ def _need_col(r: _EvalResult, message: str) -> Series:
 
 def _eval(expr: Expr, cols: dict[str, Series], out_float: bool) -> _EvalResult:
     if isinstance(expr, Lit):
+        if expr.value is None:
+            raise TypeError(
+                "a null literal with no type needs a cast or a select arm with a type beside it"
+            )
         return _ScalarVal(float(expr.value) if out_float else int(expr.value))
     if isinstance(expr, Col):
         vc = cols[expr.name]

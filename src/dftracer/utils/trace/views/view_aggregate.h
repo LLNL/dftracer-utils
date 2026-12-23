@@ -65,9 +65,10 @@ resolver_column(GroupKey::Kind kind);
 
 // Lazily build (and cache on the plan) the resolver over the source's
 // `files`, `hosts` and `ranks` row sets; null when the plan has no file,
-// host or rank group key.
-const dftracer::utils::trace::index::plan::GroupResolver* ensure_resolver(
-    const ViewPlan& plan);
+// host or rank group key. Safe to call from fold slices at once; a caller
+// keeps the pointer it gets, since the plan's own can be reset.
+dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
+ensure_resolver(const ViewPlan& plan);
 
 // Resolve one group value from its stored key to the name for `gk`
 // (FilePath/FileName/HostName/Rank); returns `key` unchanged for other

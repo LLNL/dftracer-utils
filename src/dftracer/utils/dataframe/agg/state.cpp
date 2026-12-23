@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
 #include <dftracer/utils/dataframe/internal/column_read.h>  // read_i64/u64/f64
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/sketch.h>  // DDSketch, sketch_bucket_keys
@@ -44,20 +46,34 @@ namespace dftracer::utils::dataframe {
 // and temporal types, each read exactly in its own domain.
 namespace {
 bool bw_supported(TypeId t) {
-    switch (t) {
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-            return true;
-        default:
-            return false;
+    return t == TypeId::Bool || is_signed_int_id(t) || is_unsigned_int_id(t);
+}
+
+// The type two bitwise parts meet in: the wider of one signedness, and of
+// two signednesses a 64-bit one that finalize picks by the sign flags.
+TypeId bw_type_meet(TypeId a, TypeId b, std::uint8_t& sign) {
+    if (a == TypeId::Unknown || a == b) return b;
+    if (b == TypeId::Unknown) return a;
+    if (a == TypeId::Bool) return b;
+    if (b == TypeId::Bool) return a;
+    if (is_unsigned_int_id(a) != is_unsigned_int_id(b)) {
+        sign |= BW_MIXED;
+        return TypeId::Int64;
     }
+    return byte_width(a).value_or(8) >= byte_width(b).value_or(8) ? a : b;
+}
+
+dstd::Error bw_refusal(AggOp op);
+
+// Slot `slot` of `st` meets a part of type `t` with sign flags `sign`. A
+// negative value and one past INT64_MAX meet as floats, which no bitwise op
+// takes.
+void bw_meet(AggState& st, std::size_t slot, TypeId t, std::uint8_t sign) {
+    std::uint8_t& s = st.bw_sign[slot];
+    s |= sign;
+    st.bw_type[slot] = bw_type_meet(st.bw_type[slot], t, s);
+    if ((s & (BW_NEG | BW_BIG)) == (BW_NEG | BW_BIG))
+        st.udaf_note(bw_refusal(st.bw_op[slot]));
 }
 
 dstd::Error bw_refusal(AggOp op) {
@@ -117,6 +133,11 @@ bool is_bytes_key_type(TypeId t) {
     return value_domain(t) == ValueDomain::Bytes;
 }
 
+bool is_text_field_type(TypeId t) {
+    const TypeId narrow = narrow_varwidth_type(t);
+    return narrow == TypeId::String || narrow == TypeId::Binary;
+}
+
 // Raw value bits for a fixed-width cell, reinterpreted on finalize by the
 // column's domain. Keeps first/last exact for every numeric type.
 std::uint64_t read_bits(const Series& c, std::int64_t i, FieldStatDomain d) {
@@ -158,7 +179,6 @@ std::uint64_t read_u64_exact(const Series& c, std::int64_t i,
 }
 
 void fs_add(FieldStat& fs, const Series& c, std::int64_t i, FieldStatDomain d) {
-    fs.f32 = c.type() == TypeId::Float32;
     switch (d) {
         case FieldStatDomain::F64:
             fs.add(read_f64(c, i));
@@ -326,6 +346,13 @@ AggStatePtr agg_new(dstd::Vector<AggSpec> specs, dstd::Vector<AggDynSpec> dyn) {
     return s;
 }
 
+void agg_open_global_group(AggState& st) {
+    if (st.nkeys == 0 && st.ngroups() == 0)
+        st.find_or_add_group([](std::size_t) { return std::int64_t{0}; },
+                             [](std::size_t) { return dstd::StringView{}; },
+                             [](std::size_t) { return false; });
+}
+
 dstd::Result<void> agg_accumulate(AggState& st,
                                   dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
@@ -390,6 +417,26 @@ struct Plain8 {
         return domain == FieldStatDomain::F64 ? canonical_f64_bits(v) : v;
     }
 };
+
+// Whether a value of `c` in rows [begin, end) has the top bit of its integer
+// domain: a negative signed value or an unsigned one past 2^63.
+bool plain_top_bit(const Plain8& c, std::int64_t begin, std::int64_t end) {
+    if (c.domain == FieldStatDomain::F64 ||
+        (c.domain == FieldStatDomain::U64 && c.width < 8))
+        return false;
+    if (c.width == 8 && !c.validity) {
+        std::uint64_t any = 0;
+        for (std::int64_t i = begin; i < end; ++i) {
+            std::uint64_t b;
+            std::memcpy(&b, c.data + static_cast<std::size_t>(i) * 8, 8);
+            any |= b;
+        }
+        return (any >> 63) != 0;
+    }
+    for (std::int64_t i = begin; i < end; ++i)
+        if (!c.is_null(i) && (c.bits(i) >> 63) != 0) return true;
+    return false;
+}
 
 bool plain8(const Series& c, Plain8& out) {
     out.f32 = false;
@@ -601,7 +648,7 @@ DFTRACER_UTILS_ALWAYS_INLINE inline bool str_words(const PlainKey& kk,
         const DecodedView d =
             decode_view<false>(kk.views + static_cast<std::size_t>(i) * 16);
         const auto len = static_cast<std::uint32_t>(d.size);
-        if (len <= 12) {
+        if (len <= SHORT_VIEW_BYTES) {
             std::uint64_t a;
             std::uint32_t b;
             std::memcpy(&a, d.inline_data, 8);
@@ -621,10 +668,19 @@ DFTRACER_UTILS_ALWAYS_INLINE inline bool str_words(const PlainKey& kk,
     if (kk.by_ref()) {
         const dstd::StringView sv = kk.str(i);
         const std::size_t n = sv.size();
-        if (n > 16) return false;
+        if (n > SHORT_TEXT_BYTES) return false;
         std::uint64_t a = 0, b = 0;
-        if (n > 0) std::memcpy(&a, sv.data(), std::min<std::size_t>(n, 8));
-        if (n > 8) std::memcpy(&b, sv.data() + 8, n - 8);
+        if (n >= 8) {
+            // Fixed loads, not a call: the second ends at the last byte and
+            // shifts out the bytes the first holds.
+            std::memcpy(&a, sv.data(), 8);
+            if (n > 8) {
+                std::memcpy(&b, sv.data() + n - 8, 8);
+                b >>= 8 * (16 - n);
+            }
+        } else if (n > 0) {
+            std::memcpy(&a, sv.data(), n);
+        }
         w[0] = static_cast<std::uint64_t>(n);
         w[1] = a;
         w[2] = b;
@@ -638,7 +694,7 @@ DFTRACER_UTILS_ALWAYS_INLINE inline bool str_words(const PlainKey& kk,
         off = kk.off64[i];
         len = kk.off64[i + 1] - off;
     }
-    if (len > 16) return false;
+    if (len > SHORT_TEXT_BYTES) return false;
     std::uint64_t a = 0, b = 0;
     if (off + 16 <= kk.text_size) {
         std::memcpy(&a, kk.text + off, 8);
@@ -819,12 +875,9 @@ __attribute__((always_inline)) inline void light_moments(
 // One cell into field `f` of a light group row (the presence word, then the
 // cells each field's `mask` names), in the cell's domain. Returns the wrap of
 // an integer sum (+1 up, -1 down, 0 none) for AggState::light_carry.
-// A float sum with a `comp` cell adds as pandas groupby does (Kahan), in
-// float32 for a Float32 column (`f32`).
 __attribute__((always_inline)) inline int light_add(
     std::uint64_t* row, std::uint32_t off, std::uint8_t mask, std::size_t f,
-    FieldStatDomain domain, std::uint64_t bits, double* comp = nullptr,
-    bool f32 = false) {
+    FieldStatDomain domain, std::uint64_t bits) {
     constexpr std::uint8_t SUM = AggState::LIGHT_SUM;
     constexpr std::uint8_t MIN = AggState::LIGHT_MIN;
     constexpr std::uint8_t MAX = AggState::LIGHT_MAX;
@@ -854,34 +907,29 @@ __attribute__((always_inline)) inline int light_add(
                       sum, n_prev, domain, bits);
     int wrap = 0;
     if (empty) {
-        if (sum) *sum = bits;
-        if (sum && comp) {  // pandas adds the first value to 0: -0.0 is 0.0
-            const double x = std::bit_cast<double>(bits);
-            *sum = std::bit_cast<std::uint64_t>(
-                f32 ? static_cast<double>(0.0F + static_cast<float>(x))
-                    : 0.0 + x);
-        }
+        if (sum)  // a float sum starts from 0.0: the sum of -0.0 is 0.0
+            *sum = domain == FieldStatDomain::F64
+                       ? std::bit_cast<std::uint64_t>(
+                             0.0 + std::bit_cast<double>(bits))
+                       : bits;
         if (lo) *lo = bits;
         if (hi) *hi = bits;
     } else {
         switch (domain) {
             case FieldStatDomain::F64: {
                 const double x = std::bit_cast<double>(bits);
-                if (sum && comp) {
-                    double t = std::bit_cast<double>(*sum);
-                    kahan_add(t, *comp, x, f32);
-                    *sum = std::bit_cast<std::uint64_t>(t);
-                } else if (sum) {
+                if (sum)
                     *sum = std::bit_cast<std::uint64_t>(
                         std::bit_cast<double>(*sum) + x);
-                }
                 if (lo) {
-                    const double m = std::bit_cast<double>(*lo);
-                    if (x < m || std::isnan(m)) *lo = bits;
+                    double m = std::bit_cast<double>(*lo);
+                    fold_min(m, x);
+                    *lo = std::bit_cast<std::uint64_t>(m);
                 }
                 if (hi) {
-                    const double m = std::bit_cast<double>(*hi);
-                    if (x > m || std::isnan(m)) *hi = bits;
+                    double m = std::bit_cast<double>(*hi);
+                    fold_max(m, x);
+                    *hi = std::bit_cast<std::uint64_t>(m);
                 }
                 break;
             }
@@ -956,6 +1004,53 @@ bool light_cells(const AggState& st) {
     return true;
 }
 
+// The tables of one summed column as a row loop reads them: the loop takes
+// them once, and again after a group is added, since a load of one that a
+// store may change is a load on every row.
+struct SumCols {
+    std::uint64_t* light;
+    std::uint64_t* counts;
+    std::size_t stride, word;
+    std::size_t nf, field;
+};
+
+// Adds the cell `bits` to group g of summed column `t.field`, as light_add
+// does; Counted keeps the count word of a mean before the sum. The row's own
+// count is the caller's.
+template <bool IsFloat, bool Counted>
+DFTRACER_UTILS_ALWAYS_INLINE inline void sum_cell(AggState& st,
+                                                  const SumCols& t,
+                                                  std::size_t g,
+                                                  std::uint64_t bits) {
+    std::uint64_t* row = t.light + g * t.stride;
+    std::uint64_t* sum = row + t.word;
+    bool empty;
+    if constexpr (Counted) {
+        empty = sum[0] == 0;
+        ++sum[0];
+        ++sum;
+    } else {
+        const std::uint64_t flag = std::uint64_t{1} << t.field;
+        empty = (row[0] & flag) == 0;
+        row[0] |= flag;
+    }
+    if (empty) {
+        *sum = IsFloat ? std::bit_cast<std::uint64_t>(
+                             0.0 + std::bit_cast<double>(bits))
+                       : bits;
+    } else if constexpr (IsFloat) {
+        *sum = std::bit_cast<std::uint64_t>(std::bit_cast<double>(*sum) +
+                                            std::bit_cast<double>(bits));
+    } else {
+        const auto x = std::bit_cast<std::int64_t>(bits);
+        std::int64_t r = 0;
+        if (dstd::bits::add_overflow(std::bit_cast<std::int64_t>(*sum), x, &r))
+            [[unlikely]]
+            add_carry(st, g * t.nf + t.field, x < 0 ? -1 : 1);
+        *sum = std::bit_cast<std::uint64_t>(r);
+    }
+}
+
 bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                       dstd::Span<const Series* const> values,
                       std::int64_t begin, std::int64_t end) {
@@ -969,10 +1064,12 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         !st.has_sketch) {
         st.light_on = true;
         st.init_light();
-        dstd::Vector<FieldStatDomain> domains(nf);
-        for (std::size_t fj = 0; fj < nf; ++fj) domains[fj] = v[fj].domain;
-        st.init_light_comp(domains);
     }
+    if (st.light_on)
+        for (std::size_t fj = 0; fj < nf; ++fj)
+            if (st.light_top[fj] == 0 && st.light_hides_top(fj) &&
+                plain_top_bit(v[fj], begin, end))
+                st.light_top[fj] = 1;
     // A light state keeps its moments in its own words; the field stats of a
     // state that is not light keep them only when a reducer reads them.
     const bool moments = st.light_on ? false : !light_reducers(st);
@@ -1116,65 +1213,69 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         }
     }
 
-    // One 8-byte value column summed, the most common shape: its cells go
-    // straight into the light rows, with the same bits light_add gives.
-    const bool sum_one = st.light_on && nf == 1 && v[0].width == 8 &&
-                         st.light_mask[0] == AggState::LIGHT_SUM &&
-                         (v[0].domain == FieldStatDomain::I64 ||
-                          v[0].domain == FieldStatDomain::F64);
+    // One 8-byte value column summed, or summed and counted (a mean), the
+    // most common shapes: its cells go straight into the light rows, with the
+    // same bits light_add gives.
+    const bool sum_one =
+        st.light_on && nf == 1 && v[0].width == 8 &&
+        (st.light_mask[0] == AggState::LIGHT_SUM ||
+         st.light_mask[0] == (AggState::LIGHT_SUM | AggState::LIGHT_N)) &&
+        (v[0].domain == FieldStatDomain::I64 ||
+         v[0].domain == FieldStatDomain::F64);
     const bool sum_float = sum_one && v[0].domain == FieldStatDomain::F64;
-    auto sum_row = [&]<bool IsFloat>(std::size_t g, std::int64_t i) {
+    const bool sum_counted =
+        sum_one && (st.light_mask[0] & AggState::LIGHT_N) != 0;
+    // Two or more columns, each only summed or averaged, as integers or
+    // doubles: one key lookup a row, then each column's cell.
+    constexpr std::size_t SUM_COLS_MAX = 16;
+    bool sum_many = st.light_on && nf >= 2 && nf <= SUM_COLS_MAX;
+    for (std::size_t fj = 0; sum_many && fj < nf; ++fj) {
+        const std::uint8_t m = st.light_mask[fj];
+        sum_many = (m == AggState::LIGHT_SUM ||
+                    m == (AggState::LIGHT_SUM | AggState::LIGHT_N)) &&
+                   (v[fj].domain == FieldStatDomain::F64
+                        ? true
+                        : v[fj].domain == FieldStatDomain::I64);
+    }
+    auto sum_tables = [&](std::size_t fj = 0) {
+        return SumCols{st.light.data(),
+                       st.counts.data(),
+                       st.light_stride,
+                       st.light_off[fj],
+                       nf,
+                       fj};
+    };
+    auto sum_row = [&]<bool IsFloat, bool Counted>(
+                       const SumCols& t, std::size_t g,
+                       std::int64_t i) DFTRACER_UTILS_ALWAYS_INLINE {
         if (g == st.group_first_row.size())
             st.group_first_row.push_back(st.row_of(i));
         else if (st.row_ids && st.row_ids[i] < st.group_first_row[g])
             st.group_first_row[g] = st.row_ids[i];
-        st.counts[g]++;
-        std::uint64_t* row = st.light.data() + g * st.light_stride;
-        std::uint64_t* sum = row + st.light_off[0];
         std::uint64_t bits;
         std::memcpy(&bits, v[0].data + static_cast<std::size_t>(i) * 8, 8);
-        // A float sum with a comp cell adds with Kahan, as light_add does.
-        double* comp = nullptr;
-        if constexpr (IsFloat)
-            if (st.light_comp_n != 0)
-                comp = st.light_comp.data() + g * st.light_comp_n +
-                       st.light_comp_slot[0];
-        if ((row[0] & 1) == 0) {
-            row[0] |= 1;
-            *sum = comp ? std::bit_cast<std::uint64_t>(
-                              0.0 + std::bit_cast<double>(bits))
-                        : bits;
-        } else if constexpr (IsFloat) {
-            double t = std::bit_cast<double>(*sum);
-            if (comp)
-                kahan_add(t, *comp, std::bit_cast<double>(bits), false);
-            else
-                t += std::bit_cast<double>(bits);
-            *sum = std::bit_cast<std::uint64_t>(t);
-        } else {
-            const auto x = std::bit_cast<std::int64_t>(bits);
-            std::int64_t t = 0;
-            if (dstd::bits::add_overflow(std::bit_cast<std::int64_t>(*sum), x,
-                                         &t)) [[unlikely]]
-                add_carry(st, g, x < 0 ? -1 : 1);
-            *sum = std::bit_cast<std::uint64_t>(t);
-        }
+        t.counts[g]++;
+        sum_cell<IsFloat, Counted>(st, t, g, bits);
     };
 
+    // The layout of each column's light cells, copied once: a byte read from
+    // the state is read again after every store of a cell, which may alias it.
+    struct LightCol {
+        std::uint32_t off;
+        std::uint8_t mask;
+        FieldStatDomain domain;
+    };
+    constexpr std::size_t LIGHT_COLS_MAX = 16;
+    LightCol lcols[LIGHT_COLS_MAX];
+    const bool lcols_ok = st.light_on && nf <= LIGHT_COLS_MAX;
+    if (lcols_ok)
+        for (std::size_t fj = 0; fj < nf; ++fj)
+            lcols[fj] = {st.light_off[fj], st.light_mask[fj], v[fj].domain};
+
     // Add row i to group g.
-    auto add_row = [&]<bool Moments, bool Nulls>(std::int64_t g,
-                                                 std::int64_t i) {
-        if constexpr (!Moments && !Nulls) {
-            if (sum_one) {
-                if (sum_float)
-                    sum_row.template operator()<true>(
-                        static_cast<std::size_t>(g), i);
-                else
-                    sum_row.template operator()<false>(
-                        static_cast<std::size_t>(g), i);
-                return;
-            }
-        }
+    auto add_row = [&]<bool Moments, bool Nulls>(
+                       std::int64_t g,
+                       std::int64_t i) DFTRACER_UTILS_ALWAYS_INLINE {
         if (static_cast<std::size_t>(g) == st.group_first_row.size())
             st.group_first_row.push_back(st.row_of(i));
         else if (st.row_ids && st.row_ids[i] < st.group_first_row[g])
@@ -1185,21 +1286,24 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 std::uint64_t* lr =
                     st.light.data() +
                     static_cast<std::size_t>(g) * st.light_stride;
-                double* comp =
-                    st.light_comp_n == 0
-                        ? nullptr
-                        : st.light_comp.data() +
-                              static_cast<std::size_t>(g) * st.light_comp_n;
+                if (lcols_ok) {
+                    for (std::size_t fj = 0; fj < nf; ++fj) {
+                        const Plain8& c = v[fj];
+                        if (Nulls && c.is_null(i)) continue;
+                        if (const int wr = light_add(
+                                lr, lcols[fj].off, lcols[fj].mask, fj,
+                                lcols[fj].domain, c.bits(i))) [[unlikely]]
+                            add_carry(st, static_cast<std::size_t>(g) * nf + fj,
+                                      wr);
+                    }
+                    return;
+                }
                 for (std::size_t fj = 0; fj < nf; ++fj) {
                     const Plain8& c = v[fj];
                     if (Nulls && c.is_null(i)) continue;
-                    const std::uint32_t cs =
-                        comp ? st.light_comp_slot[fj] : AggState::NO_COMP;
-                    if (const int wr = light_add(
-                            lr, st.light_off[fj], st.light_mask[fj], fj,
-                            c.domain, c.bits(i),
-                            cs == AggState::NO_COMP ? nullptr : comp + cs,
-                            c.f32)) [[unlikely]]
+                    if (const int wr =
+                            light_add(lr, st.light_off[fj], st.light_mask[fj],
+                                      fj, c.domain, c.bits(i))) [[unlikely]]
                         add_carry(st, static_cast<std::size_t>(g) * nf + fj,
                                   wr);
                 }
@@ -1217,7 +1321,6 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 st.sketches[static_cast<std::size_t>(g) * st.n_sketch + sk]
                     .add_key(sketch_keys[sk][r], sketch_vals[sk][r]);
             }
-            fs[fj].f32 = c.f32;
             switch (c.domain) {
                 case FieldStatDomain::F64:
                     fs[fj].add_with<Moments>(std::bit_cast<double>(bits));
@@ -1230,6 +1333,36 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                     break;
             }
         }
+    };
+    // Runs `loop` with the cheapest way to add a row: one summed column goes
+    // straight into its light row, any other shape through add_row. The choice
+    // is made once, so a loop of another shape carries no test of it.
+    auto add_rows = [&]<bool Moments, bool Nulls>(auto&& loop) {
+        if constexpr (!Moments && !Nulls) {
+            if (sum_one) {
+                auto sum = [&]<bool IsFloat, bool Counted>() {
+                    loop([&](std::int64_t g, std::int64_t i) {
+                        sum_row.template operator()<IsFloat, Counted>(
+                            sum_tables(), static_cast<std::size_t>(g), i);
+                    });
+                };
+                if (sum_float) {
+                    if (sum_counted)
+                        sum.template operator()<true, true>();
+                    else
+                        sum.template operator()<true, false>();
+                } else {
+                    if (sum_counted)
+                        sum.template operator()<false, true>();
+                    else
+                        sum.template operator()<false, false>();
+                }
+                return;
+            }
+        }
+        loop([&](std::int64_t g, std::int64_t i) {
+            add_row.template operator()<Moments, Nulls>(g, i);
+        });
     };
     auto slow_group = [&](std::int64_t i) {
         return st.find_or_add_group(
@@ -1246,16 +1379,18 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     constexpr std::int64_t BATCH = 1024;
     constexpr std::int64_t AHEAD = 16;
     dstd::Vector<std::int64_t> groups(static_cast<std::size_t>(BATCH));
-    auto sum_batch = [&]<bool IsFloat>(std::int64_t b0, std::int64_t m) {
+    auto sum_batch = [&]<bool IsFloat, bool Counted>(std::int64_t b0,
+                                                     std::int64_t m) {
+        const SumCols t = sum_tables();
         for (std::int64_t r = 0; r < m; ++r) {
             if (r + AHEAD < m) {
                 const auto ga = static_cast<std::size_t>(
                     groups[static_cast<std::size_t>(r + AHEAD)]);
-                dstd::bits::prefetch_write(st.light.data() +
-                                           ga * st.light_stride);
-                dstd::bits::prefetch_write(st.counts.data() + ga);
+                dstd::bits::prefetch_write(t.light + ga * t.stride);
+                dstd::bits::prefetch_write(t.counts + ga);
             }
-            sum_row.template operator()<IsFloat>(
+            sum_row.template operator()<IsFloat, Counted>(
+                t,
                 static_cast<std::size_t>(groups[static_cast<std::size_t>(r)]),
                 b0 + r);
         }
@@ -1264,10 +1399,17 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                                                    std::int64_t m) {
         if constexpr (!Moments && !Nulls) {
             if (sum_one) {
-                if (sum_float)
-                    sum_batch.template operator()<true>(b0, m);
-                else
-                    sum_batch.template operator()<false>(b0, m);
+                if (sum_float) {
+                    if (sum_counted)
+                        sum_batch.template operator()<true, true>(b0, m);
+                    else
+                        sum_batch.template operator()<true, false>(b0, m);
+                } else {
+                    if (sum_counted)
+                        sum_batch.template operator()<false, true>(b0, m);
+                    else
+                        sum_batch.template operator()<false, false>(b0, m);
+                }
                 return;
             }
         }
@@ -1315,27 +1457,175 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         };
         // No key: the one group, made on the first row.
         if (nk == 0) {
-            for (std::int64_t i = begin; i < end; ++i) {
-                const std::int64_t g = i == begin ? slow_group(i) : 0;
-                add_row.template operator()<Moments, Nulls>(g, i);
-            }
+            add_rows.template operator()<Moments, Nulls>([&](auto&& add) {
+                for (std::int64_t i = begin; i < end; ++i)
+                    add(i == begin ? slow_group(i) : 0, i);
+            });
             return;
         }
-        for (std::int64_t i = begin; i < end; ++i) {
-            std::int64_t g = -1;
-            std::uint64_t at = 0;
-            const bool cached = NK > 0 && direct && (!Nulls || !key_null(i));
-            if (cached) {
-                at = packed(i);
-                g = at < span ? direct[at] : -1;
+        // The rows of a direct table, keys with no nulls, each as cell(g, i).
+        // The loop keeps what it reads in locals, and only after a group is
+        // added does reload() take the state's tables again.
+        auto direct_rows = [&](auto&& reload,
+                               auto&& cell) DFTRACER_UTILS_ALWAYS_INLINE {
+            constexpr std::size_t KEYS = NK > 0 ? NK : 1;
+            Plain8 kc[KEYS];
+            std::uint64_t lo_l[KEYS], stride_l[KEYS];
+            for (std::size_t j = 0; j < KEYS; ++j) {
+                kc[j] = k[j].fixed;
+                lo_l[j] = lo_k[j];
+                stride_l[j] = stride[j];
             }
-            if (g < 0) {
-                g = slow_group(i);
-                if (cached && at < span)
-                    st.direct_groups[static_cast<std::size_t>(at)] = g;
+            const std::int64_t* const dir = direct;
+            const std::uint64_t room = span;
+            const std::int64_t* const rid = st.row_ids;
+            const std::int64_t last = end;
+            std::int64_t* first = st.group_first_row.data();
+            for (std::int64_t i = begin; i < last; ++i) {
+                std::uint64_t at = 0;
+                for (std::size_t j = 0; j < KEYS; ++j) {
+                    const std::uint64_t b = kc[j].bits(i);
+                    if constexpr (Float)
+                        at += (canonical_key(kc[j], b) - lo_l[j]) * stride_l[j];
+                    else
+                        at += (b - lo_l[j]) * stride_l[j];
+                }
+                std::int64_t g = at < room ? dir[at] : -1;
+                if (g < 0) [[unlikely]] {
+                    g = slow_group(i);
+                    if (at < room)
+                        st.direct_groups[static_cast<std::size_t>(at)] = g;
+                    if (static_cast<std::size_t>(g) ==
+                        st.group_first_row.size())
+                        st.group_first_row.push_back(st.row_of(i));
+                    else if (rid && rid[i] < st.group_first_row[g])
+                        st.group_first_row[g] = rid[i];
+                    reload();
+                    first = st.group_first_row.data();
+                } else if (rid && rid[i] < first[g]) {
+                    first[g] = rid[i];
+                }
+                cell(static_cast<std::size_t>(g), i);
             }
-            add_row.template operator()<Moments, Nulls>(g, i);
+        };
+        // One summed column.
+        auto sum_loop = [&]<bool IsFloat, bool Counted>() {
+            const Plain8 vc = v[0];
+            SumCols t = sum_tables();
+            direct_rows(
+                [&]() DFTRACER_UTILS_ALWAYS_INLINE { t = sum_tables(); },
+                [&](std::size_t g, std::int64_t i)
+                    DFTRACER_UTILS_ALWAYS_INLINE {
+                        t.counts[g]++;
+                        sum_cell<IsFloat, Counted>(st, t, g, vc.bits(i));
+                    });
+        };
+        auto sum_cols = [&]() {
+            Plain8 vc[SUM_COLS_MAX];
+            SumCols t[SUM_COLS_MAX];
+            std::uint8_t kind[SUM_COLS_MAX];
+            for (std::size_t fj = 0; fj < nf; ++fj) {
+                vc[fj] = v[fj];
+                kind[fj] = static_cast<std::uint8_t>(
+                    (v[fj].domain == FieldStatDomain::F64 ? 1 : 0) |
+                    ((st.light_mask[fj] & AggState::LIGHT_N) != 0 ? 2 : 0));
+            }
+            auto tables = [&] {
+                for (std::size_t fj = 0; fj < nf; ++fj) t[fj] = sum_tables(fj);
+            };
+            tables();
+            direct_rows(
+                tables, [&](std::size_t g,
+                            std::int64_t i) DFTRACER_UTILS_ALWAYS_INLINE {
+                    t[0].counts[g]++;
+                    for (std::size_t fj = 0; fj < nf; ++fj) {
+                        const std::uint64_t bits = vc[fj].bits(i);
+                        switch (kind[fj]) {
+                            case 0:
+                                sum_cell<false, false>(st, t[fj], g, bits);
+                                break;
+                            case 1:
+                                sum_cell<true, false>(st, t[fj], g, bits);
+                                break;
+                            case 2:
+                                sum_cell<false, true>(st, t[fj], g, bits);
+                                break;
+                            default:
+                                sum_cell<true, true>(st, t[fj], g, bits);
+                        }
+                    }
+                });
+        };
+        // Light columns of any other mix of reducers, each cell through
+        // light_add.
+        auto light_cols = [&]() {
+            Plain8 vc[LIGHT_COLS_MAX];
+            LightCol lc[LIGHT_COLS_MAX];
+            for (std::size_t fj = 0; fj < nf; ++fj) {
+                vc[fj] = v[fj];
+                lc[fj] = lcols[fj];
+            }
+            const std::size_t words = st.light_stride;
+            std::uint64_t* light = st.light.data();
+            auto* counts = st.counts.data();
+            direct_rows(
+                [&]() DFTRACER_UTILS_ALWAYS_INLINE {
+                    light = st.light.data();
+                    counts = st.counts.data();
+                },
+                [&](std::size_t g, std::int64_t i)
+                    DFTRACER_UTILS_ALWAYS_INLINE {
+                        counts[g]++;
+                        std::uint64_t* lr = light + g * words;
+                        for (std::size_t fj = 0; fj < nf; ++fj)
+                            if (const int wr = light_add(
+                                    lr, lc[fj].off, lc[fj].mask, fj,
+                                    lc[fj].domain, vc[fj].bits(i))) [[unlikely]]
+                                add_carry(st, g * nf + fj, wr);
+                    });
+        };
+        if constexpr (!Moments && !Nulls && NK > 0) {
+            if (sum_many && direct != nullptr) {
+                sum_cols();
+                return;
+            }
+            if (sum_one && direct != nullptr) {
+                if (sum_float) {
+                    if (sum_counted)
+                        sum_loop.template operator()<true, true>();
+                    else
+                        sum_loop.template operator()<true, false>();
+                } else {
+                    if (sum_counted)
+                        sum_loop.template operator()<false, true>();
+                    else
+                        sum_loop.template operator()<false, false>();
+                }
+                return;
+            }
+            if (lcols_ok && direct != nullptr) {
+                light_cols();
+                return;
+            }
         }
+        add_rows.template operator()<Moments, Nulls>([&](auto&& add) {
+            for (std::int64_t i = begin; i < end; ++i) {
+                std::int64_t g = -1;
+                std::uint64_t at = 0;
+                const bool cached =
+                    NK > 0 && direct && (!Nulls || !key_null(i));
+                if (cached) {
+                    at = packed(i);
+                    g = at < span ? direct[at] : -1;
+                }
+                if (g < 0) {
+                    g = slow_group(i);
+                    if (cached && at < span)
+                        st.direct_groups[static_cast<std::size_t>(at)] = g;
+                }
+                add(g, i);
+            }
+        });
     };
 
     // The string-keyed row loop over the word table, a batch at a time: the
@@ -1441,27 +1731,29 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         const PlainKey& kk = k[0];
         dstd::Vector<std::int32_t> code_group(kk.dvals.size(), -1);
         std::uint64_t w[3];
-        for (std::int64_t i = begin; i < end; ++i) {
-            std::int64_t g;
-            if (kk.is_null(i)) {
-                g = slow_group(i);
-            } else {
-                std::int32_t& cg =
-                    code_group[static_cast<std::size_t>(kk.codes[i])];
-                if (cg < 0) {
-                    cg = static_cast<std::int32_t>(slow_group(i));
-                    if (fast &&
-                        static_cast<std::size_t>(cg) == st.fast_hash.size()) {
-                        if (key_words(k, any_float, i, w))
-                            fast_add(st, hash_words(w, 3), w);
-                        else
-                            fast_add(st, 0, nullptr);
+        add_rows.template operator()<Moments, Nulls>([&](auto&& add) {
+            for (std::int64_t i = begin; i < end; ++i) {
+                std::int64_t g;
+                if (kk.is_null(i)) {
+                    g = slow_group(i);
+                } else {
+                    std::int32_t& cg =
+                        code_group[static_cast<std::size_t>(kk.codes[i])];
+                    if (cg < 0) {
+                        cg = static_cast<std::int32_t>(slow_group(i));
+                        if (fast && static_cast<std::size_t>(cg) ==
+                                        st.fast_hash.size()) {
+                            if (key_words(k, any_float, i, w))
+                                fast_add(st, hash_words(w, 3), w);
+                            else
+                                fast_add(st, 0, nullptr);
+                        }
                     }
+                    g = cg;
                 }
-                g = cg;
+                add(g, i);
             }
-            add_row.template operator()<Moments, Nulls>(g, i);
-        }
+        });
     };
     bool nulls = false;
     for (const PlainKey& kk : k) nulls |= kk.has_nulls();
@@ -1518,6 +1810,1118 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     return true;
 }
 
+// How a key or a field of a state changes to take a column of another type.
+// A trace scan infers a column's type per batch, so one column can be an
+// integer in one batch and a float or text in the next.
+enum class Widen : std::uint8_t { None, Float, Json, Clash };
+
+// A type to_json_series writes as JSON text.
+bool json_text_type(TypeId t) {
+    return t == TypeId::String || t == TypeId::Bool || is_numeric(t);
+}
+
+// Key k of `st` against a column of type `t`: an integer and a float meet as
+// floats, as a concat promotes them; text with a number or a bool meets as
+// JSON text, so each key keeps its JSON type, as an indexed scan gives it.
+// Whether key k of `st` holds JSON text; a state may keep no flags.
+bool json_key(const AggState& st, std::size_t k) {
+    return k < st.key_json.size() && st.key_json[k] != 0;
+}
+
+// Whether key k of `st` has a type its cells are kept as. A seeded state
+// keeps text keys under a placeholder type.
+bool key_typed(const AggState& st, std::size_t k) {
+    const TypeId t = st.key_type[k];
+    return t != TypeId::Unknown &&
+           (st.key_is_bytes[k] != 0) == is_bytes_key_type(t);
+}
+
+Widen key_widen(const AggState& st, std::size_t k, TypeId t, bool json) {
+    const TypeId s = st.key_type[k];
+    const bool sj = json_key(st, k);
+    if ((s == t && sj == json) || t == TypeId::Unknown || !key_typed(st, k))
+        return Widen::None;
+    const bool sb = st.key_is_bytes[k] != 0;
+    const bool tb = is_bytes_key_type(t);
+    if (!sb && !tb)
+        return is_numeric(s) && is_numeric(t) &&
+                       col_domain(t) != st.key_domain[k]
+                   ? Widen::Float
+                   : Widen::None;
+    if (sb && tb && sj == json) return Widen::None;
+    return (sj || json_text_type(s)) && (json || json_text_type(t))
+               ? Widen::Json
+               : Widen::Clash;
+}
+
+// Field fj of `st` against a value column of type `t`.
+Widen field_widen(const AggState& st, std::size_t fj, TypeId t) {
+    const TypeId s = st.field_type[fj];
+    if (s == t || s == TypeId::Unknown || t == TypeId::Unknown ||
+        fj >= st.field_is_str.size() || fj >= st.field_domain.size())
+        return Widen::None;
+    const TypeId n = narrow_varwidth_type(t);
+    const bool text = n == TypeId::String || n == TypeId::Binary;
+    if (text != (st.field_is_str[fj] != 0)) return Widen::Clash;
+    return is_numeric(s) && is_numeric(t) &&
+                   col_domain(t) != st.field_domain[fj]
+               ? Widen::Float
+               : Widen::None;
+}
+
+dstd::Result<void> key_clash(const AggState& st, std::size_t k, TypeId t) {
+    return common::make_error<
+        "group_by: key column {} is {} in one part and {} in another, which "
+        "share no key type">(common::ErrorCode::InvalidArgument, k,
+                             type_name(st.key_type[k]), type_name(t));
+}
+
+bool reads_text(AggOp op) {
+    return op == AggOp::CountValid || op == AggOp::First || op == AggOp::Last;
+}
+
+// The error for an aggregate that reads a text column as numbers.
+dstd::Result<void> text_reduced(const AggSpec& s) {
+    return common::make_error<
+        "group_by: aggregate '{}' reduces a String column numerically; only "
+        "count_valid, first and last apply to strings">(
+        common::ErrorCode::InvalidArgument, s.out);
+}
+
+dstd::Result<void> field_clash(const AggState& st, std::size_t fj) {
+    for (std::size_t s = 0; s < st.specs.size(); ++s) {
+        if (st.spec_field[s] != static_cast<int>(fj)) continue;
+        if (!reads_text(st.specs[s].op)) return text_reduced(st.specs[s]);
+        return common::make_error<
+            "group_by: aggregate '{}' reads a column that holds text in one "
+            "part and numbers in another">(common::ErrorCode::InvalidArgument,
+                                           st.specs[s].out);
+    }
+    return common::make_error<
+        "group_by: a value column holds text in one part and numbers in "
+        "another">(common::ErrorCode::InvalidArgument);
+}
+
+// The buckets rebuilt from the key columns after a key changed form, and the
+// caches in front of them dropped.
+void rekey(AggState& st) {
+    st.rebuild_key_buckets(st.ngroups());
+    st.direct_refused = true;
+    st.direct_groups.clear();
+    st.fast_refused = true;
+    st.fast_slots.clear();
+    st.fast_words.clear();
+    st.fast_hash.clear();
+}
+
+// Key k of `st` as floats, each integer rounded to its nearest float as a
+// reader rounds a column of both. Two groups that would round to one key need
+// a merge of their cells, so that is refused before anything changes.
+dstd::Result<void> key_to_f64(AggState& st, std::size_t k) {
+    const FieldStatDomain d = st.key_domain[k];
+    if (d == FieldStatDomain::F64) return {};
+    const auto as_double = [d](std::int64_t v) {
+        return d == FieldStatDomain::U64
+                   ? static_cast<double>(std::bit_cast<std::uint64_t>(v))
+                   : static_cast<double>(v);
+    };
+    // Whether `v` reads back from its float: a rounded one can meet another.
+    const auto exact = [d](std::int64_t v, double x) {
+        if (d == FieldStatDomain::U64)
+            return x < 18446744073709551616.0 &&
+                   static_cast<std::uint64_t>(x) ==
+                       std::bit_cast<std::uint64_t>(v);
+        return x < 9223372036854775808.0 && static_cast<std::int64_t>(x) == v;
+    };
+    dstd::Vector<std::int64_t>& keys = st.ikey_cols[k];
+    bool rounded = false;
+    for (std::size_t g = 0; g < keys.size() && !rounded; ++g)
+        if (st.nkey_cols[k][g] == 0 && !exact(keys[g], as_double(keys[g])))
+            rounded = true;
+    dstd::Vector<std::int64_t> before;
+    if (rounded) before = keys;
+    for (std::size_t g = 0; g < keys.size(); ++g)
+        if (st.nkey_cols[k][g] == 0)
+            keys[g] = std::bit_cast<std::int64_t>(canonical_f64_bits(
+                std::bit_cast<std::uint64_t>(as_double(keys[g]))));
+    if (rounded) {
+        dstd::Vector<std::int64_t> order(keys.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(),
+                  [&](std::int64_t a, std::int64_t b) {
+                      return agg_key_cmp(st, a, st, b) < 0;
+                  });
+        for (std::size_t i = 1; i < order.size(); ++i)
+            if (agg_key_cmp(st, order[i - 1], st, order[i]) == 0) {
+                keys.swap(before);
+                return common::make_error<
+                    "group_by: key column {} holds floats and two integers "
+                    "past 2^53 that round to one float">(
+                    common::ErrorCode::InvalidArgument, k);
+            }
+    }
+    st.key_domain[k] = FieldStatDomain::F64;
+    st.key_type[k] = TypeId::Float64;
+    rekey(st);
+    return {};
+}
+
+// Key k of `st` as JSON text, written as to_json_series writes a batch's.
+void key_to_json(AggState& st, std::size_t k) {
+    if (st.key_is_bytes[k] != 0 && json_key(st, k)) return;
+    if (st.key_json.size() < st.nkeys) st.key_json.resize(st.nkeys, 0);
+    if (st.key_byte_width.size() < st.nkeys)
+        st.key_byte_width.resize(st.nkeys, 0);
+    const std::size_t ng = static_cast<std::size_t>(st.ngroups());
+    dstd::Vector<std::uint8_t> valid((ng + 7) / 8, 0);
+    for (std::size_t g = 0; g < ng; ++g)
+        if (st.nkey_cols[k][g] == 0)
+            valid[g >> 3] |= static_cast<std::uint8_t>(1u << (g & 7));
+    Series cells;
+    if (st.key_is_bytes[k] != 0) {
+        const dstd::Vector<dstd::StringView> views(st.skey_cols[k].begin(),
+                                                   st.skey_cols[k].end());
+        cells = Series::strings(views, valid.data());
+    } else if (st.key_type[k] == TypeId::Bool) {
+        const dstd::Vector<dstd::StringView> words(ng,
+                                                   dstd::StringView("false"));
+        dstd::Vector<dstd::StringView> views(words);
+        for (std::size_t g = 0; g < ng; ++g)
+            if (st.ikey_cols[k][g] != 0) views[g] = "true";
+        cells = Series::strings(views, valid.data()).as_json();
+    } else {
+        const TypeId t =
+            st.key_domain[k] == FieldStatDomain::F64   ? TypeId::Float64
+            : st.key_domain[k] == FieldStatDomain::U64 ? TypeId::Uint64
+                                                       : TypeId::Int64;
+        cells = Series::flat(t, st.ikey_cols[k].data(),
+                             static_cast<std::int64_t>(ng), valid.data());
+    }
+    const Series text = to_json_series(cells);
+    dstd::Vector<dstd::String> out(ng);
+    for (std::size_t g = 0; g < ng; ++g) {
+        const auto i = static_cast<std::int64_t>(g);
+        // NaN and infinities have no JSON form, so they key as null, as
+        // to_json_series makes them in a batch.
+        if (text.is_null(i))
+            st.nkey_cols[k][g] = 1;
+        else
+            out[g] = dstd::String(text.string_at(i));
+    }
+    st.skey_cols[k] = std::move(out);
+    st.ikey_cols[k].clear();
+    st.key_is_bytes[k] = 1;
+    st.key_json[k] = 1;
+    st.key_type[k] = TypeId::String;
+    st.key_byte_width[k] = 0;
+    rekey(st);
+}
+
+// Field fj of `st` as floats: each group's double sum, min and max stand,
+// and a first or last value turns into its double.
+void field_to_f64(AggState& st, std::size_t fj) {
+    const FieldStatDomain d = st.field_domain[fj];
+    if (d == FieldStatDomain::F64) return;
+    st.settle_light();
+    const auto as_double = [d](std::uint64_t b) {
+        return std::bit_cast<std::uint64_t>(
+            d == FieldStatDomain::U64
+                ? static_cast<double>(b)
+                : static_cast<double>(std::bit_cast<std::int64_t>(b)));
+    };
+    for (std::size_t i = fj; i < st.fstats.size(); i += st.nf) {
+        FieldStat& f = st.fstats[i];
+        if (f.n != 0 && f.domain != FieldStatDomain::F64)
+            f.sum = static_cast<double>(f.exact_sum128());
+        f.domain = FieldStatDomain::F64;
+        f.ecarry = 0;
+    }
+    if (st.has_fl)
+        for (std::size_t i = fj; i < st.fl_first.size(); i += st.nf) {
+            if (st.fl_first_idx[i] >= 0)
+                st.fl_first[i] = as_double(st.fl_first[i]);
+            if (st.fl_last_idx[i] >= 0)
+                st.fl_last[i] = as_double(st.fl_last[i]);
+        }
+    st.field_domain[fj] = FieldStatDomain::F64;
+    st.field_type[fj] = TypeId::Float64;
+}
+
+bool is_timed_type(TypeId t) {
+    return t == TypeId::Timestamp || t == TypeId::Time32 ||
+           t == TypeId::Time64 || t == TypeId::Duration;
+}
+
+dstd::Result<void> widen_key(AggState& st, std::size_t k, Widen w, TypeId t) {
+    switch (w) {
+        case Widen::None:
+            return {};
+        case Widen::Float:
+            return key_to_f64(st, k);
+        case Widen::Json:
+            key_to_json(st, k);
+            return {};
+        case Widen::Clash:
+            return key_clash(st, k, t);
+    }
+    return {};
+}
+
+// An integer type of the I64 or U64 domain. Bool and temporal types also
+// read as I64, but they are no integers to meet another in.
+bool int_type(TypeId t) {
+    return is_numeric(t) && col_domain(t) != FieldStatDomain::F64;
+}
+
+// The domain an Int64 side and a UInt64 side meet in: UInt64 while no value
+// is negative, Int64 while every value fits it, else floats. The one-file
+// route infers the same, so the answer does not hang on how rows split.
+FieldStatDomain int_meet(bool negative, bool past_i64) {
+    if (!negative) return FieldStatDomain::U64;
+    if (!past_i64) return FieldStatDomain::I64;
+    return FieldStatDomain::F64;
+}
+
+TypeId int_of(FieldStatDomain d) {
+    return d == FieldStatDomain::U64 ? TypeId::Uint64 : TypeId::Int64;
+}
+
+// Whether a value of integer column `c` has its top bit set as a 64-bit
+// value of its domain: a negative Int64, or a UInt64 past INT64_MAX.
+bool col_top_bit(const Series& c) {
+    Series w = c.cast(int_of(col_domain(c.type())));
+    if (w.encoding() != Encoding::Flat) w = w.materialize();
+    const std::int64_t* d = w.data<std::int64_t>();
+    for (std::int64_t i = 0; i < w.length(); ++i)
+        if (d[i] < 0 && !w.is_null(i)) return true;
+    return false;
+}
+
+template <class T>
+bool flat_top_bit(const Series& c) {
+    const T* d = c.data<T>();
+    const std::int64_t n = c.length();
+    if (c.null_count() == 0) {
+        T acc = 0;
+        for (std::int64_t i = 0; i < n; ++i) acc |= d[i];
+        return static_cast<std::make_signed_t<T>>(acc) < 0;
+    }
+    for (std::int64_t i = 0; i < n; ++i)
+        if (static_cast<std::make_signed_t<T>>(d[i]) < 0 && !c.is_null(i))
+            return true;
+    return false;
+}
+
+// col_top_bit with no copy for a flat column.
+bool int_top_bit(const Series& c) {
+    const TypeId t = c.type();
+    if (t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
+        t == TypeId::Bool)
+        return false;
+    if (c.encoding() != Encoding::Flat) return col_top_bit(c);
+    switch (t) {
+        case TypeId::Int8:
+            return flat_top_bit<std::int8_t>(c);
+        case TypeId::Int16:
+            return flat_top_bit<std::int16_t>(c);
+        case TypeId::Int32:
+            return flat_top_bit<std::int32_t>(c);
+        case TypeId::Int64:
+            return flat_top_bit<std::int64_t>(c);
+        case TypeId::Uint64:
+            return flat_top_bit<std::uint64_t>(c);
+        default:
+            return col_top_bit(c);
+    }
+}
+
+bool key_top_bit(const AggState& st, std::size_t k) {
+    const dstd::Vector<std::int64_t>& keys = st.ikey_cols[k];
+    for (std::size_t g = 0; g < keys.size(); ++g)
+        if (keys[g] < 0 && st.nkey_cols[k][g] == 0) return true;
+    return false;
+}
+
+// A group's stat in another domain than the field's is read as set, so the
+// field goes to floats. So is a field whose light cells keep no min (Int64)
+// or max (UInt64), as the sign of its values is then not known.
+bool field_top_bit(const AggState& st, std::size_t fj) {
+    const FieldStatDomain d = st.field_domain[fj];
+    for (std::size_t i = fj; i < static_cast<std::size_t>(st.ngroups()) * st.nf;
+         i += st.nf) {
+        const FieldStat f = st.field_stat(i);
+        if (f.n == 0) continue;
+        if (f.domain != d || f.emin < 0 || f.emax < 0) return true;
+    }
+    return false;
+}
+
+void key_to_int(AggState& st, std::size_t k, FieldStatDomain d) {
+    st.key_domain[k] = d;
+    st.key_type[k] = int_of(d);
+    rekey(st);
+}
+
+// Field fj of `st` in integer domain `d`. Every value fits both domains, so
+// each value's bits stand and only the sum's carry is counted again.
+void field_to_int(AggState& st, std::size_t fj, FieldStatDomain d) {
+    st.settle_light();
+    for (std::size_t i = fj; i < st.fstats.size(); i += st.nf) {
+        FieldStat& f = st.fstats[i];
+        if (f.n == 0 || f.domain == FieldStatDomain::F64) {
+            f.domain = d;
+            continue;
+        }
+        const dstd::int128_t sum = f.exact_sum128();
+        f.domain = d;
+        f.esum = static_cast<std::int64_t>(static_cast<std::uint64_t>(sum));
+        const dstd::int128_t low =
+            d == FieldStatDomain::U64
+                ? static_cast<dstd::int128_t>(
+                      std::bit_cast<std::uint64_t>(f.esum))
+                : static_cast<dstd::int128_t>(f.esum);
+        f.ecarry = static_cast<std::int64_t>((sum - low) >> 64);
+    }
+    st.field_domain[fj] = d;
+    if (st.field_type[fj] != TypeId::Unknown) st.field_type[fj] = int_of(d);
+}
+
+// Whether no group holds a value of key k.
+bool key_blank(const AggState& st, std::size_t k) {
+    for (const std::uint8_t null : st.nkey_cols[k])
+        if (null == 0) return false;
+    return true;
+}
+
+bool field_blank(const AggState& st, std::size_t fj) {
+    for (std::size_t i = fj; i < static_cast<std::size_t>(st.ngroups()) * st.nf;
+         i += st.nf)
+        if (st.field_stat(i).n != 0) return false;
+    return true;
+}
+
+// The per-key form vectors at full length; an older state may keep some
+// shorter.
+void size_key_forms(AggState& st) {
+    st.key_json.resize(st.nkeys, 0);
+    st.key_time_unit.resize(st.nkeys);
+    st.key_timezone.resize(st.nkeys);
+    st.key_byte_width.resize(st.nkeys, 0);
+    st.key_decimal_precision.resize(st.nkeys);
+    st.key_decimal_scale.resize(st.nkeys);
+}
+
+// Key k of `st` in the form a column of `c`'s type gives it.
+dstd::Result<void> set_key_form(AggState& st, std::size_t k, const Series& c) {
+    const TypeId kt = c.type();
+    if (!is_group_key_type(kt))
+        return common::make_error<
+            "group_by: key column type '{}' is not supported as a group key "
+            "(no int64/double domain to hash it in)">(
+            common::ErrorCode::InvalidArgument, type_name(kt));
+    st.key_is_bytes[k] = is_bytes_key_type(kt) ? 1 : 0;
+    st.key_domain[k] = col_domain(kt);
+    st.key_type[k] = kt;
+    st.key_json[k] = c.is_json() ? 1 : 0;
+    st.key_time_unit[k] = TimeUnit{};
+    st.key_timezone[k].clear();
+    st.key_byte_width[k] = 0;
+    st.key_decimal_precision[k] = 0;
+    st.key_decimal_scale[k] = 0;
+    if (is_timed_type(kt)) {
+        const DataType dt = c.data_type();
+        st.key_time_unit[k] = dt.time_unit();
+        st.key_timezone[k] = dt.timezone();
+    } else if (kt == TypeId::FixedSizeBinary || kt == TypeId::Decimal128 ||
+               kt == TypeId::Decimal256) {
+        const DataType dt = c.data_type();
+        st.key_byte_width[k] = static_cast<std::int32_t>(
+            byte_width(kt, dt.fixed_size()).value_or(0));
+        st.key_decimal_precision[k] = dt.decimal_precision();
+        st.key_decimal_scale[k] = dt.decimal_scale();
+    }
+    return {};
+}
+
+// Key k of `st`, whose groups all hold null, laid out for its new form.
+void reform_blank_key(AggState& st, std::size_t k) {
+    const std::size_t ng = st.nkey_cols[k].size();
+    if (st.key_is_bytes[k] != 0) {
+        st.skey_cols[k].assign(ng, dstd::String());
+        st.ikey_cols[k].clear();
+    } else {
+        st.ikey_cols[k].assign(ng, 0);
+        st.skey_cols[k].clear();
+    }
+    rekey(st);
+}
+
+// Key k of `to`, which holds no value, in the form of key k of `from`.
+void take_key_form(AggState& to, const AggState& from, std::size_t k) {
+    size_key_forms(to);
+    to.key_is_bytes[k] = from.key_is_bytes[k];
+    to.key_domain[k] = from.key_domain[k];
+    to.key_type[k] = from.key_type[k];
+    to.key_json[k] = json_key(from, k) ? 1 : 0;
+    const auto at = [k](const auto& v, auto none) {
+        return k < v.size() ? v[k] : none;
+    };
+    to.key_time_unit[k] = at(from.key_time_unit, TimeUnit{});
+    to.key_timezone[k] = at(from.key_timezone, dstd::String());
+    to.key_byte_width[k] = at(from.key_byte_width, std::int32_t{0});
+    to.key_decimal_precision[k] =
+        at(from.key_decimal_precision, std::int32_t{0});
+    to.key_decimal_scale[k] = at(from.key_decimal_scale, std::int32_t{0});
+    reform_blank_key(to, k);
+}
+
+// The error for a string field read by a numeric aggregate, if one is.
+dstd::Result<void> string_field_ops(const AggState& st, std::size_t fj) {
+    if (st.field_is_str[fj] == 0) return {};
+    for (std::size_t s = 0; s < st.specs.size(); ++s) {
+        if (st.spec_field[s] == static_cast<int>(fj) &&
+            !reads_text(st.specs[s].op))
+            return text_reduced(st.specs[s]);
+    }
+    return {};
+}
+
+// Field fj of `st` in the form a value column of `c`'s type gives it.
+void set_field_form(AggState& st, std::size_t fj, const Series& c) {
+    const TypeId t = c.type();
+    st.field_domain[fj] = col_domain(t);
+    st.field_type[fj] = t;
+    st.field_time_unit[fj] = TimeUnit::Micro;
+    st.field_timezone[fj].clear();
+    if (is_timed_type(t)) {
+        const DataType dt = c.data_type();
+        st.field_time_unit[fj] = dt.time_unit();
+        st.field_timezone[fj] = dt.timezone();
+    }
+    st.field_is_str[fj] = is_text_field_type(t) ? 1 : 0;
+    if (st.field_json.size() < st.nf) st.field_json.resize(st.nf, 0);
+    st.field_json[fj] = c.is_json() ? 1 : 0;
+}
+
+bool json_field(const AggState& st, std::size_t fj) {
+    return fj < st.field_json.size() && st.field_json[fj] != 0;
+}
+
+// Whether every aggregate of field fj reads text (count_valid, first, last),
+// so text and numbers in it meet as JSON text, as in one column of both.
+bool text_field_ops(const AggState& st, std::size_t fj) {
+    for (std::size_t s = 0; s < st.specs.size(); ++s) {
+        if (st.spec_field[s] != static_cast<int>(fj)) continue;
+        if (!reads_text(st.specs[s].op)) return false;
+    }
+    return true;
+}
+
+// The JSON text of one first or last value of field fj, kept as `bits` or
+// as `text`.
+dstd::String json_field_text(const AggState& st, std::size_t fj,
+                             std::uint64_t bits, dstd::StringView text) {
+    Series one;
+    if (st.field_is_str[fj] != 0) {
+        const dstd::StringView v[1] = {text};
+        one = Series::strings(dstd::Span<const dstd::StringView>(v));
+    } else if (st.field_type[fj] == TypeId::Bool) {
+        return bits != 0 ? "true" : "false";
+    } else {
+        const FieldStatDomain d = st.field_domain[fj];
+        one = Series::flat(d == FieldStatDomain::F64   ? TypeId::Float64
+                           : d == FieldStatDomain::U64 ? TypeId::Uint64
+                                                       : TypeId::Int64,
+                           &bits, 1, nullptr);
+    }
+    const Series json = to_json_series(one);
+    return json.is_null(0) ? dstd::String("null")
+                           : dstd::String(json.string_at(0));
+}
+
+// Field fj of `st` as JSON text: each first and last value turns into its
+// JSON text, and the field keeps only text from then on.
+void field_to_json(AggState& st, std::size_t fj) {
+    if (json_field(st, fj)) return;
+    st.settle_light();
+    if (st.has_fl)
+        for (std::size_t i = fj; i < st.fl_first.size(); i += st.nf) {
+            if (st.fl_first_idx[i] >= 0)
+                st.fl_first_s[i] =
+                    json_field_text(st, fj, st.fl_first[i], st.fl_first_s[i]);
+            if (st.fl_last_idx[i] >= 0)
+                st.fl_last_s[i] =
+                    json_field_text(st, fj, st.fl_last[i], st.fl_last_s[i]);
+        }
+    if (st.field_json.size() < st.nf) st.field_json.resize(st.nf, 0);
+    st.field_json[fj] = 1;
+    st.field_is_str[fj] = 1;
+    st.field_type[fj] = TypeId::String;
+}
+
+// Field fj of `to`, which holds no value, in the form of field fj of `from`.
+dstd::Result<void> take_field_form(AggState& to, const AggState& from,
+                                   std::size_t fj) {
+    to.settle_light();
+    to.field_domain[fj] = from.field_domain[fj];
+    to.field_type[fj] = from.field_type[fj];
+    to.field_time_unit[fj] = from.field_time_unit[fj];
+    to.field_timezone[fj] = from.field_timezone[fj];
+    to.field_is_str[fj] = from.field_is_str[fj];
+    if (to.field_json.size() < to.nf) to.field_json.resize(to.nf, 0);
+    to.field_json[fj] = json_field(from, fj) ? 1 : 0;
+    return string_field_ops(to, fj);
+}
+
+bool same_key_form(const AggState& a, std::size_t k, TypeId t, bool json) {
+    return a.key_type[k] == t && json_key(a, k) == json;
+}
+
+bool same_field_form(const AggState& a, const AggState& b, std::size_t fj) {
+    return a.field_type[fj] == b.field_type[fj] &&
+           a.field_is_str[fj] == b.field_is_str[fj] &&
+           json_field(a, fj) == json_field(b, fj) &&
+           a.field_domain[fj] == b.field_domain[fj];
+}
+
+RawForm raw_form_of(const Series& c) {
+    if (c.is_json()) return RawForm::Json;
+    const TypeId t = narrow_varwidth_type(c.type());
+    if (t == TypeId::String) return RawForm::Text;
+    if (t == TypeId::Bool) return RawForm::Bool;
+    if (t == TypeId::Float16 || t == TypeId::Float32 || t == TypeId::Float64)
+        return RawForm::Float;
+    if (!int_type(t)) return RawForm::Other;
+    if (!int_top_bit(c)) return RawForm::Int;
+    return col_domain(t) == FieldStatDomain::U64 ? RawForm::IntBig
+                                                 : RawForm::IntNeg;
+}
+
+// The form two parts of a column meet in; Other when they do not meet, and
+// each part then keeps its texts.
+RawForm raw_meet(RawForm a, RawForm b) {
+    if (a == b || b == RawForm::Unknown) return a;
+    if (a == RawForm::Unknown) return b;
+    if (a == RawForm::Other || b == RawForm::Other) return RawForm::Other;
+    if (raw_int(a) && raw_int(b)) {
+        if (a == RawForm::Int) return b;
+        if (b == RawForm::Int) return a;
+        return RawForm::Float;
+    }
+    if ((raw_int(a) && b == RawForm::Float) ||
+        (a == RawForm::Float && raw_int(b)))
+        return RawForm::Float;
+    if (a == RawForm::Text || a == RawForm::Json || b == RawForm::Text ||
+        b == RawForm::Json)
+        return RawForm::Json;
+    return RawForm::Other;
+}
+
+// Whether every key and field of `a` and `b` has one form, so a widen of the
+// two changes nothing.
+bool same_forms(const AggState& a, const AggState& b) {
+    for (std::size_t k = 0; k < std::min(a.nkeys, b.nkeys); ++k)
+        if (!same_key_form(a, k, b.key_type[k], json_key(b, k))) return false;
+    for (std::size_t vc = 0;
+         vc < std::min(a.raw_form.size(), b.raw_form.size()); ++vc) {
+        const RawForm w = raw_meet(a.raw_form[vc], b.raw_form[vc]);
+        // Integer texts stay as they are while the parts meet as integers.
+        if (raw_int(w) && raw_int(a.raw_form[vc]) && raw_int(b.raw_form[vc]))
+            continue;
+        if (w != a.raw_form[vc] || w != b.raw_form[vc]) return false;
+    }
+    for (std::size_t fj = 0;
+         fj < std::min(a.field_type.size(), b.field_type.size()); ++fj)
+        if (!same_field_form(a, b, fj)) return false;
+    return true;
+}
+
+// The texts `vs` of form `from` in form `to` (Float or Json), each as a batch
+// of that form makes it: a float as a set writes it when `set`, else as
+// cell_repr does, and JSON as to_json_series writes it.
+dstd::Vector<dstd::String> raw_retext(RawForm from, RawForm to,
+                                      dstd::Span<const dstd::StringView> vs,
+                                      bool set) {
+    dstd::Vector<dstd::String> out;
+    out.reserve(vs.size());
+    if (to == RawForm::Float) {
+        for (const dstd::StringView v : vs) {
+            double d = 0.0;
+            if (!v.empty() && v.front() == '-') {
+                std::int64_t i = 0;
+                dstd::from_chars(v, i);
+                d = static_cast<double>(i);
+            } else {
+                std::uint64_t u = 0;
+                dstd::from_chars(v, u);
+                d = static_cast<double>(u);
+            }
+            out.push_back(set ? dstd::double_text(d) : dstd::to_string(d));
+        }
+        return out;
+    }
+    if (raw_int(from) || from == RawForm::Json) {
+        for (const dstd::StringView v : vs) out.emplace_back(v);
+        return out;
+    }
+    if (from == RawForm::Bool) {
+        for (const dstd::StringView v : vs)
+            out.emplace_back(v == "0" ? "false" : "true");
+        return out;
+    }
+    Series typed;
+    if (from == RawForm::Text) {
+        typed = Series::strings(vs);
+    } else {
+        dstd::Vector<double> ds(vs.size(), 0.0);
+        for (std::size_t i = 0; i < vs.size(); ++i)
+            dstd::from_chars_double(vs[i], ds[i]);
+        typed =
+            Series::flat_f64(ds.data(), static_cast<std::int64_t>(ds.size()));
+    }
+    const Series json = to_json_series(typed);
+    // A NaN or an infinity has no JSON text and keeps its own.
+    for (std::size_t i = 0; i < vs.size(); ++i) {
+        const auto row = static_cast<std::int64_t>(i);
+        out.emplace_back(json.is_null(row) ? vs[i] : json.string_at(row));
+    }
+    return out;
+}
+
+// Calls `fn(slot, cell)` for every group's cell of the slots that read value
+// column `col`; `cells` holds one cell per group and slot.
+template <class Cells, class Fn>
+void each_cell_of(dstd::Span<const std::int32_t> val_col, std::int32_t col,
+                  Cells& cells, Fn fn) {
+    for (std::size_t slot = 0; slot < val_col.size(); ++slot) {
+        if (val_col[slot] != col) continue;
+        for (std::size_t i = slot; i < cells.size(); i += val_col.size())
+            fn(slot, cells[i]);
+    }
+}
+
+// The texts of value column `vc` in every state that reads it as text, in
+// form `to`.
+void raw_to(AggState& st, std::size_t vc, RawForm to) {
+    const RawForm from = st.raw_form[vc];
+    st.raw_form[vc] = to;
+    if (from == to || from == RawForm::Unknown ||
+        (raw_int(from) && raw_int(to)))
+        return;
+    const auto col = static_cast<std::int32_t>(vc);
+    dstd::Vector<dstd::StringView> vs;
+    // The texts `text_of` reads from the items of `cell`, in form `to`.
+    const auto retext = [&](const auto& cell, auto text_of, bool set) {
+        vs.clear();
+        if (cell.size() > vs.capacity())
+            vs.reserve(std::max(cell.size(), 2 * vs.capacity()));
+        for (const auto& item : cell) vs.push_back(text_of(item));
+        return raw_retext(from, to, vs, set);
+    };
+    const auto first = [](const auto& item) -> dstd::StringView {
+        return item.first;
+    };
+    const auto second = [](const auto& item) -> dstd::StringView {
+        return item.second;
+    };
+    each_cell_of(
+        st.set_val_col, col, st.sets,
+        [&](std::size_t, AggState::StringSet& set) {
+            if (set.empty()) return;
+            AggState::StringSet next;
+            for (dstd::String& v : retext(
+                     set, [](const auto& v) -> dstd::StringView { return v; },
+                     true))
+                next.insert(std::move(v));
+            set = std::move(next);
+        });
+    // A typed set lists its elements in the type they meet in.
+    const TypeId elem = to == RawForm::Float ? TypeId::Float64 : TypeId::String;
+    for (std::size_t slot = 0; slot < st.n_set; ++slot) {
+        if (st.set_val_col[slot] != col) continue;
+        st.set_elem_type[slot] = DataType{};
+        st.set_elem_type[slot].id = elem;
+        for (std::size_t sp = 0; sp < st.specs.size(); ++sp)
+            if (st.spec_set[sp] == static_cast<int>(slot) &&
+                set_typed(st.specs[sp]))
+                st.specs[sp].param = 1.0 + static_cast<double>(elem);
+    }
+    each_cell_of(st.kmv_val_col, col, st.kmv, [&](std::size_t slot, KmvMap& m) {
+        if (m.empty()) return;
+        KmvMap next;
+        for (dstd::String& v : retext(m, second, false)) {
+            const std::uint64_t h = kmv_hash(v);
+            next.insert_or_assign(h, std::move(v));
+        }
+        kmv_trim(next, st.kmv_k[slot]);
+        m = std::move(next);
+    });
+    each_cell_of(st.ss_val_col, col, st.ss_counters,
+                 [&](std::size_t, SpaceSavingMap& m) {
+                     if (m.empty()) return;
+                     dstd::Vector<dstd::String> out = retext(m, first, false);
+                     SpaceSavingMap next;
+                     std::size_t at = 0;
+                     for (const auto& [v, c] : m)
+                         next[std::move(out[at++])] += c;
+                     m = std::move(next);
+                 });
+    each_cell_of(
+        st.lst_val_col, col, st.lst, [&](std::size_t, ListItems& items) {
+            dstd::Vector<dstd::String> out = retext(items, second, false);
+            for (std::size_t k = 0; k < items.size(); ++k)
+                items[k].second = std::move(out[k]);
+        });
+    for (std::size_t slot = 0; slot < st.n_arg; ++slot)
+        for (const int ri : st.arg_slot_reprs[slot]) {
+            if (st.arg_val_col[static_cast<std::size_t>(ri)] != col) continue;
+            for (std::size_t g = 0; g < st.arg_has.size() / st.n_arg; ++g) {
+                if (st.arg_has[g * st.n_arg + slot] == 0) continue;
+                dstd::String& v = st.arg_repr[g * st.n_arg_repr +
+                                              static_cast<std::size_t>(ri)];
+                const dstd::StringView one[1] = {v};
+                v = std::move(raw_retext(from, to, one, false).front());
+            }
+        }
+}
+
+// Whether a field that holds no JSON text reads value column `vc`: JSON
+// text there would hide its values from the field.
+bool field_reads(const AggState& st, std::size_t vc) {
+    for (std::size_t fj = 0; fj < st.nf; ++fj)
+        if (st.field_vc[fj] == static_cast<std::int32_t>(vc) &&
+            !json_field(st, fj))
+            return true;
+    return false;
+}
+
+// `st` and the batch column `c` of value column `vc` in the form they meet
+// in: the state's texts change in place, and the column, when it changes, is
+// returned.
+dstd::Optional<Series> raw_to_batch(AggState& st, std::size_t vc,
+                                    const Series& c) {
+    const RawForm bf = raw_form_of(c);
+    const RawForm w = raw_meet(st.raw_form[vc], bf);
+    if (w == st.raw_form[vc] && w == bf) return dstd::nullopt;
+    if (raw_int(w) && raw_int(bf)) {
+        st.raw_form[vc] = w;
+        return dstd::nullopt;
+    }
+    if (w == RawForm::Other || (w == RawForm::Json && field_reads(st, vc)))
+        return dstd::nullopt;
+    raw_to(st, vc, w);
+    if (w == bf) return dstd::nullopt;
+    return w == RawForm::Float ? c.cast(TypeId::Float64) : to_json_series(c);
+}
+
+// Whether field fj of `s` holds integers; a seeded field keeps no type, only
+// the domain its values took.
+bool int_field(const AggState& s, std::size_t fj) {
+    const TypeId t = s.field_type[fj];
+    return t == TypeId::Unknown ? s.field_domain[fj] != FieldStatDomain::F64
+                                : int_type(t);
+}
+
+// Whether key k of `s` holds integers.
+bool int_key(const AggState& s, std::size_t k) {
+    return k < s.nkeys && int_type(s.key_type[k]);
+}
+
+bool int_only_field(const AggState& s, std::size_t fj) {
+    return fj < s.field_type.size() && fj < s.field_is_str.size() &&
+           s.field_is_str[fj] == 0 && int_field(s, fj);
+}
+
+dstd::Result<void> int_field_to_f64(AggState& s, std::size_t fj) {
+    field_to_f64(s, fj);
+    return {};
+}
+
+// One key or one field, under one interface for the steps that bring the
+// integer values of either to one domain.
+template <auto DomainOf, auto HoldsInt, auto Blank, auto TopBit, auto ToInt,
+          auto ToF64>
+struct IntSlot {
+    std::size_t at;
+
+    FieldStatDomain domain(const AggState& s) const {
+        return (s.*DomainOf)[at];
+    }
+    bool holds_int(const AggState& s) const { return HoldsInt(s, at); }
+    bool blank(const AggState& s) const { return Blank(s, at); }
+    bool top_bit(const AggState& s) const { return TopBit(s, at); }
+    void to_int(AggState& s, FieldStatDomain d) const { ToInt(s, at, d); }
+    dstd::Result<void> to_f64(AggState& s) const { return ToF64(s, at); }
+};
+
+using KeySlot = IntSlot<&AggState::key_domain, int_key, key_blank, key_top_bit,
+                        key_to_int, key_to_f64>;
+using FieldSlot = IntSlot<&AggState::field_domain, int_only_field, field_blank,
+                          field_top_bit, field_to_int, int_field_to_f64>;
+
+// The domain the integers of `slot` of `st` and of batch column `c` meet in.
+// `st` changes to it when it is an integer one.
+template <class Slot>
+FieldStatDomain meet_batch_ints(AggState& st, Slot slot, const Series& c) {
+    const bool s_top = slot.top_bit(st);
+    const bool c_top = col_top_bit(c);
+    const FieldStatDomain own = slot.domain(st);
+    const FieldStatDomain d = own == FieldStatDomain::I64
+                                  ? int_meet(s_top, c_top)
+                                  : int_meet(c_top, s_top);
+    if (d != FieldStatDomain::F64 && d != own) slot.to_int(st, d);
+    return d;
+}
+
+// `a` and `b`, which both hold integers in `slot`, in the integer domain they
+// meet in; false, with no change, when only floats hold both.
+template <class Slot>
+bool meet_pair_ints(AggState& a, AggState& b, Slot slot) {
+    AggState& i = slot.domain(a) == FieldStatDomain::I64 ? a : b;
+    AggState& u = &i == &a ? b : a;
+    const bool negative = slot.top_bit(i);
+    const FieldStatDomain d = int_meet(negative, slot.top_bit(u));
+    if (d == FieldStatDomain::F64) return false;
+    if (slot.domain(a) != d) slot.to_int(a, d);
+    if (slot.domain(b) != d) slot.to_int(b, d);
+    return true;
+}
+
+// `slot` of every part that holds integers in it in the domain they all meet
+// in.
+template <class Slot>
+dstd::Result<void> meet_part_ints(dstd::Span<AggState* const> parts,
+                                  Slot slot) {
+    // Most merges hold one domain; only a mix needs the values read.
+    bool any_i64 = false, any_u64 = false;
+    for (const AggState* p : parts)
+        if (slot.holds_int(*p))
+            (slot.domain(*p) == FieldStatDomain::U64 ? any_u64 : any_i64) =
+                true;
+    if (!any_i64 || !any_u64) return {};
+    bool i64 = false, u64 = false, negative = false, past_i64 = false;
+    for (const AggState* p : parts) {
+        if (!slot.holds_int(*p) || slot.blank(*p)) continue;
+        const bool top = slot.top_bit(*p);
+        if (slot.domain(*p) == FieldStatDomain::U64) {
+            u64 = true;
+            past_i64 = past_i64 || top;
+        } else {
+            i64 = true;
+            negative = negative || top;
+        }
+    }
+    if (!i64 || !u64) return {};
+    const FieldStatDomain d = int_meet(negative, past_i64);
+    for (AggState* p : parts) {
+        if (!slot.holds_int(*p) || slot.blank(*p) || slot.domain(*p) == d)
+            continue;
+        if (d != FieldStatDomain::F64)
+            slot.to_int(*p, d);
+        else if (dstd::Result<void> r = slot.to_f64(*p); !r)
+            return r;
+    }
+    return {};
+}
+
+// `st` widened to take this batch, and the batch columns that must change
+// form to match it in `own`, pointed at by `wide_keys` and `wide_values`
+// (left empty when none does). A side that holds no value takes the other's
+// form.
+dstd::Result<void> widen_to_batch(AggState& st,
+                                  dstd::Span<const Series* const> keys,
+                                  dstd::Span<const Series* const> values,
+                                  dstd::Vector<Series>& own,
+                                  dstd::Vector<const Series*>& wide_keys,
+                                  dstd::Vector<const Series*>& wide_values) {
+    const auto put = [&](dstd::Vector<const Series*>& wide,
+                         dstd::Span<const Series* const> from, std::size_t at,
+                         Series s) {
+        if (own.empty()) own.reserve(keys.size() + values.size());
+        if (wide.empty()) wide.assign(from.begin(), from.end());
+        if (s.encoding() != Encoding::Flat) s = s.materialize();
+        own.push_back(std::move(s));
+        wide[at] = &own.back();
+    };
+    const auto blank = [](const Series& c) {
+        return c.length() == 0 || c.null_count() == c.length();
+    };
+    for (std::size_t k = 0; k < st.nkeys && k < keys.size(); ++k) {
+        const Series& c = *keys[k];
+        const TypeId t = c.type();
+        if (same_key_form(st, k, t, c.is_json()) || t == TypeId::Unknown ||
+            blank(c))
+            continue;
+        if (key_blank(st, k)) {
+            size_key_forms(st);
+            if (dstd::Result<void> r = set_key_form(st, k, c); !r) return r;
+            reform_blank_key(st, k);
+            continue;
+        }
+        Widen w = key_widen(st, k, t, c.is_json());
+        if (w == Widen::Float && int_type(st.key_type[k]) && int_type(t)) {
+            const FieldStatDomain d = meet_batch_ints(st, KeySlot{k}, c);
+            if (d != FieldStatDomain::F64) {
+                if (d != col_domain(t))
+                    put(wide_keys, keys, k, c.cast(int_of(d)));
+                continue;
+            }
+        }
+        if (w == Widen::None) continue;
+        if (dstd::Result<void> r = widen_key(st, k, w, t); !r) return r;
+        if (json_key(st, k))
+            put(wide_keys, keys, k, to_json_series(c));
+        else if (col_domain(t) != FieldStatDomain::F64)
+            put(wide_keys, keys, k, c.cast(TypeId::Float64));
+    }
+    for (std::size_t fj = 0; fj < st.nf; ++fj) {
+        const auto vc = static_cast<std::size_t>(st.field_vc[fj]);
+        if (vc >= values.size() || values[vc] == nullptr) continue;
+        const Series& c = *values[vc];
+        const TypeId t = c.type();
+        if ((t == st.field_type[fj] && c.is_json() == json_field(st, fj)) ||
+            t == TypeId::Unknown || fj >= st.field_is_str.size() ||
+            fj >= st.field_domain.size() || blank(c))
+            continue;
+        if (field_blank(st, fj)) {
+            st.settle_light();
+            set_field_form(st, fj, c);
+            if (dstd::Result<void> r = string_field_ops(st, fj); !r) return r;
+            continue;
+        }
+        const Widen w =
+            json_field(st, fj) ? Widen::Clash : field_widen(st, fj, t);
+        if (w == Widen::Clash ||
+            (w == Widen::None && c.is_json() != json_field(st, fj))) {
+            if (!text_field_ops(st, fj) || !json_text_type(t))
+                return field_clash(st, fj);
+            field_to_json(st, fj);
+            if (!c.is_json()) put(wide_values, values, vc, to_json_series(c));
+            continue;
+        }
+        if (w == Widen::None) continue;
+        if (int_type(st.field_type[fj]) && int_type(t)) {
+            const FieldStatDomain d = meet_batch_ints(st, FieldSlot{fj}, c);
+            if (d != FieldStatDomain::F64) {
+                if (d != col_domain(t))
+                    put(wide_values, values, vc, c.cast(int_of(d)));
+                continue;
+            }
+        }
+        field_to_f64(st, fj);
+        if (col_domain(t) != FieldStatDomain::F64)
+            put(wide_values, values, vc, c.cast(TypeId::Float64));
+    }
+    for (std::size_t vc = 0; vc < st.raw_form.size() && vc < values.size();
+         ++vc) {
+        if (st.raw_form[vc] == RawForm::None || values[vc] == nullptr) continue;
+        const Series& c = wide_values.empty() ? *values[vc] : *wide_values[vc];
+        if (c.type() == TypeId::Unknown || blank(c)) continue;
+        if (dstd::Optional<Series> wide = raw_to_batch(st, vc, c))
+            put(wide_values, values, vc, std::move(*wide));
+    }
+    return {};
+}
+
+// `a` and `b`, two states of one aggregate, brought to the same key and field
+// types, the wider of each. A change of form only: every value stays. A side
+// that holds no value takes the other's form.
+dstd::Result<void> widen_pair(AggState& a, AggState& b) {
+    for (std::size_t k = 0; k < std::min(a.nkeys, b.nkeys); ++k) {
+        if (same_key_form(a, k, b.key_type[k], json_key(b, k))) continue;
+        const bool a_blank = key_blank(a, k);
+        const bool b_blank = key_blank(b, k);
+        if (a_blank != b_blank) {
+            if (a_blank)
+                take_key_form(a, b, k);
+            else
+                take_key_form(b, a, k);
+            continue;
+        }
+        if (a_blank || !key_typed(a, k) || !key_typed(b, k)) continue;
+        const Widen wa = key_widen(a, k, b.key_type[k], json_key(b, k));
+        const Widen wb = key_widen(b, k, a.key_type[k], json_key(a, k));
+        if (wa == Widen::Clash || wb == Widen::Clash)
+            return key_clash(a, k, b.key_type[k]);
+        if (wa == Widen::Json || wb == Widen::Json) {
+            key_to_json(a, k);
+            key_to_json(b, k);
+            continue;
+        }
+        if (wa != Widen::Float && wb != Widen::Float) continue;
+        if (int_type(a.key_type[k]) && int_type(b.key_type[k]) &&
+            meet_pair_ints(a, b, KeySlot{k}))
+            continue;
+        if (dstd::Result<void> r = key_to_f64(a, k); !r) return r;
+        if (dstd::Result<void> r = key_to_f64(b, k); !r) return r;
+    }
+    for (std::size_t fj = 0;
+         fj < std::min(a.field_type.size(), b.field_type.size()); ++fj) {
+        if (same_field_form(a, b, fj)) continue;
+        const bool a_blank = field_blank(a, fj);
+        const bool b_blank = field_blank(b, fj);
+        if (a_blank != b_blank) {
+            dstd::Result<void> r =
+                a_blank ? take_field_form(a, b, fj) : take_field_form(b, a, fj);
+            if (!r) return r;
+            continue;
+        }
+        if (a_blank) continue;
+        // A seeded side keeps no type, only the domain its values took.
+        const TypeId at = a.field_type[fj];
+        const TypeId bt = b.field_type[fj];
+        if (at != TypeId::Unknown && bt != TypeId::Unknown) {
+            const Widen wa = field_widen(a, fj, bt);
+            const Widen wb = field_widen(b, fj, at);
+            if (wa == Widen::Clash || wb == Widen::Clash ||
+                json_field(a, fj) != json_field(b, fj)) {
+                if (!text_field_ops(a, fj) || !json_text_type(at) ||
+                    !json_text_type(bt))
+                    return field_clash(wa == Widen::Clash ? a : b, fj);
+                field_to_json(a, fj);
+                field_to_json(b, fj);
+                continue;
+            }
+            if (wa != Widen::Float && wb != Widen::Float) continue;
+        } else if (a.field_is_str[fj] != 0 || b.field_is_str[fj] != 0 ||
+                   a.field_domain[fj] == b.field_domain[fj]) {
+            continue;
+        }
+        if (int_field(a, fj) && int_field(b, fj) &&
+            meet_pair_ints(a, b, FieldSlot{fj}))
+            continue;
+        field_to_f64(a, fj);
+        field_to_f64(b, fj);
+    }
+    for (std::size_t vc = 0;
+         vc < std::min(a.raw_form.size(), b.raw_form.size()); ++vc) {
+        const RawForm w = raw_meet(a.raw_form[vc], b.raw_form[vc]);
+        if (w == RawForm::Other || w == RawForm::None) continue;
+        if (w == RawForm::Json && (field_reads(a, vc) || field_reads(b, vc)))
+            continue;
+        raw_to(a, vc, w);
+        raw_to(b, vc, w);
+    }
+    return {};
+}
+
+// The integer domain each key and field of `parts` meets in, set on every
+// part before any pair widens: a pair at a time reads one side's values only,
+// so a base that went to UInt64 for one part and back to Int64 for the next
+// would read the first's bits in the wrong domain.
+dstd::Result<void> meet_int_domains(dstd::Span<AggState* const> parts) {
+    if (parts.empty()) return {};
+    const std::size_t nkeys = parts[0]->nkeys;
+    for (std::size_t k = 0; k < nkeys; ++k)
+        if (dstd::Result<void> r = meet_part_ints(parts, KeySlot{k}); !r)
+            return r;
+    const std::size_t fields = parts[0]->field_type.size();
+    for (std::size_t fj = 0; fj < fields; ++fj)
+        if (dstd::Result<void> r = meet_part_ints(parts, FieldSlot{fj}); !r)
+            return r;
+    return {};
+}
+
 }  // namespace
 
 dstd::Result<void> agg_accumulate(AggState& st,
@@ -1546,6 +2950,19 @@ dstd::Result<void> agg_accumulate(AggState& st,
             cast_values[i] = &as_f64.back();
         }
     if (!cast_values.empty()) values = cast_values;
+    // The columns before a sibling's widen: the ops that compare or combine
+    // a value's bits (arg_max, arg_min, bitwise) read them exact.
+    const dstd::Span<const Series* const> exact = values;
+    dstd::Vector<Series> widened;
+    dstd::Vector<const Series*> wide_keys;
+    dstd::Vector<const Series*> wide_values;
+    if (st.inited) {
+        dstd::Result<void> wide =
+            widen_to_batch(st, keys, values, widened, wide_keys, wide_values);
+        if (!wide) return wide;
+        if (!wide_keys.empty()) keys = wide_keys;
+        if (!wide_values.empty()) values = wide_values;
+    }
     dstd::String sketch_bytes;
     if (st.has_dyn) {
         // Resolve every dyn input once, before the row loop.
@@ -1583,77 +3000,28 @@ dstd::Result<void> agg_accumulate(AggState& st,
         st.ikey_cols.resize(st.nkeys);
         st.skey_cols.resize(st.nkeys);
         st.nkey_cols.resize(st.nkeys);
-        for (std::size_t k = 0; k < st.nkeys; ++k) {
-            const TypeId kt = keys[k]->type();
-            if (!is_group_key_type(kt)) {
-                return common::make_error<
-                    "group_by: key column type '{}' is not supported "
-                    "as a group key (no int64/double domain to hash it "
-                    "in)">(common::ErrorCode::InvalidArgument, type_name(kt));
-            }
-            st.key_is_bytes[k] = is_bytes_key_type(kt) ? 1 : 0;
-            st.key_domain[k] = col_domain(kt);
-            st.key_type[k] = kt;
-            st.key_json[k] = keys[k]->is_json() ? 1 : 0;
-            if (kt == TypeId::Time32 || kt == TypeId::Time64 ||
-                kt == TypeId::Timestamp || kt == TypeId::Duration) {
-                const DataType dt = keys[k]->data_type();
-                st.key_time_unit[k] = dt.time_unit();
-                st.key_timezone[k] = dt.timezone();
-            } else if (kt == TypeId::FixedSizeBinary ||
-                       kt == TypeId::Decimal128 || kt == TypeId::Decimal256) {
-                const DataType dt = keys[k]->data_type();
-                st.key_byte_width[k] = static_cast<std::int32_t>(
-                    byte_width(kt, dt.fixed_size()).value_or(0));
-                st.key_decimal_precision[k] = dt.decimal_precision();
-                st.key_decimal_scale[k] = dt.decimal_scale();
-            }
-        }
+        for (std::size_t k = 0; k < st.nkeys; ++k)
+            if (dstd::Result<void> r = set_key_form(st, k, *keys[k]); !r)
+                return r;
         st.field_domain.resize(st.nf);
         st.field_type.assign(st.nf, TypeId::Unknown);
         st.field_time_unit.assign(st.nf, TimeUnit::Micro);
         st.field_timezone.assign(st.nf, dstd::String());
         st.field_is_str.resize(st.nf);
-        for (std::size_t slot = 0; slot < st.n_bw; ++slot) {
-            const TypeId t =
-                values[static_cast<std::size_t>(st.bw_col[slot])]->type();
-            if (bw_supported(t)) {
-                st.bw_type[slot] = t;
-            } else {
-                st.udaf_note(bw_refusal(st.bw_op[slot]));
-            }
-        }
-        for (std::size_t fj = 0; fj < st.nf; ++fj) {
-            const Series* vc =
-                values[static_cast<std::size_t>(st.field_vc[fj])];
-            st.field_domain[fj] = col_domain(vc->type());
-            st.field_type[fj] = vc->type();
-            if (vc->type() == TypeId::Time32 || vc->type() == TypeId::Time64 ||
-                vc->type() == TypeId::Timestamp ||
-                vc->type() == TypeId::Duration) {
-                const DataType dt = vc->data_type();
-                st.field_time_unit[fj] = dt.time_unit();
-                st.field_timezone[fj] = dt.timezone();
-            }
-            const TypeId narrow = narrow_varwidth_type(vc->type());
-            st.field_is_str[fj] =
-                narrow == TypeId::String || narrow == TypeId::Binary ? 1 : 0;
-        }
         // A String field keeps only its presence count (n) and its
         // first/last text; a numeric reducer over it would read the zeroed
         // moments and report a number where none exists.
-        for (std::size_t s = 0; s < st.specs.size(); ++s) {
-            const int fi = st.spec_field[s];
-            if (fi < 0 || !st.field_is_str[static_cast<std::size_t>(fi)])
-                continue;
-            const AggOp op = st.specs[s].op;
-            if (op != AggOp::CountValid && op != AggOp::First &&
-                op != AggOp::Last)
-                return common::make_error<
-                    "group_by: aggregate '{}' reduces a String column "
-                    "numerically; only count_valid, first and last apply "
-                    "to strings">(common::ErrorCode::InvalidArgument,
-                                  st.specs[s].out);
+        for (std::size_t fj = 0; fj < st.nf; ++fj) {
+            set_field_form(st, fj,
+                           *values[static_cast<std::size_t>(st.field_vc[fj])]);
+            if (dstd::Result<void> r = string_field_ops(st, fj); !r) return r;
+        }
+        for (std::size_t vc = 0; vc < st.raw_form.size() && vc < values.size();
+             ++vc) {
+            const Series* c = values[vc];
+            if (st.raw_form[vc] != RawForm::None && c != nullptr &&
+                c->null_count() < c->length())
+                st.raw_form[vc] = raw_form_of(*c);
         }
         for (std::size_t s = 0; s < st.specs.size(); ++s) {
             if (st.specs[s].op != AggOp::SetUnion || st.spec_set[s] < 0)
@@ -1675,10 +3043,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
             const TypeId elem =
                 vt.fields.empty() ? TypeId::Unknown : vt.fields.front().type.id;
             if (set_is_list(t) && set_takes(elem, typed)) {
-                if (!vc->is_flat())
-                    return common::make_error<
-                        "set_union: aggregate '{}' needs a flat list column">(
-                        common::ErrorCode::InvalidArgument, st.specs[s].out);
+                // The batch loop flattens a chunked or selected list.
                 if (set_typed(st.specs[s]))
                     st.specs[s].param = 1.0 + static_cast<double>(elem);
                 st.set_elem_type[slot] = vt.fields.front().type;
@@ -1709,6 +3074,22 @@ dstd::Result<void> agg_accumulate(AggState& st,
         dstd::Result<void> prepared = st.udaf_prepare(values);
         if (!prepared) return prepared;
     }
+    // A bitwise slot takes the type its parts meet in, as one column of them
+    // all would; a part of nulls only has no type, and a column of a type it
+    // refuses fails the aggregate.
+    for (std::size_t slot = 0; slot < st.n_bw; ++slot) {
+        const Series& c = *exact[static_cast<std::size_t>(st.bw_col[slot])];
+        if (c.null_count() == c.length()) continue;
+        if (!bw_supported(c.type())) {
+            st.udaf_note(bw_refusal(st.bw_op[slot]));
+            continue;
+        }
+        std::uint8_t sign = 0;
+        if (int_top_bit(c))
+            sign =
+                col_domain(c.type()) == FieldStatDomain::U64 ? BW_BIG : BW_NEG;
+        bw_meet(st, slot, c.type(), sign);
+    }
     // A zero-key state (the whole batch is one group) has no key column to read
     // the row count from, so fall back to a value column; a caller with neither
     // must pass `end` explicitly.
@@ -1717,11 +3098,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
               : !values.empty() ? values[0]->length()
                                 : 0;
     const std::int64_t clen = end - begin;
-    // An aggregate with no key is one group, even over no rows.
-    if (st.nkeys == 0 && st.ngroups() == 0)
-        st.find_or_add_group([](std::size_t) { return std::int64_t{0}; },
-                             [](std::size_t) { return dstd::StringView{}; },
-                             [](std::size_t) { return false; });
+    agg_open_global_group(st);
     // Each set slot's values, and a List column's elements, flattened once
     // per batch when a dictionary, selection or constant layer holds them.
     dstd::Vector<Series> set_own;
@@ -1791,13 +3168,14 @@ dstd::Result<void> agg_accumulate(AggState& st,
         }
     }
 
+    const bool any_order = st.row_ids || st.rows_back;
     for (std::int64_t i = begin; i < end; ++i) {
         std::int64_t g = st.group_of(keys, i);
         const std::int64_t row = st.row_of(i);
         if (static_cast<std::size_t>(g) == st.group_first_row.size())
             st.group_first_row.push_back(row);
-        else if (st.row_ids && row < st.group_first_row[g])
-            st.group_first_row[g] = row;  // gathered rows: any order
+        else if (any_order && row < st.group_first_row[g])
+            st.group_first_row[g] = row;
         st.counts[static_cast<std::size_t>(g)]++;
         const std::size_t base = static_cast<std::size_t>(g) * st.nf;
         for (std::size_t fj = 0; fj < st.nf; ++fj) {
@@ -1855,16 +3233,12 @@ dstd::Result<void> agg_accumulate(AggState& st,
                         st.arg_val_col[static_cast<std::size_t>(ri)])];
                     return vc->is_null(i) ? dstd::String() : cell_repr(*vc, i);
                 };
-                // Strict compare, so a tie keeps the row seen first; the View
-                // fold does the same and the two engines are compared row for
-                // row.
-                const bool adopt =
-                    !st.arg_has[as] ||
-                    (st.arg_dir[slot] == ArgDir::Max ? byv > st.arg_by[as]
-                                                     : byv < st.arg_by[as]);
-                if (!adopt) continue;
+                if (st.arg_has[as] && !arg_beats(st.arg_dir[slot], byv, row,
+                                                 st.arg_by[as], st.arg_row[as]))
+                    continue;
                 st.arg_by[as] = byv;
                 st.arg_has[as] = 1;
+                st.arg_row[as] = row;
                 for (int ri : reprs)
                     st.arg_repr[rbase + static_cast<std::size_t>(ri)] =
                         repr_of(ri);
@@ -1874,7 +3248,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
             const std::size_t pbase = static_cast<std::size_t>(g) * st.n_apos;
             for (std::size_t slot = 0; slot < st.n_apos; ++slot) {
                 const Series* vc =
-                    values[static_cast<std::size_t>(st.apos_col[slot])];
+                    exact[static_cast<std::size_t>(st.apos_col[slot])];
                 if (vc->is_null(i)) continue;
                 if (!apos_supported(vc->type())) {
                     st.udaf_note(
@@ -1891,9 +3265,8 @@ dstd::Result<void> agg_accumulate(AggState& st,
                     static_cast<std::uint8_t>(static_cast<int>(d) + 1);
                 const std::size_t ps = pbase + slot;
                 if (st.apos_dom[ps] != 0 &&
-                    !(st.apos_dom[ps] == dom &&
-                      apos_better(st.apos_dir[slot], dom, bits,
-                                  st.apos_bits[ps])))
+                    !apos_beats(st.apos_dir[slot], dom, bits, st.apos_dom[ps],
+                                st.apos_bits[ps]))
                     continue;
                 st.apos_dom[ps] = dom;
                 st.apos_bits[ps] = bits;
@@ -1904,7 +3277,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
             const std::size_t wbase = static_cast<std::size_t>(g) * st.n_bw;
             for (std::size_t slot = 0; slot < st.n_bw; ++slot) {
                 const Series* vc =
-                    values[static_cast<std::size_t>(st.bw_col[slot])];
+                    exact[static_cast<std::size_t>(st.bw_col[slot])];
                 if (vc->is_null(i)) continue;
                 if (!bw_supported(vc->type())) continue;
                 bw_fold(st.bw_op[slot], st.bw_acc[wbase + slot],
@@ -2146,7 +3519,58 @@ dstd::Result<void> agg_accumulate(AggState& st, const Series& key,
     return agg_accumulate(st, keys, values, begin, end);
 }
 
-void agg_set_row_base(AggState& st, std::int64_t base) { st.row_base = base; }
+void agg_set_row_base(AggState& st, std::int64_t base) {
+    if (base < st.row_base) st.rows_back = true;
+    st.row_base = base;
+}
+
+void agg_rows_after(AggState& later, const AggState& before) {
+    if (!later.has_fl && !later.has_arg) return;
+    std::int64_t end = -1;
+    for (const std::int64_t r : before.group_first_row) end = std::max(end, r);
+    for (const std::int64_t r : before.fl_last_idx) end = std::max(end, r);
+    for (const std::int64_t r : before.arg_row) end = std::max(end, r);
+    const std::int64_t off = end + 1;
+    if (off <= 0) return;
+    for (std::int64_t& r : later.group_first_row) r += off;
+    for (std::int64_t& r : later.fl_first_idx)
+        if (r >= 0) r += off;
+    for (std::int64_t& r : later.fl_last_idx)
+        if (r >= 0) r += off;
+    for (std::int64_t& r : later.arg_row) r += off;
+}
+
+bool agg_picks_a_row(AggOp op) {
+    switch (op) {
+        case AggOp::First:
+        case AggOp::Last:
+        case AggOp::ArgMax:
+        case AggOp::ArgMin:
+        case AggOp::ArgMaxPos:
+        case AggOp::ArgMinPos:
+        case AggOp::ListSorted:
+        case AggOp::TopK:
+        case AggOp::BottomK:
+        case AggOp::Udaf:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool agg_needs_row_order(AggOp op) {
+    switch (op) {
+        case AggOp::ArgMaxPos:
+        case AggOp::ArgMinPos:
+        case AggOp::ListSorted:
+        case AggOp::TopK:
+        case AggOp::BottomK:
+        case AggOp::Udaf:
+            return true;
+        default:
+            return false;
+    }
+}
 
 void agg_merge(AggState& into, const AggState& other) {
     dstd::Vector<std::int64_t> order(static_cast<std::size_t>(other.ngroups()));
@@ -2155,11 +3579,6 @@ void agg_merge(AggState& into, const AggState& other) {
 }
 
 namespace {
-
-bool is_timed_type(TypeId t) {
-    return t == TypeId::Timestamp || t == TypeId::Time32 ||
-           t == TypeId::Time64 || t == TypeId::Duration;
-}
 
 // Two partials of one aggregate must hold the same temporal value column: its
 // type, unit and zone decide the type of the result. A side that never saw the
@@ -2175,6 +3594,8 @@ dstd::Result<void> check_field_types(const AggState& into,
         const TypeId b = other.field_type[j];
         if (a == TypeId::Unknown || b == TypeId::Unknown) continue;
         if (!is_temporal_type(a) && !is_temporal_type(b)) continue;
+        // A side with no value takes the other's form.
+        if (field_blank(into, j) || field_blank(other, j)) continue;
         const bool timed = is_timed_type(a);
         if (a != b ||
             (timed && (into.field_time_unit[j] != other.field_time_unit[j])) ||
@@ -2191,6 +3612,12 @@ dstd::Result<void> check_field_types(const AggState& into,
     for (std::size_t s = 0; s < std::min(into.specs.size(), other.specs.size());
          ++s) {
         const int slot = into.spec_set[s];
+        // A typed set holds raw values and an untyped one their text.
+        if (slot >= 0 && set_typed(into.specs[s]) != set_typed(other.specs[s]))
+            return common::make_error<
+                "agg_merge: set_union '{}' is typed in one partial and "
+                "untyped in the other">(common::ErrorCode::InvalidArgument,
+                                        into.specs[s].out);
         if (slot < 0 || into.specs[s].param < 2.0 ||
             other.specs[s].param < 2.0 ||
             static_cast<std::size_t>(slot) >= other.set_elem_type.size())
@@ -2211,15 +3638,44 @@ dstd::Result<void> check_field_types(const AggState& into,
     return {};
 }
 
-}  // namespace
-
-void agg_merge(AggState& into, const AggState& other,
-               dstd::Span<const std::int64_t> order) {
-    into.settle_light();
+// The merge of `other` into `into`, `other` already in `into`'s forms when
+// `widened`.
+void merge_from(AggState& into, const AggState& other,
+                dstd::Span<const std::int64_t> order, bool widened) {
+    if (!widened)
+        into.float_bound = std::min(std::numeric_limits<double>::max(),
+                                    into.float_bound + other.float_bound);
+    // Two states of one light layout merge as they are, and `into` goes on
+    // taking rows in the light form; any other pair is merged as field stats.
+    const bool light_merge =
+        into.inited && other.inited && !widened && into.light_matches(other);
+    if (light_merge) {
+        for (std::size_t fj = 0; fj < into.nf; ++fj)
+            into.light_top[fj] |= other.light_top[fj];
+    } else {
+        into.settle_light();
+    }
+    if (other.udaf_error) into.udaf_note(*other.udaf_error);
     if (!other.inited) return;
     if (into.inited) {
         if (dstd::Result<void> same = check_field_types(into, other); !same) {
             into.udaf_note(std::move(same.error()));
+            return;
+        }
+        // `other` is never widened: a copy of it is, when the two differ.
+        if (!widened && !same_forms(into, other)) {
+            dstd::Result<AggStatePtr> copy =
+                agg_deserialize(agg_serialize(other), false, &other);
+            if (!copy) {
+                into.udaf_note(std::move(copy.error()));
+                return;
+            }
+            (*copy)->group_first_row = other.group_first_row;
+            if (dstd::Result<void> wide = widen_pair(into, **copy); !wide) {
+                into.udaf_note(std::move(wide.error()));
+                return;
+            }
+            merge_from(into, **copy, order, true);
             return;
         }
         for (std::size_t j = 0;
@@ -2234,8 +3690,12 @@ void agg_merge(AggState& into, const AggState& other,
     if (into.inited) {
         for (std::size_t slot = 0;
              slot < std::min(into.bw_type.size(), other.bw_type.size()); ++slot)
-            if (into.bw_type[slot] == TypeId::Unknown)
-                into.bw_type[slot] = other.bw_type[slot];
+            bw_meet(into, slot, other.bw_type[slot], other.bw_sign[slot]);
+        for (std::size_t vc = 0;
+             vc < std::min(into.raw_form.size(), other.raw_form.size()); ++vc)
+            if (raw_int(into.raw_form[vc]) && raw_int(other.raw_form[vc]))
+                into.raw_form[vc] =
+                    raw_meet(into.raw_form[vc], other.raw_form[vc]);
         // A typed set's element type is set by the first rows it sees, so a
         // state with none takes it from one that has it.
         for (std::size_t s = 0;
@@ -2252,20 +3712,15 @@ void agg_merge(AggState& into, const AggState& other,
     }
     if (!into.inited) {
         into.adopt_layout(other);
-        into.nkeys = other.nkeys;
-        into.key_is_bytes = other.key_is_bytes;
-        into.key_domain = other.key_domain;
-        into.key_type = other.key_type;
-        into.key_json = other.key_json;
-        into.key_time_unit = other.key_time_unit;
-        into.key_timezone = other.key_timezone;
-        into.key_byte_width = other.key_byte_width;
-        into.key_decimal_precision = other.key_decimal_precision;
-        into.key_decimal_scale = other.key_decimal_scale;
-        into.ikey_cols.assign(into.nkeys, {});
-        into.skey_cols.assign(into.nkeys, {});
-        into.nkey_cols.assign(into.nkeys, {});
+        into.adopt_keys(other);
         into.inited = true;
+        if (other.light_on && !widened && into.ngroups() == 0 &&
+            into.fstats.empty()) {
+            into.light_on = true;
+            into.init_light();
+            for (std::size_t fj = 0; fj < into.nf; ++fj)
+                into.light_top[fj] |= other.light_top[fj];
+        }
     }
     dstd::Vector<std::uint32_t> dyn_map;
     if (other.has_dyn) dyn_map = into.dyn_remap(other);
@@ -2273,12 +3728,43 @@ void agg_merge(AggState& into, const AggState& other,
         into.dyn_light_open_for_merge(other,
                                       other.has_dyn ? &dyn_map : nullptr);
     dstd::Vector<std::int64_t> udaf_into;
-    for (const std::int64_t j : order) {
-        const std::int64_t g = into.group_of_other(other, j);
-        into.merge_group(g, other, j, other.has_dyn ? &dyn_map : nullptr);
-        if (into.has_udaf) udaf_into.push_back(g);
+    // A block of groups is probed first and merged after, so the loads of one
+    // group's table slot, key and cells overlap those of the next instead of
+    // stalling one after another. The keys of `other` are distinct, so a probe
+    // is not changed by the groups the block adds.
+    constexpr std::size_t BLOCK = 32;
+    std::int64_t found[BLOCK];
+    for (std::size_t b = 0; b < order.size(); b += BLOCK) {
+        const std::size_t m = std::min(BLOCK, order.size() - b);
+        for (std::size_t r = 0; r < m; ++r)
+            found[r] = into.find_group_of_other(other, order[b + r]);
+        for (std::size_t r = 0; r < m; ++r) {
+            if (found[r] < 0)
+                found[r] = into.group_of_other(other, order[b + r]);
+            if (into.has_udaf) udaf_into.push_back(found[r]);
+            const auto g = static_cast<std::size_t>(found[r]);
+            dstd::bits::prefetch_write(into.counts.data() + g);
+            if (!into.fstats.empty())
+                for (std::size_t fj = 0; fj < std::min<std::size_t>(into.nf, 4);
+                     ++fj) {
+                    const FieldStat* f = into.fstats.data() + g * into.nf + fj;
+                    dstd::bits::prefetch_write(f);
+                    dstd::bits::prefetch_write(
+                        reinterpret_cast<const char*>(f) + 64);
+                }
+        }
+        for (std::size_t r = 0; r < m; ++r)
+            into.merge_group(found[r], other, order[b + r],
+                             other.has_dyn ? &dyn_map : nullptr, nullptr, true);
     }
     if (into.has_udaf) into.udaf_combine(other, udaf_into, order);
+}
+
+}  // namespace
+
+void agg_merge(AggState& into, const AggState& other,
+               dstd::Span<const std::int64_t> order) {
+    merge_from(into, other, order, false);
 }
 
 bool agg_pack_shape(AggState& st, dstd::Span<const Series* const> keys,
@@ -2369,19 +3855,19 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
     dstd::Vector<Plain8> v;
     if (!plain_shape(st, keys, values, k, v))
         dstd::fatal("agg_accumulate_packed: not a packable shape");
-    // The zero-row accumulate above set light_comp_n, which the fatal below
-    // reads; init_light leaves it.
     if (st.ngroups() == 0 && st.fstats.empty()) {
         st.light_on = true;
         st.init_light();
     }
     if (!st.light_on || !fast_open(st, k, true))
         dstd::fatal("agg_accumulate_packed: not a light state");
-    // The packed pages arrive in no fixed order, so no field here may keep a
-    // Kahan compensation (order_free refuses a float sum or mean).
-    if (st.light_comp_n != 0)
-        dstd::fatal("agg_accumulate_packed: a float sum is order bound");
     const std::size_t nf = st.nf;
+    // The packed pages arrive in no fixed order, so a float sum would not give
+    // the same bits on every run (order_free refuses it).
+    for (std::size_t fj = 0; fj < nf; ++fj)
+        if (v[fj].domain == FieldStatDomain::F64 &&
+            (st.light_mask[fj] & AggState::LIGHT_SUM))
+            dstd::fatal("agg_accumulate_packed: a float sum is order bound");
     const std::size_t W = shape.W;
     for (std::size_t pg = 0; pg < rows.pages.size(); ++pg) {
         const std::size_t m =
@@ -2446,13 +3932,54 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
             if (p) return std::move(p);
         return nullptr;
     }
+    double float_bound = partials[widest]->float_bound;
+    for (const AggStatePtr& p : partials)
+        if (p) float_bound += p->float_bound;
     AggStatePtr base = std::move(partials[widest]);
+    base->float_bound =
+        std::min(std::numeric_limits<double>::max(), float_bound);
+    for (const AggStatePtr& p : partials) {
+        if (!p) continue;
+        if (p->udaf_error) base->udaf_note(*p->udaf_error);
+        for (std::size_t slot = 0;
+             slot < std::min(base->bw_type.size(), p->bw_type.size()); ++slot)
+            bw_meet(*base, slot, p->bw_type[slot], p->bw_sign[slot]);
+    }
+    // Every partial takes the widest type of each key and field: the base
+    // widens to each in turn, then each widens to the base.
+    {
+        dstd::Vector<AggState*> parts{base.get()};
+        for (AggStatePtr& p : partials)
+            if (p && p->inited) parts.push_back(p.get());
+        if (dstd::Result<void> met = meet_int_domains(parts); !met) {
+            base->udaf_note(std::move(met.error()));
+            return base;
+        }
+    }
+    for (int pass = 0; pass < 2; ++pass)
+        for (AggStatePtr& p : partials)
+            if (p && p->inited)
+                if (dstd::Result<void> wide = widen_pair(*base, *p); !wide) {
+                    base->udaf_note(std::move(wide.error()));
+                    return base;
+                }
+    for (const AggStatePtr& p : partials)
+        if (p && p->inited)
+            if (dstd::Result<void> same = check_field_types(*base, *p); !same) {
+                base->udaf_note(std::move(same.error()));
+                return base;
+            }
     // Partials of one layout merge in the light form, which holds a cell as
     // the words its reducers read; any other mix is expanded into field stats.
     bool light = true;
     for (const AggStatePtr& p : partials)
         if (p && p->inited && !base->light_matches(*p)) light = false;
     if (!light) base->settle_light();
+    if (light)
+        for (const AggStatePtr& p : partials)
+            if (p && p->inited)
+                for (std::size_t fj = 0; fj < base->nf; ++fj)
+                    base->light_top[fj] |= p->light_top[fj];
     dstd::Vector<const AggState*> others;
     dstd::Vector<std::size_t> owner;  // the partial each of `others` came from
     for (std::size_t i = 0; i < partials.size(); ++i)
@@ -2517,6 +4044,12 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
             base->group_first_row.resize(
                 static_cast<std::size_t>(base->ngroups()),
                 std::numeric_limits<std::int64_t>::max());
+        // A light cell holds a float sum as one double. Two finite cells that
+        // pass the largest double merge to inf here, and the part of the sum
+        // that only a field stat keeps is lost, so the cell is inf, NaN, or a
+        // finite number within the plain-add tolerance of the sum. The caller
+        // redoes those cells (repair_float_sums); merge_from settles the state
+        // instead.
         AggState::LightCarries carried;
         std::mutex carried_mutex;
         parallel_for(static_cast<std::int64_t>(m.size()), 1024,
@@ -2551,6 +4084,7 @@ AggStatePtr agg_regroup(const AggState& src_in,
     AggStatePtr dst(new AggState());
     dst->specs = src.specs;
     dst->init_layout();
+    if (src.udaf_error) dst->udaf_note(*src.udaf_error);
     dst->adopt_layout(src);  // field_domain/field_is_str are value-derived
     dst->nkeys = keep.size();
     dst->key_is_bytes.resize(dst->nkeys);
@@ -2574,9 +4108,7 @@ AggStatePtr agg_regroup(const AggState& src_in,
         dst->key_decimal_precision[k] = src.key_decimal_precision[s];
         dst->key_decimal_scale[k] = src.key_decimal_scale[s];
     }
-    dst->ikey_cols.assign(dst->nkeys, {});
-    dst->skey_cols.assign(dst->nkeys, {});
-    dst->nkey_cols.assign(dst->nkeys, {});
+    dst->clear_keys();
     dst->inited = true;
 
     const std::int64_t ng = src.ngroups();

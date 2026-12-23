@@ -223,7 +223,6 @@ struct AggSpec {
                                                     ///< between two ranks
     QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula
                                                     ///< between two ranks
-    SumOrder sum_order = SumOrder::Row;  ///< Sum, Mean: how a float sum adds
     dstd::String fn{};  ///< Udaf: the registered name of the aggregate
     dstd::Vector<std::int32_t> args{};  ///< Udaf: the arguments after
                                         ///< `value_col`, which is argument 0
@@ -296,12 +295,49 @@ dstd::Result<void> agg_accumulate(AggState& state, const Series& key,
                                   dstd::Span<const Series* const> values,
                                   std::int64_t begin = 0,
                                   std::int64_t end = -1);
+/// Folds a chunk of `rows` rows as @ref agg_accumulate does, for a driver that
+/// feeds one state chunk by chunk (a trace fold, a chunk reader, a window or a
+/// plugin fold): the chunk goes straight into `state` only while the chunks
+/// folded so far add up to less than the largest double, so that no float sum
+/// passes it on the way; past that it folds into a partial of its own that is
+/// merged with a check, in two parts where it can pass the largest double
+/// alone. A float sum of such a driver is then inf only where the sum of its
+/// rows passes the largest double, or lies within the error of plain adds
+/// (1e-12 of the sum of the magnitudes) of it. `rows` is explicit: an empty key
+/// list carries no column to size the chunk from.
+dstd::Result<void> agg_accumulate_exact(AggState& state,
+                                        dstd::Span<const Series* const> keys,
+                                        dstd::Span<const Series* const> values,
+                                        dstd::Span<const AggDynInput> dyn,
+                                        std::int64_t rows);
+
+/// Makes the one group of a state that has no key, when no batch made it: an
+/// aggregate with no key is one group, even over no rows, so finalizing the
+/// state after this gives one row. Does nothing for a state with keys or one
+/// that has its group.
+void agg_open_global_group(AggState& state);
 
 /// Number rows of the batches that later agg_accumulate calls fold from
 /// `base` (row 0 of a batch is row `base`), so First/Last and the group order
 /// compare rows across batches. Set it to the batch's global row offset before
 /// folding each batch of a multi-batch input; it defaults to 0.
 void agg_set_row_base(AggState& state, std::int64_t base);
+
+/// Renumber the rows of `later` to come after every row `before` holds, so
+/// First, Last, ArgMax and ArgMin pick right when two partials number their
+/// rows from 0 each (one per file) and `later` comes after `before`.
+void agg_rows_after(AggState& later, const AggState& before);
+
+/// Whether `op` answers with a row of the group, chosen by its place (First,
+/// ArgMaxPos) or on a tie (ArgMax, TopK), or runs user code (Udaf): the
+/// partials of such an op merge in row order to give one answer.
+bool agg_picks_a_row(AggOp op);
+
+/// Whether `op` needs its partials merged in row order even when each row
+/// carries its global row id (@ref agg_set_row_base): a position in the group
+/// (ArgMaxPos), a tie between list items (ListSorted, TopK) or user code
+/// (Udaf). First, Last, ArgMax and ArgMin decide by row id in any order.
+bool agg_needs_row_order(AggOp op);
 
 /// Combine `other` into `into` (associative; for spill + distributed merge).
 /// Two partials that hold a temporal value column of another type, unit or zone
@@ -311,6 +347,11 @@ void agg_merge(AggState& into, const AggState& other);
 /// The same, other's groups taken in `order` (indices into its groups).
 void agg_merge(AggState& into, const AggState& other,
                dstd::Span<const std::int64_t> order);
+
+/// The share of `other`'s groups that `into` holds, by key, read from a sample
+/// of at most 256 of them: 0 when either has no group. It adds nothing, so it
+/// costs far less than the merge it predicts.
+double agg_overlap(const AggState& into, const AggState& other);
 
 /// Re-key `src` to a coarser grouping and merge groups that collapse together.
 /// `keep` lists src key-column indices in destination order (a subset and/or
@@ -491,25 +532,13 @@ dstd::Result<DataFrame> group_agg(dstd::Span<const Series* const> keys,
                                   dstd::Vector<AggSpec> specs,
                                   dstd::Span<const dstd::String> key_names);
 /// @ref group_agg over the rows where the FLAT Bool `keep` with no nulls is
-/// true, as if a filter had dropped the others, without the filter's copy.
-/// Nullopt when the keys, values or specs do not fit this route; the caller
-/// then filters and groups.
+/// true, as if a filter had dropped the others. Nullopt when no route takes
+/// the keys, values or specs; the caller then filters and groups. No route
+/// takes any now, so it is always nullopt.
 dstd::Result<dstd::Optional<DataFrame>> group_agg_kept(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const Series& keep);
-/// @ref group_agg of chunked Float64 sums and means by one Int64 key over the
-/// rows where the Float64 column `x` compares true to `rhs` (Gt, Ge, Lt or
-/// Le; a null or NaN `x` fails), in one pass with no mask. The bits are the
-/// same for any thread count and any memory free, not those of a filter
-/// first: under a tight memory budget fewer chunks fold at once. Nullopt when
-/// the shape does not fit, and the caller then filters and groups; an
-/// OutOfMemory error when not even one chunk's table fits.
-dstd::Result<dstd::Optional<DataFrame>> group_agg_where(
-    dstd::Span<const Series* const> keys,
-    dstd::Span<const Series* const> values, dstd::Span<const AggSpec> specs,
-    dstd::Span<const dstd::String> key_names, const Series& x, CmpOp op,
-    Scalar rhs);
 /// Single-key convenience: forwards to the N-key form.
 dstd::Result<DataFrame> group_agg(const Series& key,
                                   dstd::Span<const Series* const> values,
@@ -529,7 +558,8 @@ enum class LaneRoute {
 };
 
 /// How many group-bys the fixed lanes folded by `route` since the process
-/// began. For tests and benchmarks.
+/// began. No route folds in these lanes now, so it is always 0. Kept for
+/// existing callers.
 std::uint64_t agg_lane_folds(LaneRoute route);
 
 }  // namespace dftracer::utils::dataframe

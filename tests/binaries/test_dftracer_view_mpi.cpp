@@ -7,8 +7,12 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
+#include <dftracer/utils/trace/index/store/root_layout.h>
 #include <doctest/doctest.h>
 #include <mpi_launcher.h>
+#include <task_result.h>
 #include <testing_utilities.h>
 #include <zlib.h>
 
@@ -272,5 +276,39 @@ TEST_SUITE("dftracer_view_mpi") {
         CHECK(std::count(s.begin(), s.end(), '\n') == 4);
         CHECK(s.find("40") != dstd::String::npos);
         CHECK(s.find("80") != dstd::String::npos);
+    }
+
+    // Each rank leaves its shard closed and rank 0 merges them. The ranks see
+    // other names, so ids counted per rank would clash in the merged root, and
+    // the next build of it would fail.
+    TEST_CASE("the ranks leave one index that takes another file") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_event_file(c.in / "r0.pfw.gz", "alpha", 1000, 10);
+        write_event_file(c.in / "r1.pfw.gz", "beta", 2000, 10);
+        const dstd::String s =
+            c.run_into("m.json", {"--group-by", "name", "--agg", "count"});
+        CHECK(s.find("alpha") != dstd::String::npos);
+        CHECK(s.find("beta") != dstd::String::npos);
+
+        const dstd::Path root = c.in / ".dftindex";
+        CHECK(dstd::fs::exists(trace::index::store_dir(root)).value());
+        CHECK_FALSE(dstd::fs::exists(trace::index::shards_dir(root)).value());
+        CHECK_FALSE(
+            dstd::fs::exists(trace::index::shard_manifest_path(root)).value());
+
+        write_event_file(c.in / "r2.pfw.gz", "gamma", 3000, 10);
+        trace::index::IndexerOptions options;
+        options.index_dir = root;
+        options.aggregation =
+            trace::index::schemas::dft::agg::AggregationConfig{};
+        dstd::Vector<dstd::String> files;
+        for (const dstd::StringView name :
+             {"r0.pfw.gz", "r1.pfw.gz", "r2.pfw.gz"})
+            files.emplace_back((c.in / name).str());
+        auto indexer = dftu_utils_test::ok(
+            trace::index::Indexer::open(std::move(files), options));
+        CHECK(dftu_utils_test::ok(indexer.status()).needs_work.size() == 1);
+        CHECK(dftu_utils_test::ok(indexer.build()).needs_work.empty());
     }
 }

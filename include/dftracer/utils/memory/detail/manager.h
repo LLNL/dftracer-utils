@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,16 +25,31 @@ struct AttribCache;
 inline constexpr std::size_t RECLAIMER_SLOTS = 4096;
 inline constexpr std::size_t EXTERNAL_SLOTS = 256;
 
+/// The coarsest step a child pool's reserved total is rounded up to before
+/// its parent is charged.
+inline constexpr std::size_t RESERVE_QUANTUM_MAX = std::size_t{8} << 20;
+/// The most a pool's reserved total reaches: the largest multiple of
+/// RESERVE_QUANTUM_MAX a ptrdiff_t holds, so a sum and its rounding never
+/// overflow. A reservation, a growth or a waiter past it is refused with
+/// OverBudget.
+inline constexpr std::size_t MAX_RESERVED =
+    static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+    RESERVE_QUANTUM_MAX * RESERVE_QUANTUM_MAX;
+
 enum class WaitState : std::uint8_t {
     Waiting,
     Granted,
     Cancelled,
+    /// The hard cap had no room, or the pool total would pass MAX_RESERVED.
+    Refused,
 };
 
 /**
  * @brief A request for bytes in a pool that waits for a release to free room.
  *
- * Granted in push order, charging the bytes before the node turns Granted.
+ * Granted in push order, charging the bytes to the pool and checking them
+ * against the hard cap before the node turns Granted. A node the cap refuses
+ * turns Refused and is resumed as a granted one is.
  * Reference counted: create() and push() each add one, other holders call
  * retain(), the last drop() frees it. The pool must stay open until then.
  */
@@ -43,10 +59,13 @@ class ReserveWait {
     /// enqueue the waiter's work: it runs while that thread grants others.
     using Resume = void (*)(void* context) noexcept;
 
-    /// Null when the heap has no memory. The node is charged to the general
-    /// pool, so it may outlive @p pool.
+    /// Null when the heap has no memory; then @p refusal, when given, gets
+    /// the status of that allocation (OverCap when the hard cap refused it,
+    /// else OverBudget). The node is charged to the general pool, so it may
+    /// outlive @p pool.
     static ReserveWait* create(Pool& pool, std::size_t bytes, Resume resume,
-                               void* context) noexcept;
+                               void* context,
+                               Status* refusal = nullptr) noexcept;
 
     ReserveWait(const ReserveWait&) = delete;
     ReserveWait& operator=(const ReserveWait&) = delete;
@@ -59,7 +78,8 @@ class ReserveWait {
      *
      * Call once. Ok means Resume is never called. Pending means another thread
      * grants it later and calls Resume, possibly before push() returns.
-     * OverBudget means the request can never fit and is not listed.
+     * OverBudget means the request can never fit and is not listed. OverCap
+     * means the hard cap refused it here; Resume is never called.
      */
     Status push() noexcept;
 
@@ -72,7 +92,8 @@ class ReserveWait {
     std::size_t bytes() const noexcept { return bytes_; }
 
     /// The granted bytes as a Reservation, once. Empty when the node is not
-    /// Granted or the bytes were taken.
+    /// Granted or the bytes were taken; its status is the refusal when the node
+    /// is Refused.
     Reservation take() noexcept;
 
    private:
@@ -83,6 +104,8 @@ class ReserveWait {
     ~ReserveWait() = default;
 
     std::uint64_t arrival_ = 0;
+    // When a grant pass first took it from the arrival list.
+    std::uint64_t listed_ms_ = 0;
     std::size_t bytes_;
     Pool* pool_;
     ReserveWait* next_ = nullptr;
@@ -91,6 +114,8 @@ class ReserveWait {
     std::atomic<std::uint32_t> refs_{1};
     std::atomic<WaitState> state_{WaitState::Waiting};
     bool taken_ = false;
+    // Written before the node turns Refused.
+    Status refusal_ = Status::OverCap;
 };
 
 /**
@@ -346,6 +371,7 @@ class Manager {
     std::atomic<bool> dirty_{true};
     std::atomic<bool> pressure_{false};
     std::atomic<bool> leaked_{false};
+    std::atomic<std::size_t> admitted_{0};
 };
 
 /**

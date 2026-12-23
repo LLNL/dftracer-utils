@@ -133,6 +133,34 @@ static CoroTask<dstd::Vector<ParsedEvent>> collect_json_events(
     co_return events;
 }
 
+struct NamedFields {
+    std::int64_t pid = -1;
+    std::uint64_t ts = 0;
+    dstd::String name;
+    std::int64_t size = -1;
+};
+
+static CoroTask<dstd::Vector<NamedFields>> collect_named_fields(
+    AsyncGenerator<JsonLine> gen) {
+    dstd::Vector<NamedFields> out;
+    while (true) {
+        auto opt = co_await gen.next();
+        if (!opt) break;
+        auto* p = opt->parser;
+        NamedFields f;
+        if (auto v = p->get_int64("pid")) f.pid = *v;
+        if (auto v = p->get_uint64("ts")) f.ts = *v;
+        if (auto v = p->get_string("name")) f.name = dstd::String(*v);
+        p->for_each_field(
+            "args", [&](dstd::StringView key, simdjson::ondemand::value val) {
+                if (key != "size") return;
+                if (auto v = json::JsonValueHelper::get_int64(val)) f.size = *v;
+            });
+        out.push_back(std::move(f));
+    }
+    co_return out;
+}
+
 static CoroTask<std::size_t> count_json_lines(AsyncGenerator<JsonLine> gen) {
     std::size_t n = 0;
     while (true) {
@@ -733,6 +761,26 @@ TEST_SUITE("TraceReader") {
                     "\n";
                 dstd::fs::write_file(dstd::PathView(test_file), out).discard();
             }
+            auto gz_file = gzip_fixture(test_file);
+            TraceReader reader({.file_path = gz_file});
+            CHECK(dftu_utils_test::ok(reader.read_time_metric().get()) ==
+                  trace::TimeMetric::Ns);
+            dstd::fs::remove(gz_file).discard();
+        }
+    }
+
+    TEST_CASE("The time metric is read from a comma-separated trace") {
+        const dstd::String cm =
+            R"({"name":"CM","cat":"dftracer","pid":1,"tid":1,"ts":1,"ph":4,"args":{"name":"time_metric","value":"NS"}})";
+        const dstd::String read =
+            R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":10,"ph":1,"args":{"ret":1}})";
+        for (const bool lead : {false, true}) {
+            INFO("lead: ", lead);
+            auto test_file =
+                make_unique_test_path("trace_reader_comma_metric.pfw");
+            const dstd::String out = lead ? "[\n" + cm + "\n," + read + "\n]\n"
+                                          : "[\n" + cm + ",\n" + read + "\n]\n";
+            dstd::fs::write_file(dstd::PathView(test_file), out).discard();
             auto gz_file = gzip_fixture(test_file);
             TraceReader reader({.file_path = gz_file});
             CHECK(dftu_utils_test::ok(reader.read_time_metric().get()) ==
@@ -1828,6 +1876,54 @@ TEST_SUITE("TraceReader long lines") {
               std::size_t{LONG_LINE_BYTES / 2}, f.lines[2].size()}) {
             CAPTURE(at);
             check_windows(f, {long_start + at});
+        }
+    }
+}
+
+TEST_SUITE("TraceReader chunk_prune_only") {
+    TEST_CASE("read_json filters each line by a nested or escaped field") {
+        const dstd::Vector<dstd::String> lines = {
+            R"({"ph":1,"name":"read","pid":1,"tid":1,"ts":1,"dur":1,"args":{"size":5}})",
+            R"({"ph":1,"name":"read","pid":1,"tid":1,"ts":2,"dur":1,"args":{"q]":5}})",
+        };
+        for (const char* query : {"args.size == 5", R"(`q]` == 5)"}) {
+            CAPTURE(query);
+            for (bool indexed : {false, true}) {
+                CAPTURE(indexed);
+                const dstd::Path gz =
+                    gzip_lines("prune_only_reader", lines, indexed);
+                TraceReader reader({.file_path = gz});
+                REQUIRE(reader.has_index() == indexed);
+                ReadConfig rc;
+                rc.query = query;
+                rc.chunk_prune_only = true;
+                CHECK(json_lines_read(reader, rc) == 1);
+            }
+        }
+    }
+
+    TEST_CASE("read_json looks a field up by its unescaped name") {
+        // Each escaped name comes before a plain one of the same name, so a
+        // lookup of the name as spelled finds the later member.
+        const dstd::Vector<dstd::String> lines = {
+            "{\"p\\u0069d\":7,\"pid\":8,\"n\\u0061me\":\"read\",\"name\":\"x\","
+            "\"\\u0074s\":3,\"ts\":4,\"\\u0061rgs\":{\"size\":5},\"args\":{"
+            "\"size\":6}}",
+        };
+        for (bool indexed : {false, true}) {
+            CAPTURE(indexed);
+            const dstd::Path gz =
+                gzip_lines("unescaped_lookup", lines, indexed);
+            TraceReader reader({.file_path = gz});
+            REQUIRE(reader.has_index() == indexed);
+            const auto got =
+                read_through<&TraceReader::read_json, collect_named_fields>(
+                    reader, {});
+            REQUIRE(got.size() == 1);
+            CHECK(got[0].pid == 7);
+            CHECK(got[0].ts == 3);
+            CHECK(got[0].name == "read");
+            CHECK(got[0].size == 5);
         }
     }
 }

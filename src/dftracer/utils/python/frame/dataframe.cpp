@@ -275,15 +275,17 @@ DataFrame to_dataframe(const DataFrameObject* self) {
 
 // Wrap a batch_ops call over the frame `b` that returns a frame or a frame
 // result, turning its error and any C++ exception into a typed Python error.
-// `fn` runs with the GIL released for a large frame, so it touches no Python
-// object. It reads a view of the frame taken under the GIL, as `_replace`
-// rebinds a DataFrame object's columns in place, and a Series argument is
-// shared under the GIL first, as `s.name = x` renames a Series object in place.
+// `fn` runs with the GIL released for a large frame, or for any frame when
+// `min_rows` says to count it as large, so it touches no Python object. It
+// reads a view of the frame taken under the GIL, as `_replace` rebinds a
+// DataFrame object's columns in place, and a Series argument is shared under
+// the GIL first, as `s.name = x` renames a Series object in place.
 template <class Fn>
-PyObject* run_batch_op(const DataFrameObject* b, Fn&& fn) {
+PyObject* run_batch_op(const DataFrameObject* b, Fn&& fn,
+                       std::int64_t min_rows = 0) {
     return guard([&]() -> PyObject* {
         const DataFrame frame = to_dataframe(b);
-        auto out = without_gil(frame.num_rows(), [&] {
+        auto out = without_gil(std::max(frame.num_rows(), min_rows), [&] {
             if constexpr (std::is_invocable_v<Fn&, const DataFrame&>)
                 return fn(frame);
             else
@@ -528,9 +530,25 @@ PyObject* DataFrame_filter(PyObject* self, PyObject* mask) {
         return nullptr;
     }
     const Series mask_copy = m->share();
-    return run_batch_op(b, [&](const DataFrame& frame) {
+    return guard([&]() -> PyObject* {
+        const DataFrame frame = to_dataframe(b);
+        if (mask_copy.length() != frame.num_rows()) {
+            PyErr_Format(PyExc_ValueError,
+                         "Boolean index has wrong length: %lld instead of %lld",
+                         static_cast<long long>(mask_copy.length()),
+                         static_cast<long long>(frame.num_rows()));
+            return nullptr;
+        }
+        if (mask_copy.length() != 0 &&
+            mask_copy.type() != dataframe::TypeId::Bool) {
+            PyErr_SetString(PyExc_TypeError,
+                            "filter() expects a Series boolean mask");
+            return nullptr;
+        }
         // The frame object and this copy of it each hold every column.
-        return dataframe::filter(frame, mask_copy, FRAME_HELD);
+        return make_dataframe(without_gil(frame.num_rows(), [&] {
+            return dataframe::filter(frame, mask_copy, FRAME_HELD);
+        }));
     });
 }
 
@@ -863,6 +881,19 @@ PyObject* DataFrame_unique(PyObject* self, PyObject* args, PyObject* kwds) {
     });
 }
 
+// drop_duplicates(subset=None): unique(), except that with no subset the
+// index columns are not compared (DataFrame::drop_duplicates).
+PyObject* DataFrame_drop_duplicates(PyObject* self, PyObject* args,
+                                    PyObject* kwds) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    dftracer::utils::python::frame::SubsetArgs a;
+    if (!a.parse(args, kwds, names_from_obj)) return nullptr;
+    return run_batch_op(b, [&](const DataFrame& frame) {
+        return frame.drop_duplicates(a.subset);
+    });
+}
+
 PyObject* DataFrame_unique_rows(PyObject* self, PyObject* args,
                                 PyObject* kwds) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
@@ -945,12 +976,17 @@ PyObject* DataFrame_group_transform(PyObject* self, PyObject* args,
     if (!dftracer::utils::python::frame::parse_groupwise_args(
             args, kwds, names_from_obj, a))
         return nullptr;
-    return run_batch_op(b, [&](const DataFrame& frame) {
-        return dataframe::GroupBy(frame, a.keys)
-            .transform(static_cast<dataframe::GroupwiseOp>(a.kind), a.n,
-                       static_cast<dataframe::RankMethod>(a.method),
-                       a.ascending != 0);
-    });
+    // Always without the GIL: it waits for a plan on the pool, where a task
+    // ahead of it can need the GIL.
+    return run_batch_op(
+        b,
+        [&](const DataFrame& frame) {
+            return dataframe::GroupBy(frame, a.keys)
+                .transform(static_cast<dataframe::GroupwiseOp>(a.kind), a.n,
+                           static_cast<dataframe::RankMethod>(a.method),
+                           a.ascending != 0);
+        },
+        dftracer::utils::python::core::GIL_RELEASE_ROWS);
 }
 
 // reduce_specs(agg, keys) -> list[str]: the "op:column:out" specs that
@@ -1871,10 +1907,10 @@ PyMethodDef DataFrame_methods[] = {
      METH_VARARGS | METH_KEYWORDS,
      "_unique_rows(subset=None) -> Int64 Series of the positions unique() "
      "keeps, ascending."},
-    {"drop_duplicates", DFTRACER_UTILS_PYCFUNCTION(DataFrame_unique),
+    {"drop_duplicates", DFTRACER_UTILS_PYCFUNCTION(DataFrame_drop_duplicates),
      METH_VARARGS | METH_KEYWORDS,
-     "drop_duplicates(subset=None) -> DataFrame with duplicate rows removed "
-     "(alias of unique)."},
+     "drop_duplicates(subset=None) -> unique(subset); with no subset, the "
+     "index columns are not compared."},
     {"sort_by_multi", DFTRACER_UTILS_PYCFUNCTION(DataFrame_sort_by_multi),
      METH_VARARGS | METH_KEYWORDS,
      "sort_by_multi(names, descending=False, nulls_last=True) -> DataFrame "

@@ -8,6 +8,7 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/heap_system.h>
 #include <dftracer/utils/memory/settings.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,9 +39,27 @@ std::atomic<std::uint8_t> g_dispatch{
     static_cast<std::uint8_t>(Dispatch::Unresolved)};
 std::atomic<bool> g_exit_check{constants::DEFAULT_EXIT_CHECK};
 std::atomic<std::uint32_t> g_decay_ms{constants::DEFAULT_DECAY_MS};
-std::atomic<std::size_t> g_hard_cap{0};
+// The cap in force. A value past any real cap marks it unresolved; the first
+// read resolves the default.
+constexpr std::size_t CAP_UNRESOLVED = ~std::size_t{0};
+constexpr std::size_t CAP_MAX = CAP_UNRESOLVED - 1;
+std::atomic<std::size_t> g_hard_cap{CAP_UNRESOLVED};
+// What config() reports: the hard_cap value a caller passed.
+std::atomic<std::size_t> g_hard_cap_set{0};
 std::atomic<std::size_t> g_reserve_max{std::size_t{64} << 20};
 std::atomic<std::size_t> g_map_budget{0};
+std::atomic<std::size_t> g_expected_heaps{0};
+
+// The thread heaps the cap leaves fatal room for before they exist: the most
+// a thread pool said it runs, and at least a worker a processor besides the
+// main thread and the pool monitor.
+std::size_t expected_heaps() noexcept {
+    static const std::size_t cpus = [] {
+        const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+        return static_cast<std::size_t>(n > 0 ? n : 1) + 2;
+    }();
+    return std::max(cpus, g_expected_heaps.load(std::memory_order_relaxed));
+}
 
 constexpr Backend compiled_backend() noexcept {
 #ifdef DFTRACER_UTILS_MEMORY_BACKEND_SYSTEM
@@ -213,25 +232,204 @@ std::uint32_t decay_ms() noexcept {
     return g_decay_ms.load(std::memory_order_relaxed);
 }
 
+namespace {
+
+// The one counter the hard cap meets: the bytes the heap backs.
+std::atomic<std::size_t> g_backed{0};
+thread_local CapSnapshot* t_snapshot = nullptr;
+// Why the thread's last backing failed, and the cap that refused it, for the
+// abort message and a typed refusal.
+thread_local Refused t_refused = Refused::No;
+thread_local std::size_t t_refused_cap = 0;
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+std::atomic<CapProbeHook> g_cap_probe{nullptr};
+std::atomic<bool> g_fail_map{false};
+#endif
+
+// One compare-and-swap, so two threads never pass @p cap with the same bytes.
+bool add_within(std::atomic<std::size_t>& counter, std::size_t bytes,
+                std::size_t cap) noexcept {
+    std::size_t cur = counter.load(std::memory_order_relaxed);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::BackRead);
+#endif
+    do {
+        if (cur > cap || bytes > cap - cur) return false;
+    } while (!counter.compare_exchange_weak(cur, cur + bytes,
+                                            std::memory_order_relaxed));
+    return true;
+}
+
+std::size_t over(std::size_t total, std::size_t bytes,
+                 std::size_t cap) noexcept {
+    if (total > cap) return total - cap + bytes;
+    return bytes > cap - total ? bytes - (cap - total) : 0;
+}
+
+// Each reader that finds the cap unresolved reads the default itself: the
+// limit readers allocate nothing through this heap, so no reader waits for
+// another, none runs uncapped and a fork leaves no half-made state. One swap
+// publishes it; a configure() that lands first wins.
+[[gnu::noinline]] std::size_t resolve_hard_cap() noexcept {
+    const std::size_t value = std::min(default_hard_cap(), CAP_MAX);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::CapResolve);
+#endif
+    std::size_t seen = CAP_UNRESOLVED;
+    if (g_hard_cap.compare_exchange_strong(seen, value,
+                                           std::memory_order_relaxed))
+        return value;
+    return seen;
+}
+
+}  // namespace
+
 std::size_t hard_cap() noexcept {
-    return g_hard_cap.load(std::memory_order_relaxed);
+    const std::size_t cap = g_hard_cap.load(std::memory_order_relaxed);
+    if (cap == CAP_UNRESOLVED) [[unlikely]]
+        return resolve_hard_cap();
+    return cap;
 }
 
 void set_hard_cap(std::size_t bytes) noexcept {
-    g_hard_cap.store(bytes, std::memory_order_relaxed);
+    g_hard_cap_set.store(bytes == 0 ? NO_HARD_CAP : bytes,
+                         std::memory_order_relaxed);
+    g_hard_cap.store(std::min(bytes, CAP_MAX), std::memory_order_relaxed);
 }
 
-std::size_t fallible_cap() noexcept {
-    // An eighth of the cap, at most 64 MiB, stays for the fatal allocations
-    // no reservation admits: the small blocks and the threads' spans.
-    const std::size_t cap = hard_cap();
-    return cap -
-           std::min(cap / 8, g_reserve_max.load(std::memory_order_relaxed));
+void set_default_hard_cap(std::size_t bytes) noexcept {
+    g_hard_cap_set.store(0, std::memory_order_relaxed);
+    g_hard_cap.store(std::min(bytes, CAP_MAX), std::memory_order_relaxed);
+}
+
+void set_configured_hard_cap(std::size_t value) noexcept {
+    g_hard_cap_set.store(value, std::memory_order_relaxed);
+}
+
+std::size_t configured_hard_cap() noexcept {
+    return g_hard_cap_set.load(std::memory_order_relaxed);
+}
+
+std::size_t fallible_cap() noexcept { return fallible_cap_for(hard_cap()); }
+
+std::size_t fallible_cap_for(std::size_t cap) noexcept {
+    // Room stays for the fatal allocations no reservation admits: an eighth of
+    // the cap, or HEAP_FATAL_PAGES pages a thread heap if more, at most 64 MiB.
+    const std::size_t heaps = std::max(page_heap_count(), expected_heaps());
+    const std::size_t room =
+        std::min(std::max(cap / 8, heaps * HEAP_FATAL_PAGES * HEAP_PAGE_SIZE),
+                 g_reserve_max.load(std::memory_order_relaxed));
+    return cap > room ? cap - room : 0;
+}
+
+void expect_heaps(std::size_t heaps) noexcept {
+    std::size_t old = g_expected_heaps.load(std::memory_order_relaxed);
+    while (heaps > old && !g_expected_heaps.compare_exchange_weak(
+                              old, heaps, std::memory_order_relaxed)) {
+    }
 }
 
 void set_fallible_reserve_max(std::size_t bytes) noexcept {
     g_reserve_max.store(bytes, std::memory_order_relaxed);
 }
+
+CapSnapshot::CapSnapshot() noexcept : nested_(t_snapshot != nullptr) {
+    if (!nested_) t_snapshot = this;
+}
+
+CapSnapshot::~CapSnapshot() {
+    if (!nested_) t_snapshot = nullptr;
+}
+
+std::size_t read_hard_cap() noexcept { return limit_for(false).hard; }
+
+Limit limit_of(std::size_t hard, bool fallible) noexcept {
+    if (hard == 0 || !fallible) return {hard, NO_CAP};
+    return {hard, fallible_cap_for(hard)};
+}
+
+// Inside a snapshot the first read fixes the fallible cap too, before a heap
+// the allocation makes can change the heap count it depends on.
+Limit limit_for(bool fallible) noexcept {
+    CapSnapshot* s = t_snapshot;
+    if (s != nullptr && s->taken_)
+        return {s->hard_, fallible ? s->fallible_ : NO_CAP};
+    const std::size_t hard = hard_cap();
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::CapRead);
+#endif
+    if (s == nullptr) return limit_of(hard, fallible);
+    s->hard_ = hard;
+    s->fallible_ = limit_of(hard, true).fallible;
+    s->taken_ = true;
+    return {hard, fallible ? s->fallible_ : NO_CAP};
+}
+
+std::size_t past_limit(std::size_t bytes, const Limit& limit) noexcept {
+    if (limit.hard == 0) return 0;
+    return over(g_backed.load(std::memory_order_relaxed), bytes,
+                std::min(limit.hard, limit.fallible));
+}
+
+std::size_t backed_total() noexcept {
+    return g_backed.load(std::memory_order_relaxed);
+}
+
+bool charge_backing(std::size_t bytes, const Limit& limit,
+                    BackCharge& out) noexcept {
+    if (limit.hard == 0) {
+        g_backed.fetch_add(bytes, std::memory_order_relaxed);
+    } else if (!add_within(g_backed, bytes,
+                           std::min(limit.hard, limit.fallible))) {
+        t_refused = Refused::Cap;
+        t_refused_cap = limit.hard;
+        return false;
+    }
+    t_refused = Refused::No;
+    out = {bytes};
+    return true;
+}
+
+void refund_backing(const BackCharge& charge) noexcept {
+    g_backed.fetch_sub(charge.bytes, std::memory_order_relaxed);
+}
+
+void uncharge_backed(std::size_t bytes) noexcept {
+    g_backed.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+void note_refused(Refused why) noexcept { t_refused = why; }
+
+Refused last_refused() noexcept { return t_refused; }
+
+std::size_t last_refused_cap() noexcept {
+    return t_refused == Refused::Cap ? t_refused_cap : 0;
+}
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+void set_cap_probe(CapProbeHook hook) noexcept {
+    g_cap_probe.store(hook, std::memory_order_release);
+}
+
+void unresolve_hard_cap() noexcept {
+    g_hard_cap_set.store(0, std::memory_order_relaxed);
+    g_hard_cap.store(CAP_UNRESOLVED, std::memory_order_relaxed);
+}
+
+void cap_probe(CapProbe point) noexcept {
+    if (CapProbeHook hook = g_cap_probe.load(std::memory_order_acquire))
+        hook(point);
+}
+
+void fail_next_map() noexcept {
+    g_fail_map.store(true, std::memory_order_release);
+}
+
+bool take_map_failure() noexcept {
+    return g_fail_map.exchange(false, std::memory_order_acq_rel);
+}
+#endif
 
 std::size_t map_budget() noexcept {
     return g_map_budget.load(std::memory_order_relaxed);
@@ -251,14 +449,38 @@ AttribCache& attrib_local() {
     abort_with("dftracer-utils memory: unknown backend\n");
 }
 
+AttribCache& attrib_local(std::size_t request) {
+    switch (backend()) {
+        case Backend::PageHeap:
+            return page_attrib(request);
+        case Backend::System:
+            return system_attrib(request);
+    }
+    abort_with("dftracer-utils memory: unknown backend\n");
+}
+
+AttribCache* try_attrib_local() noexcept {
+    switch (backend()) {
+        case Backend::PageHeap:
+            return page_try_attrib();
+        case Backend::System:
+            return system_try_attrib();
+    }
+    abort_with("dftracer-utils memory: unknown backend\n");
+}
+
+// The cap is the one the refused backing read, not a new read, and only when
+// the cap was the cause.
 void out_of_memory(std::size_t size) noexcept {
-    char message[256];
-    std::size_t cap = hard_cap();
+    char message[320];
+    const std::size_t cap = last_refused_cap();
     if (cap != 0) {
         std::snprintf(message, sizeof(message),
                       "dftracer-utils memory: out of memory allocating %zu "
-                      "bytes; the hard limit %s is %zu bytes\n",
-                      size, constants::HARD_LIMIT_ENV, cap);
+                      "bytes; the hard limit %s is %zu bytes, with %zu bytes "
+                      "backed\n",
+                      size, constants::HARD_LIMIT_ENV, cap,
+                      g_backed.load(std::memory_order_relaxed));
     } else {
         std::snprintf(message, sizeof(message),
                       "dftracer-utils memory: out of memory allocating %zu "
@@ -267,6 +489,13 @@ void out_of_memory(std::size_t size) noexcept {
     }
     abort_with(message);
 }
+
+bool try_charge_mapped(std::size_t bytes) noexcept {
+    BackCharge charge;
+    return charge_backing(bytes, limit_for(true), charge);
+}
+
+void uncharge_mapped(std::size_t bytes) noexcept { uncharge_backed(bytes); }
 
 void size_overflow() noexcept {
     abort_with("dftracer-utils memory: allocation size overflows\n");
@@ -300,7 +529,16 @@ void* allocate_at_in(std::size_t size, std::size_t align, Pool& pool,
         default:
             break;
     }
-    ScopeOverride scope{attrib_local(), detail::PoolAccess::id(pool)};
+    // The cache a cold thread attaches and the block meet one cap read.
+    const CapSnapshot snapshot;
+    AttribCache* cache = nullptr;
+    if constexpr (Fatal) {
+        cache = &attrib_local(size);
+    } else {
+        cache = try_attrib_local();
+        if (cache == nullptr) return nullptr;
+    }
+    ScopeOverride scope{*cache, detail::PoolAccess::id(pool)};
     return allocate_other<Fatal>(size, align, site);
 }
 
@@ -321,6 +559,15 @@ void* try_allocate(std::size_t size, std::size_t align) noexcept {
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
                       void* site) noexcept {
     return allocate_at_in<false>(size, align, pool, site);
+}
+
+void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
+                      void* site, Status& refusal) noexcept {
+    void* p = allocate_at_in<false>(size, align, pool, site);
+    if (p == nullptr)
+        refusal = last_refused() == Refused::Cap ? Status::OverCap
+                                                 : Status::OverBudget;
+    return p;
 }
 
 void deallocate(void* p) noexcept {
@@ -395,6 +642,7 @@ void trim(Mode mode) noexcept {
             page_trim(mode);
             return;
         case Backend::System:
+            if (mode == Mode::All) system_return_credit();
             return;
     }
 }
@@ -413,20 +661,28 @@ void trim_thread() noexcept {
             page_trim_thread();
             return;
         case Backend::System:
+            system_return_credit();
             return;
     }
 }
 
+void return_thread_credit() noexcept { system_return_credit(); }
+
 }  // namespace dftracer::utils::memory::detail
 
 namespace dftracer::utils::memory {
+
+std::size_t explicit_hard_cap() noexcept {
+    const std::size_t cap = detail::configured_hard_cap();
+    return cap == NO_HARD_CAP ? 0 : cap;
+}
 
 Config config() noexcept {
     Config out;
     out.backend = detail::backend();
     out.decay_ms = detail::decay_ms();
     out.budget = detail::Manager::get().budget();
-    out.hard_cap = detail::hard_cap();
+    out.hard_cap = detail::configured_hard_cap();
     out.limit_headroom = detail::Manager::get().limit_headroom();
     out.spill_headroom = detail::Manager::get().spill_headroom();
     return out;

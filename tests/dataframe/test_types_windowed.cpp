@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 
 // Windowed/statistical kernel coverage (rolling, ewm, cut/qcut, moments,
 // quantile) for the non-native-constructor logical types, mirroring
@@ -135,6 +136,19 @@ TEST_SUITE("dataframe_types_windowed") {
             check_scaled(lo, 1, k, {1.0, 1.0, 1.0}, false);
             check_scaled(hi, 1, k, {3.0, 2.0, 2.0}, false);
         }
+    }
+
+    TEST_CASE("a window longer than any column gives nulls") {
+        const dstd::Vector<double> v{1.0, 2.0, 3.0};
+        const std::uint8_t valid = 0b011;
+        const Series s = Series::flat(TypeId::Float64, v.data(), 3, &valid);
+        constexpr std::int64_t WINDOW =
+            std::numeric_limits<std::int64_t>::max();
+        for (const RollingOp op :
+             {RollingOp::Sum, RollingOp::Mean, RollingOp::Min, RollingOp::Max})
+            CHECK(s.rolling(op, WINDOW).null_count() == 3);
+        CHECK(s.rolling_var(WINDOW).null_count() == 3);
+        CHECK(s.rolling_median(WINDOW).null_count() == 3);
     }
 
     TEST_CASE("rolling_var, rolling_std, rolling_median, rolling_quantile") {

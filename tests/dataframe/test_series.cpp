@@ -278,6 +278,58 @@ TEST_SUITE("vec") {
         CHECK(tq.data<double>()[1] == 4.0);
         CHECK(dftu_series_floordiv(a.handle(), f.handle()) ==
               nullptr);  // length
+
+        // The nullable forms give 0 by an integer zero divisor, as pandas'
+        // nullable integer arrays do; a float result keeps inf and null.
+        Series nq =
+            Series{dftu_series_floordiv_or_zero(a.handle(), b.handle())};
+        REQUIRE(nq.valid());
+        CHECK(nq.type() == TypeId::Int64);
+        CHECK(nq.data<std::int64_t>()[1] == -4);
+        CHECK(nq.is_null(2));
+        CHECK_FALSE(nq.is_null(3));
+        CHECK(nq.data<std::int64_t>()[3] == 0);
+        Series nm = Series{dftu_series_mod_or_zero(
+            a.handle(),
+            Series{dftu_series_mul_scalar(b.handle(), dataframe::i64(-1))}
+                .handle())};
+        CHECK(nm.data<std::int64_t>()[1] == -1);
+        CHECK(nm.null_count() == 1);
+        CHECK(nm.data<std::int64_t>()[3] == 0);
+        const std::int32_t narrow_v[4] = {7, -7, 9, 5};
+        const std::uint32_t unsigned_v[4] = {2, 3, 0, 0};
+        Series narrow = Series::flat(TypeId::Int32, narrow_v, 4);
+        Series wide_u = Series::flat(TypeId::Uint32, unsigned_v, 4);
+        Series mixed = Series{
+            dftu_series_floordiv_or_zero(narrow.handle(), wide_u.handle())};
+        CHECK(mixed.type() == TypeId::Int64);
+        CHECK(mixed.null_count() == 0);
+        CHECK(mixed.data<std::int64_t>()[1] == -3);
+        CHECK(mixed.data<std::int64_t>()[2] == 0);
+        const std::uint64_t big_v[2] = {5, 9};
+        const std::int64_t zero_v[2] = {0, -2};
+        Series as_float = Series{dftu_series_floordiv_or_zero(
+            Series::flat(TypeId::Uint64, big_v, 2).handle(),
+            Series::flat_i64(zero_v, 2).handle())};
+        CHECK(as_float.type() == TypeId::Float64);
+        CHECK(std::isinf(as_float.data<double>()[0]));
+        CHECK(as_float.data<double>()[1] == -5.0);
+        Series as_float_mod = Series{dftu_series_mod_or_zero(
+            Series::flat(TypeId::Uint64, big_v, 2).handle(),
+            Series::flat_i64(zero_v, 2).handle())};
+        CHECK(as_float_mod.is_null(0));
+        Series zq = Series{dftu_series_floordiv_or_zero_scalar(
+            a.handle(), dataframe::i64(0), 0)};
+        CHECK(zq.type() == TypeId::Int64);
+        CHECK(zq.null_count() == 1);  // only the null in
+        CHECK(zq.data<std::int64_t>()[0] == 0);
+        Series zr = Series{dftu_series_mod_or_zero_scalar(
+            Series::flat(TypeId::Int32, unsigned_v, 4).handle(),
+            dataframe::i64(5), 1)};
+        CHECK(zr.type() == TypeId::Int32);
+        CHECK(zr.null_count() == 0);
+        CHECK(zr.data<std::int32_t>()[0] == 1);
+        CHECK(zr.data<std::int32_t>()[2] == 0);
         CHECK(Series::strings(dftu_utils_test::span_of<dstd::StringView>({"x"}))
                   .floordiv(Series::strings(
                       dftu_utils_test::span_of<dstd::StringView>({"y"})))
@@ -1127,6 +1179,28 @@ TEST_SUITE("vec") {
         CHECK(g.columns[0].data<std::int32_t>()[1] == 2);
         CHECK(g.columns[1].data<std::int64_t>()[0] == 90);  // 10+30+50
         CHECK(g.columns[1].data<std::int64_t>()[1] == 60);  // 20+40
+    }
+
+    TEST_CASE("an integer mean is the exact sum over the count, rounded once") {
+        // The sum 9007199254743331 is not a double; its quotient by 21 rounds
+        // once to 0x1.8618618618d0ep+48, and the quotient of the rounded sum
+        // is an ulp off.
+        dstd::Vector<std::int64_t> vals(21, 0);
+        vals[0] = 9007199254743331;
+        const Series v = Series::flat_i64(vals.data(), 21);
+        CHECK(dftu_utils_test::ok(v.mean()) == 0x1.8618618618d0ep+48);
+
+        dstd::Vector<std::int64_t> low{-9007199254744719};
+        low.resize(34, 0);
+        CHECK(dftu_utils_test::ok(Series::flat_i64(low.data(), 34).mean()) ==
+              -0x1.e1e1e1e1e2bd2p+47);
+
+        const dstd::Vector<std::int64_t> keys(21, 7);
+        DataFrame g = group_by(Series::flat_i64(keys.data(), 21), v,
+                               DFTU_REDUCE_MEAN | DFTU_REDUCE_SUM);
+        REQUIRE(g.num_rows() == 1);
+        CHECK(g.columns[1].data<std::int64_t>()[0] == 9007199254743331);
+        CHECK(g.columns[2].data<double>()[0] == 0x1.8618618618d0ep+48);
     }
 
     TEST_CASE("group_by puts every null key in one null group") {
@@ -3685,6 +3759,59 @@ TEST_CASE("slicing a Bool column respects bit packing") {
             const bool got = ((bits[i >> 3] >> (i & 7)) & 1u) != 0;
             CHECK(got == vals[static_cast<std::size_t>(off + i)]);
         }
+    }
+}
+
+TEST_CASE("a column and its slices count their nulls at any bit and length") {
+    constexpr std::int64_t N = 200;
+    dstd::Vector<std::int64_t> values(N, 7);
+    dstd::Vector<std::uint8_t> valid((N + 7) / 8, 0);
+    dstd::Vector<bool> is_valid;
+    std::uint32_t state = 12345;
+    for (std::int64_t i = 0; i < N; ++i) {
+        state = state * 1103515245U + 12345U;
+        const bool ok = ((state >> 16) % 3) != 0;
+        is_valid.push_back(ok);
+        if (ok) valid[static_cast<std::size_t>(i >> 3)] |= 1U << (i & 7);
+    }
+    // Bits past the length hold ones: a count must not read them.
+    for (std::int64_t i = N; i < static_cast<std::int64_t>(valid.size()) * 8;
+         ++i)
+        valid[static_cast<std::size_t>(i >> 3)] |= 1U << (i & 7);
+    auto nulls_in = [&](std::int64_t off, std::int64_t len) {
+        std::int64_t n = 0;
+        for (std::int64_t i = off; i < off + len; ++i)
+            if (!is_valid[static_cast<std::size_t>(i)]) ++n;
+        return n;
+    };
+    for (std::int64_t len = 0; len <= 130; ++len) {
+        dataframe::Series col{dftu_series_new_flat(
+            DFTU_TYPE_INT64, values.data(), len, valid.data())};
+        REQUIRE(col.valid());
+        CHECK(col.null_count() == nulls_in(0, len));
+    }
+    dataframe::Series whole{
+        dftu_series_new_flat(DFTU_TYPE_INT64, values.data(), N, valid.data())};
+    REQUIRE(whole.valid());
+    for (std::int64_t off : {0, 1, 7, 8, 9, 63, 64, 65, 129}) {
+        for (std::int64_t len = 0; len <= 70; ++len) {
+            dataframe::Series part{dftu_series_slice(whole.handle(), off, len)};
+            REQUIRE(part.valid());
+            CHECK(part.null_count() == nulls_in(off, len));
+        }
+    }
+}
+
+TEST_CASE("a column of no row or of a negative length counts no null") {
+    dstd::Vector<std::int8_t> values(16, 7);
+    dstd::Vector<std::uint8_t> valid(2, 0);
+    for (std::int64_t n : {INT64_C(0), INT64_C(-1), INT64_C(-8), INT64_C(-64),
+                           std::numeric_limits<std::int64_t>::min()}) {
+        dftu_series* held = dftu_series_new_flat_borrowed(
+            DFTU_TYPE_INT8, values.data(), n, valid.data(), nullptr, nullptr);
+        REQUIRE(held != nullptr);
+        CHECK(dftu_series_null_count(held) == 0);
+        dftu_series_free(held);
     }
 }
 

@@ -9,16 +9,111 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace dftracer::utils::dataframe {
 
 /// Folds `x` into a running min or max that skips NaN, as Series.min and max
-/// do: a NaN never replaces a number, and a number replaces a NaN.
-inline void fold_min(double& m, double x) noexcept {
-    if (x < m || std::isnan(m)) m = x;
+/// do: a NaN never replaces a number, and a number replaces a NaN. Of -0.0 and
+/// +0.0, which compare equal, the min keeps -0.0 and the max +0.0, so the bits
+/// do not depend on the order of the values. Equal values have equal bits
+/// except for the two zeros, so the min ORs and the max ANDs the bits of equal
+/// values. Of two NaNs both keep the one with the smaller bits, so an all-NaN
+/// run gives the same NaN in any order. Two ordered, unequal values take the
+/// one compare of the plain fold. `T` is float or double.
+template <class T>
+inline T fold_tie(T m, T x, bool is_min) noexcept {
+    static_assert(std::is_floating_point_v<T>);
+    using U = std::conditional_t<sizeof(T) == 8, std::uint64_t, std::uint32_t>;
+    const auto mb = std::bit_cast<U>(m);
+    const auto xb = std::bit_cast<U>(x);
+    if (x == m) return std::bit_cast<T>(is_min ? mb | xb : mb & xb);
+    if (!std::isnan(m)) return m;
+    if (!std::isnan(x)) return x;
+    return std::bit_cast<T>(xb < mb ? xb : mb);
 }
-inline void fold_max(double& m, double x) noexcept {
-    if (x > m || std::isnan(m)) m = x;
+template <class T>
+inline void fold_min(T& m, std::type_identity_t<T> x) noexcept {
+    if (x < m)
+        m = x;
+    else if (!(x > m))
+        m = fold_tie<T>(m, x, true);
+}
+template <class T>
+inline void fold_max(T& m, std::type_identity_t<T> x) noexcept {
+    if (x > m)
+        m = x;
+    else if (!(x < m))
+        m = fold_tie<T>(m, x, false);
+}
+
+/// A float sum that has to pass the largest double on the way is kept in two
+/// parts, `sum` and a scaled part, and read back as `sum + hi * 2^64`.
+inline constexpr double SUM_SCALE_DOWN = 0x1p-64;
+inline constexpr double SUM_SCALE_UP = 0x1p64;
+
+/// `lo + hi * 2^64`, rounded: inf only where that sum passes the largest
+/// double, not where `hi * 2^64` alone does and `lo` brings it back.
+inline double join_wide(double lo, double hi) noexcept {
+    const double up = hi * SUM_SCALE_UP;
+    if (std::isfinite(up)) return lo + up;
+    return (lo * SUM_SCALE_DOWN + hi) * SUM_SCALE_UP;
+}
+
+/// The mean `sum / n` rounded once to the nearest double, ties to even. A
+/// divide of the rounded sum rounds twice, and is an ulp off once the sum
+/// passes 2**53. `n` is not 0.
+inline double rounded_mean(dstd::int128_t sum, std::uint64_t n) noexcept {
+    constexpr dstd::uint128_t EXACT = dstd::uint128_t{1} << 53;
+    const bool negative = sum < 0;
+    const dstd::uint128_t a = negative ? -static_cast<dstd::uint128_t>(sum)
+                                       : static_cast<dstd::uint128_t>(sum);
+    if (a <= EXACT && n <= EXACT) {
+        const double m = static_cast<double>(static_cast<std::uint64_t>(a)) /
+                         static_cast<double>(n);
+        return negative ? -m : m;
+    }
+    // libstdc++ 12 gives std::bit_width the type of its argument.
+    const auto width = [](dstd::uint128_t x) -> int {
+        const auto hi = static_cast<std::uint64_t>(x >> 64);
+        return static_cast<int>(
+            hi != 0 ? 64 + std::bit_width(hi)
+                    : std::bit_width(static_cast<std::uint64_t>(x)));
+    };
+    dstd::uint128_t q = a / n;
+    dstd::uint128_t r = a % n;
+    int scale = 0;
+    // Long division brings in bits until the quotient has 64 or is exact.
+    while (r != 0 && width(q) < 64) {
+        r <<= 1;
+        q <<= 1;
+        if (r >= n) {
+            r -= n;
+            q |= 1;
+        }
+        --scale;
+    }
+    const int shift = width(q) > 53 ? width(q) - 53 : 0;
+    dstd::uint128_t mantissa = q >> shift;
+    if (shift > 0) {
+        const dstd::uint128_t lost = q & ((dstd::uint128_t{1} << shift) - 1);
+        const dstd::uint128_t half = dstd::uint128_t{1} << (shift - 1);
+        if (lost > half || (lost == half && (r != 0 || (mantissa & 1) != 0)))
+            ++mantissa;
+    }
+    const double m =
+        std::ldexp(static_cast<double>(static_cast<std::uint64_t>(mantissa)),
+                   shift + scale);
+    return negative ? -m : m;
+}
+
+/// The mean of a Float32 column from its sum, as pandas has it: the sum and the
+/// count divide as floats. A sum past the largest float divides as doubles, so
+/// a mean that fits a float does not become inf. `n` is not 0.
+inline float float32_mean(double total, std::uint64_t n) noexcept {
+    const auto sum = static_cast<float>(total);
+    if (std::isfinite(sum)) return sum / static_cast<float>(n);
+    return static_cast<float>(total / static_cast<double>(n));
 }
 
 /// Numeric domain a field's values live in. Narrow integer/float types widen
@@ -67,27 +162,6 @@ struct FieldNum {
     }
 };
 
-/// @brief Add @p x to @p sum with the Kahan compensation @p comp, as pandas
-/// groupby sums (pandas/_libs/groupby.pyx group_sum, BSD-3-Clause). With @p f32
-/// the steps round to float32. A non-finite compensation is dropped, so an
-/// infinite sum stays infinite.
-inline void kahan_add(double& sum, double& comp, double x, bool f32) {
-    if (f32) {
-        const auto s = static_cast<float>(sum);
-        const float y = static_cast<float>(x) - static_cast<float>(comp);
-        const float t = s + y;
-        const float lost = t - s - y;
-        comp = std::isfinite(lost) ? static_cast<double>(lost) : 0.0;
-        sum = static_cast<double>(t);
-        return;
-    }
-    const double y = x - comp;
-    const double t = sum + y;
-    comp = t - sum - y;
-    if (!std::isfinite(comp)) comp = 0.0;
-    sum = t;
-}
-
 /// One field's running sufficient statistic: n, sum, min, max and the central
 /// moments about the running mean (cm2 = sum (x - mean)^2, cm3 and cm4
 /// likewise): a complete mergeable summary for
@@ -122,10 +196,14 @@ struct FieldStat {
     double max = 0;
 
     FieldStatDomain domain = FieldStatDomain::F64;
-    /// A Float32 field: `sum` adds in float32, as pandas adds one.
-    bool f32 = false;
+    /// A float sum that passed the largest double on the way: the sum is
+    /// `sum + hi() * 2^64`, with `hi()` kept scaled by 2^-64, and `domain` is
+    /// F64. A merge or a patch sets it (@ref merge_sum); an add into a wide
+    /// stat could pass the largest double again, so the caller avoids one.
+    bool wide = false;
     /// Exact integer sum/min/max, valid only when domain != F64. Stored as
-    /// int64 bit patterns; reinterpreted as uint64 when domain == U64.
+    /// int64 bit patterns; reinterpreted as uint64 when domain == U64. While
+    /// `wide` holds, `esum` has the bits of `hi()`.
     std::int64_t esum = 0;
     std::int64_t emin = 0;
     std::int64_t emax = 0;
@@ -146,12 +224,18 @@ struct FieldStat {
     /// its domain only while ecarry is 0, whatever the order of adds and
     /// merges. Touched only when an add wraps.
     std::int64_t ecarry = 0;
-    /// The Kahan compensation of `sum` over the values added one by one, as
-    /// pandas groupby keeps one. A merge and the serialized state leave it out.
-    double comp = 0;
 
     /// The exact integer sum fits its domain (int64 or uint64).
     bool esum_fits() const { return ecarry == 0; }
+    /// The part of a wide float sum that is kept scaled by 2^-64, else 0.
+    double hi() const { return wide ? std::bit_cast<double>(esum) : 0.0; }
+    void set_hi(double h) {
+        wide = true;
+        esum = std::bit_cast<std::int64_t>(h);
+    }
+    /// The float sum as one double: inf where it passes the largest double.
+    double total() const { return wide ? join_wide(sum, hi()) : sum; }
+
     /// The exact integer sum when it fits, so it does not depend on the order
     /// of adds and merges. Otherwise `sum`.
     double exact_sum() const {
@@ -260,19 +344,20 @@ struct FieldStat {
         fold_min(min, o.min);
         fold_max(max, o.max);
         merge_moments(o);  // reads the pre-merge n and sum of both sides
-        sum += o.sum;
-        comp = 0;          // a merged sum has no row order left to compensate
         n += o.n;
 
         // Exact path: only when both sides share the same integer domain.
         if (domain != o.domain || domain == FieldStatDomain::F64) {
+            merge_sum(o);
             domain = FieldStatDomain::F64;
         } else if (domain == FieldStatDomain::I64) {
+            sum += o.sum;
             ecarry += o.ecarry;
             add_i64(o.esum);
             if (o.emin < emin) emin = o.emin;
             if (o.emax > emax) emax = o.emax;
         } else {  // U64
+            sum += o.sum;
             ecarry += o.ecarry;
             add_u64(std::bit_cast<std::uint64_t>(o.esum));
             if (std::bit_cast<std::uint64_t>(o.emin) <
@@ -282,6 +367,23 @@ struct FieldStat {
                 std::bit_cast<std::uint64_t>(emax))
                 emax = o.emax;
         }
+    }
+
+    /// The float sums of two stats added. Where the plain add passes the
+    /// largest double, both go to the scaled part, so rows that sum to a finite
+    /// value in any order are not read as infinite. An infinite or NaN sum
+    /// stays so.
+    void merge_sum(const FieldStat& o) {
+        const double plain = sum + o.sum;
+        if (std::isfinite(plain) || !std::isfinite(sum) ||
+            !std::isfinite(o.sum)) {
+            sum = plain;
+        } else {
+            const double moved = sum * SUM_SCALE_DOWN + o.sum * SUM_SCALE_DOWN;
+            sum = 0.0;
+            set_hi(hi() + moved);
+        }
+        if (o.wide) set_hi(hi() + o.hi());
     }
 
     /// The centre the moments are taken about, as the pair (hi, lo). A state
@@ -320,8 +422,11 @@ struct FieldStat {
     /// loses them.
     double mean() const {
         if (n == 0) return 0.0;
-        if (domain == FieldStatDomain::F64) return sum / static_cast<double>(n);
-        return static_cast<double>(exact_sum128()) / static_cast<double>(n);
+        if (domain == FieldStatDomain::F64) {
+            const double dn = static_cast<double>(n);
+            return wide ? sum / dn + hi() / dn * SUM_SCALE_UP : sum / dn;
+        }
+        return rounded_mean(exact_sum128(), n);
     }
     /// The exact sum of an integer field: esum plus the wraps counted in
     /// ecarry. Meaningful only when domain != F64.
@@ -393,7 +498,6 @@ struct FieldStat {
     }
 
    private:
-    void add_to_sum(double x) { kahan_add(sum, comp, x, f32); }
     void add_double(double x) {
         if (n == 0) {
             min = max = x;
@@ -409,7 +513,7 @@ struct FieldStat {
             hi = x;      // the first value is the shift
             lo = 0.0;
         }
-        add_to_sum(x);
+        sum += x;
         const double n1 = static_cast<double>(n);
         ++n;
         const double nn = static_cast<double>(n);
@@ -460,7 +564,7 @@ struct FieldStat {
             fold_min(min, x);
             fold_max(max, x);
         }
-        add_to_sum(x);
+        sum += x;
         ++n;
     }
 };

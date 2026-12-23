@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/store/store.h>
+#include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/index.h>
 
 #include <array>
@@ -42,6 +43,48 @@ struct Index::Impl {
     bool is_current();
 };
 
+/// The drops a remove picks inside the publish fence: drop i is the copy of
+/// `scopes[i]` in `namespaces[i]`.
+struct FencedDrops {
+    dstd::Vector<dftracer::utils::store::Namespace> namespaces;
+    dstd::Vector<dftracer::utils::store::ScopeKey> scopes;
+
+    void add(const dftracer::utils::store::Namespace& ns,
+             dftracer::utils::store::ScopeKey scope);
+};
+
+/// The newest declared version of every index namespace that holds a copy of
+/// `scope` in `taken`, registered with `store`.
+dstd::Expected<dstd::Vector<dftracer::utils::store::Namespace>, dstd::Error>
+held_copies(dftracer::utils::store::Store& store,
+            const dftracer::utils::store::Snapshot& taken,
+            const dftracer::utils::store::ScopeKey& scope);
+
+/// Picks the drops from `fenced`, the snapshot of the fence, so a copy that
+/// another process published after the caller looked is still seen.
+using PickDrops = dstd::Expected<void, dstd::Error> (*)(
+    void* context, dftracer::utils::store::Store& store,
+    const dftracer::utils::store::Snapshot& fenced, FencedDrops& drops);
+
+/// The context of resolve_picked().
+struct DropRun {
+    dftracer::utils::store::Store* store = nullptr;
+    PickDrops pick = nullptr;
+    void* context = nullptr;
+    FencedDrops drops;
+};
+
+/// A PublishGroup::resolve that adds the drops which the pick of a DropRun
+/// chooses. The run must outlive the publish.
+dstd::Expected<void, dstd::Error> resolve_picked(
+    void* context, const dftracer::utils::store::Snapshot& fenced,
+    dstd::Vector<dftracer::utils::store::OwnedPublish>& more);
+
+/// Publishes, in one record, the drops that `pick` chooses inside the fence.
+/// No drop is no change.
+coro::CoroTask<dstd::Expected<void, dstd::Error>> drop_in_fence(
+    dftracer::utils::store::Store store, PickDrops pick, void* context);
+
 struct Snapshot::Impl {
     /// Empty when the index has no store directory yet.
     dstd::Optional<dftracer::utils::store::Snapshot> snap;
@@ -65,6 +108,9 @@ struct FileBuild::Impl {
     dstd::Path root;
     dftracer::utils::store::Store store;
     dftracer::utils::store::ScopeKey scope;
+    /// The store build that owns the building copies of this build, so no
+    /// other build of the file adds to them or publishes them.
+    std::uint64_t build_id = 0;
     /// Held by the fold task that puts and stages a spilled run, so two tasks
     /// never write the copies below at once.
     coro::AsyncMutex write_mutex;
@@ -79,14 +125,19 @@ struct FileBuild::Impl {
     bool drop_unwritten = false;
     dstd::Vector<dstd::String> kept;
     /// A written copy stands for the whole file and hides older ones. False
-    /// for a file with no older copies, and for new members of a grown file.
+    /// for new members of a grown file.
     bool replaces_older = true;
+    /// What the written keys add to. Its copies must still be the current ones
+    /// when the build publishes.
+    dstd::Optional<dftracer::utils::store::Snapshot> base;
     /// The first error of a put or a finish, reported by commit.
     dstd::Optional<dstd::Error> error;
     bool committed = false;
 
     Impl(dstd::Path index_root, dftracer::utils::store::Store s,
          dftracer::utils::store::ScopeKey key, const SourceStat& stat);
+    /// Forgets the building copies a commit did not publish.
+    ~Impl();
 
     Copy* copy_of(const dftracer::utils::store::NamespaceSpec& spec);
     Copy* copy_of(store::IndexExtension ext);
@@ -94,7 +145,18 @@ struct FileBuild::Impl {
 
     /// Writes the batches and appends the publish targets of the build.
     static coro::CoroTask<dstd::Expected<void, dstd::Error>> prepare(
-        Impl& build, dstd::Vector<dftracer::utils::store::Publish>& targets);
+        Impl& build,
+        dstd::Vector<dftracer::utils::store::OwnedPublish>& targets);
+    /// Adds the drops of `cleared`, and of the copies a drop_unwritten build
+    /// did not write, from the snapshot of the publish fence. `context` is
+    /// the Impl.
+    static dstd::Expected<void, dstd::Error> resolve_drops(
+        void* context, const dftracer::utils::store::Snapshot& fenced,
+        dstd::Vector<dftracer::utils::store::OwnedPublish>& more);
+    /// The written copies as `base` shows them. Empty with no base.
+    dstd::Expected<dstd::Vector<dftracer::utils::store::internal::ScopeExpect>,
+                   dstd::Error>
+    expected_copies() const;
     static coro::CoroTask<dstd::Expected<void, dstd::Error>> commit_task(
         dstd::SharedPtr<Impl> self);
     static coro::CoroTask<dstd::Vector<dstd::Optional<dstd::Error>>>
@@ -120,6 +182,12 @@ struct IndexAccess {
     static const dftracer::utils::store::Snapshot* store_snapshot(
         const Snapshot& snapshot);
     static const dftracer::utils::store::ScopeKey& scope(const FileRef& file);
+    /// The one rule for a copy written from the file's data: Ready and
+    /// recorded from the members the snapshot holds for `file` (mtime, size
+    /// and hash). A copy with no recorded source is current unless
+    /// `needs_source`.
+    static bool copy_current(const dftracer::utils::store::CopyInfo& info,
+                             const FileRef& file, bool needs_source);
 
     static void put(FileBuild& build,
                     const dftracer::utils::store::NamespaceSpec& spec,

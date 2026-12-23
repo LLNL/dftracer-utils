@@ -44,18 +44,36 @@ void PendingOp::fail(dstd::Error why) noexcept {
 bool PendingOp::park(std::coroutine_handle<> handle, coro::Executor* executor,
                      void* awaiter, coro::detail::ParkCancelFn cancel,
                      coro::detail::ParkNode*& node) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (done_.load(std::memory_order_relaxed)) return false;
-    waiters_.push_back(detail::OpWaiter{handle, executor});
-    // Parked under the lock: the resume of this call takes the same lock, so a
-    // wake that lands here finds the entry.
+    // Registered before the lock: a shutdown holds the registry while it ends
+    // calls, which takes the lock. The end of this call takes the lock too, so
+    // the waiter it resumes finds the entry.
     if (executor != nullptr) node = executor->park(awaiter, cancel);
-    return true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!done_.load(std::memory_order_relaxed)) {
+            waiters_.push_back(detail::OpWaiter{handle, executor});
+            // A cancel between the park and this queue found no entry, so the
+            // end of the suspend sweeps again. Read under the lock: the task
+            // cannot resume, and so cannot end, before the unlock.
+            const coro::detail::ParkOwner owner =
+                coro::detail::current_park_owner();
+            if (node != nullptr && owner.promise != nullptr &&
+                owner.ops->cancel_requested(owner.promise))
+                coro::detail::note_park_after_cancel();
+            return true;
+        }
+    }
+    if (node != nullptr) {
+        executor->unpark(node);
+        node = nullptr;
+    }
+    return false;
 }
 
 bool PendingOp::withdraw(std::coroutine_handle<> handle) noexcept {
-    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-    if (!lock) return false;
+    // Waits for the lock: no holder takes the registry, since park registers
+    // before it locks, so a cancel never misses a waiter that queues now.
+    std::lock_guard<std::mutex> lock(mutex_);
     if (done_.load(std::memory_order_relaxed)) return false;
     for (auto at = waiters_.begin(); at != waiters_.end(); ++at) {
         if (at->handle != handle) continue;

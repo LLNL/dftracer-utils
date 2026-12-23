@@ -210,6 +210,29 @@ TEST_SUITE("RowSetFold") {
         CHECK(fold.entry_count() == 5);
     }
 
+    TEST_CASE("a distinct row set reads a bracket key by its column name") {
+        dstd::StringIntern intern;
+        const dstd::Vector<dstd::String> lines{
+            R"({"ph":1,"name":"r","pid":1,"tid":1,"ts":1,"args":{"a[0]":11,"a":[7]}})",
+            R"({"ph":1,"name":"r","pid":1,"tid":1,"ts":2,"args":{"a[0]":12,"a":[7]}})",
+        };
+        auto events = events_of(lines, intern);
+        trace::index::IndexedRowSet rs;
+        rs.name = "keys";
+        rs.distinct = true;
+        // `a[0]` is the key, a[0] the list item.
+        rs.columns.emplace_back("k", "a\\[0\\]");
+        dstd::Vector<trace::index::IndexedRowSet> sets;
+        sets.push_back(std::move(rs));
+        RowSetFold fold(intern, std::move(sets));
+        ScanUnit unit;
+        unit.file_path = dstd::Path("x");
+        dftu_utils_test::ok(
+            fold.step(FoldBatch{dstd::Span<const FoldEvent>(events), unit}));
+        fold.seal_unit(unit);
+        CHECK(fold.entry_count() == 2);
+    }
+
     TEST_CASE("a fold over budget keeps no rows") {
         dstd::StringIntern intern;
         auto events = events_of(trace_lines(), intern);

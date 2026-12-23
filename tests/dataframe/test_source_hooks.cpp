@@ -596,9 +596,11 @@ TEST_SUITE("batched leaves") {
             run(dftracer::utils::dataframe::collect_all(
                 {keyed("k", log).filter(col(0) > std::int64_t{3}),
                  keyed("k", log).head(2), keyed("k", log)}));
+        // The plan with a head reads its own scan, in order; the others stream
+        // together.
         CHECK(log->opened == 1);
         CHECK(log->batches == 0);
-        CHECK(log->scans == 0);
+        CHECK(log->scans == 1);
         CHECK(ints(out[0], "a") == dstd::Vector<std::int64_t>{4, 5, 6});
         CHECK(out[1].num_rows() == 2);
         CHECK(out[2].num_rows() == 6);
@@ -625,11 +627,12 @@ TEST_SUITE("batched leaves") {
                 {keyed("k", log).filter(col(0) > std::int64_t{3}),
                  keyed("k", log, false).head(2), keyed("k", log),
                  keyed("k", log, false)}));
-        // Two stream together; the two that cannot share one buffered read.
+        // Two stream together; the head reads its own scan, in order, and the
+        // one other that cannot stream reads alone.
         CHECK(log->opened == 1);
         CHECK(log->last_opened == 2);
-        CHECK(log->batches == 1);
-        CHECK(log->last_members == 2);
+        CHECK(log->batches == 0);
+        CHECK(log->scans == 2);
         CHECK(ints(out[0], "a") == dstd::Vector<std::int64_t>{4, 5, 6});
         CHECK(out[1].num_rows() == 2);
         CHECK(out[2].num_rows() == 6);
@@ -651,11 +654,11 @@ TEST_SUITE("batched leaves") {
             run(dftracer::utils::dataframe::collect_all(
                 {keyed("k", log).join(keyed("k", log), {"a"}),
                  keyed("k", log).head(2)}));
-        // The two roots stream; the join's other side is no root, so it
-        // reads on its own.
-        CHECK(log->opened == 1);
-        CHECK(log->last_opened == 2);
-        CHECK(log->batches == 0);
+        // The plan with a head reads its own scan, in order. The join's two
+        // sides share one buffered read, as the join's other side is no root.
+        CHECK(log->opened == 0);
+        CHECK(log->batches == 1);
+        CHECK(log->last_members == 2);
         CHECK(log->scans == 1);
         CHECK(out[0].num_rows() == 6);
         CHECK(out[1].num_rows() == 2);

@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/str_format.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -164,7 +165,7 @@ PyObject* stats_dict(const ExportStats& s) {
 }
 
 // A Python (done, total) callback as a ProgressFn. It fires on a runtime
-// worker, so each call takes the GIL.
+// worker, so each call hands off the run slot and takes the GIL.
 trace::views::ProgressFn progress_from(PyObject* obj) {
     if (!obj || obj == Py_None) return {};
     Py_INCREF(obj);
@@ -174,6 +175,7 @@ trace::views::ProgressFn progress_from(PyObject* obj) {
         PyGILState_Release(g);
     });
     return [cb](std::size_t done, std::size_t total) {
+        dftracer::utils::coro::BlockingRegion block;
         PyGILState_STATE g = PyGILState_Ensure();
         PyObject* r =
             PyObject_CallFunction(cb.get(), "nn", static_cast<Py_ssize_t>(done),
@@ -426,6 +428,13 @@ PyObject* tv_lazy(PyObject* self, PyObject*) {
     });
 }
 
+PyObject* tv_schema_lazy(PyObject* self, PyObject*) {
+    return guard([&] {
+        return python::frame::wrap_lazyframe(
+            LazyFrame(tv_of(self).rescanned().lazy()));
+    });
+}
+
 // _collect_counted(runtime=None) -> (DataFrame, {events_scanned,
 // chunks_scanned, chunks_skipped}): the plan's rows and what its scans did.
 PyObject* tv_collect_counted(PyObject* self, PyObject* args, PyObject* kwds) {
@@ -456,6 +465,48 @@ PyObject* tv_with_lazy(PyObject* self, PyObject* arg) {
     const LazyFrame* lf = python::frame::lazyframe_of(arg);
     if (!lf) return nullptr;
     return build(self, [&](const View& t) { return t.with_lazy(*lf); });
+}
+
+// _name_scan_columns(plan, names, held_only=False, only_missing=False)
+//     -> LazyFrame | None:
+// `plan` with its trace scan naming `names`, or None when the scan cannot.
+// With `only_missing`, only the names that the schema of `plan` lacks are
+// named, and the schema is read only for a plan whose source has columns that
+// it does not declare.
+PyObject* tv_name_scan_columns(PyObject*, PyObject* args) {
+    PyObject* plan = nullptr;
+    PyObject* names_arg = nullptr;
+    int held_only = 0;
+    int only_missing = 0;
+    if (!PyArg_ParseTuple(args, "OO|pp", &plan, &names_arg, &held_only,
+                          &only_missing))
+        return nullptr;
+    const LazyFrame* lf = python::frame::lazyframe_of(plan);
+    if (!lf) return nullptr;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> names;
+    if (!python::core::parse_string_seq(
+            names_arg, "_name_scan_columns expects a sequence of names", names))
+        return nullptr;
+    return guard([&]() -> PyObject* {
+        if (only_missing != 0) {
+            const auto& source =
+                dftracer::utils::dataframe::detail::plan_source(*lf);
+            if (!source || !source->undeclared_columns()) Py_RETURN_NONE;
+            const auto has = lf->schema();
+            names.erase(std::remove_if(names.begin(), names.end(),
+                                       [&](const auto& name) {
+                                           return std::find(has.begin(),
+                                                            has.end(),
+                                                            name) != has.end();
+                                       }),
+                        names.end());
+            if (names.empty()) Py_RETURN_NONE;
+        }
+        auto named = dftracer::utils::trace::views::detail::name_scan_columns(
+            *lf, names, held_only != 0);
+        if (!named) Py_RETURN_NONE;
+        return python::frame::wrap_lazyframe(std::move(*named));
+    });
 }
 
 PyObject* tv_filter(PyObject* self, PyObject* arg) {
@@ -1110,11 +1161,18 @@ PyObject* plugin_results_py(PyObject*, PyObject* host) {
 
 PyMethodDef tv_methods[] = {
     {"lazy", tv_lazy, METH_NOARGS, "The plan as a LazyFrame."},
+    {"_schema_lazy", tv_schema_lazy, METH_NOARGS,
+     "The plan over a new scan source, whose schema reads the index now."},
     {"_collect_counted", DFTRACER_UTILS_PYCFUNCTION(tv_collect_counted),
      METH_VARARGS | METH_KEYWORDS,
      "The plan's rows and the counts of its scans (runs now)."},
     {"with_lazy", tv_with_lazy, METH_O,
      "This scan with `plan` (a LazyFrame over it) as its plan."},
+    {"_name_scan_columns", tv_name_scan_columns, METH_VARARGS | METH_STATIC,
+     "_name_scan_columns(plan, names, held_only=False, only_missing=False) "
+     "-> LazyFrame | None: plan with its trace scan naming the columns names, "
+     "or None when it cannot; held_only names only those the files' catalogs "
+     "list; only_missing names only those the plan's schema lacks."},
     {"filter", tv_filter, METH_O, "Keep events matching a duql predicate."},
     {"duql", tv_duql, METH_VARARGS,
      "duql(text, params) -> the duql pipeline over this view."},

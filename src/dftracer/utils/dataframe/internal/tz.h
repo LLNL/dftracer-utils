@@ -230,7 +230,13 @@ dstd::Result<Zone> load_zone(dstd::StringView name,
                              dstd::Span<const dstd::String> dirs);
 
 /// The zone of `name` from the process-wide cache, loaded on first use from
-/// @ref search_dirs. The Zone lives until the process shuts down.
+/// @ref search_dirs. The Zone lives until the process shuts down. A name of
+/// PATH_MAX bytes or more is refused with a short error at a cost that does not
+/// grow with its size, as @ref load_zone refuses any other name that is not
+/// held: NotFound, or InvalidArgument when its first PATH_MAX bytes hold a
+/// fault or it ends in '/'. The rest of such a name is not read, so a fault
+/// after the first PATH_MAX bytes that is not a trailing '/' gives NotFound: a
+/// check of every byte would cost as much as the name is long.
 dstd::Result<const Zone*> zone(dstd::StringView name);
 
 }  // namespace dftracer::utils::dataframe::tz

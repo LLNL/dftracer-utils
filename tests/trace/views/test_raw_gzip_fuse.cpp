@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <checkpoint_indexer_helpers.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -35,6 +36,7 @@
 #include <trace/views/test_view_common.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <stdexcept>
@@ -83,6 +85,19 @@ dstd::Path create_meta_trace(TestEnvironment& env) {
     dftu_utils_test::compress_file_to_gzip_multimember(pfw.str(), gz, 600);
     dstd::fs::remove(pfw).discard();
     return gz;
+}
+
+// The decompressed bytes of `gz`.
+dstd::String gunzip_text(const dstd::Path& gz) {
+    dstd::String text;
+    gzFile in = gzopen(gz.c_str(), "rb");
+    REQUIRE(in != nullptr);
+    char buf[4096];
+    int n = 0;
+    while ((n = gzread(in, buf, sizeof buf)) > 0)
+        text.append(buf, static_cast<std::size_t>(n));
+    gzclose(in);
+    return text;
 }
 
 // collect() yields a columnar DataFrame; two results are equal when they carry
@@ -320,6 +335,271 @@ TEST_SUITE("RawGzipFuse") {
         const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
         CHECK(dftu_utils_test::pruning_tier_current(
             snapshot, file));  // index built in the dump pass
+    }
+
+    // A cancel predicate takes the streaming path, and supplied sizes skip
+    // the metadata read that builds the members first.
+    TEST_CASE(
+        "View.sink_json with supplied sizes on a first-touch file leaves a "
+        "bloom") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = create_meta_trace(env);
+        std::uint64_t uncompressed = 0;
+        {
+            gzFile in = gzopen(gz.c_str(), "rb");
+            REQUIRE(in != nullptr);
+            char buf[4096];
+            int n = 0;
+            while ((n = gzread(in, buf, sizeof buf)) > 0)
+                uncompressed += static_cast<std::uint64_t>(n);
+            gzclose(in);
+        }
+        // The real count, from an index in another root: a supplied count is
+        // a bound, so a short one would read less than the whole file.
+        std::size_t count = 0;
+        {
+            const dstd::Path probe = determine_index_path(gz, env.dir() / "sp");
+            trace::index::gzip::GzipIndexer indexer(gz, probe);
+            dftu_utils_test::run_coro(
+                [&](coro::Scope&) -> coro::CoroTask<void> {
+                    co_await dftu_utils_test::build_indexer_async(indexer);
+                });
+            const auto built = dftu_utils_test::index_snapshot(probe);
+            count = dftu_utils_test::ok(
+                        trace::index::spans(
+                            built,
+                            dftu_utils_test::require_indexed_file(built, gz)))
+                        .size();
+        }
+        REQUIRE(count > 1);
+        const dstd::Path idx = determine_index_path(gz, env.dir() / "si");
+        REQUIRE_FALSE(dstd::fs::exists(idx).value());
+        ViewFile f;
+        f.file_path = gz;
+        f.index_path = idx;
+        f.uncompressed_size = uncompressed;
+        f.checkpoint_count = count;
+        StringSink out;
+        dftu_utils_test::ok(View::from_files({f})
+                                .phase(Phase::Any)
+                                .cancel_when([] { return false; })
+                                .sink_json(out)
+                                .get());
+        CHECK(out.lines().size() == 22);
+
+        const auto snapshot = dftu_utils_test::index_snapshot(idx);
+        const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
+        CHECK(trace::index::extension_current(
+            snapshot, file, trace::index::store::IndexExtension::Bloom));
+        CHECK(dftu_utils_test::bloom_chunks(snapshot, file, "name") > 0);
+    }
+
+    // A size below the file's bounds the scan: the read the index needs
+    // plans nothing past it, and a fold of that clipped scan publishes nothing.
+    TEST_CASE(
+        "View.sink_json with a clipped size on a first-touch file reads only "
+        "the bound") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = create_meta_trace(env);
+        const dstd::String text = gunzip_text(gz);
+        dstd::Vector<dstd::String> bounded;
+        std::size_t clip = 0;
+        for (int line = 0; line < 10; ++line) {
+            const std::size_t end = text.find('\n', clip);
+            bounded.emplace_back(text.substr(clip, end - clip));
+            clip = end + 1;
+        }
+        const dstd::Path idx = determine_index_path(gz, env.dir() / "ci");
+        REQUIRE_FALSE(dstd::fs::exists(idx).value());
+        ViewFile f;
+        f.file_path = gz;
+        f.index_path = idx;
+        f.uncompressed_size = clip;
+        f.checkpoint_count = 1;
+        StringSink out;
+        dftu_utils_test::ok(View::from_files({f})
+                                .phase(Phase::Any)
+                                .cancel_when([] { return false; })
+                                .sink_json(out)
+                                .get());
+        // The scan reads [0, clip) as one unit, as with no members known.
+        CHECK(out.lines() == bounded);
+        const auto snapshot = dftu_utils_test::index_snapshot(idx);
+        if (const auto file = dftu_utils_test::find_indexed_file(snapshot, gz))
+            CHECK_FALSE(trace::index::extension_current(
+                snapshot, *file, trace::index::store::IndexExtension::Bloom));
+    }
+
+    // A size with no count keeps the size as the bound: the read that fills
+    // the count does not widen it.
+    TEST_CASE(
+        "View.sink_json with a clipped size and no count on a first-touch "
+        "file reads only the bound") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = create_meta_trace(env);
+        const dstd::String text = gunzip_text(gz);
+        dstd::Vector<dstd::String> bounded;
+        std::size_t clip = 0;
+        for (int line = 0; line < 10; ++line) {
+            const std::size_t end = text.find('\n', clip);
+            bounded.emplace_back(text.substr(clip, end - clip));
+            clip = end + 1;
+        }
+        const dstd::Path idx = determine_index_path(gz, env.dir() / "cz");
+        REQUIRE_FALSE(dstd::fs::exists(idx).value());
+        ViewFile f;
+        f.file_path = gz;
+        f.index_path = idx;
+        f.uncompressed_size = clip;
+        f.checkpoint_count = 0;
+        StringSink out;
+        dftu_utils_test::ok(View::from_files({f})
+                                .phase(Phase::Any)
+                                .cancel_when([] { return false; })
+                                .sink_json(out)
+                                .get());
+        CHECK(out.lines() == bounded);
+        const auto snapshot = dftu_utils_test::index_snapshot(idx);
+        if (const auto file = dftu_utils_test::find_indexed_file(snapshot, gz))
+            CHECK_FALSE(trace::index::extension_current(
+                snapshot, *file, trace::index::store::IndexExtension::Bloom));
+    }
+
+    // On a warm file the members skip the metadata read, so the planned
+    // spans are cut to the size, and the cut scan publishes nothing.
+    TEST_CASE(
+        "View.sink_json with a clipped size on a warm file reads only the "
+        "bound") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = create_meta_trace(env);
+        const dstd::String text = gunzip_text(gz);
+        const dstd::Path idx = determine_index_path(gz, env.dir() / "cw");
+        trace::index::gzip::GzipIndexer indexer(gz, idx);
+        dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
+            co_await dftu_utils_test::build_indexer_async(indexer);
+        });
+        const auto before = dftu_utils_test::index_snapshot(idx);
+        const auto file = dftu_utils_test::require_indexed_file(before, gz);
+        const auto spans =
+            dftu_utils_test::ok(trace::index::spans(before, file));
+        REQUIRE(spans.size() > 1);
+        // A bound inside the second chunk, at a line end.
+        const std::size_t clip =
+            text.find('\n', spans[1].uc_offset + spans[1].uc_size / 2) + 1;
+        REQUIRE(clip < spans[1].uc_offset + spans[1].uc_size);
+        const dstd::StringView bounded = dstd::StringView(text).substr(0, clip);
+
+        ViewFile f;
+        f.file_path = gz;
+        f.index_path = idx;
+        f.uncompressed_size = clip;
+        f.checkpoint_count = spans.size();
+        StringSink out;
+        dftu_utils_test::ok(View::from_files({f})
+                                .phase(Phase::Any)
+                                .cancel_when([] { return false; })
+                                .sink_json(out)
+                                .get());
+        CHECK(out.lines().size() == static_cast<std::size_t>(std::count(
+                                        bounded.begin(), bounded.end(), '\n')));
+        CHECK(out.lines().size() < 22);
+
+        const auto after = dftu_utils_test::index_snapshot(idx);
+        CHECK_FALSE(trace::index::extension_current(
+            after, dftu_utils_test::require_indexed_file(after, gz),
+            trace::index::store::IndexExtension::Bloom));
+    }
+
+    // A checkpoint count below the index's plans the chunks it names, as
+    // before, and a fold of that partial scan publishes nothing.
+    TEST_CASE(
+        "View.sink_json with a short checkpoint count on a warm file reads "
+        "the chunks it names") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = create_meta_trace(env);
+        const dstd::String text = gunzip_text(gz);
+        const dstd::Path idx = determine_index_path(gz, env.dir() / "wi");
+        trace::index::gzip::GzipIndexer indexer(gz, idx);
+        dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
+            co_await dftu_utils_test::build_indexer_async(indexer);
+        });
+        const auto before = dftu_utils_test::index_snapshot(idx);
+        const auto file = dftu_utils_test::require_indexed_file(before, gz);
+        const auto spans =
+            dftu_utils_test::ok(trace::index::spans(before, file));
+        REQUIRE(spans.size() > 1);
+        CHECK_FALSE(trace::index::extension_current(
+            before, file, trace::index::store::IndexExtension::Bloom));
+
+        ViewFile f;
+        f.file_path = gz;
+        f.index_path = idx;
+        f.uncompressed_size = text.size();
+        f.checkpoint_count = 1;
+        StringSink out;
+        dftu_utils_test::ok(View::from_files({f})
+                                .phase(Phase::Any)
+                                .cancel_when([] { return false; })
+                                .sink_json(out)
+                                .get());
+        const dstd::StringView first =
+            dstd::StringView(text).substr(spans[0].uc_offset, spans[0].uc_size);
+        CHECK(out.lines().size() == static_cast<std::size_t>(std::count(
+                                        first.begin(), first.end(), '\n')));
+        CHECK(out.lines().size() < 22);
+
+        const auto after = dftu_utils_test::index_snapshot(idx);
+        CHECK_FALSE(trace::index::extension_current(
+            after, dftu_utils_test::require_indexed_file(after, gz),
+            trace::index::store::IndexExtension::Bloom));
+    }
+
+    // A short count with no size keeps the count as the bound: the read
+    // that fills the size does not widen it.
+    TEST_CASE(
+        "View.sink_json with a short checkpoint count and no size on a warm "
+        "file reads the chunks it names") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = create_meta_trace(env);
+        const dstd::String text = gunzip_text(gz);
+        const dstd::Path idx = determine_index_path(gz, env.dir() / "wz");
+        trace::index::gzip::GzipIndexer indexer(gz, idx);
+        dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
+            co_await dftu_utils_test::build_indexer_async(indexer);
+        });
+        const auto before = dftu_utils_test::index_snapshot(idx);
+        const auto file = dftu_utils_test::require_indexed_file(before, gz);
+        const auto spans =
+            dftu_utils_test::ok(trace::index::spans(before, file));
+        REQUIRE(spans.size() > 1);
+
+        ViewFile f;
+        f.file_path = gz;
+        f.index_path = idx;
+        f.uncompressed_size = 0;
+        f.checkpoint_count = 1;
+        StringSink out;
+        dftu_utils_test::ok(View::from_files({f})
+                                .phase(Phase::Any)
+                                .cancel_when([] { return false; })
+                                .sink_json(out)
+                                .get());
+        const dstd::StringView first =
+            dstd::StringView(text).substr(spans[0].uc_offset, spans[0].uc_size);
+        CHECK(out.lines().size() == static_cast<std::size_t>(std::count(
+                                        first.begin(), first.end(), '\n')));
+        CHECK(out.lines().size() < 22);
+
+        const auto after = dftu_utils_test::index_snapshot(idx);
+        CHECK_FALSE(trace::index::extension_current(
+            after, dftu_utils_test::require_indexed_file(after, gz),
+            trace::index::store::IndexExtension::Bloom));
     }
 
     // A metadata record whose string holds a bad byte is still a metadata

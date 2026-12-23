@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_RUNTIME_TASK_HANDLE_H
 
 #include <dftracer/utils/common/typedefs.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -24,6 +25,17 @@ inline void fulfill(dstd::Promise<dstd::Result<void>>& promise,
     promise.set_value(std::move(result));
     future.get().discard();
 }
+
+/// The value of `future`. A worker that waits here hands off its run slot, as
+/// the task it waits for can need that slot.
+template <typename T>
+const T& await_future(const dstd::SharedFuture<T>& future) {
+    if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        coro::BlockingRegion block;
+        future.wait();
+    }
+    return future.get();
+}
 }  // namespace detail
 
 /// Handle to a submitted void task. Non-blocking by default.
@@ -35,8 +47,8 @@ struct TaskHandle {
     common::TaskIndex id{-1};
     dstd::String name;
 
-    dstd::Result<void> get() { return future.get(); }
-    dstd::Result<void> wait() { return future.get(); }
+    dstd::Result<void> get() { return detail::await_future(future); }
+    dstd::Result<void> wait() { return detail::await_future(future); }
     bool done() const {
         return future.wait_for(std::chrono::seconds(0)) ==
                std::future_status::ready;
@@ -57,9 +69,11 @@ struct TypedTaskHandle {
     common::TaskIndex id{-1};
     dstd::String name;
 
-    coro::TaskResult<T> get() { return std::move(*future.get()); }
+    coro::TaskResult<T> get() {
+        return std::move(*detail::await_future(future));
+    }
     dstd::Result<void> wait() {
-        const auto& result = *future.get();
+        const auto& result = *detail::await_future(future);
         if (!result) return dstd::Unexpected<dstd::Error>(result.error());
         return {};
     }

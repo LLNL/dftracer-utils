@@ -15,11 +15,13 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/trace/index/extensions/catalog_fold.h>
 #include <dftracer/utils/trace/index/extensions/json_feeder.h>
 #include <dftracer/utils/trace/index/extensions/zone_bounds.h>
 #include <dftracer/utils/trace/index/schemas/dft/bloom_core.h>
 #include <dftracer/utils/trace/views/fold.h>
 
+#include <atomic>
 #include <cstdint>
 #include <utility>
 
@@ -30,6 +32,15 @@ class FileBuild;
 }  // namespace dftracer::utils::trace::index
 
 namespace dftracer::utils::trace::index::extensions {
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// Called with the file path after write_run staged a run. For tests.
+inline std::atomic<void (*)(dstd::StringView)> g_bloom_run_staged_probe{
+    nullptr};
+/// Called with the file path after finalize found the members it read still
+/// current, before it writes. For tests.
+inline std::atomic<void (*)(dstd::StringView)> g_bloom_checked_probe{nullptr};
+#endif
 
 /// Builds the per-checkpoint pruner index (bloom filters, chunk statistics,
 /// dimension stats, columns) from the events a scan already delivers and writes
@@ -229,6 +240,8 @@ class BloomFold : public trace::views::detail::Fold {
 
     struct FileState {
         dstd::Path index_path;
+        /// The members the scan units read, which finalize stamps.
+        ScanMembers members;
         dstd::Vector<Shape> shapes;
         dstd::HashMap<std::uint64_t, std::uint32_t> shape_ids;
         std::uint32_t last_shape = 0;

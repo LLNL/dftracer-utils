@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -73,12 +74,14 @@ constexpr std::int32_t VIEW_INLINE_BYTES = 12;
 std::int64_t validity_bytes(std::int64_t n) { return (n + 7) / 8; }
 
 std::int64_t count_nulls(const std::uint8_t* validity, std::int64_t n) {
-    if (validity == nullptr) return 0;
-    std::int64_t nulls = 0;
-    for (std::int64_t i = 0; i < n; ++i) {
-        if ((validity[i >> 3] & (1u << (i & 7))) == 0) ++nulls;
-    }
-    return nulls;
+    if (validity == nullptr || n <= 0) return 0;
+    const auto whole = static_cast<std::size_t>(n / 8);
+    auto valid = static_cast<std::int64_t>(
+        dftracer::utils::dstd::bits::popcount_bytes(validity, whole));
+    if (const auto tail = static_cast<unsigned>(n % 8); tail != 0)
+        valid += dftracer::utils::dstd::bits::popcount_u64(validity[whole] &
+                                                           ((1U << tail) - 1U));
+    return n - valid;
 }
 
 // Gives `col` its own copy of the `n`-bit validity bitmap, when there is one.

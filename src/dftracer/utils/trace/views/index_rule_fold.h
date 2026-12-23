@@ -78,6 +78,7 @@ class IndexRuleFold : public UnitlessFold {
     AggEventFolder folder_;
     dftracer::utils::dataframe::AggStatePtr state_;
     duql::ValueMap qmap_;
+    dstd::String qkeys_;
 };
 
 }  // namespace dftracer::utils::trace::views::detail

@@ -15,6 +15,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
+#include <dftracer/utils/trace/views/row_id_pack.h>
 #include <dftracer/utils/trace/views/view_plan.h>
 
 #include <atomic>
@@ -40,7 +41,8 @@ std::uint64_t morsel_bytes(const dataframe::Morsel& m);
 /// of a shared session scan: it keeps only the events that plan's phase and
 /// query select, as its own scan would. An `ordered` fold stamps each morsel's
 /// batch_index with its unit's seq and ends each unit with an empty morsel of
-/// that seq, so the consumer can hand rows out in unit order.
+/// that seq, so the consumer can hand rows out in unit order; an unordered
+/// fold numbers each morsel's rows instead (Morsel::row_id).
 class StreamRowFold : public Fold {
    public:
     StreamRowFold(
@@ -52,7 +54,9 @@ class StreamRowFold : public Fold {
         dstd::SharedPtr<const ViewPlan> branch = nullptr,
         dstd::SharedPtr<const std::atomic<bool>> dropped = nullptr,
         bool by_path = false, bool ordered = false,
-        dstd::SharedPtr<const JsonColumns> json = nullptr)
+        dstd::SharedPtr<const JsonColumns> json = nullptr,
+        dstd::Vector<dstd::String> named = {},
+        dstd::Vector<dstd::String> scalar = {})
         : channel_(std::move(channel)),
           budget_(std::move(budget)),
           intern_(std::move(intern)),
@@ -65,6 +69,9 @@ class StreamRowFold : public Fold {
           by_path_(by_path),
           ordered_(ordered),
           json_(std::move(json)),
+          named_(select_.empty() ? std::move(named)
+                                 : dstd::Vector<dstd::String>{}),
+          scalar_(std::move(scalar)),
           guard_(channel_.get()) {}
 
     bool accepts(const ScanShape&) const override { return true; }
@@ -81,6 +88,12 @@ class StreamRowFold : public Fold {
 
     dstd::Vector<dstd::String> extra_captures() const override {
         dstd::Vector<dstd::String> fields = select_;
+        // An arg the scan names `args.k` is captured by its key, as a query
+        // names it; captured as `args.k` it would come as one more column.
+        for (const dstd::String& n : named_)
+            fields.push_back(!by_path_ && n.starts_with("args.")
+                                 ? arg_key_of(dstd::StringView(n).substr(5))
+                                 : n);
         if (branch_ && branch_->query)
             for (dstd::StringView f : branch_->query->fields())
                 fields.emplace_back(f);
@@ -90,7 +103,8 @@ class StreamRowFold : public Fold {
     dstd::UniquePtr<Fold> slice() const override {
         return dstd::make_unique<StreamRowFold>(
             channel_, budget_, intern_, select_, time_scale_, keep_metadata_,
-            emit_dyn_, branch_, dropped_, by_path_, ordered_, json_);
+            emit_dyn_, branch_, dropped_, by_path_, ordered_, json_, named_,
+            scalar_);
     }
 
     dstd::Result<void> step(const FoldBatch& batch) override;
@@ -133,8 +147,14 @@ class StreamRowFold : public Fold {
     dstd::SharedPtr<const std::atomic<bool>> dropped_;
     bool by_path_;
     bool ordered_;
+    std::size_t unit_seq_ = static_cast<std::size_t>(-1);
+    std::size_t unit_rows_ = 0;
     dstd::SharedPtr<const JsonColumns> json_;
+    // The columns an empty select still reads whole by name.
+    dstd::Vector<dstd::String> named_;
+    dstd::Vector<dstd::String> scalar_;
     duql::ValueMap qmap_;
+    dstd::String qkeys_;
     coro::UnboundedChannel<dataframe::Morsel>::ProducerGuard guard_;
 
     // Indices of the batch events the filter keeps, reused across step() calls

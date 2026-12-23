@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/internal/errors.h>
+#include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -39,17 +40,6 @@ constexpr ScanOp SCAN_OPS[] = {
     {"dftu.series.diff", false, Carry::Input},
     {"dftu.series.shift", false, Carry::Input},
 };
-
-std::int64_t scalar_to_i64(const dftu_scalar& s) {
-    switch (s.kind) {
-        case DFTU_SCALAR_TAG_F64:
-            return static_cast<std::int64_t>(s.value.d);
-        case DFTU_SCALAR_TAG_U64:
-            return static_cast<std::int64_t>(s.value.u);
-        default:
-            return s.value.i;
-    }
-}
 
 // Runs the series op on each morsel of one column with the carried rows in
 // front, then drops them from the result. The op runs on the real kernel, so
@@ -227,19 +217,23 @@ CursorResult make_column_scan(dstd::UniquePtr<Cursor>& in,
     if (scan == std::end(SCAN_OPS) || !args.strings_at(3).front().empty())
         return no_cursor();
     const dstd::String& column = args.strings_at(1).front();
-    const int at = column_index_of(sch, column);
-    const auto field =
-        std::find_if(in_fields.begin(), in_fields.end(),
-                     [&](const Field& f) { return f.name == column; });
+    // The op writes the last column of a repeated name, as it does whole.
+    const auto last = std::find(sch.rbegin(), sch.rend(), column);
     NumClass cls = NumClass::Signed;
-    if (at < 0 || field == in_fields.end() || !num_class(field->type.id, cls) ||
+    if (last == sch.rend()) return no_cursor();
+    const int at = static_cast<int>(sch.rend() - last) - 1;
+    const Field& field = in_fields[static_cast<std::size_t>(at)];
+    if (!num_class(field.type.id, cls) ||
         (scan->integers_only && cls == NumClass::Float))
         return no_cursor();
     std::int64_t shift = 0;
     std::int64_t keep = 0;
     if (series_op == "dftu.series.shift") {
-        shift = scalar_to_i64(args.scalar_at(4));
-        if (shift < 0 || shift > NATIVE_SHIFT_MAX) return no_cursor();
+        // A shift that is not an integer is refused by the op, not read here.
+        const auto periods = option_i64(args.scalar_at(4));
+        if (!periods || *periods < 0 || *periods > NATIVE_SHIFT_MAX)
+            return no_cursor();
+        shift = *periods;
         keep = shift;
     } else if (series_op == "dftu.series.diff") {
         keep = 1;

@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <utility>
 
 namespace dftracer::utils::trace::views {
@@ -275,6 +276,14 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
         dstd::UniquePtr<dftracer::utils::dstd::StringIntern> intern;
         dstd::UniquePtr<dftracer::utils::dstd::InternCache> cache;
         dstd::UniquePtr<detail::FoldEventBuffer> events;
+        detail::DecodeHints hints;
+        // Where each scan unit's events start in `events`; a worker takes
+        // units in any order, so finalize puts them back in unit order.
+        struct Run {
+            std::size_t unit;
+            std::size_t begin;
+        };
+        dstd::Vector<Run> runs;
     };
     auto slots = dstd::make_shared<dstd::Vector<dstd::SharedPtr<Slot>>>();
     auto select = dstd::make_shared<dstd::Vector<dstd::String>>(bp.select);
@@ -289,18 +298,22 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
     auto make_consumer = [slots, by_path, keep_metadata, record_schema]() {
         auto slot = dstd::make_shared<Slot>();
         slots->push_back(slot);
-        return [slot, by_path, keep_metadata, record_schema](json::Value& jv,
-                                                             dstd::StringView) {
+        return [slot, by_path, keep_metadata, record_schema](
+                   json::Value& jv, dstd::StringView, std::size_t unit) {
+            if (slot->runs.empty() || slot->runs.back().unit != unit)
+                slot->runs.push_back({unit, slot->events->size()});
             detail::FoldEvent& fe = slot->events->append();
             if (by_path)
-                detail::decode_record_into(
-                    fe, jv, *slot->intern,
-                    {.capture_schema = false, .record_schema = record_schema},
-                    slot->cache.get());
+                detail::decode_record_into(fe, jv, *slot->intern,
+                                           {.capture_schema = false,
+                                            .record_schema = record_schema,
+                                            .hints = &slot->hints},
+                                           slot->cache.get());
             else
                 detail::extract_fold_event_into(fe, jv, *slot->intern,
                                                 /*needs_args=*/true,
-                                                slot->cache.get());
+                                                slot->cache.get(), nullptr,
+                                                false, &slot->hints);
             if (fe.phase == RecordPhase::Unknown ||
                 (!keep_metadata && fe.phase == RecordPhase::Metadata))
                 slot->events->discard_last();
@@ -308,21 +321,47 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
     };
     auto finalize = [slots, select, out, time_scale,
                      by_path]() -> dstd::Result<void> {
+        // The rows of each unit, as a view of its worker's frame.
+        struct Piece {
+            std::size_t unit;
+            std::size_t slot;
+            std::size_t begin;
+            dataframe::DataFrame rows;
+        };
         dstd::Vector<dataframe::DataFrame> frames;
+        dstd::Vector<Piece> pieces;
         frames.reserve(slots->size());
         for (const auto& s : *slots) {
-            if (!s->events->empty())
+            if (!s->events->empty()) {
+                const std::size_t total = s->events->size();
                 frames.push_back(detail::build_row_frame(s->events->events(),
                                                          *s->intern, *select,
                                                          time_scale, by_path));
+                for (std::size_t r = 0; r < s->runs.size(); ++r) {
+                    const std::size_t end =
+                        r + 1 < s->runs.size() ? s->runs[r + 1].begin : total;
+                    if (end == s->runs[r].begin) continue;
+                    pieces.push_back(
+                        {s->runs[r].unit, frames.size() - 1, s->runs[r].begin,
+                         frames.back().slice(
+                             static_cast<std::int64_t>(s->runs[r].begin),
+                             static_cast<std::int64_t>(end -
+                                                       s->runs[r].begin))});
+                }
+            }
             s->cache.reset();
             s->events.reset();
             s->intern.reset();
         }
         if (frames.empty()) return {};  // out stays an empty frame
+        std::sort(pieces.begin(), pieces.end(),
+                  [](const Piece& a, const Piece& b) {
+                      return std::tie(a.unit, a.slot, a.begin) <
+                             std::tie(b.unit, b.slot, b.begin);
+                  });
         dstd::Vector<const dataframe::DataFrame*> parts;
-        parts.reserve(frames.size());
-        for (const auto& f : frames) parts.push_back(&f);
+        parts.reserve(pieces.size());
+        for (const Piece& p : pieces) parts.push_back(&p.rows);
         // Slots discover different args, so union their schemas.
         auto joined = dataframe::concat(parts, dataframe::ConcatHow::Diagonal);
         if (!joined) return joined.error();
@@ -337,13 +376,12 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
         detail::keep_session_error(*state_, eq.error());
         return {};
     }
-    if (*eq)
-        detail::add_fold_branch(*state_, std::move(**eq),
-                                std::move(make_consumer), std::move(finalize),
-                                keep_metadata);
-    else
-        detail::add_fold_branch(*state_, std::move(make_consumer),
-                                std::move(finalize), keep_metadata);
+    detail::BranchHooks hooks;
+    hooks.wants_metadata = keep_metadata;
+    if (*eq) hooks.predicate = std::move(**eq);
+    hooks.make_unit_consumer = std::move(make_consumer);
+    hooks.finalize = std::move(finalize);
+    detail::add_branch(*state_, std::move(hooks));
     return {out, executed_};
 }
 
@@ -388,18 +426,20 @@ bool ViewSession::add_containment_branch(
         auto cache =
             dstd::make_shared<dftracer::utils::dstd::InternCache>(*intern);
         auto scratch = dstd::make_shared<detail::FoldEvent>();
-        return [intern, cache, spec, rows, scratch, by_path, record_schema](
-                   json::Value& jv, dstd::StringView) {
+        auto hints = dstd::make_shared<detail::DecodeHints>();
+        return [intern, cache, spec, rows, scratch, hints, by_path,
+                record_schema](json::Value& jv, dstd::StringView) {
             detail::FoldEvent& fe = *scratch;
             if (by_path)
-                detail::decode_record_into(
-                    fe, jv, *intern,
-                    {.capture_schema = false, .record_schema = record_schema},
-                    cache.get());
+                detail::decode_record_into(fe, jv, *intern,
+                                           {.capture_schema = false,
+                                            .record_schema = record_schema,
+                                            .hints = hints.get()},
+                                           cache.get());
             else
-                detail::extract_fold_event_into(fe, jv, *intern,
-                                                spec->needs_args, cache.get(),
-                                                &spec->nested_captures);
+                detail::extract_fold_event_into(
+                    fe, jv, *intern, spec->needs_args, cache.get(),
+                    &spec->nested_captures, false, hints.get());
             detail::ContainmentRow r;
             if (detail::containment_row(fe, *spec, *intern, r))
                 rows->push_back(r);
@@ -1250,6 +1290,15 @@ View View::count_scans(dstd::SharedPtr<ScanCounter> counter) const {
         detail::scan::count_scans(plan_, std::move(counter));
     return View(next, dataframe::detail::rebase(
                           lf_, dstd::make_shared<ViewSource>(next)));
+}
+
+View View::rescanned() const {
+    const auto* src = dynamic_cast<const ViewSource*>(
+        dataframe::detail::plan_source(lf_).get());
+    if (!src || src->output() != TraceOutput::Events) return *this;
+    return View(plan_,
+                dataframe::detail::rebase(
+                    lf_, dstd::make_shared<ViewSource>(src->scan_plan())));
 }
 
 View View::memory_budget(std::uint64_t bytes) const {

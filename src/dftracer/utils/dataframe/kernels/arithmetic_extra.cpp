@@ -17,8 +17,9 @@
 #include <type_traits>
 
 // floordiv, mod and pow (Python semantics: floor toward -inf, a remainder with
-// the divisor's sign; a zero divisor is null, except that a float floor
-// division by zero gives numpy's and pandas' inf or NaN), ffill / bfill, and
+// the divisor's sign; a zero divisor is null, or 0 in the _or_zero forms,
+// except that a float floor division by zero gives numpy's and pandas' inf or
+// NaN), ffill / bfill, and
 // the String -> number parse cast. The result takes numpy's type (Int8 for
 // two Bool columns); the loop runs over Int64, Uint64, Float64 or Float32 (for
 // Float32 and Float16, as numpy's half loops compute in float) and the result
@@ -29,6 +30,10 @@ namespace dftracer::utils::dataframe {
 namespace {
 
 enum class ExtraOp { FloorDiv, Mod, Pow };
+
+// What an integer floor division or remainder by zero gives: null, or 0 as
+// pandas' nullable integer arrays give.
+enum class ZeroDivisor { Null, Zero };
 
 dftu_series* alloc_flat(TypeId type, std::int64_t n) {
     auto* out = new dftu_series();
@@ -107,7 +112,8 @@ dftu_series* to(const dftu_series* v, TypeId t) {
 // null.
 template <class T, class GetB, class NullB>
 void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
-               ExtraOp op, bool may_null, GetB bv, NullB b_null) {
+               ExtraOp op, ZeroDivisor zero, bool may_null, GetB bv,
+               NullB b_null) {
     const auto* pa = reinterpret_cast<const T*>(fa.data.data());
     auto* po = reinterpret_cast<T*>(writable(out.data));
     std::uint8_t* valid = nullptr;
@@ -125,6 +131,10 @@ void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
                 valid[i >> 3] &= static_cast<std::uint8_t>(~(1u << (i & 7)));
                 ++k;
             };
+            // The cell already holds 0.
+            auto by_zero = [&](std::int64_t i) {
+                if (zero == ZeroDivisor::Null) null_at(i);
+            };
             for (std::int64_t i = lo; i < hi; ++i) {
                 po[i] = T{};
                 if (may_null && (!own_valid(fa, i) || b_null(i))) {
@@ -138,20 +148,20 @@ void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
                     if (op == ExtraOp::Pow)
                         po[i] = pow_u(x, y);
                     else if (y == 0)
-                        null_at(i);
+                        by_zero(i);
                     else
                         po[i] = op == ExtraOp::FloorDiv ? x / y : x % y;
                 } else if constexpr (std::is_same_v<T, std::int64_t>) {
                     switch (op) {
                         case ExtraOp::FloorDiv:
                             if (y == 0)
-                                null_at(i);
+                                by_zero(i);
                             else
                                 po[i] = floordiv_i(x, y);
                             break;
                         case ExtraOp::Mod:
                             if (y == 0)
-                                null_at(i);
+                                by_zero(i);
                             else
                                 po[i] = mod_i(x, y);
                             break;
@@ -186,7 +196,7 @@ void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
 
 // The loop over two columns of the loop type `t` into a new column of `t`.
 dftu_series* extra_columns(const dftu_series& fa, const dftu_series& fb,
-                           TypeId t, ExtraOp op) {
+                           TypeId t, ExtraOp op, ZeroDivisor zero) {
     const std::int64_t n = fa.length;
     dftu_series* out = alloc_flat(t, n);
     // A divisor column may hold a zero anywhere, so the bitmap is always
@@ -196,7 +206,7 @@ dftu_series* extra_columns(const dftu_series& fa, const dftu_series& fb,
         using T = decltype(tag);
         const auto* pb = reinterpret_cast<const T*>(fb.data.data());
         run_extra<T>(
-            fa, *out, n, op, true, [pb](std::int64_t i) { return pb[i]; },
+            fa, *out, n, op, zero, true, [pb](std::int64_t i) { return pb[i]; },
             b_null);
     };
     if (t == TypeId::Int64)
@@ -218,8 +228,8 @@ dftu_series* as_result(dftu_series* out, TypeId result) {
     return cast;
 }
 
-dftu_series* extra_binop(const dftu_series* a, const dftu_series* b,
-                         ExtraOp op) {
+dftu_series* extra_binop(const dftu_series* a, const dftu_series* b, ExtraOp op,
+                         ZeroDivisor zero) {
     if (!a || !b || a->length != b->length) return nullptr;
     const auto operand = [](TypeId t) {
         return is_arithmetic_type(t) || t == TypeId::Bool;
@@ -230,7 +240,8 @@ dftu_series* extra_binop(const dftu_series* a, const dftu_series* b,
     const TypeId t = loop_type(result);
     dftu_series* fa = to(a, t);
     dftu_series* fb = to(b, t);
-    dftu_series* out = fa && fb ? extra_columns(*fa, *fb, t, op) : nullptr;
+    dftu_series* out =
+        fa && fb ? extra_columns(*fa, *fb, t, op, zero) : nullptr;
     if (fa) dftu_series_free(fa);
     if (fb) dftu_series_free(fb);
     return as_result(out, result);
@@ -241,7 +252,7 @@ dftu_series* extra_binop(const dftu_series* a, const dftu_series* b,
 // Float64. The divisor is a constant, so the loop needs no broadcast column
 // and, with a non-zero divisor over a column without nulls, no bitmap.
 dftu_series* extra_scalar(const dftu_series* a, dftu_scalar s, ExtraOp op,
-                          bool reverse) {
+                          ZeroDivisor zero, bool reverse) {
     if (!a || !(is_arithmetic_type(a->type) || a->type == TypeId::Bool))
         return nullptr;
     if (s.kind != DFTU_SCALAR_TAG_F64 && s.kind != DFTU_SCALAR_TAG_I64 &&
@@ -276,18 +287,19 @@ dftu_series* extra_scalar(const dftu_series* a, dftu_scalar s, ExtraOp op,
             // runs over a constant column.
             auto* p = reinterpret_cast<T*>(writable(out->data));
             for (std::int64_t i = 0; i < n; ++i) p[i] = y;
-            dftu_series* r = extra_columns(*out, *fa, t, op);
+            dftu_series* r = extra_columns(*out, *fa, t, op, zero);
             dftu_series_free(out);
             out = r;
             return;
         }
         const bool may_null =
             has_nulls ||
-            (std::is_integral_v<T> && y == T{0} && op != ExtraOp::Pow) ||
+            (std::is_integral_v<T> && y == T{0} && op != ExtraOp::Pow &&
+             zero == ZeroDivisor::Null) ||
             (std::is_same_v<T, std::int64_t> && op == ExtraOp::Pow) ||
             (!std::is_integral_v<T> && y == T{0} && op == ExtraOp::Mod);
         run_extra<T>(
-            *fa, *out, n, op, may_null, [y](std::int64_t) { return y; },
+            *fa, *out, n, op, zero, may_null, [y](std::int64_t) { return y; },
             [](std::int64_t) { return false; });
     };
     if (t == TypeId::Int64)
@@ -329,29 +341,21 @@ dftu_series* fill_along(const dftu_series* in, bool forward) {
 
 }  // namespace
 
-Series floordiv(const Series& a, const Series& b) {
-    return Series{dftu_series_floordiv(a.handle(), b.handle())};
-}
-Series mod(const Series& a, const Series& b) {
-    return Series{dftu_series_mod(a.handle(), b.handle())};
-}
-Series pow(const Series& a, const Series& b) {
-    return Series{dftu_series_pow(a.handle(), b.handle())};
-}
 Series ffill(const Series& v) { return Series{dftu_series_ffill(v.handle())}; }
 Series bfill(const Series& v) { return Series{dftu_series_bfill(v.handle())}; }
 
 }  // namespace dftracer::utils::dataframe
 
-#define DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(name, op)                  \
+#define DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(name, op, zero)            \
     dftu_series* dftu_series_##name(const dftu_series* a,            \
                                     const dftu_series* b) {          \
         DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name(flat_a, b)); \
         DFTU_FLAT_OPERAND(b, flat_b, dftu_series_##name(a, flat_b)); \
         return dftracer::utils::dataframe::extra_binop(              \
-            a, b, dftracer::utils::dataframe::ExtraOp::op);          \
+            a, b, dftracer::utils::dataframe::ExtraOp::op,           \
+            dftracer::utils::dataframe::ZeroDivisor::zero);          \
     }
-#define DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(name, op)                         \
+#define DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(name, op, zero)                   \
     dftu_series* dftu_series_##name##_scalar(                               \
         const dftu_series* a, dftu_scalar s, std::int32_t reverse) {        \
         DFTU_PER_CHUNK(a, dftu_series_##name##_scalar, s, reverse);         \
@@ -360,15 +364,20 @@ Series bfill(const Series& v) { return Series{dftu_series_bfill(v.handle())}; }
         DFTU_FLAT_OPERAND(a, flat_a,                                        \
                           dftu_series_##name##_scalar(flat_a, s, reverse)); \
         return dftracer::utils::dataframe::extra_scalar(                    \
-            a, s, dftracer::utils::dataframe::ExtraOp::op, reverse != 0);   \
+            a, s, dftracer::utils::dataframe::ExtraOp::op,                  \
+            dftracer::utils::dataframe::ZeroDivisor::zero, reverse != 0);   \
     }
 
-DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(floordiv, FloorDiv)
-DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(mod, Mod)
-DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(pow, Pow)
-DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(floordiv, FloorDiv)
-DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(mod, Mod)
-DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(pow, Pow)
+DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(floordiv, FloorDiv, Null)
+DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(mod, Mod, Null)
+DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(pow, Pow, Null)
+DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(floordiv_or_zero, FloorDiv, Zero)
+DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(mod_or_zero, Mod, Zero)
+DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(floordiv, FloorDiv, Null)
+DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(mod, Mod, Null)
+DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(pow, Pow, Null)
+DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(floordiv_or_zero, FloorDiv, Zero)
+DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(mod_or_zero, Mod, Zero)
 
 #undef DFTRACER_UTILS_EXTRA_COLUMN_ENTRY
 #undef DFTRACER_UTILS_EXTRA_SCALAR_ENTRY

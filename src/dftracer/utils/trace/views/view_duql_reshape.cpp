@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/fields.h>
+#include <dftracer/utils/duql/path_join.h>
 #include <dftracer/utils/duql/pipeline.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/plain_cell_text.h>
@@ -440,6 +441,7 @@ duql::PipelineItem Applier::column_item(dstd::StringView name) {
     f.base = dstd::String(name);
     f.steps.push_back({dstd::String(name), false, dstd::nullopt});
     f.neg_at = 1;
+    f.join = duql::make_path_join(f.base);
     return {dstd::String(name),
             dstd::make_shared<const duql::Term>(duql::Term{std::move(f)}),
             dstd::String(name)};

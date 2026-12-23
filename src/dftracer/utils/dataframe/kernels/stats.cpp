@@ -882,6 +882,8 @@ void null_windows(const Series& v, std::int64_t nulls, std::int64_t window,
                   dstd::Vector<std::uint8_t>& valid) {
     if (nulls == 0) return;
     const std::int64_t n = v.length();
+    // A longer window is as full as this one: never.
+    window = std::min(window, n + 1);
     std::int64_t last_null = -window;
     for (std::int64_t i = 0; i < n; ++i) {
         if (cell_is_null(v.handle(), i)) last_null = i;
@@ -974,7 +976,7 @@ Series rolling(const Series& v, std::int64_t window, RollingOp op) {
     res->data = new_buffer(static_cast<std::size_t>(n) * sizeof(double));
     double* out = reinterpret_cast<double*>(writable(res->data));
     constexpr std::int64_t GRAIN_ROWS = std::int64_t{1} << 16;
-    const std::int64_t grain = std::max(GRAIN_ROWS, window * 4);
+    const std::int64_t grain = std::max(GRAIN_ROWS, std::min(window, n) * 4);
     if (op == RollingOp::Sum || op == RollingOp::Mean) {
         parallel_for(n, grain, [&](std::int64_t b, std::int64_t e) {
             // Kahan-compensated adds and removes, as pandas' rolling sum:
@@ -1093,7 +1095,7 @@ Series rolling_window(const Series& v, std::int64_t window, Agg agg,
     if (parallel_backend_installed() && rows > GRAIN) {
         parallel_for(rows, GRAIN, [&](std::int64_t b, std::int64_t e) {
             dstd::Vector<double> buf;
-            buf.reserve(static_cast<std::size_t>(window));
+            buf.reserve(static_cast<std::size_t>(std::min(window, n)));
             for (std::int64_t i = begin + b; i < begin + e; ++i) {
                 buf.clear();
                 for (std::int64_t j = i - window + 1; j <= i; ++j)
@@ -1103,7 +1105,7 @@ Series rolling_window(const Series& v, std::int64_t window, Agg agg,
         });
     } else {
         dstd::Vector<double> buf;
-        buf.reserve(static_cast<std::size_t>(window));
+        buf.reserve(static_cast<std::size_t>(std::min(window, n)));
         for (std::int64_t i = begin; i < n; ++i) {
             buf.clear();
             for (std::int64_t j = i - window + 1; j <= i; ++j)

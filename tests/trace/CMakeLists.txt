@@ -39,6 +39,8 @@ set(TRACE_TEST_SOURCES
     views/test_view_lazy.cpp
     views/test_view_stream_rows.cpp
     views/test_row_build.cpp
+    views/test_row_id_pack.cpp
+    views/test_plan_resolver_race.cpp
     views/test_dynamic_prune.cpp
     views/test_metadata_query.cpp
     views/test_field_filter.cpp

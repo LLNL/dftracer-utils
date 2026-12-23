@@ -8,8 +8,10 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
+#include <dftracer/utils/runtime/spawn_detached.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
 
@@ -116,5 +118,27 @@ TEST_SUITE("BlockingHandoff") {
 
         CHECK(reached.load() == 1);
         CHECK(settle(exec, 2));
+    }
+
+    TEST_CASE("a worker that waits for every task lets those tasks run") {
+        // Before `rt`, which joins the worker that still uses them.
+        std::atomic<bool> inner_ran{false};
+        dstd::Promise<void> ended;
+        Runtime rt(1);
+        REQUIRE(rt.threads() == 1);
+        auto inner = [&]() -> coro::CoroTask<void> {
+            inner_ran.store(true);
+            co_return;
+        };
+        // Not tracked by `rt`, so its wait does not wait for itself.
+        auto outer = [&]() -> coro::CoroTask<void> {
+            rt.submit(inner(), "inner");
+            rt.wait_all();
+            ended.set_value();
+            co_return;
+        };
+        REQUIRE(spawn_detached(rt.executor(), outer()));
+        ended.get_future().wait();
+        CHECK(inner_ran.load());
     }
 }

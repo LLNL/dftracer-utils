@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/variant.h>
@@ -44,6 +45,11 @@ struct ColumnSpec {
     bool by_path = false;
     /// Columns delivered as JSON, so every batch agrees with the schema.
     dstd::SharedPtr<const JsonColumns> json;
+    /// With an empty `select`, select tokens of columns read whole by name
+    /// after every column, so a named list or object comes as one column.
+    dstd::Span<const dstd::String> named;
+    /// Of `named`, the columns that read a list or object value as null.
+    dstd::Span<const dstd::String> scalar;
 };
 
 /// Materialize `events` into columns: build_row_frame's order for

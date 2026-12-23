@@ -62,8 +62,9 @@ struct ReadConfig {
     /// is set.
     dstd::String query;
 
-    /// When true, the query is used only for chunk-level pruning via
-    /// the index. Per-line filtering is skipped (caller handles it).
+    /// When true, @ref read_lines uses the query only for chunk-level pruning
+    /// via the index and skips per-line filtering (the caller filters).
+    /// @ref read_json always filters each line.
     bool chunk_prune_only = false;
 
     /// When true, the reader skips its own chunk pruner pass entirely and

@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -279,5 +280,58 @@ TEST_CASE("typed set_union merges with a serialized partial") {
         auto d = list_cell<std::int64_t>(direct, r);
         CHECK(m == d);
         CHECK(std::is_sorted(m.begin(), m.end()));
+    }
+}
+
+TEST_CASE("agg_merge refuses a typed and an untyped set_union partial") {
+    dstd::Vector<std::int64_t> k{0, 1}, v{10, 20};
+    Series key = Series::flat_i64(k.data(), 2);
+    Series val = Series::flat_i64(v.data(), 2);
+    dstd::Vector<const Series*> vals{&val};
+    for (const double typed_first : {0.0, 1.0}) {
+        auto first = dataframe::agg_new(dstd::Vector<dataframe::AggSpec>{
+            {dataframe::AggOp::SetUnion, 0, "su", typed_first}});
+        auto second = dataframe::agg_new(dstd::Vector<dataframe::AggSpec>{
+            {dataframe::AggOp::SetUnion, 0, "su", 1.0 - typed_first}});
+        dftu_utils_test::ok(dataframe::agg_accumulate(*first, key, vals, 0, 1));
+        dftu_utils_test::ok(
+            dataframe::agg_accumulate(*second, key, vals, 1, 2));
+        dataframe::agg_merge(*first, *second);
+        const dstd::Result<void> checked = dataframe::agg_check(*first);
+        REQUIRE(!checked.has_value());
+        CHECK(dstd::StringView(checked.error().message())
+                  .find("typed in one partial and untyped") !=
+              dstd::StringView::npos);
+    }
+}
+
+TEST_CASE("set_union takes a chunked list column in the first batch") {
+    // Two chunks of lists of strings: {p, q}, {q} | {r}.
+    Series head = Series::list(
+        dftu_utils_test::span_of<std::int32_t>({0, 2, 3}),
+        Series::strings(dstd::Vector<dstd::String>{"p", "q", "q"}));
+    Series tail =
+        Series::list(dftu_utils_test::span_of<std::int32_t>({0, 1}),
+                     Series::strings(dstd::Vector<dstd::String>{"r"}));
+    dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+    chunks.push_back(dstd::make_shared<dftu_series>(*head.handle()));
+    chunks.push_back(dstd::make_shared<dftu_series>(*tail.handle()));
+    Series v{make_chunked(std::move(chunks))};
+    REQUIRE(!v.is_flat());
+    for (const bool typed : {false, true}) {
+        DataFrame r =
+            dftu_utils_test::ok(union_over(v, {"a", "a", "b"}, typed));
+        REQUIRE(r.num_rows() == 2);
+        if (typed) {
+            const Series c = r.column("u");
+            const Series items = c.child(0);
+            dstd::Vector<dstd::String> got;
+            for (std::int32_t k = c.offsets()[0]; k < c.offsets()[1]; ++k)
+                got.push_back(dstd::String(items.string_at(k)));
+            CHECK(got == dstd::Vector<dstd::String>{"p", "q"});
+        } else {
+            CHECK(cell(r, 0) == dstd::fmt<"p{}q">(SEP));
+            CHECK(cell(r, 1) == "r");
+        }
     }
 }

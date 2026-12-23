@@ -227,7 +227,7 @@ Each row gives a canonical name and the other names that reach it.
      - ``sort_values`` (own)
    * - ``LazyFrame``
      - ``unique``
-     - ``drop_duplicates``
+     - ``drop_duplicates`` (own)
    * - ``LazyFrame``
      - ``gather``
      - ``take``

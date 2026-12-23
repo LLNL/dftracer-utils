@@ -7,6 +7,7 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/scalar_helpers.h>
@@ -64,6 +65,32 @@ PyObject* op_info(PyObject*, PyObject* args) {
 
 using series_detail::scalar_to_py;  // numbers, str, and the refusal TypeError
 
+// The option number `a` as the operand `v` of the option token `tok`, the
+// `slot`-th scalar of the call ('a' for 0, 'b' for 1). The value is converted
+// as a plan step converts it and read as the token reads it, so the eager op
+// and the plan accept the same values and refuse the others with one error.
+bool py_option(const char* op, int slot, dftu_op_tok tok, PyObject* a,
+               dftu_op_val& v) {
+    dftu_scalar s{};
+    if (tok == DFTU_TOK_F64 && !PyLong_Check(a)) {
+        const double d = PyFloat_AsDouble(a);
+        if (d == -1.0 && PyErr_Occurred()) return false;
+        s.kind = DFTU_SCALAR_TAG_F64;
+        s.value.d = d;
+    } else {
+        PyObject* number = PyNumber_Index(a);
+        if (!number) return false;
+        const bool ok = py_to_scalar(number, &s);
+        Py_DECREF(number);
+        if (!ok) return false;
+    }
+    if (dataframe::read_option(tok, s, v)) return true;
+    const dstd::String why =
+        dataframe::option_refusal(dstd::StringView(op), slot, tok, s);
+    PyErr_Format(core::g_dft_value_error, "%s", why.c_str());
+    return false;
+}
+
 PyObject* op_run(PyObject*, PyObject* args) {
     Py_ssize_t nargs = PyTuple_GET_SIZE(args);
     if (nargs < 1) {
@@ -99,6 +126,7 @@ PyObject* op_run(PyObject*, PyObject* args) {
     std::uint32_t n_series = 0;
     dftu_op_arg arg{};
     Py_ssize_t next = 1;
+    int scalar_slot = 0;
     for (int i = 0; i < DFTU_OP_MAX_ARGS; ++i) {
         dftu_op_tok t = DFTU_OP_SIG_ARG(op->sig, i);
         if (t == DFTU_TOK_NONE) break;
@@ -126,13 +154,9 @@ PyObject* op_run(PyObject*, PyObject* args) {
             }
             case DFTU_TOK_SCALAR:
                 if (!py_to_op_scalar(name, a, &slot.scalar)) return nullptr;
+                ++scalar_slot;
                 break;
-            case DFTU_TOK_F64: {
-                double d = PyFloat_AsDouble(a);
-                if (d == -1.0 && PyErr_Occurred()) return nullptr;
-                slot.f64 = d;
-                break;
-            }
+            case DFTU_TOK_F64:
             case DFTU_TOK_CMP:
             case DFTU_TOK_PRIM:
             case DFTU_TOK_LOGICAL:
@@ -141,8 +165,9 @@ PyObject* op_run(PyObject*, PyObject* args) {
             case DFTU_TOK_I32:
             case DFTU_TOK_RANK:
             case DFTU_TOK_ROLLING:
-                slot.i32 = static_cast<std::int32_t>(PyLong_AsLong(a));
-                if (slot.i32 == -1 && PyErr_Occurred()) return nullptr;
+            case DFTU_TOK_I64:
+            case DFTU_TOK_U64:
+                if (!py_option(name, scalar_slot++, t, a, slot)) return nullptr;
                 break;
             case DFTU_TOK_STR: {
                 Py_ssize_t len = 0;
@@ -150,20 +175,6 @@ PyObject* op_run(PyObject*, PyObject* args) {
                 if (!p) return nullptr;
                 slot.str.ptr = p;
                 slot.str.len = static_cast<std::int32_t>(len);
-                break;
-            }
-            case DFTU_TOK_I64: {
-                long long v = PyLong_AsLongLong(a);
-                if (v == -1 && PyErr_Occurred()) return nullptr;
-                slot.i64 = v;
-                break;
-            }
-            case DFTU_TOK_U64: {
-                unsigned long long v = PyLong_AsUnsignedLongLong(a);
-                if (v == static_cast<unsigned long long>(-1) &&
-                    PyErr_Occurred())
-                    return nullptr;
-                slot.u64 = v;
                 break;
             }
             case DFTU_TOK_CHAR: {

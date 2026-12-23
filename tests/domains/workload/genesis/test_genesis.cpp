@@ -478,6 +478,8 @@ TEST_CASE("a rank without GPU counters stays in its run's set") {
           dstd::String::npos);
 }
 
+namespace {
+
 // One rank of an execution with PAPI_A, its GPU counters and one call inside
 // [t, t + 50].
 dstd::String gpu_rank(std::int64_t pid, std::int64_t t,
@@ -492,6 +494,8 @@ dstd::String all_lines(const GroupResult& r) {
     for (const auto& run : r.runs) all += run.lines();
     return all;
 }
+
+}  // namespace
 
 TEST_CASE("multi-rank executions split by GPU counters, by time") {
     dftu_utils_test::ScopedTestDir d("genesis_derive_ppn2");
@@ -717,6 +721,29 @@ TEST_CASE("duration aggregates are exact across ranks") {
     CHECK(num(x, "/dur/max") == 9);
     CHECK(num(x, "/dur/sum") == 21);
     CHECK(num(x, "/dur/avg") == 7);
+}
+
+TEST_CASE("a record with the comma of the array before it is processed") {
+    dftu_utils_test::ScopedTestDir d("genesis_leading_comma");
+    const dstd::String t = rank(1, 0, 1000) + rank(2, 0, 1000) +
+                           call(1, 1, "main", 0, 1000) +
+                           call(1, 1, "X", 10, 5) +
+                           call(2, 2, "main", 0, 1000) + call(2, 2, "X", 10, 7);
+    dstd::String leading;
+    bool first = true;
+    for (std::size_t at = 0; at < t.size();) {
+        const std::size_t nl = t.find('\n', at);
+        leading += first ? "" : " ,";
+        leading += dstd::StringView(t).substr(at, nl + 1 - at);
+        first = false;
+        at = nl + 1;
+    }
+    matrix_run(d, 2, leading);
+    auto r = process_only(d);
+    CHECK(r.skips.empty());
+    const auto x = record(r, "main;X");
+    CHECK(num(x, "/count") == 2);
+    CHECK(num(x, "/dur/sum") == 12);
 }
 
 TEST_CASE("a line the DOM parser refuses is processed") {

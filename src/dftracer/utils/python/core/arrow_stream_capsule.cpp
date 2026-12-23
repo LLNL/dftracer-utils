@@ -5,6 +5,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <dftracer/utils/arrow/schema_reconcile.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -43,6 +44,11 @@ static void mark_error(StreamPrivate *p, dftracer::utils::dstd::String msg) {
     if (p->last_error.empty()) p->last_error = std::move(msg);
     p->error_set = true;
     p->initialized = true;
+}
+
+void wait_for_task(const ArrowIteratorState &state) {
+    dftracer::utils::coro::BlockingRegion block;
+    state.task_future.wait();
 }
 
 static int initialize_stream(StreamPrivate *p) {
@@ -162,10 +168,10 @@ static void stream_release(struct ArrowArrayStream *s) {
                 // _PyThreadState_UncheckedGet() returns null and we wait
                 // without touching the Python thread state.
                 if (Py_IsInitialized() && PyGILState_Check()) {
-                    Py_BEGIN_ALLOW_THREADS p->state->task_future.wait();
+                    Py_BEGIN_ALLOW_THREADS wait_for_task(*p->state);
                     Py_END_ALLOW_THREADS
                 } else {
-                    p->state->task_future.wait();
+                    wait_for_task(*p->state);
                 }
             }
         }
@@ -223,7 +229,7 @@ static void ArrowBatchStream_dealloc(ArrowBatchStreamObject *self) {
         self->state->cancelled.store(true, std::memory_order_release);
         if (self->state->channel) self->state->channel->close();
         Py_BEGIN_ALLOW_THREADS if (self->state->task_future.valid()) {
-            self->state->task_future.wait();
+            wait_for_task(*self->state);
         }
         Py_END_ALLOW_THREADS
     }

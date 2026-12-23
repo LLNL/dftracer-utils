@@ -93,23 +93,37 @@ Useful parameters
 per worker) and ``index_dir``. It raises ``ValueError``
 when ``index_dir`` is empty or ``files`` names no path, and ``ImportError`` when dask is not installed.
 
-The build runs in four steps.
+The build runs in three steps.
 
 1. Each worker builds its files as a complete index root at
-   ``<index_dir>/shards/<worker>``.
+   ``<index_dir>/shards/run-<id>/<worker>``.
+   The folder ``run-<id>`` belongs to one call.
    It stages the build on node-local disk when ``<index_dir>`` is a network
    filesystem.
    It falls back to building in place when there is no node-local scratch.
+   It closes the shard at the end, because only closed files can move.
 2. The coordinator writes ``<index_dir>/shards.json`` once every task
    finished.
-3. The coordinator merges the shards into ``<index_dir>/store`` by moving
-   their store data files there, then removes the manifest and the emptied
-   shard directories.
-4. The coordinator records the aggregation config and queries read
-   ``<index_dir>/store`` like any other index root.
+3. Under the same lock, it merges the shards into ``<index_dir>/store`` by
+   moving their store data files there, then removes the manifest and the
+   folder of the call.
+   A shard replaces what the index held for the same trace file, such as the
+   index of an earlier query or an aggregation at another interval.
+   It brings its aggregation config with it.
 
-A failed task fails the whole build and leaves the arrived shards in place, so
-a later call merges them without rebuilding.
+Several calls can build into one ``index_dir`` at once, each for its own files.
+When two calls build the same file, the index keeps the last merge.
+
+A failed task fails the whole build.
+The call waits for the other tasks, removes its folder and raises, so the next
+call builds those files again.
+An interrupt, such as Ctrl-C, does not wait for the tasks and leaves the folder.
+No later call reads that folder, so delete it once the tasks ended.
+
+When the merge itself failed, the manifest and the shards stay.
+The next call finishes that merge before it reads its input files, and it needs
+no worker for that.
+With ``force=True`` the next call removes those shards before it builds.
 
 Related helpers
 ---------------
@@ -251,18 +265,28 @@ The manifest holds:
 Each shard is a self-contained read-only index, so a reader opens each shard independently.
 The ``index`` line of ``VERSION`` sets ``format_version``, and a reader rejects a manifest that holds another version.
 
-Two free functions manage the set:
+These functions manage the set:
 
 - ``write_shard_set(root, shard_dirs)``: catalog an existing set of shard
   directories into a manifest at ``root``. Atomic (write-temp-then-rename), so
   a concurrent reader never sees a torn manifest.
 - ``consolidate_shard_set(root)``: merge every shard into ``root``'s own
   store by moving each shard's store data files there, then remove the
-  manifest and the emptied shard directories. A move that fails leaves the
-  manifest and the remaining shards in place and throws, so a later call
+  manifest and the emptied index of each shard. Traces that lie next to a
+  shard's index stay. A shard is the newer build, so
+  it replaces what ``root`` held for the same trace file. A failed merge leaves
+  the manifest and the remaining shards in place and throws, so a later call
   retries the merge without a rebuild.
+- ``consolidate_shard_set(root, shard_dirs)``: finish the merge of a manifest
+  that is there, then catalog and merge ``shard_dirs``, all under one lock.
+  With an empty list it only finishes a merge, and returns 0 when there is none.
+- ``discard_shard_set(root)``: remove the manifest and the shards it names
+  without a merge, to give up a set that cannot merge.
+- ``close_index_root(shard)``: close the shard in the process that built it.
+  The merge moves only closed files, so call it before another process merges.
 
-The shards of a root live in ``<root>/shards/<n>``.
+The shards of a root live in ``<root>/shards/<n>``, or in
+``<root>/shards/run-<id>/<n>`` for the shards of one ``distributed_index`` call.
 The manifest is ``<root>/shards.json`` (``shard_root`` and
 ``shard_manifest_path``).
 So the shard set is inside the index root that holds it.

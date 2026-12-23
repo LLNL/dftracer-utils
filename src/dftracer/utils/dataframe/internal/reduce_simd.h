@@ -37,6 +37,10 @@ bool product_simd(const dftu_series& v, dftu_scalar& out);
 /// non-fixed-width columns.
 bool arg_extreme_simd(const dftu_series& v, bool is_min, std::int64_t& out_idx);
 
+/// The largest magnitude among the finite cells of `p[0, n)`: an infinity or a
+/// NaN is left out, and zero is the answer for no finite cell.
+double finite_abs_max(const double* p, std::int64_t n);
+
 }  // namespace dftracer::utils::dataframe
 
 #endif  // DFTRACER_UTILS_DATAFRAME_INTERNAL_REDUCE_SIMD_H

@@ -429,6 +429,113 @@ static void test_building_batch_publish_and_copy_info(void) {
     dftu_store_free(store);
 }
 
+static dftu_store_batch_t* building(dftu_store_t* store,
+                                    const dftu_store_ns_t* ns) {
+    dftu_store_batch_t* b = NULL;
+    check_ok(dftu_store_building_batch(store, ns, &FILE_SCOPE, &b, NULL));
+    return b;
+}
+
+static dftu_status publish_one(dftu_store_t* store, const dftu_store_ns_t* ns,
+                               int32_t change) {
+    dftu_store_publish_target target;
+    memset(&target, 0, sizeof(target));
+    target.ns = ns;
+    target.scope = &FILE_SCOPE;
+    target.change = change;
+    return dftu_store_publish(store, &target, 1, NULL);
+}
+
+static dftu_status commit_plain(dftu_store_t* store, const dftu_store_ns_t* ns,
+                                const char* value) {
+    dftu_store_batch_t* b = new_batch(store, ns, &FILE_SCOPE);
+    put_str(b, "k", value);
+    return dftu_store_batch_commit(b, NULL);
+}
+
+static void test_building_erase_before_publish(void) {
+    dftu_store_t* store = open_store();
+    dftu_store_ns_t* ns =
+        make_ns(store, "dftu.test.berase", DFTU_STORE_FOLD_NONE);
+    dftu_store_batch_t* b = building(store, ns);
+    put_str(b, "x", "built");
+    put_str(b, "y", "built");
+    check_ok(dftu_store_batch_commit(b, NULL));
+    b = building(store, ns);
+    check_ok(dftu_store_batch_erase(b, (const uint8_t*)"x", 1, NULL));
+    check_ok(dftu_store_batch_commit(b, NULL));
+    /* A plain batch waits for the publish of the staged copy. */
+    TEST_ASSERT_NOT_EQUAL_INT(DFTU_OK, commit_plain(store, ns, "early"));
+
+    check_ok(publish_one(store, ns, DFTU_STORE_PUBLISH_READY));
+    check_ok(commit_plain(store, ns, "late"));
+    dftu_store_snapshot_t* snap = take_snapshot(store);
+    expect_value(snap, ns, &FILE_SCOPE, "x", NULL);
+    expect_value(snap, ns, &FILE_SCOPE, "y", "built");
+    expect_value(snap, ns, &FILE_SCOPE, "k", "late");
+    dftu_store_snapshot_free(snap);
+    dftu_store_ns_free(ns);
+    dftu_store_free(store);
+}
+
+static void test_fail_and_drop_end_the_staged_copy(void) {
+    dftu_store_t* store = open_store();
+    dftu_store_ns_t* ns =
+        make_ns(store, "dftu.test.ended", DFTU_STORE_FOLD_NONE);
+    for (int way = 0; way < 4; ++way) {
+        dftu_store_batch_t* b = building(store, ns);
+        put_str(b, "k", "half");
+        check_ok(dftu_store_batch_commit(b, NULL));
+        if (way == 0)
+            check_ok(dftu_store_fail(store, ns, &FILE_SCOPE, 5, NULL));
+        if (way == 1) check_ok(dftu_store_drop(store, ns, &FILE_SCOPE, NULL));
+        if (way == 2)
+            check_ok(publish_one(store, ns, DFTU_STORE_PUBLISH_FAILED));
+        if (way == 3)
+            check_ok(publish_one(store, ns, DFTU_STORE_PUBLISH_DROPPED));
+        check_ok(commit_plain(store, ns, "retry"));
+        TEST_ASSERT_NOT_EQUAL_INT(
+            DFTU_OK, publish_one(store, ns, DFTU_STORE_PUBLISH_READY));
+        dftu_store_snapshot_t* snap = take_snapshot(store);
+        expect_value(snap, ns, &FILE_SCOPE, "k", "retry");
+        dftu_store_snapshot_free(snap);
+        check_ok(dftu_store_drop(store, ns, &FILE_SCOPE, NULL));
+    }
+    dftu_store_ns_free(ns);
+    dftu_store_free(store);
+}
+
+static void test_second_handle_keeps_its_staged_copy(void) {
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s/store_%d", test_environment_get_dir(g_env),
+             ++g_dir_count);
+    dftu_store_t* first = NULL;
+    dftu_store_t* second = NULL;
+    check_ok(dftu_store_open(dir, &first, NULL));
+    check_ok(dftu_store_open(dir, &second, NULL));
+    dftu_store_ns_t* ns1 =
+        make_ns(first, "dftu.test.handles", DFTU_STORE_FOLD_NONE);
+    dftu_store_ns_t* ns2 =
+        make_ns(second, "dftu.test.handles", DFTU_STORE_FOLD_NONE);
+    dftu_store_batch_t* b = building(first, ns1);
+    put_str(b, "k", "first");
+    check_ok(dftu_store_batch_commit(b, NULL));
+    b = building(second, ns2);
+    put_str(b, "k", "second");
+    check_ok(dftu_store_batch_commit(b, NULL));
+
+    check_ok(dftu_store_fail(first, ns1, &FILE_SCOPE, 5, NULL));
+    check_ok(dftu_store_drop(first, ns1, &FILE_SCOPE, NULL));
+    check_ok(publish_one(second, ns2, DFTU_STORE_PUBLISH_READY));
+    dftu_store_snapshot_t* snap = take_snapshot(second);
+    expect_value(snap, ns2, &FILE_SCOPE, "k", "second");
+    dftu_store_snapshot_free(snap);
+    dftu_store_ns_free(ns1);
+    dftu_store_ns_free(ns2);
+    dftu_store_free(first);
+    dftu_store_free(second);
+}
+
 static void test_refresh(void) {
     check_invalid(dftu_store_refresh(NULL, NULL));
     dftu_store_t* store = open_store();
@@ -531,6 +638,9 @@ int main(void) {
     RUN_TEST(test_building_batch_publish_and_copy_info);
     RUN_TEST(test_refresh);
     RUN_TEST(test_fail_and_drop);
+    RUN_TEST(test_building_erase_before_publish);
+    RUN_TEST(test_fail_and_drop_end_the_staged_copy);
+    RUN_TEST(test_second_handle_keeps_its_staged_copy);
     RUN_TEST(test_pack_keeps_the_data);
     RUN_TEST(test_files_scope);
     return UNITY_END();

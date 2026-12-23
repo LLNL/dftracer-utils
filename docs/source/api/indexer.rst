@@ -165,6 +165,10 @@ Shard sets
 Indexes built apart (one per node or per job) are catalogued under one root
 and merged into it. See :doc:`../guides/scale/distributed-index`.
 
+.. autofunction:: dftracer.utils.index.close_index_root
+
 .. autofunction:: dftracer.utils.index.write_shard_set
 
 .. autofunction:: dftracer.utils.index.consolidate_shard_set
+
+.. autofunction:: dftracer.utils.index.discard_shard_set

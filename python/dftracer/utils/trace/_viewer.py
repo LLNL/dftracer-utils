@@ -54,7 +54,7 @@ _S = TypeVar("_S", bound=RecordSchema)
 T = TypeVar("T")
 
 # The native calls that `columns` makes, bound once: it is read in loops.
-_scan_columns = _ext.TraceViewer.columns
+_scan_column_types = _ext.TraceViewer.column_info
 _plan_columns = _ext.LazyFrame.schema
 
 if TYPE_CHECKING:
@@ -146,9 +146,10 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
     files only, so open such a file with :func:`dftracer.utils.scan_file`. An
     unknown name raises ``DFTUtilsValueError`` listing the known ones."""
 
-    __slots__ = ("_rt", "_pl", "_th")
+    __slots__ = ("_rt", "_pl", "_pn", "_th")
     if TYPE_CHECKING:
         _th: Header | None
+        _pn: dict[str, str] | None
 
     # The native type builds a viewer from its files; its factories build this
     # class directly (_bind_types), so a call here reads ``files`` and returns
@@ -223,12 +224,15 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
         out._runtime = self._runtime
         return out
 
-    def _schema_plan(self) -> LazyFrame:
-        """The plan that :attr:`columns` and :attr:`schema` read, built once: a
-        viewer never changes."""
+    def _schema_plan(self, types: dict[str, str] | None = None) -> LazyFrame:
+        """The plan that :attr:`columns` and :attr:`schema` read, built again
+        only when the index lists other columns or types, ``types``, than it
+        did then: an append to a file adds columns or widens a type on the
+        same viewer."""
         plan = getattr(self, "_pl", None)
-        if plan is None:
-            plan = self._pl = _ext.TraceViewer.lazy(self)
+        if plan is None or (types is not None and types != getattr(self, "_pn", None)):
+            plan = self._pl = _ext.TraceViewer._schema_lazy(self)
+            self._pn = types
         return plan
 
     def lazy(self) -> LazyFrame:
@@ -491,12 +495,7 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
         listed."""
         if self._is_table():
             return self.lazy().columns
-        _scan_columns(self)
-        try:
-            plan = self._pl
-        except AttributeError:
-            plan = self._pl = _ext.TraceViewer.lazy(self)
-        return _plan_columns(plan)
+        return _plan_columns(self._schema_plan(_scan_column_types(self)))
 
     @property
     def schema(self) -> dict[str, DType]:
@@ -504,20 +503,36 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
         the files have no one record schema."""
         if self._is_table():
             return self.lazy().schema
-        _ext.TraceViewer.columns(self)
-        return self._schema_plan().schema
+        return self._schema_plan(_scan_column_types(self)).schema
+
+    @property
+    def dtypes(self) -> list[DType]:
+        """The dtypes of :attr:`schema`, in column order."""
+        return list(self.schema.values())
+
+    @property
+    def width(self) -> int:
+        """The number of output columns (see :attr:`columns`)."""
+        return len(self.columns)
+
+    def collect_schema(self) -> dict[str, DType]:
+        """:attr:`schema` (polars ``collect_schema``)."""
+        return self.schema
 
     @_trace_only
     def column_info(self) -> dict[str, str]:
         """Every column the index knows, mapped to its type name (``"int64"``
         / ``"float64"`` / ``"string"``), with a ``resolved.*`` alias per hash
-        column. Reads index metadata only."""
+        column. Reads the file's path catalog when the index holds a current
+        one, and else scans the file: the index takes the result when it can,
+        and else the viewer keeps it while the file does not change."""
         return dict(_ext.TraceViewer.column_info(self))
 
     @_trace_only
     def schema_tree(self) -> dict[str, JsonValue]:
-        """The paths the files hold, from the index without scanning, nested by
-        ``.`` segments: each node maps a segment to a dict with ``type`` (the
+        """The paths the files hold, from the file's path catalog when the
+        index holds a current one and else from a scan, nested by ``.``
+        segments: each node maps a segment to a dict with ``type`` (the
         observed type), ``count`` (records holding it non-null), ``field`` and
         ``declared_type`` (the record schema's field, when declared) and
         ``children`` (the nodes below it); keys without a value are left out.

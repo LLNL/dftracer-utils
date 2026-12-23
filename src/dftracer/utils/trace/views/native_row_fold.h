@@ -138,6 +138,21 @@ bool query_field_is_arg_free(dstd::StringView f);
 dstd::String canonical_row_column_name(dstd::StringView sel,
                                        bool by_path = false);
 
+/// The column name a scan gives the arg key `key`: "args." and the key with
+/// each NUL and bracket escaped, so a select by that name reads the key.
+dstd::String arg_column_name(dstd::StringView key);
+
+/// @ref arg_column_name without the "args." prefix, for a path-decoded scan.
+dstd::String column_name_of(dstd::StringView key);
+
+/// The flattened arg key a column name without "args." reads, with the
+/// escapes @ref arg_column_name writes read back.
+dstd::String arg_key_of(dstd::StringView name);
+
+/// The exact inverse of @ref column_name_of: like @ref arg_key_of, but a bare
+/// bracket stays in the key, so a column a user named `args.a[0]` keeps it.
+dstd::String column_key(dstd::StringView name);
+
 /// The statically known type of the column `canonical_row_column_name(sel)`
 /// names, or TypeId::Unknown when it is data-dependent (a flattened args.*
 /// value, whose type build_row_frame infers per batch). Uses the same field

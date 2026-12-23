@@ -143,6 +143,15 @@ inline dstd::Optional<Number> parse_number(dstd::StringView text) {
     return dstd::nullopt;
 }
 
+/// Whether `path` names a top-level trace field the reader keeps as an
+/// unsigned integer: pid, tid, ts or dur.
+bool unsigned_axis(dstd::StringView path);
+
+/// The value of the JSON number `token` in an unsigned axis, decided from its
+/// digits: the integer it spells, else `d`, its double, moved one step off an
+/// integer it rounds onto, so it equals no integer and orders as written.
+Number axis_number(dstd::StringView token, double d);
+
 }  // namespace dftracer::utils::duql
 
 #endif  // DFTRACER_UTILS_DUQL_NUMBERS_H

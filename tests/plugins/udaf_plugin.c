@@ -34,20 +34,30 @@ DFTU_PLUGIN_EXPORT int64_t udaf_plugin_serial_serializes(void);
 DFTU_PLUGIN_EXPORT int64_t udaf_plugin_max_active(void);
 DFTU_PLUGIN_EXPORT void udaf_plugin_reset_active(void);
 
-static int64_t g_binds;
-static int64_t g_frees;
-static int64_t g_inits;
-static int64_t g_destroys;
-static int64_t g_misaligned;
+static atomic_llong g_binds;
+static atomic_llong g_frees;
+static atomic_llong g_inits;
+static atomic_llong g_destroys;
+static atomic_llong g_misaligned;
 static atomic_int g_serial_serializes;
 static atomic_int g_active;
 static atomic_int g_max_active;
 
-DFTU_PLUGIN_EXPORT int64_t udaf_plugin_binds(void) { return g_binds; }
-DFTU_PLUGIN_EXPORT int64_t udaf_plugin_frees(void) { return g_frees; }
-DFTU_PLUGIN_EXPORT int64_t udaf_plugin_inits(void) { return g_inits; }
-DFTU_PLUGIN_EXPORT int64_t udaf_plugin_destroys(void) { return g_destroys; }
-DFTU_PLUGIN_EXPORT int64_t udaf_plugin_misaligned(void) { return g_misaligned; }
+DFTU_PLUGIN_EXPORT int64_t udaf_plugin_binds(void) {
+    return atomic_load(&g_binds);
+}
+DFTU_PLUGIN_EXPORT int64_t udaf_plugin_frees(void) {
+    return atomic_load(&g_frees);
+}
+DFTU_PLUGIN_EXPORT int64_t udaf_plugin_inits(void) {
+    return atomic_load(&g_inits);
+}
+DFTU_PLUGIN_EXPORT int64_t udaf_plugin_destroys(void) {
+    return atomic_load(&g_destroys);
+}
+DFTU_PLUGIN_EXPORT int64_t udaf_plugin_misaligned(void) {
+    return atomic_load(&g_misaligned);
+}
 DFTU_PLUGIN_EXPORT int64_t udaf_plugin_serial_serializes(void) {
     return atomic_load(&g_serial_serializes);
 }

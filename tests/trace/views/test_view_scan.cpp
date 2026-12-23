@@ -91,6 +91,30 @@ TEST_SUITE("View") {
         CHECK(stats.events_matched == 50);
     }
 
+    TEST_CASE("View - a record after any JSON blank streams with no filter") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path pfw = env.dir() / "blanks.pfw";
+        dftu_utils_test::FileOut ofs(pfw);
+        const char* const leads[] = {"", " ", "\t", "\r", " \r\t"};
+        int ts = 0;
+        for (const char* lead : leads)
+            ofs << lead
+                << R"({"ph":"X","name":"read","cat":"POSIX","pid":1,"tid":1,)"
+                << R"("ts":)" << ts++ << R"(,"dur":1,"args":{}})" << "\n";
+        ofs.close();
+        const dstd::Path gz = gzip_pfw_and_index(pfw);
+
+        StringSink all;
+        auto stats = dftu_utils_test::ok(view_of(gz).sink_json(all).get());
+        CHECK(all.lines().size() == 5);
+        CHECK(stats.events_matched == 5);
+        StringSink filtered;
+        dftu_utils_test::ok(
+            view_of(gz).duql(R"(cat == "POSIX")").sink_json(filtered).get());
+        CHECK(filtered.lines().size() == 5);
+    }
+
     TEST_CASE("View - head caps exported events") {
         const auto& s = shared_trace();
         StringSink sink;
@@ -422,7 +446,7 @@ TEST_SUITE("View") {
         opts.output_path = (dir / "c.pfw.gz").str();
         opts.member_size = 1024;
         opts.build_index = true;
-        auto polls = dstd::make_shared<int>(0);
+        auto polls = dstd::make_shared<std::atomic<int>>(0);
         auto result = View::from_file(gz, idx)
                           .cancel_when([polls] { return ++*polls > 20; })
                           .sink_trace(opts)

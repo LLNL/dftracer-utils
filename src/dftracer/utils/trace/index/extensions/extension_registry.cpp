@@ -136,6 +136,15 @@ void ExtensionBuilders::end_granule() {
                         common::ErrorCode::InvalidArgument, taken.never.front())
                         .error());
             }
+            if (!b.chunk_failed && !taken.loose.empty()) {
+                fail_chunk(
+                    b, "step_column",
+                    common::make_error<
+                        "a value of path '{}' in the chunk is not an unsigned "
+                        "integer, such as 77.5 or \"12\"">(
+                        common::ErrorCode::InvalidArgument, taken.loose.front())
+                        .error());
+            }
             if (!b.chunk_failed && !taken.mixed.empty()) {
                 fail_chunk(
                     b, "step_column",

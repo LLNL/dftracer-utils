@@ -7,11 +7,13 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
 #include <dftracer/utils/trace/index/index_internal.h>
 #include <dftracer/utils/trace/index/store/layout.h>
@@ -60,8 +62,25 @@ bool has_name(dstd::Span<const dftracer::utils::store::Namespace> list,
     return false;
 }
 
-/// The newest declared version of every index namespace that holds a copy of
-/// `scope`.
+dstd::Unexpected<dstd::Error> invalid(dstd::StringView message) {
+    return dstd::Unexpected<dstd::Error>(
+        dstd::Error(dstd::Condition::InvalidArgument, message));
+}
+
+dstd::Expected<void, dstd::Error> pick_file_drops(
+    void* context, dftracer::utils::store::Store& store,
+    const dftracer::utils::store::Snapshot& fenced, FencedDrops& drops) {
+    const dftracer::utils::store::ScopeKey& scope =
+        *static_cast<const dftracer::utils::store::ScopeKey*>(context);
+    auto held = held_copies(store, fenced, scope);
+    if (!held) return dstd::Unexpected<dstd::Error>(held.error());
+    for (const dftracer::utils::store::Namespace& ns : *held)
+        drops.add(ns, scope);
+    return {};
+}
+
+}  // namespace
+
 dstd::Expected<dstd::Vector<dftracer::utils::store::Namespace>, dstd::Error>
 held_copies(dftracer::utils::store::Store& store,
             const dftracer::utils::store::Snapshot& taken,
@@ -98,12 +117,48 @@ held_copies(dftracer::utils::store::Store& store,
     return held;
 }
 
-dstd::Unexpected<dstd::Error> invalid(dstd::StringView message) {
-    return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument, message));
+void FencedDrops::add(const dftracer::utils::store::Namespace& ns,
+                      dftracer::utils::store::ScopeKey scope) {
+    namespaces.push_back(ns);
+    scopes.push_back(std::move(scope));
 }
 
-}  // namespace
+dstd::Expected<void, dstd::Error> resolve_picked(
+    void* context, const dftracer::utils::store::Snapshot& fenced,
+    dstd::Vector<dftracer::utils::store::OwnedPublish>& more) {
+    DropRun& run = *static_cast<DropRun*>(context);
+    run.drops.namespaces.clear();
+    run.drops.scopes.clear();
+    auto picked = run.pick(run.context, *run.store, fenced, run.drops);
+    if (!picked) return dstd::Unexpected<dstd::Error>(picked.error());
+    // After the last add, so the targets keep pointing into `drops`.
+    more.reserve(more.size() + run.drops.scopes.size());
+    for (std::size_t i = 0; i < run.drops.scopes.size(); ++i) {
+        more.push_back(
+            {dftracer::utils::store::Publish{
+                 &run.drops.namespaces[i], &run.drops.scopes[i], 0, nullptr,
+                 dftracer::utils::store::Publish::Change::Dropped},
+             0});
+    }
+    return {};
+}
+
+coro::CoroTask<dstd::Expected<void, dstd::Error>> drop_in_fence(
+    dftracer::utils::store::Store store, PickDrops pick, void* context) {
+    DropRun run;
+    run.store = &store;
+    run.pick = pick;
+    run.context = context;
+    dftracer::utils::store::internal::PublishGroup group;
+    group.resolve = &resolve_picked;
+    group.context = &run;
+    auto published = co_await dftracer::utils::store::internal::publish_groups(
+        store, dstd::Span<const dftracer::utils::store::internal::PublishGroup>(
+                   &group, 1));
+    if (!published[0])
+        co_return dstd::Unexpected<dstd::Error>(published[0].error());
+    co_return dstd::Expected<void, dstd::Error>{};
+}
 
 dstd::StringView FileRef::path() const {
     return dstd::StringView(data_->path.data(), data_->path.size());
@@ -220,7 +275,7 @@ void FileBuild::Impl::put_to(Copy* copy, dstd::ByteView key,
                              dstd::ByteView value) {
     if (copy == nullptr) return;
     if (!copy->batch)
-        copy->batch.emplace(store.building_batch(copy->ns, scope));
+        copy->batch.emplace(store.building_batch(copy->ns, scope, build_id));
     copy->batch->put(key, value);
     ++copy->puts;
 }
@@ -247,7 +302,8 @@ void IndexAccess::erase(FileBuild& build,
     if (impl.error || impl.committed) return;
     for (FileBuild::Impl::Copy& copy : impl.copies) {
         if (copy.ns.spec.name != spec.name) continue;
-        auto erased = impl.store.erase(copy.ns, impl.scope, begin, end);
+        auto erased =
+            impl.store.erase(copy.ns, impl.scope, begin, end, impl.build_id);
         if (!erased) impl.error = erased.error();
         return;
     }
@@ -303,10 +359,15 @@ void IndexAccess::clear(FileBuild& build,
 FileBuild::Impl::Impl(dstd::Path index_root, dftracer::utils::store::Store s,
                       dftracer::utils::store::ScopeKey key,
                       const SourceStat& stat)
-    : root(std::move(index_root)), store(std::move(s)), scope(std::move(key)) {
+    : root(std::move(index_root)),
+      store(std::move(s)),
+      scope(std::move(key)),
+      build_id(dftracer::utils::store::Store::new_build()) {
     ext_copy.fill(-1);
     sources.push_back(stat);
 }
+
+FileBuild::Impl::~Impl() { store.abandon(build_id); }
 
 FileBuild::Impl::Copy* FileBuild::Impl::copy_of(store::IndexExtension ext) {
     std::int16_t& known = ext_copy[static_cast<std::size_t>(ext)];
@@ -377,7 +438,7 @@ coro::CoroTask<dstd::UniquePtr<Claim>> claim(FileBuild& build) {
 }
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::prepare(
-    Impl& build, dstd::Vector<dftracer::utils::store::Publish>& targets) {
+    Impl& build, dstd::Vector<dftracer::utils::store::OwnedPublish>& targets) {
     if (build.error) co_return dstd::Unexpected<dstd::Error>(*build.error);
     if (build.committed) co_return invalid("index: the build is committed");
     build.committed = true;
@@ -385,11 +446,44 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::prepare(
         if (!copy.finished && !copy.failed)
             co_return invalid("index: an extension is not finished");
     }
+    targets.reserve(targets.size() + build.copies.size());
+    for (Copy& copy : build.copies) {
+        if (copy.failed) {
+            targets.push_back(
+                {dftracer::utils::store::Publish{
+                     &copy.ns, &build.scope, copy.params_hash, nullptr,
+                     dftracer::utils::store::Publish::Change::Failed},
+                 build.build_id});
+            continue;
+        }
+        const bool empty = copy.puts == 0 && copy.staged_puts == 0;
+        if (empty) {
+            copy.batch.emplace(build.store.building_batch(copy.ns, build.scope,
+                                                          build.build_id));
+            copy.batch->put(dstd::ByteView(EMPTY_COPY_KEY), dstd::ByteView());
+        }
+        if (empty || copy.puts != 0) {
+            auto written = co_await build.store.commit(std::move(*copy.batch));
+            if (!written)
+                co_return dstd::Unexpected<dstd::Error>(written.error());
+        }
+        targets.push_back(
+            {dftracer::utils::store::Publish{
+                 &copy.ns, &build.scope, copy.params_hash, &build.sources,
+                 dftracer::utils::store::Publish::Change::Ready,
+                 build.replaces_older},
+             build.build_id});
+    }
+    co_return dstd::Expected<void, dstd::Error>{};
+}
+
+dstd::Expected<void, dstd::Error> FileBuild::Impl::resolve_drops(
+    void* context, const dftracer::utils::store::Snapshot& fenced,
+    dstd::Vector<dftracer::utils::store::OwnedPublish>& more) {
+    Impl& build = *static_cast<Impl*>(context);
     if (build.drop_unwritten) {
-        auto taken = build.store.snapshot();
-        if (!taken) co_return dstd::Unexpected<dstd::Error>(taken.error());
-        auto held = held_copies(build.store, *taken, build.scope);
-        if (!held) co_return dstd::Unexpected<dstd::Error>(held.error());
+        auto held = held_copies(build.store, fenced, build.scope);
+        if (!held) return dstd::Unexpected<dstd::Error>(held.error());
         dstd::Vector<dftracer::utils::store::Namespace> written;
         for (const Copy& copy : build.copies) written.push_back(copy.ns);
         for (const dftracer::utils::store::Namespace& ns : *held) {
@@ -399,85 +493,105 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::prepare(
                 build.cleared.push_back(ns);
         }
     }
-    targets.reserve(targets.size() + build.copies.size() +
-                    build.cleared.size());
-    for (Copy& copy : build.copies) {
-        if (copy.failed) {
-            targets.push_back(dftracer::utils::store::Publish{
-                &copy.ns, &build.scope, copy.params_hash, nullptr,
-                dftracer::utils::store::Publish::Change::Failed});
+    // After the last push, so the targets keep pointing into `cleared`.
+    for (const dftracer::utils::store::Namespace& ns : build.cleared) {
+        if (fenced.copy_info(ns, build.scope).state ==
+            dftracer::utils::store::ScopeState::Absent)
             continue;
-        }
-        const bool empty = copy.puts == 0 && copy.staged_puts == 0;
-        if (empty) {
-            copy.batch.emplace(
-                build.store.building_batch(copy.ns, build.scope));
-            copy.batch->put(dstd::ByteView(EMPTY_COPY_KEY), dstd::ByteView());
-        }
-        if (empty || copy.puts != 0) {
-            auto written = co_await build.store.commit(std::move(*copy.batch));
-            if (!written)
-                co_return dstd::Unexpected<dstd::Error>(written.error());
-        }
-        targets.push_back(dftracer::utils::store::Publish{
-            &copy.ns, &build.scope, copy.params_hash, &build.sources,
-            dftracer::utils::store::Publish::Change::Ready,
-            build.replaces_older});
+        more.push_back({dftracer::utils::store::Publish{
+                            &ns, &build.scope, 0, nullptr,
+                            dftracer::utils::store::Publish::Change::Dropped},
+                        build.build_id});
     }
-    if (!build.cleared.empty()) {
-        auto taken = build.store.snapshot();
-        if (!taken) co_return dstd::Unexpected<dstd::Error>(taken.error());
-        for (const dftracer::utils::store::Namespace& ns : build.cleared) {
-            if (taken->copy_info(ns, build.scope).state ==
-                dftracer::utils::store::ScopeState::Absent)
-                continue;
-            targets.push_back(dftracer::utils::store::Publish{
-                &ns, &build.scope, 0, nullptr,
-                dftracer::utils::store::Publish::Change::Dropped});
-        }
+    return {};
+}
+
+dstd::Expected<dstd::Vector<dftracer::utils::store::internal::ScopeExpect>,
+               dstd::Error>
+FileBuild::Impl::expected_copies() const {
+    dstd::Vector<dftracer::utils::store::internal::ScopeExpect> expects;
+    if (!base) return expects;
+    expects.reserve(copies.size());
+    for (const Copy& copy : copies) {
+        auto seen =
+            dftracer::utils::store::internal::mark(*base, copy.ns, scope);
+        if (!seen) return dstd::Unexpected<dstd::Error>(seen.error());
+        expects.push_back({&copy.ns, &scope, std::move(*seen)});
     }
-    co_return dstd::Expected<void, dstd::Error>{};
+    return expects;
 }
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::commit_task(
     dstd::SharedPtr<Impl> self) {
-    Impl& build = *self;
-    dstd::Vector<dftracer::utils::store::Publish> targets;
-    auto prepared = co_await prepare(build, targets);
-    if (!prepared) co_return prepared;
-    if (!targets.empty()) {
-        auto published = co_await build.store.publish(
-            dstd::Span<const dftracer::utils::store::Publish>(targets.data(),
-                                                              targets.size()));
-        if (!published)
-            co_return dstd::Unexpected<dstd::Error>(published.error());
-    }
+    dstd::Vector<dstd::SharedPtr<Impl>> group;
+    group.push_back(std::move(self));
+    auto errors = co_await commit_group_task(std::move(group));
+    if (errors[0]) co_return dstd::Unexpected<dstd::Error>(*errors[0]);
     co_return dstd::Expected<void, dstd::Error>{};
 }
 
 coro::CoroTask<dstd::Vector<dstd::Optional<dstd::Error>>>
 FileBuild::Impl::commit_group_task(dstd::Vector<dstd::SharedPtr<Impl>> group) {
     const std::size_t n = group.size();
+    auto settled = dstd::defer([&group] {
+        for (const auto& build : group) build->store.abandon(build->build_id);
+    });
     dstd::Vector<dstd::Optional<dstd::Error>> errors(n);
-    dstd::Vector<dftracer::utils::store::Publish> targets;
+    dstd::Vector<dftracer::utils::store::OwnedPublish> targets;
+    dstd::Vector<dstd::Vector<dftracer::utils::store::internal::ScopeExpect>>
+        expects(n);
     dstd::Vector<std::size_t> begin(n + 1, 0);
     for (std::size_t i = 0; i < n; ++i) {
         begin[i] = targets.size();
         auto prepared = co_await prepare(*group[i], targets);
+        if (prepared) {
+            auto expected = group[i]->expected_copies();
+            if (expected)
+                expects[i] = std::move(*expected);
+            else
+                prepared = dstd::Unexpected<dstd::Error>(expected.error());
+        }
         if (!prepared) {
             errors[i] = prepared.error();
-            targets.resize(begin[i], dftracer::utils::store::Publish{});
+            targets.resize(begin[i], dftracer::utils::store::OwnedPublish{});
         }
     }
     begin[n] = targets.size();
-    if (targets.empty()) co_return errors;
-    dftracer::utils::store::Store store = group[0]->store;
-    auto published = co_await store.publish(
-        dstd::Span<const dftracer::utils::store::Publish>(targets.data(),
-                                                          targets.size()));
+    const dstd::String members = ext_spec(Ext::Members).name;
+    // One group per file: a file whose change is refused never fails another.
+    dstd::Vector<dftracer::utils::store::internal::PublishGroup> parts;
+    dstd::Vector<std::size_t> owner;
     for (std::size_t i = 0; i < n; ++i) {
-        if (errors[i] || begin[i] == begin[i + 1]) continue;
-        if (!published) errors[i] = published.error();
+        if (errors[i]) continue;
+        const bool drops =
+            group[i]->drop_unwritten || !group[i]->cleared.empty();
+        if (begin[i] == begin[i + 1] && !drops) continue;
+        dftracer::utils::store::internal::PublishGroup part;
+        part.targets = dstd::Span<const dftracer::utils::store::OwnedPublish>(
+            targets.data() + begin[i], begin[i + 1] - begin[i]);
+        part.expects =
+            dstd::Span<const dftracer::utils::store::internal::ScopeExpect>(
+                expects[i].data(), expects[i].size());
+        if (drops) {
+            part.resolve = &FileBuild::Impl::resolve_drops;
+            part.context = group[i].get();
+            // A file with no members was never indexed, so it has no copies.
+            for (const Copy& copy : group[i]->copies) {
+                if (copy.ns.spec.name != members) continue;
+                part.known_ns = &copy.ns;
+                part.known_scope = &group[i]->scope;
+            }
+        }
+        parts.push_back(part);
+        owner.push_back(i);
+    }
+    if (parts.empty()) co_return errors;
+    dftracer::utils::store::Store store = group[0]->store;
+    auto published = co_await dftracer::utils::store::internal::publish_groups(
+        store, dstd::Span<const dftracer::utils::store::internal::PublishGroup>(
+                   parts.data(), parts.size()));
+    for (std::size_t p = 0; p < parts.size(); ++p) {
+        if (!published[p]) errors[owner[p]] = published[p].error();
     }
     co_return errors;
 }
@@ -495,7 +609,17 @@ coro::CoroTask<dstd::Vector<dstd::Optional<dstd::Error>>> commit_group(
     return IndexAccess::commit_group(builds);
 }
 
+bool is_conflict(const dstd::Error& error) {
+    return dftracer::utils::store::internal::is_conflict(error);
+}
+
 void FileBuild::keep_older_copies() { impl_->replaces_older = false; }
+
+void FileBuild::keep_older_copies(const Snapshot& base) {
+    keep_older_copies();
+    if (const auto* held = IndexAccess::store_snapshot(base))
+        impl_->base = *held;
+}
 
 void FileBuild::clear(store::IndexExtension ext) {
     if (!builtin(ext)) {
@@ -596,10 +720,34 @@ Freshness Snapshot::extension(const FileRef& file, store::IndexExtension ext,
         case dftracer::utils::store::ScopeState::Ready:
             break;
     }
-    if (!info.sources.empty() && !same_stat(info.sources[0], file.stat()))
+    if (!IndexAccess::copy_current(info, file, ext == Ext::Catalog))
         return Freshness::Stale;
     return info.params_hash == params_hash ? Freshness::Current
                                            : Freshness::Stale;
+}
+
+bool Snapshot::holds_members(dstd::StringView path,
+                             const SourceStat& recorded) const {
+    const dftracer::utils::store::Snapshot* snap =
+        IndexAccess::store_snapshot(*this);
+    if (snap == nullptr) return false;
+    const dftracer::utils::store::CopyInfo info = snap->copy_info(
+        read_ns(Ext::Members), dftracer::utils::store::ScopeKey::file(path));
+    return info.state == dftracer::utils::store::ScopeState::Ready &&
+           !info.sources.empty() && same_source(info.sources[0], recorded);
+}
+
+bool same_source(const SourceStat& a, const SourceStat& b) {
+    return a.mtime == b.mtime && a.size == b.size && a.hash == b.hash;
+}
+
+bool IndexAccess::copy_current(const dftracer::utils::store::CopyInfo& info,
+                               const FileRef& file, bool needs_source) {
+    if (info.state != dftracer::utils::store::ScopeState::Ready) return false;
+    // A copy that names no source predates source stamps: trusted, unless the
+    // kind always records one.
+    if (info.sources.empty()) return !needs_source;
+    return same_source(info.sources[0], file.stat());
 }
 
 namespace {
@@ -630,6 +778,7 @@ class RetainedRoots {
         }
         // The stat of the check runs outside the lock.
         if (candidate && IndexAccess::is_current(*candidate)) return *candidate;
+        dstd::Path real = real_root(root);
         std::lock_guard<std::shared_mutex> lock(mutex_);
         const auto known = find(root);
         if (known != roots_.end()) {
@@ -642,7 +791,7 @@ class RetainedRoots {
             dropped.splice(dropped.begin(), roots_, known);
         }
         Index made = make();
-        roots_.emplace_front(root, made, next_tick());
+        roots_.emplace_front(root, std::move(real), made, next_tick());
         if (roots_.size() > INDEX_ROOTS_RETAINED) {
             auto oldest = std::next(roots_.begin());
             for (auto it = oldest; it != roots_.end(); ++it)
@@ -660,26 +809,42 @@ class RetainedRoots {
         dropped.swap(roots_);
     }
 
+    /// Drops the handles of the folder, under any name it was opened by.
     void forget(dstd::PathView root) {
+        const dstd::Path real = real_root(root);
         Held dropped;
         std::lock_guard<std::shared_mutex> lock(mutex_);
-        const auto known = find(root);
-        if (known != roots_.end())
-            dropped.splice(dropped.begin(), roots_, known);
+        for (auto it = roots_.begin(); it != roots_.end();) {
+            const auto next = std::next(it);
+            if (it->root.str() == root.str() || it->real == real)
+                dropped.splice(dropped.begin(), roots_, it);
+            it = next;
+        }
     }
 
    private:
     struct Entry {
-        Entry(dstd::PathView key, Index handle, std::uint64_t tick)
-            : root(key.str()), index(std::move(handle)), used(tick) {}
+        Entry(dstd::PathView key, dstd::Path folder, Index handle,
+              std::uint64_t tick)
+            : root(key.str()),
+              real(std::move(folder)),
+              index(std::move(handle)),
+              used(tick) {}
 
         dstd::Path root;
+        /// `root` without links, taken when it was opened.
+        dstd::Path real;
         Index index;
         /// The tick of the last open, so the entry that went unused longest
         /// is the one dropped past the limit.
         std::atomic<std::uint64_t> used;
     };
     using Held = dstd::List<Entry>;
+
+    static dstd::Path real_root(dstd::PathView root) {
+        auto real = dstd::fs::weakly_canonical(root);
+        return real ? std::move(*real) : dstd::Path(root);
+    }
 
     std::uint64_t next_tick() {
         return tick_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -712,6 +877,32 @@ RetainedRoots& retained_roots() {
 
 void release_root(dstd::PathView root) { retained_roots().forget(root); }
 
+coro::CoroTask<dstd::Expected<void, dstd::Error>> close_root(dstd::Path root) {
+    auto index = Index::open(root);
+    if (!index) co_return dstd::Unexpected<dstd::Error>(index.error());
+    auto found = IndexAccess::find_store(*index);
+    if (!found) co_return dstd::Unexpected<dstd::Error>(found.error());
+    dstd::Expected<void, dstd::Error> closed;
+    if (*found) closed = co_await (*found)->close();
+    // A failed close keeps its writer, and the next call closes it again.
+    if (closed) release_root(root);
+    co_return closed;
+}
+
+dstd::Expected<bool, dstd::Error> install_store_dir(dstd::PathView src,
+                                                    dstd::PathView dst) {
+    return dftracer::utils::store::internal::install_dir(src, dst);
+}
+
+dstd::Expected<bool, dstd::Error> remove_store_dir(dstd::PathView store) {
+    return dftracer::utils::store::internal::remove_root(store);
+}
+
+dstd::Expected<void, dstd::Error> remove_store_tree(
+    dstd::PathView tree, dstd::Span<const dstd::PathView> roots) {
+    return dftracer::utils::store::internal::remove_tree(tree, roots);
+}
+
 void release_all_roots() {
     cache::clear_cache_roots();
     retained_roots().clear();
@@ -731,10 +922,10 @@ dstd::Expected<Index, dstd::Error> Index::open(dstd::PathView root) {
     });
 }
 
-dstd::Expected<std::uint64_t, dstd::Error> Index::generation() const {
-    auto opened = impl_->open_store();
-    if (!opened) return dstd::Unexpected<dstd::Error>(opened.error());
-    return opened->generation();
+dstd::Expected<void, dstd::Error> Index::refresh() const {
+    auto found = impl_->find_store();
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    return *found ? (*found)->refresh() : dstd::Expected<void, dstd::Error>{};
 }
 
 dstd::Expected<Snapshot, dstd::Error> Index::snapshot() const {
@@ -767,27 +958,11 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> IndexAccess::remove_task(
     auto found = impl->find_store();
     if (!found) co_return dstd::Unexpected<dstd::Error>(found.error());
     if (!*found) co_return dstd::Expected<void, dstd::Error>{};
-    dftracer::utils::store::Store store = **found;
-    auto taken = store.snapshot();
-    if (!taken) co_return dstd::Unexpected<dstd::Error>(taken.error());
-    const dftracer::utils::store::ScopeKey scope =
+    dftracer::utils::store::ScopeKey scope =
         dftracer::utils::store::ScopeKey::file(
             dstd::StringView(path.data(), path.size()));
-    auto namespaces = held_copies(store, *taken, scope);
-    if (!namespaces)
-        co_return dstd::Unexpected<dstd::Error>(namespaces.error());
-    dstd::Vector<dftracer::utils::store::Publish> targets;
-    for (const dftracer::utils::store::Namespace& ns : *namespaces) {
-        targets.push_back(dftracer::utils::store::Publish{
-            &ns, &scope, 0, nullptr,
-            dftracer::utils::store::Publish::Change::Dropped});
-    }
-    if (targets.empty()) co_return dstd::Expected<void, dstd::Error>{};
-    auto applied = co_await store.publish(
-        dstd::Span<const dftracer::utils::store::Publish>(targets.data(),
-                                                          targets.size()));
-    if (!applied) co_return dstd::Unexpected<dstd::Error>(applied.error());
-    co_return dstd::Expected<void, dstd::Error>{};
+    auto dropping = drop_in_fence(**found, &pick_file_drops, &scope);
+    co_return co_await dropping;
 }
 
 }  // namespace dftracer::utils::trace::index

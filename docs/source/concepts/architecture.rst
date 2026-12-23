@@ -110,7 +110,7 @@ static variant (``src/CMakeLists.txt``), aggregated behind
   A lost message is lost.
   The deadline of the call that waited for it names the rank that never arrived.
   A killed rank fails its sends and receives.
-  The groups that hold it abort with one error that names it, so every pending collective, channel and bulk call ends with that error on every rank.
+  The groups that hold it abort with one error that names it, so each collective that still waits for a rank, and each channel and bulk call that the group still holds, ends with that error.
   The same seed gives the same decisions for the same messages.
   The limit of a drop rule counts the messages of one stream.
 

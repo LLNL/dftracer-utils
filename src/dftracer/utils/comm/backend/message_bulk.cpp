@@ -501,16 +501,18 @@ class MessageBulk final : public bulk_support::BulkBase,
         /// came.
         void advance() {
             std::uint64_t range = 0;
+            bool give_back = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (!header_done_ || !data_done_) return;
+                // Header and bytes can land at once: one of them goes on.
+                if (!range_open_ || !header_done_ || !data_done_) return;
                 range = range_;
                 range_open_ = false;
-                if (credit_held_) {
-                    credit_held_ = false;
-                    bulk_->gate_.release(gate_key(), range);
-                }
+                give_back = credit_held_;
+                credit_held_ = false;
             }
+            // With no lock held: the release runs the next transfer's grant.
+            if (give_back) bulk_->gate_.release(gate_key(), range);
             received_ += range;
             begin();
         }
@@ -684,6 +686,8 @@ class MessageBulk final : public bulk_support::BulkBase,
             bool tell_owner = false;
             // The bytes already landed, so only the header is still to come.
             bool header_only = false;
+            bool give_back = false;
+            std::uint64_t held = 0;
             std::uint64_t sent = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -703,15 +707,15 @@ class MessageBulk final : public bulk_support::BulkBase,
                         tell_owner = !eager_;
                     }
                 }
-                if (credit_held_) {
-                    credit_held_ = false;
-                    bulk_->gate_.release(gate_key(), range_);
-                }
+                give_back = credit_held_;
+                credit_held_ = false;
+                if (give_back) held = range_;
                 if (borrows_ == 0) {
                     completed_call_ = true;
                     complete_now = true;
                 }
             }
+            if (give_back) bulk_->gate_.release(gate_key(), held);
             bulk_->forget(id);
             if (why && !bulk_->table_.ended(group)) {
                 if (tell_owner)

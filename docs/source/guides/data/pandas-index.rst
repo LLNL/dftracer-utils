@@ -73,6 +73,30 @@ A frame with no index lists every column, as before.
 A ``LazyFrame`` lists every column of its plan in ``columns``.
 Its ``collect()`` result follows these rules.
 
+A plan over a trace scan can return columns that its schema does not declare.
+``drop_duplicates()`` compares every column except the index columns, those columns included.
+``set_index``, ``reset_index`` and ``reset_index(drop=True)`` keep them, and ``reset_index`` puts the index columns first, as the eager frame does.
+These steps still stream.
+
+A plan that waits for its data to name its columns (after ``pivot``, ``to_dummies`` or ``describe``) takes the arguments of its steps (``loc``, ``iloc``, ``filter``, ``set_index``, ``group_by``, ``asof`` and the others) of plain types only: ``str``, ``int``, ``float``, ``bool``, ``None``, ``bytes``, a slice, a list or tuple of them, a dict with ``str`` keys, a ``set`` or ``frozenset``, a date or time, a NumPy array, a Series, a frame (its columns may repeat a name), a ``Row``, an expression or a pandas ``NamedAgg``, and a plan for ``asof``, ``interval`` and ``compare_agg``.
+The step keeps a copy of each in memory of its own at the call, so a later change by the caller is not read, and it never calls a method of the argument.
+A set that had items deleted can iterate in another order when it is copied; the step refuses it rather than read the rows in another order.
+Any other argument raises a ``TypeError`` at the call; pass a plain value, collect the plan first or use the eager frame.
+
+On such a plan ``group_by``, its methods, ``rolling``, ``resample`` and ``agg`` run the eager frame on the frame the plan collects to, so a Series key, a Timestamp or timedelta ``resample`` and a computed aggregate give what the eager frame gives.
+Three forms of aggregate give the plan their columns at once, when the plan lists its own columns and has no index: ``group_by(keys, "sum:v:x")`` (or ``"count"`` next to a key), ``group_by(keys).agg(...)`` and ``agg(...)`` of the plan, with aggregates that name every input and every output (``"sum:v:x"``, ``x=("v", "sum")``, a ``NamedAgg``, a dict of column to function with no wildcard).
+Any other aggregate (``agg("sum")``, a list of functions, an expression, a wildcard, ``axis=1``, ``group_by(None, "count")``, a ``resample`` of the plan), and a transform, gives its columns when the plan runs.
+A step with an expression after either kind (``filter``, ``with_column``, ``with_columns``, ``select``, ``sort``) reads the columns that the aggregate gives.
+An error that the eager frame raises at the call, such as ``rolling(0)``, is raised at collect.
+The ``keys`` of a group-by of such a plan are the ones the eager group-by gives (a Series key is ``key``); ``rolling`` and a plain ``resample`` have no ``keys``, and a name that is not an attribute of the eager object raises ``AttributeError``.
+The ``keys`` of ``group_by(...).resample(...)`` raise ``AttributeError`` for a rule the eager frame refuses and for a time column that is a key; a plan that lists its columns also refuses one it does not list, and a plan that lists none gives the keys and the collect raises the eager error.
+``plan["a"]`` names a column of the collected frame; a name that is not there raises ``KeyError`` when the plan runs.
+
+After an aggregate that names its columns, and after ``select(names)`` of a ``pivot``, ``to_dummies`` or ``describe`` plan, the plan lists its columns and not their types (``DType.UNKNOWN``; ``plan.holds_untyped_columns()`` is true).
+A step that picks columns by type waits for the data there, as after a ``pivot``: ``sum``, ``mean``, ``min``, ``max``, ``std``, ``var``, ``skew``, ``kurt``, ``reduce``, ``agg``, ``resample`` and ``group_by`` with its methods.
+It leaves a String column out of a sum and of a window, as the eager frame does, where a plan that took the String column for a number failed when it ran.
+A plan with no ``pivot``, ``to_dummies`` or ``describe`` in it never waits for this.
+
 The pandas names that read data columns skip the index columns and keep them in step with the rows.
 These names are ``describe``, ``drop_duplicates``, ``dropna``, ``fillna``, ``to_dict``, ``to_csv`` and ``drop(columns=[...])``.
 

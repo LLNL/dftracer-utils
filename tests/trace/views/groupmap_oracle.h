@@ -180,7 +180,8 @@ void fold_event_over(
     GroupMap& map, const Src& src,
     const dftracer::utils::trace::views::detail::ViewPlan& plan,
     dftracer::utils::dstd::String& keybuf) {
-    const dftracer::utils::trace::views::detail::AggSchema& sch = *plan.schema;
+    const dftracer::utils::trace::views::detail::AggSchema& sch =
+        *plan.schema.get();
     keybuf.clear();
     std::int64_t bucket = 0;
     const bool has_bucket = plan.time_bucket_us > 0;
@@ -281,7 +282,8 @@ void fold_event_over(
 inline void merge_accum(
     AggAccum& da, const AggAccum& sa,
     const dftracer::utils::trace::views::detail::ViewPlan& plan) {
-    const dftracer::utils::trace::views::detail::AggSchema& sch = *plan.schema;
+    const dftracer::utils::trace::views::detail::AggSchema& sch =
+        *plan.schema.get();
     if (da.count == 0) {
         da.keys = sa.keys;
         da.fields.resize(sch.fields.size());
@@ -442,7 +444,8 @@ inline double finalize_value(
     const AggAccum& a,
     const dftracer::utils::trace::views::detail::ViewPlan& plan,
     std::size_t i) {
-    const dftracer::utils::trace::views::detail::AggSchema& sch = *plan.schema;
+    const dftracer::utils::trace::views::detail::AggSchema& sch =
+        *plan.schema.get();
     const auto& spec = plan.agg[i];
     const int fi = sch.spec_field[i];
     const dftracer::utils::dataframe::FieldStat* fs = spec_stat(a, plan, i);
@@ -555,7 +558,8 @@ inline dftracer::utils::dstd::Vector<dftracer::utils::dataframe::HistogramBin>
 finalize_hist(const AggAccum& a,
               const dftracer::utils::trace::views::detail::ViewPlan& plan,
               std::size_t i) {
-    const dftracer::utils::trace::views::detail::AggSchema& sch = *plan.schema;
+    const dftracer::utils::trace::views::detail::AggSchema& sch =
+        *plan.schema.get();
     const int fi = sch.spec_field[i];
     const int sk = fi >= 0 ? sch.field_sketch[fi] : -1;
     if (sk < 0) return {};

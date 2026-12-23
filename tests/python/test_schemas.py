@@ -303,6 +303,29 @@ def test_schemas_next_to_the_index_are_used(tmp_path):
     assert len(rows) == 300
 
 
+@pytest.mark.parametrize("key", ["zz", "q]", "w\\x"])
+def test_an_always_indexed_schema_path_is_a_raw_key(tmp_path, key):
+    trace = tmp_path / "rec.ndjson.gz"
+    with gzip.open(trace, "wt") as f:
+        for i in range(50):
+            f.write(json.dumps({"pid": 1, "a": 1, "b": 2, key: i}) + "\n")
+    index_dir = tmp_path / "idx"
+    (index_dir / "schemas").mkdir(parents=True)
+    (index_dir / "schemas" / "rec.yaml").write_text(
+        f"id: py_idx_key_{key.encode().hex()}\n"
+        "fields:\n"
+        "  pid: {type: int}\n"
+        "  a: {type: int}\n"
+        "  b: {type: int}\n"
+        f"  k: {{type: int, path: {json.dumps(key)}, always_index: true}}\n"
+        "index: {path_budget: 1}\n"
+    )
+    with dftu.index.Indexer(files=[str(trace)], index_dir=str(index_dir)) as ix:
+        ix.ensure()
+        explained = ix.explain(f"`{key}` == 999999")[0]
+    assert explained["read"] == []
+
+
 def test_trace_viewer_record_schema_override(tmp_path):
     trace = _nginx(str(tmp_path / "access.ndjson.gz"))
     t = dftu.trace.TraceViewer(trace, record_schema=schemas.Generic).collect()

@@ -4,11 +4,9 @@
 
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/test_probes.h>
-#include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
@@ -20,7 +18,6 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial_update.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_core.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/chunk_columns.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
@@ -33,7 +30,9 @@
 
 namespace dftracer::utils::trace::index {
 class FileBuild;
-}
+class FileRef;
+class Snapshot;
+}  // namespace dftracer::utils::trace::index
 
 namespace dftracer::utils::trace::index::schemas::dft::agg {
 
@@ -136,16 +135,18 @@ class PodAccessor {
 
 /// Builds the chunk partials, column blocks and dictionary entries of a file as
 /// a fold on the fused scan. `build_intern` resolves the ids of the events.
-/// `agg_intern` is the per-index table whose ids the partial keys embed. The
-/// time-bound outputs are returned out-of-band.
+/// `texts` gives the ids that the partial keys embed. An id means something
+/// only inside its file, so each file takes a table of its own. The time-bound
+/// outputs are returned out-of-band.
 class AggregationFold : public trace::views::detail::UnitlessFold {
    public:
     AggregationFold(dftracer::utils::dstd::StringIntern& build_intern,
-                    trace::index::schemas::dft::agg::AggInternPtr agg_intern,
-                    trace::index::schemas::dft::agg::AggregationConfig config)
+                    trace::index::schemas::dft::agg::AggregationConfig config,
+                    dstd::SharedPtr<dstd::StringIntern> texts =
+                        dstd::make_shared<dstd::StringIntern>())
         : build_intern_(&build_intern),
           metric_ids_(build_intern),
-          agg_intern_(std::move(agg_intern)),
+          texts_(std::move(texts)),
           config_(std::move(config)) {}
 
     bool accepts(const trace::views::detail::ScanShape&) const override {
@@ -154,15 +155,14 @@ class AggregationFold : public trace::views::detail::UnitlessFold {
     bool needs_args() const override { return true; }
 
     dstd::UniquePtr<trace::views::detail::Fold> slice() const override {
-        auto made = dstd::make_unique<AggregationFold>(*build_intern_,
-                                                       agg_intern_, config_);
+        auto made =
+            dstd::make_unique<AggregationFold>(*build_intern_, config_, texts_);
         made->has_file_ = has_file_;
         return made;
     }
 
     dstd::Result<void> step(
         const trace::views::detail::FoldBatch& batch) override {
-        if (error_) return {};
         for (const auto& ev : batch.events) {
             PodAccessor acc(ev, *build_intern_, metric_ids_);
             if (!partial_holds(acc)) continue;
@@ -191,10 +191,14 @@ class AggregationFold : public trace::views::detail::UnitlessFold {
     /// entries into `build`. A column block holds only the system counter rows
     /// (phase Counter, category sys) of its chunk, and a chunk with none has no
     /// block. Finishes the Agg extension. The commit replaces the file's copy
-    /// of it. Ends the process on a fold with no file. Returns the error a
-    /// string id collision left.
-    dstd::Result<void> write(trace::index::FileBuild& build);
+    /// of it. Ends the process on a fold with no file.
+    void write(trace::index::FileBuild& build);
 
+    /// The fold gets only the new members of `file`, whose rows join the ones
+    /// that `snapshot` holds, so it takes over the ids of those. Call it
+    /// before the first slice or step.
+    dstd::Result<void> continue_file(const trace::index::Snapshot& snapshot,
+                                     const trace::index::FileRef& file);
     /// Lets the fold put its closed rows into `build` once they pass a run's
     /// size, so a large file does not hold them all until write(), which must
     /// be given the same `build`. Marks the fold as one that writes a file's
@@ -207,6 +211,8 @@ class AggregationFold : public trace::views::detail::UnitlessFold {
     /// write().
     coro::CoroTask<void> drain();
 
+    /// The hash that the written rows record.
+    std::uint64_t params_hash() const { return config_.params_hash(); }
     std::uint64_t min_time_bucket() const { return state_.min_time_bucket; }
     std::uint64_t max_time_bucket() const { return state_.max_time_bucket; }
     std::size_t events_processed() const { return state_.events_processed; }
@@ -296,9 +302,6 @@ class AggregationFold : public trace::views::detail::UnitlessFold {
     void add_to_columns(const trace::views::detail::FoldEvent& ev);
     TimeBin& bin_of(Slot& slot, std::uint64_t pid, std::uint64_t tid,
                     std::uint64_t bin);
-    /// The id of `text` in the aggregation table. A deterministic id collision
-    /// is kept in `error_`, which write() reports, and gives NO_ID.
-    std::uint32_t agg_id(dstd::StringView text);
     /// Cached by `build_id`.
     std::uint32_t root_id(dstd::Vector<std::uint32_t>& cache,
                           std::uint32_t build_id, bool lower);
@@ -311,7 +314,7 @@ class AggregationFold : public trace::views::detail::UnitlessFold {
 
     dftracer::utils::dstd::StringIntern* build_intern_;
     trace::index::schemas::dft::agg::MetricArgIds metric_ids_;
-    trace::index::schemas::dft::agg::AggInternPtr agg_intern_;
+    dstd::SharedPtr<dstd::StringIntern> texts_;
     trace::index::schemas::dft::agg::AggregationConfig config_;
     /// The fold writes a file's data, so it emits rows. A fold that is only
     /// merged into one does not.
@@ -355,8 +358,6 @@ class AggregationFold : public trace::views::detail::UnitlessFold {
     trace::index::FileBuild* through_ = nullptr;
     bool drain_due_ = false;
     std::size_t through_runs_ = 0;
-    /// The first failure to give a string an id. The rows are not valid.
-    dstd::Optional<dstd::Error> error_;
 };
 
 }  // namespace dftracer::utils::trace::index::schemas::dft::agg

@@ -36,7 +36,6 @@ struct ViewScannerInput {
     dstd::SharedPtr<dftracer::utils::trace::index::gzip::CheckpointIndexer>
         indexer;
     std::size_t batch_size = 4 * 1024 * 1024;  // IO buffer size
-    std::size_t event_batch_size = 10000;      // events per batch
     ViewDefinition view;
     dstd::Optional<duql::Query> query;
 
@@ -76,7 +75,6 @@ struct ViewScannerInput {
     ViewScannerInput& with_byte_range(std::size_t start, std::size_t end);
     ViewScannerInput& with_checkpoint_idx(std::uint64_t idx);
     ViewScannerInput& with_batch_size(std::size_t sz);
-    ViewScannerInput& with_event_batch_size(std::size_t sz);
     ViewScannerInput& with_view(const ViewDefinition& v);
 };
 

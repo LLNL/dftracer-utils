@@ -27,7 +27,9 @@ from ._public import set_home as _set_home
 from .dftracer_utils_ext import (
     CheckpointIndexer,
     _hash_value,
+    close_index_root,
     consolidate_shard_set,
+    discard_shard_set,
     write_shard_set,
 )
 from .dftracer_utils_ext import CheckpointIndexer as _NativeCheckpointIndexer
@@ -53,7 +55,9 @@ __all__ = [
     "Indexer",
     "ManifestEntry",
     "ManifestExtension",
+    "close_index_root",
     "consolidate_shard_set",
+    "discard_shard_set",
     "hash_value",
     "write_shard_set",
 ]

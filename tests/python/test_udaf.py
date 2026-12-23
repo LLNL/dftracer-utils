@@ -185,10 +185,18 @@ def test_lazy_group_by_collect_async_matches_collect():
     del plugins
 
 
-def test_lazy_udaf_with_a_computed_argument_is_a_value_error():
+def test_lazy_udaf_reads_a_computed_argument():
     plugins = Plugins([_PLUGIN])
-    with pytest.raises(ValueError, match="bare column"):
-        _df().lazy().group_by("k").agg(dft.udaf["p50"](col("v") + 1.0))
+    out = (
+        _df()
+        .lazy()
+        .group_by("k")
+        .agg(dft.udaf["p50"](col("v") + 1.0).alias("m"))
+        .collect()
+        .to_arrow()
+        .to_pydict()
+    )
+    assert dict(zip(out["k"], out["m"])) == {k: _p50(v) + 1.0 for k, v in _groups().items()}
     del plugins
 
 

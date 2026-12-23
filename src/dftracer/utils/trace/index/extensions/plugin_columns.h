@@ -43,6 +43,9 @@ class PluginColumns {
     struct Taken {
         dstd::Vector<Column> columns;
         dstd::Vector<dstd::String> mixed;
+        /// Fixed fields with a value that is not an unsigned integer (such as
+        /// pid 77.5); they have no column, and the chunk must store nothing.
+        dstd::Vector<dstd::String> loose;
         /// Paths asked for by name that the schema marks never_index; they
         /// have no column, and the chunk must store nothing.
         dstd::Vector<dstd::String> never;
@@ -65,7 +68,7 @@ class PluginColumns {
     Taken take();
 
    private:
-    enum class Kind : std::uint8_t { None, Int, Double, String, Mixed };
+    enum class Kind : std::uint8_t { None, Int, Double, String, Mixed, Loose };
 
     struct Acc {
         dstd::String path;
@@ -101,6 +104,9 @@ class PluginColumns {
     void put(std::int32_t acc, Kind kind, std::uint64_t bits, bool negative,
              bool big);
     void put_uint(std::int32_t acc, std::uint64_t value);
+    // As put_uint, but a loose value (such as 77.5, read as 0) has no exact
+    // column value: the path turns loose, so the chunk stores nothing.
+    void put_axis(std::int32_t acc, std::uint64_t value, bool loose);
     void put_id(std::int32_t acc, std::uint32_t id);
 
     bool is_never(dstd::StringView path) const;

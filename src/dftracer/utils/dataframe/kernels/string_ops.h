@@ -28,6 +28,10 @@ Series str_pattern(const Series& v, const duql::CompiledPattern& p);
 Series str_regex_replace(const Series& v, const duql::CompiledPattern& p,
                          const duql::Substitution& sub);
 
+/// Whether `pattern` is a regex with at least `group` capture groups, as
+/// dftu_series_str_extract needs; the op returns no column for any other.
+bool str_extract_accepts(dstd::StringView pattern, std::int64_t group);
+
 /// Each row of a String column with @p piece before it (@p before) or after
 /// it; a null row stays null. Invalid for a column that is not a string.
 Series str_affix(const Series& v, dstd::StringView piece, bool before);
