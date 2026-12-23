@@ -393,6 +393,7 @@ class Applier {
     dstd::Optional<dstd::HashMap<dstd::String, dataframe::TypeId>> index_types_;
     dstd::Optional<dstd::Vector<SchemaLeaf>> tree_;
     dstd::Optional<dstd::Error> tree_error_;
+    dstd::Optional<dstd::Error> read_error_;
     std::size_t quants_ = 0;
     std::size_t lookups_ = 0;
     std::size_t calls_ = 0;

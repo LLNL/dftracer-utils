@@ -349,18 +349,40 @@ TEST_SUITE("View duql pipeline") {
     }
 
     // A build with DFTRACER_UTILS_DEBUG aborts on an error that nobody reads.
-    TEST_CASE("a stage on a failed view gives the first error") {
+    TEST_CASE("a root value and the arg of its name in one query are refused") {
         TestEnvironment env(10);
-        const View v = view_of_lines(
-            env, {R"({"ph":1,"name":"r","cat":"c","pid":1,"tid":1,"ts":1,)"
-                  R"("dur":1,"a":{"b":5},"args":{"a.b":1}})"});
-        for (const char* query :
-             {"select a.b, args.a.b", "derive x = a.b + args.a.b | select x",
-              "derive x = a.b + args.a.b | where x > 1 | sort x"}) {
-            INFO("query: ", query);
-            CHECK(failure_of([&] {
-                      return v.duql(query);
-                  }).find("share one column") != dstd::String::npos);
+        const dstd::String queries[] = {
+            "select a.b, args.a.b",
+            "derive x = a.b + args.a.b | select x",
+            "derive x = a.b + args.a.b",
+            "derive x = a.b + args.a.b | where x > 1 | sort x",
+            "derive x = a.b | derive y = args.a.b",
+            "sort a.b, args.a.b",
+            "group a.b { m = max(args.a.b) }",
+        };
+        for (const bool indexed : {false, true}) {
+            const dstd::Path pfw =
+                env.dir() / (indexed ? "indexed.pfw" : "plain.pfw");
+            {
+                dftu_utils_test::FileOut o(pfw);
+                o << R"({"ph":1,"name":"r","cat":"c","pid":1,"tid":1,"ts":1,)"
+                  << R"("dur":1,"a":{"b":5},"args":{"a.b":1}})" << "\n";
+            }
+            const View v = view_of(
+                indexed ? test_view_common::gzip_pfw_and_index(pfw.str())
+                        : test_view_common::gzip_pfw(pfw.str()));
+            for (const auto& query : queries) {
+                INFO("query: ", query, " indexed: ", indexed);
+                const dstd::String error =
+                    failure_of([&] { return v.duql(query); });
+                CHECK_MESSAGE(
+                    error.find("share one column") != dstd::String::npos,
+                    error);
+            }
+            CHECK(nums(frame(v.duql("derive x = a.b + 1 | select x")), "x") ==
+                  dstd::Vector<double>{6});
+            CHECK(nums(frame(v.duql("derive x = args.a.b + 1 | select x")),
+                       "x") == dstd::Vector<double>{2});
         }
     }
 

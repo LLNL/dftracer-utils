@@ -55,6 +55,16 @@ Applier::Applier(
       closed_(reads.closed) {
     if (!frame) {
         columns_from_view(true);
+        // A field with no column of its own reads the args column of its name.
+        for (const auto& f : fields_) {
+            dstd::Vector<dstd::String> twins{f, dstd::fmt<"args.{}">(f)};
+            if (!index(f) && arg_index(f) &&
+                std::find(fields_.begin(), fields_.end(), twins[1]) !=
+                    fields_.end())
+                read_error_ = detail::scan::shared_column(
+                    *detail::scan_plan_of(v_), twins);
+            if (read_error_) return;
+        }
         return;
     }
     cols_ = std::move(*frame);
@@ -64,6 +74,7 @@ Applier::Applier(
 
 Status Applier::status() const {
     if (tree_error_) return *tree_error_;
+    if (read_error_) return *read_error_;
     return v_.status();
 }
 
