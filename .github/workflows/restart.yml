@@ -24,12 +24,13 @@ jobs:
       checks: read
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Restart the jobs after a wait for free machines
+      - name: Restart the jobs, or publish for Linux only after the last restart
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          EVENT: ${{ github.event.workflow_run.event }}
         run: |
           # A person may have restarted the run already.
           current() { [ "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"')" = "$ATTEMPT completed" ]; }
@@ -40,4 +41,6 @@ jobs:
             sleep 1800
             current || exit 0
             gh run rerun "$RUN_ID" --failed
+          elif [ "$state" = linux-only ] && [ "$EVENT" != workflow_dispatch ]; then
+            gh workflow run python-publish.yaml --ref develop -f linux-only=true
           fi
