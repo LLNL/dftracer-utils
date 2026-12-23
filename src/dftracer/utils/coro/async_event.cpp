@@ -33,15 +33,17 @@ void AsyncEvent::WaitAwaitable::await_resume() {
     if (cancelled_) detail::cancelled_unstoppable("event wait");
 }
 
-void AsyncEvent::WaitAwaitable::cancel_thunk(void* self) noexcept {
+bool AsyncEvent::WaitAwaitable::cancel_thunk(void* self) noexcept {
     auto* waiter = static_cast<WaitAwaitable*>(self);
     {
         std::unique_lock<std::mutex> lock(waiter->event_.mutex_,
                                           std::try_to_lock);
-        if (!lock || !waiter->event_.remove_locked(waiter)) return;
+        if (!lock) return true;
+        if (!waiter->event_.remove_locked(waiter)) return false;
         waiter->cancelled_ = true;
     }
     detail::stop_or_resume(waiter->executor_, waiter->park_, waiter->handle_);
+    return false;
 }
 
 void AsyncEvent::set() {

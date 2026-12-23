@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/frame/series_detail.h>
+#include <dftracer/utils/python/runtime/task_handle.h>
 #include <nanoarrow/nanoarrow.h>
 
 #include <cstdint>
@@ -134,16 +135,15 @@ struct BorrowedColumn {
 };
 
 // Drop a borrowed numpy buffer once the column's last reference is gone. Runs
-// from Series destruction, which may be off the interpreter thread, so it
-// re-acquires the GIL before touching CPython state.
+// from Series destruction, which may be off the interpreter thread. After the
+// interpreter exits the array is left to the process exit.
 void numpy_buffer_release(void* ctx) {
     dftracer::utils::dstd::UniquePtr<BorrowedColumn> held(
         static_cast<BorrowedColumn*>(ctx));
     if (!held) return;
     dftracer::utils::dstd::UniquePtr<Py_buffer> view(held->view);
-    PyGILState_STATE gil = PyGILState_Ensure();
-    PyBuffer_Release(view.get());
-    PyGILState_Release(gil);
+    dftracer::utils::python::runtime::with_gil(
+        [&] { PyBuffer_Release(view.get()); });
 }
 
 }  // namespace

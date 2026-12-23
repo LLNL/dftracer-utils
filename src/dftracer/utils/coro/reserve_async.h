@@ -303,10 +303,11 @@ class ReserveAsync {
         return true;
     }
 
-    void cancel_parked() noexcept {
-        if (state_ && state_->listed.load(std::memory_order_acquire)) {
-            state_->on_cancel();
-        }
+    bool cancel_parked() noexcept {
+        // Registered, and await_suspend() lists the wait next or leaves.
+        if (!state_->listed.load(std::memory_order_acquire)) return true;
+        state_->on_cancel();
+        return false;
     }
 
     Result await_resume() {

@@ -35,6 +35,7 @@
 #include <dftracer/utils/python/frame/dataframe.h>
 #include <dftracer/utils/python/frame/lazyframe.h>
 #include <dftracer/utils/python/plugins/plugin_host.h>
+#include <dftracer/utils/python/runtime/task_handle.h>
 #include <dftracer/utils/python/trace/trace_viewer.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/record_schema.h>
@@ -170,21 +171,19 @@ trace::views::ProgressFn progress_from(PyObject* obj) {
     if (!obj || obj == Py_None) return {};
     Py_INCREF(obj);
     auto cb = dftracer::utils::dstd::adopt_shared_ptr(obj, [](PyObject* p) {
-        PyGILState_STATE g = PyGILState_Ensure();
-        Py_DECREF(p);
-        PyGILState_Release(g);
+        python::runtime::with_gil([p] { Py_DECREF(p); });
     });
     return [cb](std::size_t done, std::size_t total) {
         dftracer::utils::coro::BlockingRegion block;
-        PyGILState_STATE g = PyGILState_Ensure();
-        PyObject* r =
-            PyObject_CallFunction(cb.get(), "nn", static_cast<Py_ssize_t>(done),
-                                  static_cast<Py_ssize_t>(total));
-        if (r)
-            Py_DECREF(r);
-        else
-            PyErr_Clear();
-        PyGILState_Release(g);
+        python::runtime::with_gil([&] {
+            PyObject* r = PyObject_CallFunction(cb.get(), "nn",
+                                                static_cast<Py_ssize_t>(done),
+                                                static_cast<Py_ssize_t>(total));
+            if (r)
+                Py_DECREF(r);
+            else
+                PyErr_Clear();
+        });
     };
 }
 
@@ -1119,9 +1118,7 @@ PyObject* tv_plugins(PyObject* self, PyObject* host) {
     if (!results) return nullptr;
     Py_INCREF(host);
     auto keep = dftracer::utils::dstd::adopt_shared_ptr(host, [](PyObject* p) {
-        PyGILState_STATE g = PyGILState_Ensure();
-        Py_DECREF(p);
-        PyGILState_Release(g);
+        python::runtime::with_gil([p] { Py_DECREF(p); });
     });
     trace::views::SessionBranch attach = [set, results,
                                           keep](trace::views::ViewSession& s) {

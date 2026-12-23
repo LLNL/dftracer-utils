@@ -736,8 +736,9 @@ class TimeoutAwaitable {
             if (id != 0 && timers) timers->cancel_timeout(id);
         }
 
-        static void cancel_thunk(void* self) noexcept {
+        static bool cancel_thunk(void* self) noexcept {
             static_cast<State*>(self)->cancel();
+            return false;
         }
     };
 

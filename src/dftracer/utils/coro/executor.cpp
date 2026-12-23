@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/detail/channel_queue.h>
 #include <dftracer/utils/coro/detail/resumption_helper.h>
@@ -11,7 +10,7 @@
 #include <array>
 #include <coroutine>
 #include <cstddef>
-#include <cstdlib>
+#include <thread>
 
 namespace dftracer::utils::coro {
 
@@ -78,9 +77,7 @@ void post_resumption(Executor* executor, std::coroutine_handle<> handle) {
     }
     // Every task carries an executor, so reaching here is a bug. Dropping
     // the resume would strand the coroutine as a hang far from the cause.
-    DFTRACER_UTILS_LOG_ERROR(
-        "{}", "Coroutine resumption has no executor to resume through");
-    std::abort();
+    dstd::fatal("coro: a resumption has no executor to resume through");
 }
 
 namespace {
@@ -92,8 +89,8 @@ thread_local ParkThreadState t_park;
 }  // namespace
 
 namespace {
-// A frame that runs once and frees itself, so a cancel callback can hand the
-// stop of a waiter to the executor and not run it under the registry lock.
+// A frame that runs once and frees itself, so a cancel can hand work to the
+// executor and not run it under the registry lock or wait for a busy waiter.
 struct StopJob {
     struct promise_type {
         StopJob get_return_object() noexcept {
@@ -114,6 +111,12 @@ StopJob run_stop(Executor* executor, ParkNode* node, ParkOwner owner) {
     if (!owner.ops->stop(owner.promise)) {
         cancelled_unstoppable("a wait in a task that holds a scope");
     }
+    co_return;
+}
+
+StopJob run_sweep(Executor* executor) {
+    std::this_thread::yield();
+    executor->wake_cancelled();
     co_return;
 }
 
@@ -177,6 +180,10 @@ void stop_or_resume(Executor* executor, ParkNode*& park,
     post_resumption(executor, handle);
 }
 
+void sweep_later(Executor* executor) noexcept {
+    executor->post(run_sweep(executor).handle);
+}
+
 void cancelled_unstoppable(dstd::StringView what) noexcept {
     dstd::fatal("coro: a cancel reached a wait that cannot stop", what);
 }
@@ -202,9 +209,7 @@ ParkOwnerScope::~ParkOwnerScope() {
 }
 
 void abort_zero_channel_capacity() {
-    DFTRACER_UTILS_LOG_ERROR(
-        "{}", "Channel capacity must be at least 1; use UnboundedChannel");
-    std::abort();
+    dstd::fatal("Channel capacity must be at least 1; use UnboundedChannel");
 }
 
 bool runs_on(Executor* home) noexcept {

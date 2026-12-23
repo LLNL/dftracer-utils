@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
@@ -51,6 +52,44 @@ coro::CoroutineHooks counting_hooks(Counts& counts) {
     hooks.finish = &count<&Counts::finish>;
     hooks.await_begin = &count<&Counts::await_begin>;
     hooks.await_end = &count<&Counts::await_end>;
+    return hooks;
+}
+
+/// Passes each callback on to the table of a log and counts it.
+struct Relay {
+    const coro::CoroutineHooks* log = nullptr;
+    std::atomic<std::size_t> events{0};
+    std::atomic<std::size_t> idle_after_events{0};
+    std::atomic<bool> wrote{false};
+};
+
+template <void (*coro::CoroutineHooks::*Callback)(void*, const void*)>
+void relay(void* user, const void* coroutine) {
+    auto* r = static_cast<Relay*>(user);
+    ++r->events;
+    r->wrote = true;
+    (r->log->*Callback)(r->log->user, coroutine);
+}
+
+coro::CoroutineHooks relay_hooks(Relay& state) {
+    coro::CoroutineHooks hooks;
+    hooks.user = &state;
+    hooks.enqueue = [](void* user, const void* coroutine,
+                       coro::CoroutineOrigin origin) {
+        auto* r = static_cast<Relay*>(user);
+        ++r->events;
+        r->log->enqueue(r->log->user, coroutine, origin);
+    };
+    hooks.resume = &relay<&coro::CoroutineHooks::resume>;
+    hooks.suspend = &relay<&coro::CoroutineHooks::suspend>;
+    hooks.finish = &relay<&coro::CoroutineHooks::finish>;
+    hooks.await_begin = &relay<&coro::CoroutineHooks::await_begin>;
+    hooks.await_end = &relay<&coro::CoroutineHooks::await_end>;
+    hooks.idle = [](void* user) {
+        auto* r = static_cast<Relay*>(user);
+        r->log->idle(r->log->user);
+        if (r->wrote.exchange(false)) ++r->idle_after_events;
+    };
     return hooks;
 }
 
@@ -135,7 +174,10 @@ TEST_SUITE("CoroutineHooks") {
     }
 
     TEST_CASE("the event log gives each worker's events in order") {
-        coro::CoroutineEventLog log;
+        // A worker hands over a chunk each time it goes idle and nobody reads
+        // before the end, so there is a chunk for each event it can write.
+        coro::CoroutineEventLog log(
+            {.chunk_events = 16, .chunks_per_worker = 4096});
         log.start();
         {
             Runtime rt(4);
@@ -197,6 +239,74 @@ TEST_SUITE("CoroutineHooks") {
             if (event.worker >= 0) ++seen_after_read;
         });
         CHECK(seen_after_read > 0);
+    }
+
+    TEST_CASE("a worker that is often idle loses no event") {
+        coro::CoroutineEventLogOptions options;
+        options.chunk_events = 512;
+        options.chunks_per_worker = 2;
+        coro::CoroutineEventLog log(options);
+        // The first runtime can install the hooks of the monitor.
+        {
+            const Runtime first(1);
+        }
+        log.start();
+        Relay state;
+        state.log = coro::coroutine_hooks();
+        const coro::CoroutineHooks hooks = relay_hooks(state);
+        coro::set_coroutine_hooks(&hooks);
+        Runtime rt(1);
+        for (std::size_t i = 0; i < 5 * options.chunks_per_worker; ++i) {
+            const std::size_t before = state.idle_after_events.load();
+            dftu_utils_test::ok(rt.block_on(yield_twice()));
+            while (state.idle_after_events.load() == before) {
+                std::this_thread::yield();
+            }
+        }
+        rt.shutdown();
+        coro::set_coroutine_hooks(nullptr);
+
+        CHECK(state.idle_after_events.load() > options.chunks_per_worker);
+        CHECK(log.dropped() == 0);
+        CHECK(log.drain([](const CoroutineEvent&) {}) == state.events.load());
+    }
+
+    TEST_CASE("a read beside a busy worker gives each kept event once") {
+        coro::CoroutineEventLogOptions options;
+        options.chunk_events = 4;
+        options.chunks_per_worker = 3;
+        coro::CoroutineEventLog log(options);
+        log.start();
+        const coro::CoroutineHooks* hooks = coro::coroutine_hooks();
+        constexpr std::size_t READS = 100000;
+        std::atomic<bool> enough{false};
+        std::uintptr_t written = 0;
+        dstd::Thread worker([&] {
+            coro::set_current_worker_index(0);
+            while (!enough.load(std::memory_order_relaxed)) {
+                ++written;
+                hooks->resume(hooks->user,
+                              reinterpret_cast<const void*>(written));
+                if (written % 7 == 0) hooks->idle(hooks->user);
+            }
+            hooks->idle(hooks->user);
+        });
+        std::uintptr_t last = 0;
+        std::size_t out_of_order = 0;
+        std::size_t seen = 0;
+        auto read = [&](const CoroutineEvent& event) {
+            const auto id = reinterpret_cast<std::uintptr_t>(event.coroutine);
+            if (id <= last) ++out_of_order;
+            last = id;
+        };
+        while (seen < READS) seen += log.drain(read);
+        enough.store(true, std::memory_order_relaxed);
+        worker.join();
+        seen += log.drain(read);
+        log.stop();
+
+        CHECK(out_of_order == 0);
+        CHECK(seen + log.dropped() == written);
     }
 
     TEST_CASE("a second log on the same workers sees only its own events") {

@@ -145,18 +145,20 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
         WaitOp(WaitOp&&) = delete;
         WaitOp& operator=(WaitOp&&) = delete;
 
-        static void cancel_thunk(void* self) noexcept {
-            static_cast<WaitOp*>(self)->cancel_parked();
+        static bool cancel_thunk(void* self) noexcept {
+            return static_cast<WaitOp*>(self)->cancel_parked();
         }
 
-        void cancel_parked() noexcept {
+        bool cancel_parked() noexcept {
             {
                 std::unique_lock<std::mutex> lock(channel_->state_mutex_,
                                                   std::try_to_lock);
-                if (!lock || !derived().remove_waiter_locked()) return;
+                if (!lock) return true;
+                if (!derived().remove_waiter_locked()) return false;
                 cancelled_ = true;
             }
             detail::stop_or_resume(waiter_.executor, park_, waiter_.handle);
+            return false;
         }
 
        protected:

@@ -108,6 +108,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix lazy plans of nested `concat` and `join` calls, whose time doubled with each level.
 - Fix `explain(analyze=True)` of a plan that waits for its data, which gave other row counts than `collect()` or raised.
 - Fix a Python process that did not exit when `collect_async()` or `stream()` was started and not read to the end.
+- Fix a hang or a crash at the exit of a Python process while a task that reads numpy arrays or a batch UDF still runs.
+- Fix a crash of a query with numpy arrays or a batch UDF in a Python process that has made a sub-interpreter.
 - Fix a failed `collect_async()` or `build_async()` handle, which lost its Python exception after the first `get()` or kept the caller's frame alive.
 - Fix a join of a plain plan with a lazy `pivot`, which ignored the memory budget.
 - Fix the first read of the columns of a trace with an index but no list of its fields, which ignored the memory budget of the plan.
@@ -122,6 +124,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a `Decimal` with an exponent past 38 either way, which ran for a long time or gave a wrong value; it now raises `ValueError`.
 - Fix a `datetime` or `Decimal` subclass whose methods return the wrong type, which crashed or gave a wrong value; it now raises `TypeError`.
 - Fix a lazy `clip` with a NaN bound on an integer column, which was refused; a NaN bound is a missing bound.
+- Join on an integer key when the right side holds both 0 and -1, or 0 and the largest unsigned value, which ended the process.
+- Fix lost events in `CoroutineEventLog` when a worker goes idle often and nobody reads the log in between.
+- Print the reason and a stack trace when misuse of a coroutine ends the process, also when the log level hides errors.
+- Fix a cancel that was lost when it came as a task began to wait, so the task waited its full time.
 
 ## [0.1.0] - 2026-12-22
 

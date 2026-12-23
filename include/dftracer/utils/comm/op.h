@@ -375,8 +375,9 @@ class Op {
     }
 
    private:
-    static void cancel_thunk(void* self) noexcept {
+    static bool cancel_thunk(void* self) noexcept {
         static_cast<Op*>(self)->cancel_await();
+        return false;
     }
 
     /// The waiting task was cancelled: it leaves the wait, so it resumes once,

@@ -53,7 +53,9 @@ OTHER = ("nullable", "decimal")
 ALL = (*INTS, *TEXT, *OTHER)
 # Not from .common: a child of this file imports it by its own name.
 UNDER_VALGRIND = bool(os.environ.get("DFTRACER_UTILS_VALGRIND"))
-if UNDER_VALGRIND:
+# The plain builds run every case.
+FEW_CASES = UNDER_VALGRIND or bool(os.environ.get("DFTRACER_UTILS_COVERAGE"))
+if FEW_CASES:
     MODES, ALL = ("eager", "collect(4096)"), ("int64", "nullable", "long")
 
 
@@ -267,7 +269,7 @@ def _text_case(layout: str, width: int) -> tuple[DataFrame, dict, dict, dict]:
 
 WIDTHS = (12, 13, 16, 17)
 LAYOUTS = ("string", "view", "binary", "binary_view")
-if UNDER_VALGRIND:
+if FEW_CASES:
     WIDTHS, LAYOUTS = (16, 17), ("string",)
 
 
@@ -351,11 +353,9 @@ def _check_blocked(kind: str, mode: str) -> None:
 
 
 # The key types the blocked fold takes: integers, nulls among them.
-BLOCKED = ("int64",) if UNDER_VALGRIND else (*INTS, "nullable")
+BLOCKED = ("int64",) if FEW_CASES else (*INTS, "nullable")
 # A batch of one row gives a frame per group, which is gigabytes for these.
-BLOCKED_MODES = (
-    ("eager",) if UNDER_VALGRIND else ("eager", "collect(0)", "collect(64)", "collect(4096)")
-)
+BLOCKED_MODES = ("eager",) if FEW_CASES else ("eager", "collect(0)", "collect(64)", "collect(4096)")
 
 
 @pytest.mark.parametrize("mode", BLOCKED_MODES)

@@ -109,20 +109,21 @@ class AsyncOnce {
             if (cancelled_) detail::cancelled_unstoppable("once wait");
         }
 
-        void cancel_parked() noexcept {
+        bool cancel_parked() noexcept {
             {
                 std::unique_lock<std::mutex> lock(self_->mutex_,
                                                   std::try_to_lock);
-                if (!lock) return;
+                if (!lock) return true;
                 Awaiter** link = &self_->waiters_;
                 while (*link != nullptr && *link != this)
                     link = &(*link)->next_;
-                if (*link == nullptr) return;
+                if (*link == nullptr) return false;
                 *link = next_;
                 next_ = nullptr;
                 cancelled_ = true;
             }
             detail::stop_or_resume(executor_, park_, handle_);
+            return false;
         }
 
        private:

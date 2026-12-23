@@ -31,9 +31,11 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/plugins_internal.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/gil.h>
 #include <dftracer/utils/python/core/str_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/udf_python.h>
+#include <dftracer/utils/python/runtime/task_handle.h>
 #include <dlfcn.h>
 
 #include <chrono>
@@ -295,7 +297,7 @@ class Lane {
             old = std::move(thread_);
         }
         PyThreadState* saved =
-            PyGILState_Check() ? PyEval_SaveThread() : nullptr;
+            core::holds_gil() ? PyEval_SaveThread() : nullptr;
         old.join();
         if (saved != nullptr) PyEval_RestoreThread(saved);
     }
@@ -305,7 +307,7 @@ class Lane {
     /// because it reads the caller's columns.
     dftu_status run(dftu_ctx* ctx, Job& job) {
         PyThreadState* saved =
-            PyGILState_Check() ? PyEval_SaveThread() : nullptr;
+            core::holds_gil() ? PyEval_SaveThread() : nullptr;
         {
             // The function that `job` calls can run a plan on this pool.
             coro::BlockingRegion block;
@@ -409,11 +411,7 @@ struct BatchBound {
 
 void drop_batch_udf(const void* raw) {
     auto* udf = static_cast<BatchUdf*>(const_cast<void*>(raw));
-    if (Py_IsInitialized()) {
-        PyGILState_STATE gil = PyGILState_Ensure();
-        Py_DECREF(udf->fn);
-        PyGILState_Release(gil);
-    }
+    python::runtime::with_gil([udf] { Py_DECREF(udf->fn); });
     dstd::UniquePtr<BatchUdf> owner(udf);
     lane().release();
 }
