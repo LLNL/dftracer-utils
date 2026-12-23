@@ -117,12 +117,7 @@ PyObject* zone_of(dftracer::utils::dstd::CStringView name) {
         Py_XINCREF(zone);
     } else {
         PyObject* mod = PyImport_ImportModule("zoneinfo");
-        if (!mod) {
-            PyErr_Clear();
-            PyErr_SetString(PyExc_ImportError,
-                            "timezone-aware timestamps need zoneinfo "
-                            "(Python 3.9 or newer)");
-        } else {
+        if (mod) {
             PyObject* cls = PyObject_GetAttrString(mod, "ZoneInfo");
             Py_DECREF(mod);
             if (cls) {

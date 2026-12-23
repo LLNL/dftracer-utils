@@ -250,8 +250,8 @@ def test_series_surface_matches_pandas():
         == p.replace(3, 0).tolist()[:2] + [None] + p.replace(3, 0).tolist()[3:]
     )
     assert Series(["a", "b"]).replace("a", "z").to_list() == ["z", "b"]
-    # an old value the column type cannot hold matches nothing, as in pandas
-    # (openspec change series-replace-list); a replacement it cannot hold raises
+    # an old value the column type cannot hold matches nothing, as in pandas;
+    # a replacement it cannot hold raises
     assert Series(["a"]).replace(1, 2).to_list() == ["a"]
     with pytest.raises(TypeError):
         Series(["a"]).replace("a", 2)

@@ -19,9 +19,9 @@ DFTU_PLUGIN_EXPORT int64_t udf_plugin_binds(void);
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_frees(void);
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_slow_steps(void);
 
-static int64_t g_binds;
-static int64_t g_frees;
-static int64_t g_slow_steps;
+static _Atomic int64_t g_binds;
+static _Atomic int64_t g_frees;
+static _Atomic int64_t g_slow_steps;
 
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_binds(void) { return g_binds; }
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_frees(void) { return g_frees; }

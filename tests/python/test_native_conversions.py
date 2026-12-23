@@ -9,7 +9,6 @@ pyarrow gives when it is installed. With no pyarrow the tests that need it skip.
 import datetime as dt
 import decimal
 import pickle
-import sys
 
 import numpy as np
 import pytest
@@ -70,8 +69,6 @@ def _arrow_cases():
 
 def test_to_list_equals_pyarrow_for_every_type():
     for name, arr in _arrow_cases().items():
-        if sys.version_info < (3, 9) and getattr(arr.type, "tz", None):
-            continue  # a zoned value needs zoneinfo
         s = dftu.Series.from_arrow(arr)
         assert s._to_pylist() == arr.to_pylist(), name
         assert s.to_list() == arr.to_pylist(), name
@@ -272,8 +269,7 @@ def test_from_pandas_without_pyarrow():
     assert out["o"].to_list() == ["x", None, "z"]
     assert out["t"].to_list()[1] is None and out["t"].to_list()[0] == dt.datetime(2020, 1, 1)
     assert _types(out["z"])[2] == "Europe/Paris"
-    if sys.version_info >= (3, 9):  # a zoned value needs zoneinfo
-        assert out["z"].to_list()[0].hour == 0 and out["z"].to_list()[1] is None
+    assert out["z"].to_list()[0].hour == 0 and out["z"].to_list()[1] is None
     assert out["d"].to_list() == [dt.timedelta(seconds=1), None, dt.timedelta(seconds=3)]
     assert out["c"].to_list() == ["u", "v", None]
 

@@ -3,18 +3,51 @@
 Installation
 ============
 
-Install the Python package with pip. The wheels bundle the native engine, so no
-compiler is needed.
+Install the Python package with pip. No compiler is needed on Linux
+(x86_64 and aarch64, glibc 2.28 or later) and on macOS (arm64).
 
 .. code-block:: bash
 
    pip install dftracer-utils
+
+pip also installs ``dftracer-utils-native``, which holds the libraries, the
+command line tools and the C and C++ headers. Each version of
+``dftracer-utils`` needs one exact version of it, so do not install or upgrade it
+on its own. On another platform pip builds both packages from source.
 
 Verify it:
 
 .. code-block:: bash
 
    python -c "import dftracer.utils as d; print(d.__version__)"
+
+Development builds
+------------------
+
+A development build of the ``develop`` branch comes out after a night in which
+all tests pass:
+
+.. code-block:: bash
+
+   pip install --pre dftracer-utils
+   uv pip install --prerelease allow dftracer-utils
+
+uv needs the option also when you name one development version, because that
+version needs a development version of ``dftracer-utils-native``.
+
+Check where a file comes from
+-----------------------------
+
+Each file on PyPI and in a GitHub release has a signed record of the commit and the
+workflow that built it. PyPI shows it on the page of the file. To check a file
+that you downloaded, use the GitHub CLI:
+
+.. code-block:: bash
+
+   gh attestation verify <file> --repo llnl-asr/dftracer-utils
+
+Build from source
+-----------------
 
 To build from source, with the CMake presets and build options, see
 :doc:`../developers`. A build from source gives you the C++ libraries and the C

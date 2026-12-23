@@ -65,6 +65,7 @@ def test_a_task_sleeps_and_completes(trace):
     assert stats["started"] == 2 and stats["released"] == 2 and stats["completed"] == 2
 
 
+@pytest.mark.serial
 def test_all_gives_the_results_in_order_and_runs_the_tasks_at_once(trace):
     @jit.plugin
     class Fan:

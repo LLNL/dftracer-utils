@@ -1,6 +1,6 @@
 name: Wheel
 
-# Called once per platform. The cp312 wheel builds first and fills the
+# Called once per platform. The `warm` wheel builds first and fills the
 # compiler cache, so the other Python versions of that platform start warm.
 on:
   workflow_call:
@@ -9,46 +9,78 @@ on:
         description: The runner label of the platform.
         required: true
         type: string
+      warm:
+        description: The Python version that builds first, or empty for none.
+        required: false
+        default: "312"
+        type: string
+      rest:
+        description: The other Python versions, as a JSON list.
+        required: false
+        default: '["310","311","313","314","315"]'
+        type: string
       publish:
-        description: Build for PyPI and upload the wheels.
+        description: Build for PyPI, upload the wheels and test the shipped pairs.
+        required: false
+        default: false
+        type: boolean
+      version:
+        required: false
+        default: ""
+        type: string
+      native-version:
+        required: false
+        default: ""
+        type: string
+      native-published:
+        description: PyPI has this native version, so test against that file.
         required: false
         default: false
         type: boolean
 
+env:
+  RELEASE_VERSION: ${{ inputs.version }}
+  RELEASE_NATIVE_VERSION: ${{ inputs.native-version }}
+
 jobs:
   warm:
-    name: Wheel build (deps from source) on ${{ inputs.os }} (cp312)
+    if: inputs.warm != ''
+    name: Wheel build (deps from source) on ${{ inputs.os }} (cp${{ inputs.warm }})
     runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/wheel-build
+      - uses: $/.github/actions/wheel-build
         with:
-          python: "312"
+          python: ${{ inputs.warm }}
           sccache-bucket: ${{ secrets.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
           sccache-access-key-id: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
           sccache-secret-access-key: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
           publish: ${{ inputs.publish }}
+          publish-native: ${{ inputs.publish && !inputs.native-published }}
 
   rest:
     needs: warm
+    if: ${{ !cancelled() && inputs.rest != '[]' }}
     name: Wheel build (deps from source) on ${{ inputs.os }} (cp${{ matrix.python }})
     runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        python: ["38", "39", "310", "311", "313", "314"]
+        python: ${{ fromJSON(inputs.rest) }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/wheel-build
+      - uses: $/.github/actions/wheel-build
         with:
           python: ${{ matrix.python }}
           sccache-bucket: ${{ secrets.SCCACHE_BUCKET }}
@@ -56,3 +88,45 @@ jobs:
           sccache-access-key-id: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
           sccache-secret-access-key: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
           publish: ${{ inputs.publish }}
+
+  # Every Python version runs with the one native wheel that ships.
+  pair:
+    needs: [warm, rest]
+    if: inputs.publish
+    name: Test the shipped pair on ${{ inputs.os }} (cp${{ matrix.python }})
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(inputs.rest) }}
+        include:
+          - python: ${{ inputs.warm }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Name the platform
+        run: echo "PLATFORM=$RUNNER_OS-$RUNNER_ARCH" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: cibw-main-${{ env.PLATFORM }}-cp${{ matrix.python }}
+          path: shipped
+      - uses: actions/download-artifact@v8.0.2
+        if: ${{ !inputs.native-published }}
+        with:
+          name: cibw-native-${{ env.PLATFORM }}
+          path: shipped
+      - name: Install GCC 12, the oldest compiler that plugins support (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          command -v g++-12 >/dev/null || { sudo apt-get update; sudo apt-get install -y gcc-12 g++-12; }
+          printf 'CC=gcc-12\nCXX=g++-12\n' >> "$GITHUB_ENV"
+      - name: Run the Python tests
+        run: |
+          scripts/ci/check_wheel_pair.sh "${{ matrix.python }}" shipped/*.whl
+          uv pip install --python .pair/bin/python -r pyproject.toml --extra dev
+          # The type tests check the source tree, which has no version file without a build.
+          cp .pair/lib/python*/site-packages/dftracer/utils/_version.py python/dftracer/utils/
+          .pair/bin/python -m pytest -n auto --maxprocesses 4 --dist loadfile tests/python -q

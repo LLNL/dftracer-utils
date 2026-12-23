@@ -24,7 +24,6 @@
 
 #include <cstdint>
 
-using dftracer::utils::python::core::guard;
 using dftracer::utils::python::core::parse_kw;
 
 using namespace dftracer::utils;
@@ -81,7 +80,10 @@ StaleCheck stale_check(
 }
 
 void Index_dealloc(IndexObject *self) {
-    dftracer::utils::dstd::UniquePtr<trace::index::Index>(self->index).reset();
+    dftracer::utils::python::core::release_gil(
+        [owned = dstd::UniquePtr<trace::index::Index>(self->index)]() mutable {
+            owned.reset();
+        });
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
@@ -95,17 +97,28 @@ PyObject *Index_new(PyTypeObject *type, PyObject * /*args*/,
 int Index_init(IndexObject *self, PyObject *args, PyObject *kwds) {
     const char *index_path = nullptr;
     if (!parse_kw<"s">(args, kwds, {"index_dir"}, &index_path)) return -1;
-    return guard([&] {
-        auto opened =
-            dftracer::utils::python::core::py_unwrap(trace::index::Index::open(
-                trace::index::normalize_index_root(index_path)));
-        dftracer::utils::dstd::UniquePtr<trace::index::Index>(self->index)
-            .reset();
-        self->index = dftracer::utils::dstd::make_unique<trace::index::Index>(
-                          std::move(opened))
-                          .release();
-        return 0;
-    });
+    const auto refuse = [] {
+        PyErr_SetString(PyExc_TypeError, "Index is already initialized");
+        return -1;
+    };
+    if (self->index) return refuse();
+    dstd::UniquePtr<trace::index::Index> opened;
+    if (!run_blocking_r(
+            [&] {
+                return dstd::make_unique<trace::index::Index>(
+                    dftracer::utils::python::core::py_unwrap(
+                        trace::index::Index::open(
+                            trace::index::normalize_index_root(index_path))));
+            },
+            opened))
+        return -1;
+    // Another thread can finish its __init__ while this one opens.
+    if (self->index) {
+        dftracer::utils::python::core::release_gil([&] { opened.reset(); });
+        return refuse();
+    }
+    self->index = opened.release();
+    return 0;
 }
 
 PyObject *Index_find_stale_files(IndexObject *self, PyObject *args,

@@ -91,6 +91,7 @@ class TestDistributedIndexUnified:
             )
             assert uni_count > 0
 
+    @pytest.mark.serial
     def test_ensure_is_noop_after_distributed_build(self):
         import time as _time
 
@@ -125,9 +126,12 @@ class TestDistributedWithDask:
     def test_multi_worker_with_local_cluster(self):
         from dask.distributed import Client, LocalCluster
 
-        with LocalCluster(
-            n_workers=2, threads_per_worker=1, dashboard_address=None, processes=True
-        ) as cluster, Client(cluster) as client:
+        with (
+            LocalCluster(
+                n_workers=2, threads_per_worker=1, dashboard_address=None, processes=True
+            ) as cluster,
+            Client(cluster) as client,
+        ):
             with Environment(lines=40) as env:
                 pids = [1, 2, 3, 4]
                 files = [
@@ -169,9 +173,12 @@ class TestDistributedWholeFiles:
         worker, so no member of it is left out of the index."""
         from dask.distributed import Client, LocalCluster
 
-        with LocalCluster(
-            n_workers=2, threads_per_worker=1, dashboard_address=None, processes=True
-        ) as cluster, Client(cluster) as client:
+        with (
+            LocalCluster(
+                n_workers=2, threads_per_worker=1, dashboard_address=None, processes=True
+            ) as cluster,
+            Client(cluster) as client,
+        ):
             with Environment(lines=40) as env:
                 parts = [
                     env.create_dft_trace_file_with_pid(f"part{i}.pfw.gz", 1, 400) for i in range(4)

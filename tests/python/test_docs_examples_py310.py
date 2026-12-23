@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Every Python example in the docs and in examples/ parses with the Python 3.8
-grammar and avoids the 3.9+ runtime features that the grammar does not catch."""
+"""Every Python example in the docs and in examples/ parses with the Python 3.10
+grammar and imports no module or name that came later."""
 
 import ast
 import re
@@ -11,8 +11,16 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 BLOCK = re.compile(r"^(\s*)\.\. code-block:: python\s*$")
-GENERIC_BUILTINS = {"list", "dict", "tuple", "set", "frozenset", "type"}
-NEW_METHODS = {"removeprefix", "removesuffix", "is_relative_to", "with_stem", "bit_count"}
+NEW_MODULES = {"tomllib", "compression", "annotationlib"}
+NEW_NAMES = {
+    "typing": {
+        *("Self", "TypeVarTuple", "Unpack", "LiteralString", "Never", "Required", "NotRequired"),
+        *("assert_never", "assert_type", "dataclass_transform", "override", "TypeAliasType"),
+        *("TypeIs", "ReadOnly"),
+    },
+    "datetime": {"UTC"},
+    "enum": {"StrEnum"},
+}
 
 
 def _rst_blocks(path):
@@ -50,25 +58,15 @@ EXAMPLES = list(_examples())
 
 def _new_features(tree):
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in GENERIC_BUILTINS
-        ):
-            yield node.lineno, f"{node.value.id}[...] needs 3.9"
-        elif (
-            isinstance(node, ast.BinOp)
-            and isinstance(node.op, ast.BitOr)
-            and any(
-                isinstance(side, ast.Constant) and side.value is None
-                for side in (node.left, node.right)
-            )
-        ):
-            yield node.lineno, "X | None needs 3.10"
-        elif isinstance(node, ast.Attribute) and node.attr in NEW_METHODS:
-            yield node.lineno, f".{node.attr}() needs 3.9"
-        elif isinstance(node, ast.keyword) and node.arg == "strict":
-            yield node.lineno, "zip(strict=) needs 3.10"
+        if isinstance(node, ast.Import):
+            names = {alias.name.split(".")[0] for alias in node.names} & NEW_MODULES
+        elif isinstance(node, ast.ImportFrom):
+            names = {(node.module or "").split(".")[0]} & NEW_MODULES
+            names |= {alias.name for alias in node.names} & NEW_NAMES.get(node.module, set())
+        else:
+            continue
+        for name in sorted(names):
+            yield node.lineno, f"{name} needs a newer Python"
 
 
 def test_examples_found():
@@ -76,7 +74,7 @@ def test_examples_found():
 
 
 @pytest.mark.parametrize(("where", "code"), EXAMPLES, ids=[w for w, _ in EXAMPLES])
-def test_example_runs_on_python_38(where, code):
-    tree = ast.parse(code, filename=where, feature_version=(3, 8))
+def test_example_runs_on_python_310(where, code):
+    tree = ast.parse(code, filename=where, feature_version=(3, 10))
     found = [f"{where} +{line}: {msg}" for line, msg in _new_features(tree)]
     assert not found, "\n".join(found)

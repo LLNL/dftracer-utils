@@ -3007,7 +3007,8 @@ endif()
 # API Examples (optional)
 # ##############################################################################
 
-option(DFTRACER_UTILS_BUILD_EXAMPLES "Build API examples" ON)
+option(DFTRACER_UTILS_BUILD_EXAMPLES "Build API examples"
+       ${DFTRACER_UTILS_TESTS})
 
 if(DFTRACER_UTILS_BUILD_EXAMPLES)
   set(DFTRACER_UTILS_EXAMPLES
@@ -3045,10 +3046,6 @@ if(DFTRACER_UTILS_BUILD_EXAMPLES)
                                                      -ftest-coverage)
       target_link_libraries(${example_name} PRIVATE --coverage)
     endif()
-
-    # Install example
-    install(TARGETS ${example_name}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}/examples)
   endforeach()
 
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../examples/plugins
@@ -3216,7 +3213,7 @@ else()
 endif()
 
 find_package(
-  Python 3.8
+  Python 3.10
   COMPONENTS Interpreter ${DEV_MODULE}
   OPTIONAL_COMPONENTS Development.SABIModule)
 

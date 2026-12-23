@@ -4,19 +4,15 @@
 
 from __future__ import annotations
 
-import importlib
 import importlib.util
 import os
+import zoneinfo
 
 from . import dftracer_utils_ext as _ext
 
 
 def zone_directories() -> list[str]:
-    paths: list[str] = []
-    try:
-        paths.extend(importlib.import_module("zoneinfo").TZPATH)
-    except ImportError:  # Python 3.8 has no zoneinfo
-        pass
+    paths = list(zoneinfo.TZPATH)
     spec = importlib.util.find_spec("tzdata")
     for base in (spec.submodule_search_locations or ()) if spec else ():
         folder = os.path.join(base, "zoneinfo")

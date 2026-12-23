@@ -80,8 +80,7 @@ def test_name_is_set_in_place_and_only_on_that_object():
 
 def test_series_is_generic_at_run_time():
     assert Series[int] is not None
-    if sys.version_info >= (3, 9):
-        assert Series[int].__origin__ is Series
+    assert Series[int].__origin__ is Series
 
 
 def test_pickle_and_copy_keep_the_class_and_values():
@@ -92,6 +91,7 @@ def test_pickle_and_copy_keep_the_class_and_values():
 
 
 def test_instances_free_without_leaking_the_class_reference():
+    gc.collect()
     base = sys.getrefcount(Series)
     for _ in range(20000):
         Series([1, 2, 3]).abs().head(2)

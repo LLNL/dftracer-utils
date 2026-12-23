@@ -1,37 +1,45 @@
 name: CI
 
+# `full` adds the heavy jobs: each night, with the `ci:full` label, or for a `risky` path.
 on:
-  push:
-    branches: [main, develop]
   pull_request:
     branches: [main, develop]
+    types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
     inputs:
-      run_all:
-        description: Run every job, ignoring the changed-path filters.
+      full:
+        description: Run every job, whatever the change touches. full.yml does the same.
         type: boolean
-        default: true
+        default: false
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: false
 
+# Forks can reuse a branch name, and a small run must not cancel the night.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.head.repo.fork && github.ref || github.head_ref || github.ref_name }}${{ github.ref == 'refs/heads/develop' && inputs.full && '-full' || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
 
 jobs:
   changes:
+    if: ${{ inputs.full || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      code: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_all && 'true') || steps.filter.outputs.code }}
-      coverage: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_all && 'true') || steps.filter.outputs.coverage }}
-      web: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_all && 'true') || steps.filter.outputs.web }}
-      # Only Python files changed: one test shard per OS, the wheels and no C++-only jobs.
-      python_only: ${{ steps.filter.outputs.code == 'true' && steps.native.outputs.native != 'true' }}
+      full: ${{ steps.tier.outputs.full }}
+      code: ${{ steps.tier.outputs.full == 'true' || steps.filter.outputs.code == 'true' }}
+      web: ${{ steps.tier.outputs.full == 'true' || steps.filter.outputs.web == 'true' }}
+      # Only Python files changed: one x86 and one macOS shard, the wheels and no C++-only jobs.
+      python_only: ${{ steps.tier.outputs.full != 'true' && steps.filter.outputs.code == 'true' && steps.native.outputs.native != 'true' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: dorny/paths-filter@v4
+      - uses: dorny/paths-filter@v4.0.3
         id: filter
-        if: github.event_name != 'workflow_dispatch' || !inputs.run_all
+        if: ${{ !inputs.full }}
         with:
           filters: |
             code:
@@ -49,17 +57,34 @@ jobs:
               - '.github/workflows/test.yml'
               - '.github/workflows/deps.yml'
               - '.github/workflows/valgrind.yml'
+              - '.github/workflows/ubsan.yml'
+              - '.github/workflows/full.yml'
               - '.github/actions/**'
-            coverage:
-              - 'scripts/coverage.sh'
+              - 'scripts/**'
+              - 'examples/**'
+              - 'benchmarks/**'
+              - 'VERSION'
+              - 'setup.py'
+              - 'docs/source/_ext_stub.py'
             web:
               - 'web/**'
               - '.github/workflows/ci.yml'
+            risky:
+              - '{include/dftracer/utils,src/dftracer/utils,tests}/{memory,coro,runtime,store}/**'
+              - '{include/dftracer/utils,src/dftracer/utils,tests}/{common,dataframe}/**/*{spill,memory}*'
+              - '{include/dftracer/utils,src/dftracer/utils,tests}/dataframe/**/*{group,agg}*'
+              - 'src/dftracer/utils/dataframe/agg/**'
+              - 'src/dftracer/utils/dataframe/{grace_join,parallel}*'
+              - 'tests/dataframe/*parallel*'
+              - 'tests/dataframe/test_cap_gaps.cpp'
+              - 'cmake/modules/{Dependencies,Sanitizer}.cmake'
+              - 'tests/valgrind/**'
+              - '.github/workflows/{package,valgrind}.yml'
       # A file matches only when it matches every pattern, so `native` is any
       # change outside the Python package, its tests and the docs.
-      - uses: dorny/paths-filter@v4
+      - uses: dorny/paths-filter@v4.0.3
         id: native
-        if: github.event_name != 'workflow_dispatch' || !inputs.run_all
+        if: ${{ !inputs.full }}
         with:
           predicate-quantifier: every
           filters: |
@@ -67,7 +92,13 @@ jobs:
               - '!python/**'
               - '!tests/python/**'
               - '!docs/**'
+              - '!examples/jit/**'
               - '!**/*.md'
+      - name: Pick the tier
+        id: tier
+        env:
+          FULL: ${{ inputs.full || contains(github.event.pull_request.labels.*.name, 'ci:full') || steps.filter.outputs.risky == 'true' }}
+        run: echo "full=$FULL" >> "$GITHUB_OUTPUT"
 
   # The plugin ABI must not lose a line that a released tag published unless
   # the abi major in VERSION moved. fetch-depth 0 brings the tags it compares
@@ -76,21 +107,20 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
       - name: Diff the plugin ABI manifest against the newest tag
         run: python3 scripts/check_plugin_abi_manifest_diff.py
 
-
-
   # Tier 1, per platform: the dependency installs. Each platform's tests start
   # when its own installs are done, not when every platform's are.
   deps-ubuntu-22-04:
     needs: changes
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.code == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/deps.yml
@@ -100,7 +130,7 @@ jobs:
 
   deps-ubuntu-22-04-arm:
     needs: changes
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/deps.yml
@@ -110,7 +140,7 @@ jobs:
 
   deps-ubuntu-24-04:
     needs: changes
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/deps.yml
@@ -120,7 +150,7 @@ jobs:
 
   deps-macos:
     needs: changes
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.code == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/deps.yml
@@ -130,7 +160,7 @@ jobs:
 
   test-ubuntu-22-04:
     needs: [changes, deps-ubuntu-22-04, web]
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.code == 'true'
     permissions:
       contents: read
       actions: write
@@ -143,11 +173,12 @@ jobs:
 
   test-single-ubuntu-22-04:
     needs: [changes, deps-ubuntu-22-04, web]
-    if: (needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true') || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.full == 'true'
     permissions:
       contents: read
       actions: write
     runs-on: ubuntu-22.04
+    timeout-minutes: 150
     env:
       CMAKE_POLICY_VERSION_MINIMUM: 3.5
       CMAKE_C_COMPILER_LAUNCHER: sccache
@@ -162,21 +193,21 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
 
       - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: web-dist
           path: web/dist
 
       - name: Set up Python
-        uses: actions/setup-python@v6.1.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v8.0.0
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -185,7 +216,7 @@ jobs:
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Cache CPM dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.cpmsource
           key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
@@ -210,7 +241,7 @@ jobs:
 
   test-ubuntu-22-04-arm:
     needs: [changes, deps-ubuntu-22-04-arm, web]
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
     permissions:
       contents: read
       actions: write
@@ -218,12 +249,12 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-22.04-arm
-      shard_list: ${{ needs.changes.outputs.python_only == 'true' && '[1]' || '[1,2,3]' }}
-      shards: 3
+      shard_list: ${{ needs.changes.outputs.full == 'true' && '[1,2,3]' || '[1]' }}
+      shards: ${{ needs.changes.outputs.full == 'true' && 3 || 1 }}
 
   test-ubuntu-24-04:
     needs: [changes, deps-ubuntu-24-04, web]
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.full == 'true'
     permissions:
       contents: read
       actions: write
@@ -231,12 +262,12 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-24.04
-      shard_list: ${{ needs.changes.outputs.python_only == 'true' && '[1]' || '[1,2,3]' }}
+      shard_list: '[1,2,3]'
       shards: 3
 
   test-macos:
     needs: [changes, deps-macos, web]
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.code == 'true'
     permissions:
       contents: read
       actions: write
@@ -249,7 +280,7 @@ jobs:
 
   valgrind:
     needs: [changes, deps-ubuntu-24-04, web]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
+    if: needs.changes.outputs.full == 'true'
     permissions:
       contents: read
       actions: write
@@ -264,14 +295,17 @@ jobs:
       actions: write
     uses: ./.github/workflows/ubsan.yml
     secrets: inherit
+    with:
+      long: ${{ needs.changes.outputs.full == 'true' }}
 
   coverage-finish:
     needs: [test-ubuntu-22-04, test-ubuntu-22-04-arm, test-ubuntu-24-04, test-macos]
-    if: always()
+    if: ${{ !cancelled() && needs.test-ubuntu-22-04.result != 'skipped' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Coveralls finished
-        uses: coverallsapp/github-action@v2.3.6
+        uses: coverallsapp/github-action@v2.3.8
         continue-on-error: true
         with:
           parallel-finished: true
@@ -280,13 +314,14 @@ jobs:
 
   web:
     needs: changes
-    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.code == 'true' || needs.changes.outputs.coverage == 'true'
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.code == 'true'
     name: Web UI
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "20"
           cache: npm
@@ -299,7 +334,7 @@ jobs:
           npm run build
 
       - name: Upload web bundle
-        uses: actions/upload-artifact@v6.0.0
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: web-dist
           path: web/dist/*.html
@@ -310,10 +345,11 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     name: Web UI checks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "20"
           cache: npm
@@ -332,20 +368,34 @@ jobs:
       contents: read
     needs: [changes, web]
     if: needs.changes.outputs.code == 'true'
+    # The oldest Python brings the oldest pandas and numpy, the newest brings the newest.
     uses: ./.github/workflows/wheel.yml
     with:
       os: ubuntu-22.04
+      warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
+      rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["310","315"]' }}
     secrets: inherit
 
   wheel-linux-arm:
     permissions:
       contents: read
     needs: [changes, web]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/wheel.yml
     with:
       os: ubuntu-22.04-arm
     secrets: inherit
+
+  package-linux:
+    permissions:
+      contents: read
+    needs: [changes, web]
+    if: needs.changes.outputs.full == 'true'
+    uses: ./.github/workflows/package.yml
+    secrets: inherit
+    with:
+      os: ubuntu-22.04
+      name: linux-x86_64
 
   wheel-macos:
     permissions:
@@ -355,4 +405,5 @@ jobs:
     uses: ./.github/workflows/wheel.yml
     with:
       os: macos-15
+      rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '[]' }}
     secrets: inherit

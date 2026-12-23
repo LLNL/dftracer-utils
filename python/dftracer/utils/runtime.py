@@ -102,7 +102,7 @@ def _source_location(fn: object) -> str:
     """``basename:lineno`` of a callable's definition, or "" if unavailable.
 
     Column info would need ``code.co_positions`` (Python 3.11+); the supported
-    floor is 3.8, so only file and line are reported.
+    floor is 3.10, so only file and line are reported.
     """
     code = getattr(fn, "__code__", None)
     if code is None:

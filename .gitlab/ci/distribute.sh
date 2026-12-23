@@ -61,7 +61,7 @@ def key(v):
     return (rel, 0 if m.group(3) else 1, int(m.group(2) or 0), int(m.group(3) or 0))
 
 def prerelease(v):
-    # Off-tag builds are .postN.dev0; a tagged release is the bare X.Y.Z.
+    # Off-tag builds have a .devN; a tagged release is the bare X.Y.Z.
     return ".dev" in v
 
 # Grouped by version so an sdist never outlives its wheels.
