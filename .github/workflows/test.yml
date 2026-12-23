@@ -276,10 +276,10 @@ jobs:
             echo "core: $c"
             echo "exe:  $exe"
             echo "==================================================================="
-            gdb -q -batch \
+            timeout 300 gdb -q -batch \
               -ex "set pagination off" \
-              -ex "thread apply all bt full" \
-              "$exe" "$c" 2>&1 | tee "/tmp/backtraces/$(basename "$c").txt" | tail -200
+              -ex "thread apply all bt" \
+              "$exe" "$c" 2>&1 | tee "/tmp/backtraces/$(basename "$c").txt" | tail -200 || true
           done
 
       - name: Backtraces from core dumps (macOS)
