@@ -1,0 +1,43 @@
+name: Restart jobs that got no machine
+
+on:
+  workflow_run:
+    workflows: [Full CI, Upload Python Package]
+    types: [completed]
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: restart-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  restart:
+    if: contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion) && contains(fromJSON('["schedule", "workflow_run", "workflow_dispatch"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
+      checks: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Restart the jobs after a wait for free machines
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # A person may have restarted the run already.
+          current() { [ "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"')" = "$ATTEMPT completed" ]; }
+          current || exit 0
+          state=$(python3 scripts/ci/run_state.py "$RUN_ID")
+          echo "$state"
+          if [ "$state" = restart ]; then
+            sleep 1800
+            current || exit 0
+            gh run rerun "$RUN_ID" --failed
+          fi
