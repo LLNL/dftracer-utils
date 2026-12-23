@@ -55,38 +55,6 @@ Applier::Applier(
       closed_(reads.closed) {
     if (!frame) {
         columns_from_view(true);
-        // A field with no column of its own reads the args column of its name.
-        dstd::Vector<dstd::String> one_arg;
-        for (const auto& f : fields_) {
-            dstd::Vector<dstd::String> twins{f, dstd::fmt<"args.{}">(f)};
-            if (index(f) || !arg_index(f) ||
-                std::find(fields_.begin(), fields_.end(), twins[1]) ==
-                    fields_.end())
-                continue;
-            auto shared =
-                detail::scan::shared_column(*detail::scan_plan_of(v_), twins);
-            if (!shared) continue;
-            const auto leaves = v_.schema_tree();
-            if (!leaves) {
-                read_error_ = leaves.error();
-                return;
-            }
-            const dstd::String root = dotted(f);
-            if (std::any_of(leaves->begin(), leaves->end(),
-                            [&](const SchemaLeaf& leaf) {
-                                return !leaf.type.empty() &&
-                                       at_or_under(leaf.path, root);
-                            })) {
-                read_error_ = std::move(shared);
-                return;
-            }
-            // No record holds a root value, so both names are the arg.
-            one_arg.push_back(f);
-        }
-        std::erase_if(fields_, [&](dstd::StringView f) {
-            return std::find(one_arg.begin(), one_arg.end(), f) !=
-                   one_arg.end();
-        });
         return;
     }
     cols_ = std::move(*frame);
@@ -96,7 +64,6 @@ Applier::Applier(
 
 Status Applier::status() const {
     if (tree_error_) return *tree_error_;
-    if (read_error_) return *read_error_;
     return v_.status();
 }
 

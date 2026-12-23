@@ -101,11 +101,6 @@ ScanPlan memory_budget(const ScanPlan& plan, std::uint64_t bytes);
 ScanPlan count_scans(const ScanPlan& plan,
                      dstd::SharedPtr<ScanCounter> counter);
 ScanPlan auto_spill(const ScanPlan& plan);
-/// The error of two fields in `reads` that a dftracer event names with one
-/// column, as a root value `a.b` and the arg `args.a.b`: the column can hold
-/// only one of them.
-dstd::Optional<dstd::Error> shared_column(const detail::ViewPlan& plan,
-                                          dstd::Span<const dstd::String> reads);
 ScanPlan select(const ScanPlan& plan, dstd::Vector<dstd::String> cols);
 ScanPlan name_columns(const ScanPlan& plan,
                       dstd::Vector<dataframe::Field> columns,

@@ -1286,11 +1286,7 @@ def test_a_root_value_and_its_args_twin_in_one_query_fail_loudly(tmp_path, bloom
         viewer = dftu.trace.TraceViewer(str(path))
     else:
         viewer = _bloom_index(str(path), _mkdir(tmp_path / "index"), bloom)
-    for query in (
-        "select a.b, args.a.b",
-        "derive x = a.b + args.a.b | select x",
-        "derive x = a.b + args.a.b",
-    ):
+    for query in ("select a.b, args.a.b", "derive x = a.b + args.a.b | select x"):
         with pytest.raises(dftu.errors.DFTUtilsError, match="one column"):
             viewer.duql(query).collect()
     assert _cells(viewer, "select a.b") == [[5]]

@@ -179,15 +179,13 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         bool carried) {
     Reads out;
     dstd::Vector<dstd::String> defined;
-    // The items of the stage so far. One named `a` does not hide a field `a.b`.
-    dstd::Vector<dstd::String> earlier;
     dstd::Vector<dstd::String> elsewhere;
     dstd::Vector<dstd::String> aggregated;
     auto known = [](dstd::Span<const dstd::String> v, dstd::StringView n) {
         return std::find(v.begin(), v.end(), n) != v.end();
     };
     auto field = [&](dstd::StringView base, bool array) {
-        if (known(earlier, base) || known(defined, base) ||
+        if (known(defined, base) ||
             known(defined, base.substr(0, base.find_first_of(".["))))
             return;
         if (!known(out.fields, base)) out.fields.emplace_back(base);
@@ -227,15 +225,6 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
     auto define = [&](dstd::Span<const duql::PipelineItem> v) {
         for (const auto& it : v) defined.push_back(dstd::String(it.name));
     };
-    // An item of derive or window reads the ones before it.
-    auto in_order = [&](dstd::Span<const duql::PipelineItem> v) {
-        for (const auto& it : v) {
-            add(it.term);
-            earlier.push_back(dstd::String(it.name));
-        }
-        earlier.clear();
-        define(v);
-    };
     bool whole_rows = false;
     dstd::String bucket_name = "bucket";
     for (const auto& stage : stages)
@@ -260,7 +249,8 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         duql::for_each_call_term(c, add);
                         defined.push_back(dstd::String(c.column));
                     }
-                    in_order(s.items);
+                    duql::for_each_item_term(s.items, add);
+                    define(s.items);
                 } else if constexpr (std::is_same_v<T, duql::PipelineGroup>) {
                     duql::for_each_item_term(s.keys, add);
                     for (const auto& a : s.aggs) {
@@ -268,12 +258,11 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         add(a.by);
                         for (const auto& r : a.rest) add(r);
                     }
-                } else if constexpr (std::is_same_v<T, duql::PipelineDerive>) {
-                    in_order(s.items);
                 } else {
                     duql::for_each_stage_term(s, add);
                 }
                 if constexpr (std::is_same_v<T, duql::PipelineSelect> ||
+                              std::is_same_v<T, duql::PipelineDerive> ||
                               std::is_same_v<T, duql::PipelineDistinct>) {
                     define(s.items);
                 } else if constexpr (std::is_same_v<T, duql::PipelineRename>) {

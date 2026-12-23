@@ -116,8 +116,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a hang when a Python step of a plan runs another plan after the process used a runtime of one thread.
 - Fix a trace key that holds a NUL byte, `[` or `]`, which a scan, a select or a DUQL quoted key read as null or did not find.
   The column name writes a NUL as `\u0000` and a bracket as `\[` or `\]`.
-- Fix a duql query that reads a root value `a.b` and the arg `args.a.b` of a DFTracer event with no final `select`.
-  With an index, both read the root value; the query now fails, as it does with a `select`.
 - Fix `cast("list<decimal128>")` and `cast("list<timestamp>")` with no parameters, which raised or lost the unit and zone.
 - Fix a `Decimal` with an exponent past 38 either way, which ran for a long time or gave a wrong value; it now raises `ValueError`.
 - Fix a `datetime` or `Decimal` subclass whose methods return the wrong type, which crashed or gave a wrong value; it now raises `TypeError`.

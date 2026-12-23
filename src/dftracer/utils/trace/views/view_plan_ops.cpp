@@ -235,8 +235,8 @@ ScanPlan failed_plan(const ScanPlan& plan, dstd::Error error) {
     return next;
 }
 
-}  // namespace
-
+// A dftracer event names a root value `a.b` and the arg `args.a.b` with one
+// column, which can hold only one of them.
 dstd::Optional<dstd::Error> shared_column(
     const detail::ViewPlan& plan, dstd::Span<const dstd::String> reads) {
     if (detail::plan_by_path(plan) || reads.size() < 2) return dstd::nullopt;
@@ -253,8 +253,6 @@ dstd::Optional<dstd::Error> shared_column(
                                             reads[j], reads[i], names[i]);
     return dstd::nullopt;
 }
-
-namespace {
 
 // The fields the group keys and the aggregates of `plan` read.
 dstd::Vector<dstd::String> group_reads(dstd::Span<const GroupKey> keys,

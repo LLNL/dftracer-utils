@@ -112,12 +112,6 @@ inline dstd::String dotted(dstd::StringView path) {
     return common::decode_column_key(path, true);
 }
 
-/// Whether the dotted `path` is `base` or a path below it.
-inline bool at_or_under(dstd::StringView path, dstd::StringView base) {
-    return path.starts_with(base) &&
-           (path.size() == base.size() || path[base.size()] == '.');
-}
-
 dstd::String number_text(double v);
 
 // A pivot value as its column name suffix: as a duql literal, with a
@@ -399,7 +393,6 @@ class Applier {
     dstd::Optional<dstd::HashMap<dstd::String, dataframe::TypeId>> index_types_;
     dstd::Optional<dstd::Vector<SchemaLeaf>> tree_;
     dstd::Optional<dstd::Error> tree_error_;
-    dstd::Optional<dstd::Error> read_error_;
     std::size_t quants_ = 0;
     std::size_t lookups_ = 0;
     std::size_t calls_ = 0;
