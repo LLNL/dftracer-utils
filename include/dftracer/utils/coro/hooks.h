@@ -103,27 +103,28 @@ struct CoroutineEvent {
 };
 
 struct CoroutineEventLogOptions {
-    /// Events in one chunk. A chunk goes to the reader only when it fills or
-    /// when the worker goes idle.
+    /// Events that a busy worker writes before it hands them to the reader. A
+    /// worker that goes idle hands over what it has.
     std::size_t chunk_events = 4096;
-    /// Chunks per worker. A worker that finds none free drops its events.
+    /// Room per worker, in chunks. A worker drops an event when
+    /// chunk_events * chunks_per_worker events wait for the reader.
     std::size_t chunks_per_worker = 8;
 };
 
 /**
  * @brief Records coroutine events for a reader on another thread.
  *
- * A worker fills a private chunk and hands it over with one store, so the
+ * A worker writes to its own ring and hands events over with one store, so the
  * reader cannot slow it and it never waits: when the reader falls behind,
  * events drop and @ref dropped counts them. Memory for a worker appears at its
  * first event. Events of one worker are in order. Order between workers comes
  * only from the time stamps.
  *
  * To see every event, stop the executors first and the log after them: a worker
- * hands over a partial chunk only when it goes idle or exits with the log
- * started, so @ref stop strands the partial chunk of a busy worker. Each worker
- * that writes keeps its chunks until the log is destroyed, so an elastic pool
- * that keeps replacing threads grows it.
+ * hands over less than a chunk only when it goes idle or exits with the log
+ * started, so @ref stop strands the last events of a busy worker, fewer than
+ * chunk_events. Each worker that writes keeps its ring until the log is
+ * destroyed, so an elastic pool that keeps replacing threads grows it.
  *
  * Not safe to destroy until every executor that ran while it was started has
  * stopped. At most one log runs at a time, and it replaces any other
@@ -141,8 +142,8 @@ class CoroutineEventLog {
     void stop() noexcept;
 
     /// Calls @p fn with each event handed over so far and returns how many.
-    /// One reader at a time. A worker that keeps busy holds back its partial
-    /// chunk.
+    /// One reader at a time. A busy worker holds back its last events, fewer
+    /// than chunk_events.
     std::size_t drain(dstd::FunctionRef<void(const CoroutineEvent&)> fn);
 
     std::uint64_t dropped() const noexcept;

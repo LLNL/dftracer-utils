@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.
   `distributed_index` with threaded Dask workers could stop this way.
 - Fix `with_timeout` and `when_any` with a timer that came too late for a task that starts to compute at once, such as a query over a slow plugin function.
+- Fix lost events in `CoroutineEventLog` when a worker goes idle often and nobody reads the log in between.
 
 ## [0.1.0] - 2026-12-22
 
