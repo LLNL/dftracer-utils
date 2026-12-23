@@ -8555,6 +8555,15 @@ dstd::Result<CursorChain> open_analyzed(PlanParts plan,
                              run.counters, &run, whole, false);
 }
 
+// drain_analyzed() as a coroutine of the chain's pool, so what the cursors make
+// at a pull is charged to the query.
+coro::CoroTask<dstd::Result<void>> drain_in_pool(CursorChain chain,
+                                                 std::int64_t rows) {
+    memory::detail::Scope scope{chain.pool ? *chain.pool
+                                           : memory::detail::current_pool()};
+    return drain_analyzed(std::move(chain), rows);
+}
+
 dstd::String format_millis(std::uint64_t ns) {
     return dstd::fmt<"{}.{}">(ns / 1000000, (ns / 100000) % 10);
 }
@@ -8622,7 +8631,7 @@ coro::CoroTask<dstd::Result<dstd::String>> LazyFrame::explain_analyze(
     AnalyzeRun run;
     auto chain = open_analyzed(std::move(plan), memory_budget_, run);
     if (!chain) co_return chain.error();
-    auto draining = drain_analyzed(
+    auto draining = drain_in_pool(
         std::move(*chain), batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE);
     auto ran = co_await std::move(draining);
     if (!ran) co_return ran.error();
@@ -8922,7 +8931,7 @@ coro::CoroTask<dstd::Result<dstd::String>> analyze_tail(LazyFrame lf) {
     AnalyzeRun run;
     auto chain = open_analyzed(std::move(plan), budget, run, true);
     if (!chain) co_return chain.error();
-    auto draining = drain_analyzed(std::move(*chain), DEFAULT_BATCH_SIZE);
+    auto draining = drain_in_pool(std::move(*chain), DEFAULT_BATCH_SIZE);
     auto drained = co_await std::move(draining);
     if (!drained) co_return drained.error();
     text += analyze_lines(run);
@@ -9484,6 +9493,14 @@ dstd::Result<void> agg_accumulate_chunk(
     return agg_accumulate_exact(state, kcols, vcols, dcols, frame.num_rows());
 }
 
+// The next pull of `chain` as a coroutine of its pool.
+static coro::CoroTask<MorselResult> next_in_pool(CursorChain& chain,
+                                                 std::int64_t rows) {
+    memory::detail::Scope scope{chain.pool ? *chain.pool
+                                           : memory::detail::current_pool()};
+    return chain.cursor->next(rows);
+}
+
 coro::CoroTask<dstd::Result<AggStatePtr>> LazyFrame::collect_group_state(
     dstd::Vector<dstd::String> keys, dstd::Vector<GroupAgg> aggs,
     dstd::Vector<AggDynSpec> dyn, dstd::String dyn_prefix,
@@ -9518,7 +9535,7 @@ coro::CoroTask<dstd::Result<AggStatePtr>> LazyFrame::collect_group_state(
     NameCache cache;
     std::int64_t rows_seen = 0;
     for (;;) {
-        auto task = chain.cursor->next(rows);
+        auto task = next_in_pool(chain, rows);
         auto m = co_await std::move(task);
         if (!m) co_return m.error();
         if (!*m) break;

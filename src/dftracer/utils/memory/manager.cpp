@@ -1170,9 +1170,14 @@ Pool& current_pool() {
 Scope::Scope(Pool& pool) noexcept
     : cache_(&attrib_fast()),
       previous_user_(cache_->user),
-      previous_(cache_->scope) {
+      previous_(cache_->scope),
+      previous_tag_id_(cache_->tag_id),
+      previous_generation_(cache_->tag_generation) {
     if (PoolAccess::id(pool) != previous_) {
         attrib_set_scope(*cache_, PoolAccess::id(pool));
+    } else {
+        // The cached generation can be of an older pool of this slot.
+        cache_->tag_id = 0xffff;
     }
 }
 
@@ -1183,6 +1188,8 @@ Scope::Scope(Pool& pool, void* user) noexcept : Scope(pool) {
 Scope::~Scope() {
     cache_->user = previous_user_;
     if (cache_->scope != previous_) attrib_set_scope(*cache_, previous_);
+    cache_->tag_id = previous_tag_id_;
+    cache_->tag_generation = previous_generation_;
 }
 
 PoolTag current_pool_tag() noexcept {
@@ -1207,37 +1214,39 @@ TaskTag current_task() noexcept {
     return TaskTag{PoolTag{cache.tag_generation, id}, cache.user};
 }
 
+// A thread already in the slot is checked too: the pool of the tag can have
+// closed and a newer one can have its slot. The cache keeps the generation it
+// found, so the next child task does not read it.
+static void enter_tag(AttribCache& cache, PoolTag tag) noexcept {
+    // The general pool never closes.
+    if (tag.id == GENERAL_POOL_ID && cache.scope == tag.id) return;
+    Manager& m = Manager::get();
+    if (tag.id < ManagerAccess::slot_count(m)) {
+        const Pool& p = ManagerAccess::slot(m, tag.id);
+        // The acquire of the open state orders the generation read after it.
+        if (PoolInternals::is_open(p) &&
+            PoolAccess::generation(p) == tag.generation) {
+            if (cache.scope != tag.id) attrib_set_scope(cache, tag.id);
+            cache.tag_generation = tag.generation;
+            cache.tag_id = tag.id;
+            return;
+        }
+    }
+    if (cache.scope != GENERAL_POOL_ID)
+        attrib_set_scope(cache, GENERAL_POOL_ID);
+}
+
 void enter_task(TaskTag tag) noexcept {
     AttribCache& cache = attrib_fast();
     cache.user = tag.user;
-    if (cache.scope == tag.pool.id) return;
-    std::uint16_t id = GENERAL_POOL_ID;
-    if (tag.pool.id < ManagerAccess::slot_count(Manager::get())) {
-        Pool& p = ManagerAccess::slot(Manager::get(), tag.pool.id);
-        if (PoolInternals::is_open(p) &&
-            PoolAccess::generation(p) == tag.pool.generation)
-            id = tag.pool.id;
-    }
-    if (cache.scope != id) attrib_set_scope(cache, id);
+    enter_tag(cache, tag.pool);
 }
 
 void* task_user() noexcept { return attrib_fast().user; }
 
 void set_task_user(void* user) noexcept { attrib_fast().user = user; }
 
-void enter_pool(PoolTag tag) noexcept {
-    AttribCache& cache = attrib_fast();
-    if (cache.scope == tag.id) return;
-    std::uint16_t id = GENERAL_POOL_ID;
-    if (tag.id < ManagerAccess::slot_count(Manager::get())) {
-        Pool& p = ManagerAccess::slot(Manager::get(), tag.id);
-        // The acquire of the open state orders the generation read after it.
-        if (PoolInternals::is_open(p) &&
-            PoolAccess::generation(p) == tag.generation)
-            id = tag.id;
-    }
-    if (cache.scope != id) attrib_set_scope(cache, id);
-}
+void enter_pool(PoolTag tag) noexcept { enter_tag(attrib_fast(), tag); }
 
 // The one rule of a level: @p n more bytes on @p cur reserved at @p p. The
 // width bound comes before the sum, so a sum never passes MAX_RESERVED and

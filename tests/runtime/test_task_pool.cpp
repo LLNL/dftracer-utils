@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/coro/detail/pool_resume.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/run_on.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
@@ -20,6 +22,7 @@
 #include <set>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace dftracer::utils;
@@ -145,6 +148,39 @@ CoroTask<void> parent_with_children(Blocks* direct, Blocks* spawned, Hops* hops,
             co_return;
         }));
     co_await op;
+}
+
+// A coroutine with its frame outside its pool, as when the compiler puts the
+// frame on the stack of the caller: the frame does not keep the slot of the
+// pool in use.
+struct Detached {
+    struct promise_type {
+        coro::detail::RunContext context;
+
+        Detached get_return_object() {
+            return {std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        coro::detail::EnterPoolOnStart initial_suspend() noexcept {
+            return {&context};
+        }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        template <typename U>
+        auto await_transform(U&& awaitable) noexcept {
+            return coro::detail::in_pool(std::forward<U>(awaitable), context);
+        }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { std::terminate(); }
+    };
+
+    std::coroutine_handle<promise_type> handle;
+};
+
+Detached wait_then_allocate(Blocks* out,
+                            dstd::Optional<CoroTask<void>>* child) {
+    std::suspend_always wait;
+    co_await wait;
+    out->held.push_back(memory::detail::allocate(out->size, ALIGN));
+    child->emplace(allocate_and_yield_once(out));
 }
 
 memory::PoolHandle open_pool(dstd::StringView name) {
@@ -312,5 +348,29 @@ TEST_CASE("a task whose pool closed before it ran charges the general pool") {
     const std::size_t added = general.live() - before;
     CHECK(added >= 2 * BIG_BLOCK);
     CHECK(added < 3 * BIG_BLOCK);
+    blocks.free_all();
+}
+
+TEST_CASE("a task does not charge the pool that took the slot of its own") {
+    memory::PoolHandle pool = open_pool("task");
+    const std::uint16_t slot = memory::detail::PoolAccess::id(*pool);
+    Blocks blocks;
+    dstd::Optional<CoroTask<void>> child;
+    Detached task =
+        under(*pool, [&] { return wait_then_allocate(&blocks, &child); });
+    under(memory::detail::Manager::get().general(),
+          [&] { task.handle.resume(); });
+    pool.close();
+    memory::PoolHandle next = open_pool("next");
+    REQUIRE(memory::detail::PoolAccess::id(*next) == slot);
+
+    under(*next, [&] { task.handle.resume(); });
+    REQUIRE(task.handle.done());
+    CHECK(next->blocks() == 0);
+    REQUIRE(child);
+    dftu_utils_test::ok(child->get());
+    CHECK(blocks.held.size() == 3);
+    CHECK(next->blocks() == 0);
+    task.handle.destroy();
     blocks.free_all();
 }

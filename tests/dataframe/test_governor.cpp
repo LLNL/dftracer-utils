@@ -193,6 +193,21 @@ LazyFrame window_lag(const LazyFrame& plan) {
     return plan.frame_op("dftu.frame.window", args, {}, std::move(names));
 }
 
+// Gives a sorted plan to `run` and checks that the source makes each morsel in
+// the pool of the query, and that the query leaves no pool open.
+void check_runs_in_query_pool(const dstd::Function<void(LazyFrame)>& run) {
+    std::int64_t seen = 0;
+    auto source = dstd::make_shared<Hooked>(4, ROWS, [&](std::int64_t) {
+        ++seen;
+        CHECK(memory::detail::current_pool().path() == "root/query");
+        CHECK(pools_named("root/query/sort").size() == 1);
+    });
+    run(LazyFrame::scan(source).sort_by("k").memory_budget(LAZY_BUDGET));
+    CHECK(seen == 4);
+    CHECK(pools_named("root/query").empty());
+    CHECK_FALSE(memory::detail::Manager::get().leaked());
+}
+
 }  // namespace
 
 TEST_CASE("a request posted to a sort makes it spill at the next morsel") {
@@ -307,6 +322,35 @@ TEST_CASE(
         dftu_utils_test::ok(second_source->whole().sort_by("k", false));
     CHECK(ints(second_got, "k") == ints(second_want, "k"));
     CHECK(ints(second_got, "v") == ints(second_want, "v"));
+}
+
+TEST_CASE("explain analyze makes its morsels in the pool of the query") {
+    check_runs_in_query_pool([](LazyFrame plan) {
+        const dstd::String text = dftu_utils_test::ok(
+            dftu_utils_test::run_here(plan.explain_analyze()));
+        CHECK(text.find("rows out 4096") != dstd::String::npos);
+    });
+}
+
+TEST_CASE("the analysis after a waiting op makes its morsels in a query pool") {
+    check_runs_in_query_pool([](LazyFrame plan) {
+        const LazyFrame waiting = defer_frame(
+            Hooked(1, ROWS, nullptr).whole().lazy(), "same",
+            [](DataFrame f) -> dstd::Result<DataFrame> { return f; });
+        const dstd::String text = dftu_utils_test::ok(dftu_utils_test::run_here(
+            waiting.concat(std::move(plan)).explain_analyze()));
+        CHECK(text.find("tail:") != dstd::String::npos);
+    });
+}
+
+TEST_CASE("a group state reads its morsels in the pool of the query") {
+    check_runs_in_query_pool([](LazyFrame plan) {
+        const memory::Pool* const outside = &memory::detail::current_pool();
+        const AggStatePtr state = dftu_utils_test::ok(dftu_utils_test::run_here(
+            plan.collect_group_state({"p"}, {GroupAgg{Agg::Sum, "v", "s"}})));
+        CHECK(state);
+        CHECK(&memory::detail::current_pool() == outside);
+    });
 }
 
 TEST_CASE("a run's pools close and its live bytes return to zero") {
