@@ -28,7 +28,7 @@ backtrace() {
   enc="$(basename "$core")"
   enc="${enc#core.*.}"
   exe="$(printf '%s' "$enc" | tr '!' '/')"
-  # `bt full` on a coverage build runs for over an hour beside the tests.
+  # `bt full` can run longer than the job.
   timeout 300 gdb -q -batch -ex "set pagination off" \
     -ex "thread apply all bt" "$exe" "$core" >"$out" 2>&1
 }
