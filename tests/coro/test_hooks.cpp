@@ -243,12 +243,13 @@ TEST_SUITE("CoroutineHooks") {
         options.chunk_events = 512;
         options.chunks_per_worker = 2;
         coro::CoroutineEventLog log(options);
+        // First, because a runtime can install the hooks of the monitor.
+        Runtime rt(1);
         log.start();
         Relay state;
         state.log = coro::coroutine_hooks();
         const coro::CoroutineHooks hooks = relay_hooks(state);
         coro::set_coroutine_hooks(&hooks);
-        Runtime rt(1);
         for (std::size_t i = 0; i < 5 * options.chunks_per_worker; ++i) {
             const std::size_t before = state.idle_after_events.load();
             dftu_utils_test::ok(rt.block_on(yield_twice()));

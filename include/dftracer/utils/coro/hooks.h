@@ -114,11 +114,11 @@ struct CoroutineEventLogOptions {
 /**
  * @brief Records coroutine events for a reader on another thread.
  *
- * A worker writes to its own ring and hands events over with one store, so the
- * reader cannot slow it: when the reader falls behind, events drop and
- * @ref dropped counts them. Memory for a worker appears at its first event,
- * the only one that takes a lock. Events of one worker are in order. Order
- * between workers comes only from the time stamps.
+ * The first event of a worker takes a lock and makes its ring. After that the
+ * worker hands events over with one store, so the reader cannot slow it: when
+ * the reader falls behind, events drop and @ref dropped counts them. Events of
+ * one worker are in order. Order between workers comes only from the time
+ * stamps.
  *
  * To see every event, stop the executors first and the log after them: a worker
  * hands over less than a chunk only when it goes idle or exits with the log
