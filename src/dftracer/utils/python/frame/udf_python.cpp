@@ -34,6 +34,7 @@
 #include <dftracer/utils/python/core/str_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/udf_python.h>
+#include <dftracer/utils/python/runtime/task_handle.h>
 #include <dlfcn.h>
 
 #include <chrono>
@@ -409,11 +410,7 @@ struct BatchBound {
 
 void drop_batch_udf(const void* raw) {
     auto* udf = static_cast<BatchUdf*>(const_cast<void*>(raw));
-    if (Py_IsInitialized()) {
-        PyGILState_STATE gil = PyGILState_Ensure();
-        Py_DECREF(udf->fn);
-        PyGILState_Release(gil);
-    }
+    python::runtime::with_gil([udf] { Py_DECREF(udf->fn); });
     dstd::UniquePtr<BatchUdf> owner(udf);
     lane().release();
 }

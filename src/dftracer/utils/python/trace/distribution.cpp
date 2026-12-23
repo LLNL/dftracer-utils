@@ -21,6 +21,7 @@
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/agg_config.h>
 #include <dftracer/utils/python/runtime/runtime.h>
+#include <dftracer/utils/python/runtime/task_handle.h>
 #include <dftracer/utils/python/trace/distribution.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -302,9 +303,8 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
         Py_INCREF(progress_obj);
         progress_cb = dftracer::utils::dstd::adopt_shared_ptr(
             progress_obj, [](PyObject *p) {
-                PyGILState_STATE g = PyGILState_Ensure();
-                Py_DECREF(p);
-                PyGILState_Release(g);
+                dftracer::utils::python::runtime::with_gil(
+                    [p] { Py_DECREF(p); });
             });
     }
 
@@ -329,17 +329,17 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
             batch_config->progress = [cb = progress_cb](std::size_t done,
                                                         std::size_t total) {
                 dftracer::utils::coro::BlockingRegion block;
-                PyGILState_STATE g = PyGILState_Ensure();
-                PyObject *r = PyObject_CallFunction(
-                    cb.get(), "nn", static_cast<Py_ssize_t>(done),
-                    static_cast<Py_ssize_t>(total));
-                if (r) {
-                    Py_DECREF(r);
-                } else {
-                    // A failing progress callback must not abort the build.
-                    PyErr_Clear();
-                }
-                PyGILState_Release(g);
+                dftracer::utils::python::runtime::with_gil([&] {
+                    PyObject *r = PyObject_CallFunction(
+                        cb.get(), "nn", static_cast<Py_ssize_t>(done),
+                        static_cast<Py_ssize_t>(total));
+                    if (r) {
+                        Py_DECREF(r);
+                    } else {
+                        // A failing progress callback must not abort the build.
+                        PyErr_Clear();
+                    }
+                });
             };
         }
         IndexBuildBatchResult result;
