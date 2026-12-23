@@ -278,17 +278,16 @@ dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
             ++refused;
             continue;
         }
-        if (refused == 0 && again-- > 0) {
-            room -= step;
-            continue;
-        }
-        ++folded;
         CHECK(tight->num_rows() == free->num_rows());
         const dstd::Vector<double> got = column_sums(*tight);
         REQUIRE(got.size() == want.size());
         // A sketch merged in another order rounds its last bits apart.
         for (std::size_t c = 0; c < got.size(); ++c)
             CHECK(std::fabs(got[c] - want[c]) <= 1e-9 * std::fabs(want[c]));
+        if (refused == 0 && again-- > 0)
+            room -= step;
+        else
+            ++folded;
     }
     return {refused, folded};
 }
