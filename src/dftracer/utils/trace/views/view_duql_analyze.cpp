@@ -225,6 +225,13 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
     auto define = [&](dstd::Span<const duql::PipelineItem> v) {
         for (const auto& it : v) defined.push_back(dstd::String(it.name));
     };
+    // An item of derive or window reads the ones before it.
+    auto in_order = [&](dstd::Span<const duql::PipelineItem> v) {
+        for (const auto& it : v) {
+            add(it.term);
+            defined.push_back(dstd::String(it.name));
+        }
+    };
     bool whole_rows = false;
     dstd::String bucket_name = "bucket";
     for (const auto& stage : stages)
@@ -249,8 +256,7 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         duql::for_each_call_term(c, add);
                         defined.push_back(dstd::String(c.column));
                     }
-                    duql::for_each_item_term(s.items, add);
-                    define(s.items);
+                    in_order(s.items);
                 } else if constexpr (std::is_same_v<T, duql::PipelineGroup>) {
                     duql::for_each_item_term(s.keys, add);
                     for (const auto& a : s.aggs) {
@@ -258,11 +264,12 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         add(a.by);
                         for (const auto& r : a.rest) add(r);
                     }
+                } else if constexpr (std::is_same_v<T, duql::PipelineDerive>) {
+                    in_order(s.items);
                 } else {
                     duql::for_each_stage_term(s, add);
                 }
                 if constexpr (std::is_same_v<T, duql::PipelineSelect> ||
-                              std::is_same_v<T, duql::PipelineDerive> ||
                               std::is_same_v<T, duql::PipelineDistinct>) {
                     define(s.items);
                 } else if constexpr (std::is_same_v<T, duql::PipelineRename>) {

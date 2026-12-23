@@ -368,6 +368,13 @@ TEST_SUITE("View duql pipeline") {
                 o << R"({"ph":1,"name":"r","cat":"c","pid":1,"tid":1,"ts":1,)"
                   << R"("dur":1,"a":{"b":5},"args":{"a.b":1}})" << "\n";
             }
+            const dstd::Path derived =
+                env.dir() / (indexed ? "derived_i.pfw" : "derived.pfw");
+            {
+                dftu_utils_test::FileOut o(derived);
+                o << R"({"ph":"X","name":"r","cat":"c","pid":1,"tid":1,"ts":1,)"
+                  << R"("dur":1,"args":{"b":1}})" << "\n";
+            }
             const View v = view_of(
                 indexed ? test_view_common::gzip_pfw_and_index(pfw.str())
                         : test_view_common::gzip_pfw(pfw.str()));
@@ -383,6 +390,20 @@ TEST_SUITE("View duql pipeline") {
                   dstd::Vector<double>{6});
             CHECK(nums(frame(v.duql("derive x = args.a.b + 1 | select x")),
                        "x") == dstd::Vector<double>{2});
+            // A derived column hides the root value of its name.
+            const View n = view_of(
+                indexed ? test_view_common::gzip_pfw_and_index(derived.str())
+                        : test_view_common::gzip_pfw(derived.str()));
+            for (const char* query : {"derive b = 2, x = b + args.b",
+                                      "derive b = 2, x = b + args.b | select x",
+                                      "derive b = 2 | derive x = b + args.b"}) {
+                INFO("query: ", query, " indexed: ", indexed);
+                CHECK(nums(frame(n.duql(query)), "x") ==
+                      dstd::Vector<double>{3});
+            }
+            CHECK(nums(frame(n.duql("window pid { b = row_number() + 1, "
+                                    "x = row_number() + b + args.b }")),
+                       "x") == dstd::Vector<double>{4});
         }
     }
 
