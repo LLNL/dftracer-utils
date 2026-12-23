@@ -356,8 +356,8 @@ TEST_SUITE("View duql pipeline") {
                   R"("dur":1,"a":{"b":5},"args":{"a.b":1}})"});
         for (const char* query :
              {"select a.b, args.a.b", "derive x = a.b + args.a.b | select x",
-              "derive x = a.b + args.a.b | where x > 1 | sort x"}) {
-            INFO("query: ", query);
+              "derive x = a.b + args.a.b | where x > 1 | sort x | select x"}) {
+            INFO("query: ", dstd::StringView(query));
             CHECK(failure_of([&] {
                       return v.duql(query);
                   }).find("share one column") != dstd::String::npos);
