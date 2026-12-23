@@ -5,6 +5,8 @@ config, two trace dirs on one index dir, and the dask build."""
 import gzip
 import os
 import shutil
+import subprocess
+import sys
 import time
 
 import pyarrow as pa
@@ -17,6 +19,7 @@ try:
 except ImportError:
     DASK_AVAILABLE = False
 
+import dftracer.utils.dftracer_utils_ext as ext
 from dftracer.utils.index import AggregationConfig, Indexer
 from dftracer.utils.trace import TraceViewer
 
@@ -175,6 +178,92 @@ def test_dask_build_delete_and_rebuild():
         finally:
             client.close()
             cluster.close()
+
+
+# Closing a store waits for the pool. The one worker here waits for the GIL to
+# return from a progress callback, so a call that keeps the GIL never ends.
+_CLOSE_DURING_PROGRESS = """
+import faulthandler, os, shutil, sys, threading, time
+faulthandler.dump_traceback_later(60, exit=True)
+import dftracer.utils.dftracer_utils_ext as ext
+from dftracer.utils.store import Store
+
+how, base, old, other = sys.argv[1:]
+root = os.path.join(base, "root")
+index = os.path.join(root, ".dftindex")
+ext.build_index_batch([old], root)
+stores = []
+if how == "store":
+    stores.append(Store.open(os.path.join(base, "kv")))
+    with stores[0].batch(stores[0].namespace("n"), None) as batch:
+        batch.put(b"k", b"v")
+    del batch
+elif how == "shards":
+    ext.write_shard_set(root + "2", [index])
+elif how in ("duql", "explain"):
+    view = ext.TraceViewer([old], root)
+    analyze = f'explain analyze from "{old}" | where dur > 100 | select name'
+else:
+    shutil.rmtree(root)
+calls = {
+    "build": lambda: ext.build_index_batch([old], root),
+    "index": lambda: ext.Index(index),
+    "lines": lambda: ext.CheckpointIndexer(old, index).get_num_lines(),
+    "bloom": lambda: ext.CheckpointIndexer(old, index).has_bloom,
+    "shards": lambda: ext.consolidate_shard_set(root + "2"),
+    "store": stores.clear,
+    "duql": lambda: view.duql(analyze, {}),
+    "explain": lambda: view.explain_duql(analyze, {}),
+}
+inside, calling = threading.Event(), threading.Event()
+
+
+def progress(done, total):
+    inside.set()
+    calling.wait(30)
+    time.sleep(0.3)
+
+
+builder = threading.Thread(
+    target=ext.build_index_batch,
+    args=([other], os.path.join(base, "other")),
+    kwargs={"progress": progress},
+)
+builder.start()
+assert inside.wait(30)
+calling.set()
+try:
+    calls[how]()
+except RuntimeError as error:
+    assert how == "lines", error
+builder.join()
+"""
+
+
+@pytest.mark.parametrize(
+    "how", ["build", "index", "lines", "bloom", "shards", "store", "duql", "explain"]
+)
+def test_closing_a_store_lets_a_progress_callback_run(how, tmp_path):
+    traces = [str(tmp_path / name / "a.pfw.gz") for name in ("old", "new")]
+    for trace in traces:
+        _write_trace(trace, *NAMES["A"])
+    run = subprocess.run(
+        [sys.executable, "-c", _CLOSE_DURING_PROGRESS, how, str(tmp_path), *traces],
+        env={**os.environ, "DFTRACER_UTILS_THREADS": "1"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stderr
+
+
+def test_an_index_or_a_store_is_initialized_once(tmp_path):
+    for native in (ext.Index, ext.Store):
+        made = native(str(tmp_path / native.__name__))
+        with pytest.raises(TypeError, match="already initialized"):
+            made.__init__(str(tmp_path / "again"))
+        assert not (tmp_path / "again").exists()
+        made.find_stale_files([]) if native is ext.Index else made.namespace("n")
 
 
 def test_changed_trace_is_read_as_it_is_now_and_a_fresh_index_answers_typed():

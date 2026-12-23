@@ -51,6 +51,8 @@ def _run(code, env_extra):
     return out.returncode, out.stdout + out.stderr
 
 
+# A registered schema lasts for the process, so a schema here must need a field that
+# the records of no other test file have.
 def test_register_list_and_conflicts():
     sid = schemas.register(
         {
@@ -127,28 +129,28 @@ def test_a_spec_lists_never_indexed_paths():
 
 def test_a_class_source_row_set_runs_from(tmp_path):
     class PyWeb(RecordSchema, id="py_web"):
-        status: int
-        source = "errors = where status >= 500"
+        web_status: int
+        source = "errors = where web_status >= 500"
 
     path = str(tmp_path / "web.ndjson.gz")
     with gzip.open(path, "wt") as f:
         for status in (200, 503, 404, 500):
-            f.write(json.dumps({"status": status}) + "\n")
+            f.write(json.dumps({"web_status": status}) + "\n")
     tv = dftu.trace.TraceViewer(path, record_schema=PyWeb)
-    got = tv.duql("from errors | select status").collect().to_dict()
-    assert sorted(got["status"]) == [500, 503]
+    got = tv.duql("from errors | select web_status").collect().to_dict()
+    assert sorted(got["web_status"]) == [500, 503]
 
 
 def test_a_json_field_reads_canonical_text(tmp_path):
     class PyTagged(RecordSchema, id="py_tagged"):
-        kind: str
+        tagged_kind: str
         tags: Optional[Json]
 
     path = tmp_path / "tagged.ndjson.gz"
     lines = [
-        '{"kind":"x","tags":[ "a" , "b" ]}',
-        '{"kind":"x","tags":{"b":1,"a":2.0}}',
-        '{"kind":"x"}',
+        '{"tagged_kind":"x","tags":[ "a" , "b" ]}',
+        '{"tagged_kind":"x","tags":{"b":1,"a":2.0}}',
+        '{"tagged_kind":"x"}',
     ]
     path.write_bytes(gzip.compress(("\n".join(lines) + "\n").encode()))
     tv = dftu.trace.TraceViewer(str(path), record_schema=PyTagged)
@@ -195,17 +197,22 @@ def test_a_json_column_round_trips_through_arrow(tmp_path):
 
 def test_schema_tree_nests_paths(tmp_path):
     class PyTree(RecordSchema, id="py_tree"):
-        op: str
+        tree_op: str
         off: int = field(path="io.off")
         host: Optional[str] = field(path="meta.host")
 
     path = tmp_path / "tree.ndjson.gz"
-    lines = ['{"op":"read","io":{"off":4096}}', '{"op":"write","io":{"off":0}}']
+    lines = ['{"tree_op":"read","io":{"off":4096}}', '{"tree_op":"write","io":{"off":0}}']
     path.write_bytes(gzip.compress(("\n".join(lines) + "\n").encode()))
     with dftu.index.Indexer(files=[str(path)], schema=PyTree) as ix:
         ix.ensure()
     tree = dftu.trace.TraceViewer(str(path)).schema_tree()
-    assert tree["op"] == {"type": "string", "count": 2, "field": "op", "declared_type": "string"}
+    assert tree["tree_op"] == {
+        "type": "string",
+        "count": 2,
+        "field": "tree_op",
+        "declared_type": "string",
+    }
     assert tree["io"]["children"]["off"]["count"] == 2
     assert tree["io"]["children"]["off"]["declared_type"] == "int"
     assert tree["meta"]["children"]["host"] == {
@@ -217,15 +224,15 @@ def test_schema_tree_nests_paths(tmp_path):
 
 def test_a_class_extends_by_inheritance():
     class PyMyTrace(schemas.DFTracer, id="py_my_dft"):
-        step: int = field(path="args.step")
+        step: int = field(path="args.my_step")
 
     class PyChild(PyMyTrace, id="py_my_dft_child"):
         epoch: Optional[int] = field(path="args.epoch")
 
     got = {s["id"]: s for s in schemas.list()}
     assert got["py_my_dft"]["decoder"] == "dftracer"
-    assert got["py_my_dft"]["require"] == ["ph", "name", "ts", "args.step"]
-    assert got["py_my_dft_child"]["require"] == ["ph", "name", "ts", "args.step"]
+    assert got["py_my_dft"]["require"] == ["ph", "name", "ts", "args.my_step"]
+    assert got["py_my_dft_child"]["require"] == ["ph", "name", "ts", "args.my_step"]
     assert PyChild.id == "py_my_dft_child"
 
 

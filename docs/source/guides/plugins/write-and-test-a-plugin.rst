@@ -10,8 +10,9 @@ Two tools share the name ``dftracer_plugin``. They do different jobs.
   "Make a project" to "Names" use it.
 - The Python console script ``dftracer_plugin`` comes with the Python package.
   It makes one source file with ``new <name>`` and builds it with ``build``.
-  ``ops`` lists the host ops and ``cflags`` prints the compile flags. The
-  section "Build from one source file" uses it.
+  ``check`` runs the check of the C++ binary, ``ops`` lists the host ops and
+  ``cflags`` prints the compile flags. The section "Build from one source file"
+  uses it.
 
 If both are on your ``PATH``, the one first on ``PATH`` runs. To call the Python
 one every time, run ``python -m dftracer.utils.plugin_cli`` in place of

@@ -27,7 +27,7 @@ _NATIVE_MAGIC = (
 
 def skip_below_pandas3() -> None:
     """Skip a test that compares our results with pandas when pandas is older
-    than 3. The engine follows pandas 3, and Python 3.8 to 3.10 only get pandas 2."""
+    than 3. The engine follows pandas 3, and Python 3.10 only gets pandas 2."""
     pd = pytest.importorskip("pandas")
     if int(pd.__version__.split(".")[0]) < 3:
         pytest.skip(f"compares with pandas 3, the engine's reference; pandas {pd.__version__} here")
@@ -508,7 +508,7 @@ class Environment:
             "./build/dftu_utils/dftu_reader",  # Build subdirectory
             "./cmake-build-debug/dftu_reader",  # IDE build directory
             "./cmake-build-release/dftu_reader",  # IDE build directory
-            "./.venv/lib/python3.9/site-packages/dftu_utils/bin/dftu_reader",  # Python package
+            "./.venv/lib/python3.10/site-packages/dftu_utils/bin/dftu_reader",  # Python package
         ]
 
         for path in possible_paths:

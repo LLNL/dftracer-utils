@@ -22,33 +22,26 @@
 #include <structmember.h>
 
 #include <cstring>
+#include <utility>
 
 using dftracer::utils::python::core::guard;
 using dftracer::utils::python::core::parse_kw;
+using dftracer::utils::python::core::release_gil;
+
+static void CheckpointIndexer_release_handle(CheckpointIndexerObject *self) {
+    // Releasing the handle drops this wrapper's native indexer state only.
+    dftracer::utils::dstd::UniquePtr<dftracer::utils::dstd::SharedPtr<
+        dftracer::utils::trace::index::gzip::CheckpointIndexer>>
+        owned(std::exchange(self->handle, nullptr));
+    if (owned) release_gil([&] { owned.reset(); });
+}
 
 static void CheckpointIndexer_dealloc(CheckpointIndexerObject *self) {
-    if (self->handle) {
-        dftracer::utils::dstd::UniquePtr<dftracer::utils::dstd::SharedPtr<
-            dftracer::utils::trace::index::gzip::CheckpointIndexer>>(
-            self->handle)
-            .reset();
-        self->handle = NULL;
-    }
+    CheckpointIndexer_release_handle(self);
     Py_XDECREF(self->gz_path);
     Py_XDECREF(self->index_path);
     Py_XDECREF(self->runtime_obj);
     Py_TYPE(self)->tp_free((PyObject *)self);
-}
-
-static void CheckpointIndexer_release_handle(CheckpointIndexerObject *self) {
-    if (self->handle) {
-        // Releasing the handle drops this wrapper's native indexer state only.
-        dftracer::utils::dstd::UniquePtr<dftracer::utils::dstd::SharedPtr<
-            dftracer::utils::trace::index::gzip::CheckpointIndexer>>(
-            self->handle)
-            .reset();
-        self->handle = NULL;
-    }
 }
 
 static PyObject *CheckpointIndexer_new(PyTypeObject *type, PyObject *,
@@ -233,8 +226,10 @@ static PyObject *CheckpointIndexer_build(CheckpointIndexerObject *self,
     } else {
         // Simple checkpoint-only build
         dftracer::utils::dstd::String error;
-        Py_BEGIN_ALLOW_THREADS auto built = (*self->handle)->try_build();
+        auto held = *self->handle;
+        Py_BEGIN_ALLOW_THREADS auto built = held->try_build();
         if (!built) error = built.error().c_str();
+        held.reset();
         Py_END_ALLOW_THREADS if (!error.empty()) {
             PyErr_SetString(PyExc_RuntimeError, error.c_str());
             return NULL;
@@ -277,7 +272,11 @@ static PyObject *with_handle(CheckpointIndexerObject *self, Fn fn) {
         return NULL;
     }
 
-    return guard([&]() -> PyObject * { return fn(**self->handle); });
+    // A close() on another thread must not free the indexer during the call.
+    auto held = *self->handle;
+    PyObject *result = guard([&]() -> PyObject * { return fn(*held); });
+    release_gil([&] { held.reset(); });
+    return result;
 }
 
 using dftracer::utils::trace::index::gzip::CheckpointIndexer;
@@ -286,7 +285,8 @@ template <bool (CheckpointIndexer::*Flag)() const>
 static PyObject *CheckpointIndexer_flag(CheckpointIndexerObject *self,
                                         PyObject *Py_UNUSED(ignored)) {
     return with_handle(self, [](auto &indexer) {
-        return PyBool_FromLong((indexer.*Flag)() ? 1 : 0);
+        return PyBool_FromLong(
+            release_gil([&] { return (indexer.*Flag)(); }) ? 1 : 0);
     });
 }
 
@@ -294,8 +294,10 @@ template <std::uint64_t (CheckpointIndexer::*Count)() const>
 static PyObject *CheckpointIndexer_count(CheckpointIndexerObject *self,
                                          PyObject *Py_UNUSED(ignored)) {
     return with_handle(self, [](auto &indexer) {
-        dftracer::utils::python::core::py_unwrap(indexer.load());
-        return PyLong_FromUnsignedLongLong((indexer.*Count)());
+        return PyLong_FromUnsignedLongLong(release_gil([&] {
+            dftracer::utils::python::core::py_unwrap(indexer.load());
+            return (indexer.*Count)();
+        }));
     });
 }
 
@@ -304,29 +306,27 @@ static PyObject *CheckpointIndexer_has_bloom(CheckpointIndexerObject *self,
     const char *idx = as_utf8(self->index_path);
     const char *gz = as_utf8(self->gz_path);
     if (!idx || !gz) {
+        PyErr_Clear();
         Py_RETURN_FALSE;
     }
-    PyObject *has = guard([&]() -> PyObject * {
-        auto opened = dftracer::utils::trace::index::Index::open(idx);
-        if (opened) {
-            auto snapshot = opened->snapshot();
-            if (snapshot) {
+    bool has = false;
+    if (!run_blocking_r(
+            [&] {
+                auto opened = dftracer::utils::trace::index::Index::open(idx);
+                if (!opened) return false;
+                auto snapshot = opened->snapshot();
+                if (!snapshot) return false;
                 const dftracer::utils::dstd::String logical =
                     dftracer::utils::fileio::get_logical_path(gz);
                 const auto file = snapshot->file(logical);
-                if (file && dftracer::utils::trace::index::extension_current(
-                                *snapshot, *file,
-                                dftracer::utils::trace::index::store::
-                                    IndexExtension::Stats)) {
-                    Py_RETURN_TRUE;
-                }
-            }
-        }
-        return nullptr;
-    });
-    if (has) return has;
-    PyErr_Clear();
-    Py_RETURN_FALSE;
+                return file && dftracer::utils::trace::index::extension_current(
+                                   *snapshot, *file,
+                                   dftracer::utils::trace::index::store::
+                                       IndexExtension::Stats);
+            },
+            has))
+        PyErr_Clear();
+    return PyBool_FromLong(has);
 }
 
 static PyObject *CheckpointIndexer_gz_path(CheckpointIndexerObject *self,

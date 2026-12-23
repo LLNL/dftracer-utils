@@ -143,6 +143,7 @@ run_tests() {
 	if [ -n "${CTEST_ARGS:-}" ]; then read -r -a extra <<<"$CTEST_ARGS"; fi
 
 	if ! ctest --test-dir "$BUILD_DIR" --output-on-failure --timeout 900 \
+		-j "$(get_num_jobs)" \
 		${extra[@]+"${extra[@]}"}; then
 		log_error "Tests failed"
 		exit 1
@@ -189,9 +190,12 @@ run_python_tests() {
 		[ -e "$lib" ] && ln -sf "${PWD}/${lib}" "python/lib/$(basename "$lib")"
 	done
 
+	# `dftracer_plugin check` looks for the tools beside the extension's folder.
+	ln -sfn ../bin "${BUILD_DIR}/dftracer/bin"
+
 	# Install test dependencies only (not the package itself): the dev extras
 	# of pyproject.toml, which tests/python reads (dask, scipy, hypothesis).
-	pip install pytest pyarrow pandas numpy scipy hypothesis "pytz>=2024.1,<2026" \
+	pip install pytest pytest-xdist pyarrow pandas numpy scipy hypothesis "pytz>=2024.1,<2026" \
 		"dask[bag,dataframe,distributed]>=2024.1.0" "dask_jobqueue~=0.8.0"
 
 	# A test that starts `python -I` ignores PYTHONPATH, so the source tree is
@@ -208,7 +212,8 @@ run_python_tests() {
 	fi
 
 	local pytest_status=0
-	DFTRACER_UTILS_COVERAGE=1 PYTHONPATH="${PWD}/python" pytest tests/python -v || pytest_status=$?
+	DFTRACER_UTILS_COVERAGE=1 PYTHONPATH="${PWD}/python" pytest tests/python -v \
+		-n auto --maxprocesses 4 --dist loadfile || pytest_status=$?
 
 	# Clean up symlinks
 	rm -f "python/dftracer/utils/$(basename "$ext_so")" "$pth_file"

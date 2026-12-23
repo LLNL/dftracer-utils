@@ -99,7 +99,7 @@ uvx ruff format --check python/ tests/python/
 uvx ty check python/
 ```
 
-These checks run automatically in the pre-commit hook when Python files are staged. They also run in CI for Python 3.9+ (ruff) and 3.12+ (ty).
+These checks run automatically in the pre-commit hook when Python files are staged. They also run in CI.
 
 Configuration is in `pyproject.toml` under `[tool.ruff]`.
 

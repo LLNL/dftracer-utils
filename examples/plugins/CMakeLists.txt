@@ -420,15 +420,3 @@ if(DFTRACER_UTILS_BUILD_SHARED)
 else()
   link_nanoarrow(arrow_convert STATIC)
 endif()
-
-install(TARGETS event_counter_plugin duration_histogram_plugin
-                duration_report_plugin duration_udfs_plugin stats_udafs_plugin
-                query_filter_plugin csv_sink_plugin csv_reader_plugin
-                sessionize_plugin two_phase_normalize_plugin
-                range_provider_plugin
-                perbatch_producer_plugin perbatch_consumer_plugin
-                dur_stats_producer_plugin dur_stats_consumer_plugin
-                process_counts_plugin process_file_edges_plugin
-                process_collections_plugin process_pid_argstats_plugin
-                process_topk_plugin process_regr_stats_plugin
-        LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}/examples/plugins)

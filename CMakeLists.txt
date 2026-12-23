@@ -244,18 +244,22 @@ configure_sanitizers()
 print_sanitizer_status()
 
 if(SKBUILD)
+  # CI wheels set dftracer_utils_native: scripts/ci/packaging.py splits on it.
+  set(DFTRACER_UTILS_NATIVE_DIR
+      "dftracer"
+      CACHE STRING "Wheel folder that holds lib, bin and include")
   set(CMAKE_INSTALL_LIBDIR
-      "dftracer/lib"
+      "${DFTRACER_UTILS_NATIVE_DIR}/lib"
       CACHE STRING "Library install directory" FORCE)
   set(CMAKE_INSTALL_BINDIR
       # "${SKBUILD_SCRIPTS_DIR}"
-      "dftracer/bin"
+      "${DFTRACER_UTILS_NATIVE_DIR}/bin"
       CACHE STRING "Binary install directory" FORCE)
   set(CMAKE_INSTALL_VENV_BIN_DIR
       "${SKBUILD_SCRIPTS_DIR}"
       CACHE STRING "Virtualenv build directory" FORCE)
   set(CMAKE_INSTALL_INCLUDEDIR
-      "dftracer/include"
+      "${DFTRACER_UTILS_NATIVE_DIR}/include"
       CACHE STRING "Include install directory" FORCE)
 endif()
 

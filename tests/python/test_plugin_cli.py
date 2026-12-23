@@ -216,3 +216,17 @@ def test_threads_building_one_source_all_get_the_library(tmp_path):
     assert errors == []
     assert len(set(paths)) == 1
     assert ctypes.CDLL(paths[0]).answer() == 42
+
+
+@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler")
+def test_check_runs_the_native_checker(tmp_path, capfd):
+    assert plugin_cli.main(["new", "checked", "--cpp", "-o", str(tmp_path)]) == 0
+    library = tmp_path / "checked.so"
+    assert plugin_cli.main(["build", str(tmp_path / "checked.cpp"), "-o", str(library)]) == 0
+    capfd.readouterr()
+
+    assert plugin_cli.main(["check", str(library)]) == 0
+    out, err = capfd.readouterr()
+    assert "checked" in out + err
+
+    assert plugin_cli.main(["check", str(tmp_path / "absent.so")]) != 0

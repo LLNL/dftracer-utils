@@ -27,8 +27,10 @@ TimeoutAwaitable<std::chrono::duration<Rep, Period>> sleep(
  * @brief Runs @p task and gives a dstd::Condition::Timeout error when
  * @p duration passes first.
  *
- * The task is cancelled at its next wait. It must reach a wait to end, so a
- * task that computes without waiting delays the error until it finishes.
+ * The task is cancelled at its next wait. A task that computes without waiting
+ * delays the error until it finishes, unless it polls @ref CancelView.
+ * A positive @p duration starts before the task and can pass before the task
+ * starts. With zero or less, a task that never waits still gives its value.
  */
 template <typename T, typename Rep, typename Period>
 CoroTask<dstd::Result<T>> with_timeout(
