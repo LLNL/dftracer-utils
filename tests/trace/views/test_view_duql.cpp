@@ -348,6 +348,22 @@ TEST_SUITE("View duql pipeline") {
         CHECK(bstr(got, 0, "name") == "read");
     }
 
+    // A build with DFTRACER_UTILS_DEBUG aborts on an error that nobody reads.
+    TEST_CASE("a stage on a failed view gives the first error") {
+        TestEnvironment env(10);
+        const View v = view_of_lines(
+            env, {R"({"ph":1,"name":"r","cat":"c","pid":1,"tid":1,"ts":1,)"
+                  R"("dur":1,"a":{"b":5},"args":{"a.b":1}})"});
+        for (const char* query :
+             {"select a.b, args.a.b", "derive x = a.b + args.a.b | select x",
+              "derive x = a.b + args.a.b | where x > 1 | sort x"}) {
+            INFO("query: ", query);
+            CHECK(failure_of([&] {
+                      return v.duql(query);
+                  }).find("share one column") != dstd::String::npos);
+        }
+    }
+
     TEST_CASE("durations take the unit of the field's role") {
         CHECK(pipe("where dur > 30us").num_rows() == 18);
         CHECK(pipe("where dur > 0.03ms").num_rows() == 18);
