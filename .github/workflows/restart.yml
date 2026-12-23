@@ -2,7 +2,7 @@ name: Restart jobs that got no machine
 
 on:
   workflow_run:
-    workflows: [Full CI, Upload Python Package]
+    workflows: [Full CI, Packages]
     types: [completed]
     branches: [develop]
 
