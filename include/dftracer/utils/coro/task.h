@@ -1075,9 +1075,7 @@ void finish_with_error(std::coroutine_handle<Promise> h, E&& error) noexcept {
     using R = typename Promise::result_type;
     auto& p = h.promise();
     if (p.owns_scope) [[unlikely]] {
-        DFTRACER_UTILS_LOG_ERROR(
-            "{}", "or_fail ended a task that holds a scope before its join");
-        std::abort();
+        dstd::fatal("or_fail ended a task that holds a scope before its join");
     }
     p.return_value(
         R(dstd::Unexpected<typename R::error_type>(std::forward<E>(error))));

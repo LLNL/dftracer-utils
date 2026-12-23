@@ -1380,7 +1380,7 @@ dstd::Result<void> OutputWriter::Impl::commit() {
     auto synced = sync_directory(parent);
     // The old folder may hold an index store that a writer still has open.
     if (!old_aside.empty()) {
-        (void)dftracer::utils::store::internal::remove_tree(old_aside, {});
+        dftracer::utils::store::internal::remove_tree(old_aside, {}).discard();
     }
     return synced;
 }

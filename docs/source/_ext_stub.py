@@ -2691,6 +2691,11 @@ def _group_by_spills() -> int:
     ...
 
 
+def _set_fatal_fd(fd: int, /) -> None:
+    """Write the text of a native abort to `fd` in place of stderr."""
+    ...
+
+
 _EXPORTS = (
     "_T",
     "T_co",
@@ -2840,6 +2845,7 @@ _EXPORTS = (
     "_apply_worker_share",
     "_process_memory_budget",
     "_group_by_spills",
+    "_set_fatal_fd",
 )
 
 

@@ -336,9 +336,7 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void drop_inherited_default() {
     memory::detail::install_fork_hooks();
     if (::pthread_atfork(lock_default_for_fork, unlock_default_after_fork,
                          drop_inherited_default) != 0) {
-        DFTRACER_UTILS_LOG_ERROR("{}",
-                                 "runtime: cannot register the fork handler");
-        std::abort();
+        dstd::fatal("runtime: cannot register the fork handler");
     }
     return true;
 }();
