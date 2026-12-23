@@ -17,7 +17,7 @@ from dftracer.utils import dftracer_utils_ext as _ext
 from dftracer.utils.index import Indexer, IndexStatus
 from dftracer.utils.runtime import Runtime, TaskHandle
 
-from .common import Environment
+from .common import Environment, valgrind_scale
 
 pytest.importorskip("pyarrow")
 
@@ -447,7 +447,7 @@ class TestAwait:
     def test_many_awaits_start_no_threads(self):
         # The pool may grow under 200 queued tasks; awaiting them must add no
         # thread of its own beyond that growth.
-        frame = _big_frame(500_000).lazy().sort_by("a").sort_by("b")
+        frame = _big_frame(valgrind_scale(500_000)).lazy().sort_by("a").sort_by("b")
         frame.collect_async().get()
         before = _os_thread_count()
         plain = [frame.collect_async() for _ in range(200)]

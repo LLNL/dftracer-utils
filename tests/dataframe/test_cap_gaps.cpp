@@ -1982,11 +1982,14 @@ std::size_t first_room(Op&& op, dstd::Span<const double> want,
             CHECK(std::fabs(got[c] - want[c]) <= 1e-9 * std::fabs(want[c]));
         return true;
     };
+    // A base read while threads still hold freed pages is too high and lets a
+    // room pass that is too small, so a room must pass from two bases.
+    auto passes = [&](std::size_t room) { return folds(room) && folds(room); };
     std::size_t hi = coarse;
-    while (hi <= last && !folds(hi)) hi += coarse;
+    while (hi <= last && !passes(hi)) hi += coarse;
     REQUIRE(hi <= last);
     std::size_t room = hi - coarse + fine;
-    while (room < hi && !folds(room)) room += fine;
+    while (room < hi && !passes(room)) room += fine;
     return room;
 }
 

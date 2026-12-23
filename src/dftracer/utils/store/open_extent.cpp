@@ -443,7 +443,7 @@ struct ExtentWriter::IdleWait {
     }
 
     // The write in flight finishes and resumes the waiter on its own.
-    static void ignore_cancel(void*) noexcept {}
+    static bool ignore_cancel(void*) noexcept { return false; }
 
     dstd::Expected<void, dstd::Error> await_resume() {
         if (park != nullptr) {

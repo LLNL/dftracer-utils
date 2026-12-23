@@ -98,7 +98,7 @@ class WriterExtents {
 
        private:
         // The release wakes the waiter on its own.
-        static void ignore_cancel(void*) noexcept {}
+        static bool ignore_cancel(void*) noexcept { return false; }
 
         WriterExtents* extents_;
         std::uint64_t epoch_;

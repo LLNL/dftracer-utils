@@ -21,6 +21,7 @@
 #include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/gil.h>
 #include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>  // run_blocking
@@ -1095,7 +1096,7 @@ namespace {
 class GilRelease {
    public:
     GilRelease() {
-        if (PyGILState_Check() != 0) state_ = PyEval_SaveThread();
+        if (python::core::holds_gil()) state_ = PyEval_SaveThread();
     }
     ~GilRelease() {
         if (state_ != nullptr) PyEval_RestoreThread(state_);

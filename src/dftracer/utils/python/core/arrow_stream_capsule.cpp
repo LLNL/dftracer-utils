@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/config.h>
+#include <dftracer/utils/python/core/gil.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 
 #define PY_SSIZE_T_CLEAN
@@ -164,10 +165,10 @@ static void stream_release(struct ArrowArrayStream *s) {
             if (p->state->task_future.valid()) {
                 // Release the GIL if this callback was invoked from a
                 // Python-holding context (e.g. capsule destructor during
-                // GC). If the GIL is not held (pyarrow's C reader path),
-                // _PyThreadState_UncheckedGet() returns null and we wait
+                // GC). If the GIL is not held (pyarrow's C reader path), wait
                 // without touching the Python thread state.
-                if (Py_IsInitialized() && PyGILState_Check()) {
+                if (Py_IsInitialized() &&
+                    dftracer::utils::python::core::holds_gil()) {
                     Py_BEGIN_ALLOW_THREADS wait_for_task(*p->state);
                     Py_END_ALLOW_THREADS
                 } else {

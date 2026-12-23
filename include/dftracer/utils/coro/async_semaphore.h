@@ -74,18 +74,19 @@ class AsyncSemaphore {
             detail::end_parked_wait(executor_, park_, "semaphore acquire");
         }
 
-        void cancel_parked() noexcept {
+        bool cancel_parked() noexcept {
             {
                 std::unique_lock<std::mutex> lock(sem_.mtx_, std::try_to_lock);
-                if (!lock) return;
+                if (!lock) return true;
                 auto it = std::find_if(
                     sem_.waiters_.begin(), sem_.waiters_.end(),
                     [this](const Waiter& w) { return w.op == this; });
-                if (it == sem_.waiters_.end()) return;
+                if (it == sem_.waiters_.end()) return false;
                 sem_.waiters_.erase(it);
                 park_->cancelled = true;
             }
             detail::stop_or_resume(executor_, park_, handle_);
+            return false;
         }
 
        private:

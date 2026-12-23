@@ -35,6 +35,7 @@
 #include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/gil.h>
 #include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/scalar_helpers.h>
@@ -1744,18 +1745,7 @@ struct HeldPyBuffer {
 void release_held_buffer(const void* p) {
     dstd::UniquePtr<HeldPyBuffer> held(
         static_cast<HeldPyBuffer*>(const_cast<void*>(p)));
-    if (PyGILState_Check()) {
-        PyBuffer_Release(&held->view);
-        return;
-    }
-    if (!python::runtime::enter_python()) {
-        (void)held.release();
-        return;
-    }
-    PyGILState_STATE gil = PyGILState_Ensure();
-    PyBuffer_Release(&held->view);
-    PyGILState_Release(gil);
-    python::runtime::leave_python();
+    python::runtime::with_gil([&] { PyBuffer_Release(&held->view); });
 }
 
 PyObject* dataframe_from_buffers(PyObject* /*self*/, PyObject* args) {
