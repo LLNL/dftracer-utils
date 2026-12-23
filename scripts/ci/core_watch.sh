@@ -28,8 +28,9 @@ backtrace() {
   enc="$(basename "$core")"
   enc="${enc#core.*.}"
   exe="$(printf '%s' "$enc" | tr '!' '/')"
-  gdb -q -batch -ex "set pagination off" -ex "thread apply all bt full" \
-    "$exe" "$core" >"$out" 2>&1
+  # `bt full` on a coverage build runs for over an hour beside the tests.
+  timeout 300 gdb -q -batch -ex "set pagination off" \
+    -ex "thread apply all bt" "$exe" "$core" >"$out" 2>&1
 }
 
 while true; do
