@@ -70,8 +70,9 @@ Status Applier::status() const {
 Status Applier::apply(const duql::PipelineStage& stage) {
     const Status done =
         std::visit([this](const auto& s) { return this->stage(s); }, stage);
+    const bool ok = done.has_value();
     if (auto kept = status(); !kept) return kept;
-    if (!done) return done;
+    if (!ok) return done;
     dstd::Vector<dstd::String> rest;
     for (const auto& c : cols_)
         if (!c.quant && !c.lookup && !c.call && !c.index && !c.list && !c.term)
