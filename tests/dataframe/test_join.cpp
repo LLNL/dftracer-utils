@@ -113,6 +113,17 @@ TEST_SUITE("dataframe join") {
               dstd::Vector<B>{false, false, false, false});
     }
 
+    TEST_CASE("keys 0 and -1 on the right side, the two ends of the bits") {
+        const DataFrame left =
+            frame({"k", "v"}, i64s({0, -1, 7}), i64s({1, 2, 3}));
+        const DataFrame right =
+            frame({"k", "w"}, i64s({-1, 0, 5}), i64s({10, 20, 30}));
+        const DataFrame out = dftu_utils_test::ok(
+            left.join(right, dftu_utils_test::span_of<dstd::String>({"k"})));
+        CHECK(i64_col(out, "k") == dstd::Vector<I>{0, -1});
+        CHECK(i64_col(out, "w") == dstd::Vector<I>{20, 10});
+    }
+
     TEST_CASE("left: unmatched and null-keyed left rows keep null right") {
         DataFrame out = dftu_utils_test::ok(make_left().join(
             make_right(), dftu_utils_test::span_of<dstd::String>({"k"}),

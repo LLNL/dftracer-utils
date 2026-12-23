@@ -176,15 +176,17 @@ class AsyncMutexLockOperation {
         detail::end_parked_wait(executor_, park_, "mutex lock");
     }
 
-    void cancel_parked() noexcept {
+    bool cancel_parked() noexcept {
         {
             std::unique_lock<std::mutex> lock(mutex_.queue_mutex_,
                                               std::try_to_lock);
-            if (!lock || !queued_) return;
+            if (!lock) return true;
+            if (!queued_) return false;
             mutex_.remove_locked(this);
             park_->cancelled = true;
         }
         detail::stop_or_resume(executor_, park_, awaiter_);
+        return false;
     }
 
    private:

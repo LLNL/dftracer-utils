@@ -139,8 +139,9 @@ struct CompletionState {
         if (stop_wanted()) cancelled_unstoppable("a wait for stopped tasks");
     }
 
-    static void cancel_thunk(void* self) noexcept {
+    static bool cancel_thunk(void* self) noexcept {
         static_cast<CompletionState*>(self)->cancel_parked();
+        return false;
     }
 
     void cancel_parked() noexcept {

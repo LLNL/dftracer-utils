@@ -2686,3 +2686,7 @@ def _process_memory_budget() -> int:
 def _group_by_spills() -> int:
     """How many group-bys of this process wrote their states to disk."""
     ...
+
+def _set_fatal_fd(fd: int, /) -> None:
+    """Write the text of a native abort to `fd` in place of stderr."""
+    ...

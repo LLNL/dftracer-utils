@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
-#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/fatal.h>
 
-#include <cstdlib>
-#include <exception>
 #include <utility>
 
 namespace dftracer::utils::coro {
 
 Scope::~Scope() {
     if (!joined_ && spawned_.load(std::memory_order_acquire)) {
-        DFTRACER_UTILS_LOG_ERROR(
-            "{}", "Scope destroyed without join() after spawning");
-        std::terminate();
+        dstd::fatal("Scope destroyed without join() after spawning");
     }
 }
 
