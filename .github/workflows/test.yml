@@ -276,10 +276,13 @@ jobs:
             echo "core: $c"
             echo "exe:  $exe"
             echo "==================================================================="
-            timeout 300 gdb -q -batch \
-              -ex "set pagination off" \
-              -ex "thread apply all bt" \
-              "$exe" "$c" 2>&1 | tee "/tmp/backtraces/$(basename "$c").txt" | tail -200 || true
+            {
+              timeout 300 gdb -q -batch \
+                -ex "set pagination off" \
+                -ex "thread apply all bt" \
+                "$exe" "$c" 2>&1 ||
+                echo "gdb did not finish (status $?), the backtrace is partial"
+            } | tee "/tmp/backtraces/$(basename "$c").txt" | tail -200
           done
 
       - name: Backtraces from core dumps (macOS)

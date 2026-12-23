@@ -30,7 +30,8 @@ backtrace() {
   exe="$(printf '%s' "$enc" | tr '!' '/')"
   # `bt full` can run longer than the job.
   timeout 300 gdb -q -batch -ex "set pagination off" \
-    -ex "thread apply all bt" "$exe" "$core" >"$out" 2>&1
+    -ex "thread apply all bt" "$exe" "$core" >"$out" 2>&1 ||
+    echo "gdb did not finish (status $?), the backtrace is partial" >>"$out"
 }
 
 while true; do
