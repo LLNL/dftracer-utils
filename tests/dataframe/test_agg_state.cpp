@@ -2676,6 +2676,14 @@ TEST_CASE("agg_overlap is the share of a partial's groups that another holds") {
     CHECK(dataframe::agg_overlap(*a, *state(100, 200)) == 0.0);
     CHECK(dataframe::agg_overlap(*a, *state(0, 10)) == 1.0);
     CHECK(dataframe::agg_overlap(*state(0, 100), *a) == 1.0);
+    // A later part of the column can hold text.
+    const dstd::Vector<dstd::String> texts(100, dstd::String("a"));
+    const Series text = Series::strings(dstd::Span<const dstd::String>(texts));
+    const dstd::Vector<const Series*> keys{&text};
+    const auto named = dftu_utils_test::ok(dataframe::group_agg_state(
+        keys, {}, dstd::Vector<AggSpec>{AggSpec{AggOp::Count, 0, "n"}}));
+    CHECK(dataframe::agg_overlap(*a, *named) == 0.0);
+    CHECK(dataframe::agg_overlap(*named, *a) == 0.0);
 }
 
 TEST_CASE("chunks folded into one state keep a float sum that passes the max") {

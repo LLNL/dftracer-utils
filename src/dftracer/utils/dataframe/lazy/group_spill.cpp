@@ -276,7 +276,7 @@ class GroupByCursor : public Cursor {
         // rest column and must outlive them.
         auto dyn_inputs = [&](const Morsel& m, DataFrame& rest) {
             dstd::Vector<AggDynInput> dyn;
-            if (rest_dyn) rest = rest_fields(m.columns.back(), &names_);
+            if (rest_dyn) rest = rest_fields(m.columns.back());
             dyn.reserve(sch_dyn.size() + rest.columns.size());
             for (const auto& [ci, name] : sch_dyn)
                 dyn.push_back({name, &m.columns[static_cast<std::size_t>(ci)]});
@@ -491,6 +491,8 @@ class GroupByCursor : public Cursor {
                                    dstd::Vector<dstd::File>& out,
                                    dstd::Vector<std::uint64_t>& bytes,
                                    int salt) const {
+        // A merge keeps its error in the state, and no piece of it has it.
+        if (auto merged = agg_check(state); !merged) return merged;
         // Each piece and its blob are made with no way to fail, so under a
         // hard cap their room is asked first: for all pieces at once, at most
         // twice the state, or, with other states still held, for one piece
@@ -931,7 +933,6 @@ class GroupByCursor : public Cursor {
     }
 
     dstd::UniquePtr<Cursor> in_;
-    mutable NameCache names_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::String> keys_;
     dstd::Vector<GroupAgg> aggs_;
