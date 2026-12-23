@@ -249,10 +249,10 @@ HashJoin::HashJoin(DataFrame right, dstd::Vector<dstd::String> left_on,
             hi = std::max(hi, v);
             any = true;
         }
-        const std::uint64_t span = any ? hi - lo + 1 : 0;
-        if (any && span <= static_cast<std::uint64_t>(n) * 4 + 1024) {
+        // Keys 0 and -1 are 2^64 - 1 apart: hi - lo + 1 would wrap to 0.
+        if (any && hi - lo < static_cast<std::uint64_t>(n) * 4 + 1024) {
             direct_base_ = lo;
-            direct_.assign(static_cast<std::size_t>(span), -1);
+            direct_.assign(static_cast<std::size_t>(hi - lo + 1), -1);
             for (std::int64_t i = n - 1; i >= 0; --i) {
                 if (null_row[static_cast<std::size_t>(i)]) continue;
                 std::int64_t& slot = direct_[static_cast<std::size_t>(

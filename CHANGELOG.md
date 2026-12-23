@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### Fixed
+
+- Join on an integer key when the right side holds both 0 and -1, or 0 and the largest unsigned value, which ended the process.
+
 ## [0.1.0] - 2026-12-22
 
 ### Changed
