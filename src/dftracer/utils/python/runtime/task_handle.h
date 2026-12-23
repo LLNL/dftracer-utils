@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/gil.h>
 #include <dftracer/utils/runtime/runtime.h>
 
 #include <atomic>
@@ -34,7 +35,7 @@ void leave_python();
 template <typename Fn>
 void with_gil(Fn &&fn) {
     if (!Py_IsInitialized()) return;
-    if (PyGILState_Check()) {
+    if (core::holds_gil()) {
         fn();
         return;
     }

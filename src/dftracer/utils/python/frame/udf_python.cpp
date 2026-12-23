@@ -31,6 +31,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/plugins_internal.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/gil.h>
 #include <dftracer/utils/python/core/str_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/udf_python.h>
@@ -296,7 +297,7 @@ class Lane {
             old = std::move(thread_);
         }
         PyThreadState* saved =
-            PyGILState_Check() ? PyEval_SaveThread() : nullptr;
+            core::holds_gil() ? PyEval_SaveThread() : nullptr;
         old.join();
         if (saved != nullptr) PyEval_RestoreThread(saved);
     }
@@ -306,7 +307,7 @@ class Lane {
     /// because it reads the caller's columns.
     dftu_status run(dftu_ctx* ctx, Job& job) {
         PyThreadState* saved =
-            PyGILState_Check() ? PyEval_SaveThread() : nullptr;
+            core::holds_gil() ? PyEval_SaveThread() : nullptr;
         {
             // The function that `job` calls can run a plan on this pool.
             coro::BlockingRegion block;
