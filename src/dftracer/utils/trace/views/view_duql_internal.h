@@ -112,6 +112,12 @@ inline dstd::String dotted(dstd::StringView path) {
     return common::decode_column_key(path, true);
 }
 
+/// Whether the dotted `path` is `base` or a path below it.
+inline bool at_or_under(dstd::StringView path, dstd::StringView base) {
+    return path.starts_with(base) &&
+           (path.size() == base.size() || path[base.size()] == '.');
+}
+
 dstd::String number_text(double v);
 
 // A pivot value as its column name suffix: as a duql literal, with a

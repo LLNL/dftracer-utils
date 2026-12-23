@@ -84,10 +84,7 @@ bool Applier::indexed(dstd::StringView f, bool args) {
     for (const auto& leaf : tree()) {
         for (const dstd::String& p :
              {d, args && schema_.args_fallback ? "args." + d : dstd::String()})
-            if (!p.empty() && (leaf.path == p || (leaf.path.size() > p.size() &&
-                                                  leaf.path.starts_with(p) &&
-                                                  leaf.path[p.size()] == '.')))
-                return true;
+            if (!p.empty() && at_or_under(leaf.path, p)) return true;
     }
     return false;
 }
