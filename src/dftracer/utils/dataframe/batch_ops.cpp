@@ -2814,9 +2814,10 @@ dstd::Result<DataFrame> value_counts(const Series& v) {
             static_cast<std::size_t>(start[0]));
         for (std::size_t j = 0; j < head.size(); ++j)
             head[j] = {ordered_counts[j], ordered_first[j]};
-        dstd::stable_sort(
-            head.begin(), head.end(),
-            [](const auto& a, const auto& b) { return a.first > b.first; });
+        // The first row breaks a tie, so no sort that needs a buffer.
+        dstd::sort(head.begin(), head.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
         for (std::size_t j = 0; j < head.size(); ++j) {
             ordered_counts[j] = head[j].first;
             ordered_first[j] = head[j].second;
