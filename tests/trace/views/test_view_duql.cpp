@@ -390,6 +390,14 @@ TEST_SUITE("View duql pipeline") {
                   dstd::Vector<double>{6});
             CHECK(nums(frame(v.duql("derive x = args.a.b + 1 | select x")),
                        "x") == dstd::Vector<double>{2});
+            for (const char* query :
+                 {"derive a = 2, x = a.b + 1 | select name, x",
+                  "window pid { a = row_number(), x = row_number() + a.b } | "
+                  "select name, x"}) {
+                INFO("query: ", query, " indexed: ", indexed);
+                CHECK(nums(frame(v.duql(query)), "x") ==
+                      dstd::Vector<double>{6});
+            }
             // A derived column hides the root value of its name.
             const View n = view_of(
                 indexed ? test_view_common::gzip_pfw_and_index(derived.str())

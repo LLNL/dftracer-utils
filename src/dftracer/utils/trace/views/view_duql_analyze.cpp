@@ -179,13 +179,15 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         bool carried) {
     Reads out;
     dstd::Vector<dstd::String> defined;
+    // The items of the stage so far. One named `a` does not hide a field `a.b`.
+    dstd::Vector<dstd::String> earlier;
     dstd::Vector<dstd::String> elsewhere;
     dstd::Vector<dstd::String> aggregated;
     auto known = [](dstd::Span<const dstd::String> v, dstd::StringView n) {
         return std::find(v.begin(), v.end(), n) != v.end();
     };
     auto field = [&](dstd::StringView base, bool array) {
-        if (known(defined, base) ||
+        if (known(earlier, base) || known(defined, base) ||
             known(defined, base.substr(0, base.find_first_of(".["))))
             return;
         if (!known(out.fields, base)) out.fields.emplace_back(base);
@@ -229,8 +231,10 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
     auto in_order = [&](dstd::Span<const duql::PipelineItem> v) {
         for (const auto& it : v) {
             add(it.term);
-            defined.push_back(dstd::String(it.name));
+            earlier.push_back(dstd::String(it.name));
         }
+        earlier.clear();
+        define(v);
     };
     bool whole_rows = false;
     dstd::String bucket_name = "bucket";
