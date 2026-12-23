@@ -112,6 +112,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a join of a plain plan with a lazy `pivot`, which ignored the memory budget.
 - Fix the first read of the columns of a trace with an index but no list of its fields, which ignored the memory budget of the plan.
 - Fix the right plan of a lazy `concat`, which ignored the memory budget of the whole plan.
+- Fix `value_counts`, which took 8 bytes of extra memory per row when one value repeats a lot.
 - Fix a possible crash when two threads collect the same trace plan for the first time at once.
 - Fix a hang when a Python step of a plan runs another plan after the process used a runtime of one thread.
 - Fix a trace key that holds a NUL byte, `[` or `]`, which a scan, a select or a DUQL quoted key read as null or did not find.

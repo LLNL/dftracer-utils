@@ -226,6 +226,21 @@ TEST_CASE("group_by on an Int32 key holds a word per group per aggregate") {
           static_cast<double>(BYTES_PER_AGG));
 }
 
+TEST_CASE("value_counts of equal values holds no counter per row") {
+    constexpr std::int64_t N = 10'000'000;
+    const dstd::Vector<std::int64_t> v(N, 7);
+    const Series s = Series::flat_i64(v.data(), N);
+    const std::size_t before = live();
+    PeakSampler sampler;
+    const DataFrame out = dftu_utils_test::ok(s.value_counts());
+    const std::size_t peak = sampler.stop();
+    REQUIRE(out.num_rows() == 1);
+    CHECK(out.column("count").data<std::int64_t>()[0] == N);
+    // The ids take 4 bytes a row.
+    REQUIRE(peak - before >= 4 * static_cast<std::size_t>(N));
+    CHECK(peak - before < 6 * static_cast<std::size_t>(N));
+}
+
 namespace {
 
 // `x` stored as a column of the integer type `t`, which holds every value.
