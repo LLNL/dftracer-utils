@@ -262,6 +262,9 @@ dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
     const dstd::Vector<double> want = column_sums(*free);
     std::size_t refused = 0;
     std::size_t folded = 0;
+    // A base read while threads still hold freed pages is too high, so the
+    // first room, which is too small, is tried again when it passes.
+    int again = 10;
     for (std::size_t room = start; room <= last && folded < folds;
          room += step) {
         CAPTURE(room);
@@ -273,6 +276,10 @@ dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
         if (!tight) {
             CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
             ++refused;
+            continue;
+        }
+        if (refused == 0 && again-- > 0) {
+            room -= step;
             continue;
         }
         ++folded;
