@@ -49,6 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   Earlier source packages lack some of them.
 - Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.
   `distributed_index` with threaded Dask workers could stop this way.
+- Fix `with_timeout` and `when_any` with a timer that came too late for a task that starts to compute at once, such as a query over a slow plugin function.
 - Give the overflow message of pandas for an integer too large for a nullable column on Python 3.13 and later.
 - Fix lost, stale or mixed data when several processes change one store at once.
   Each change now takes an advisory lock in the store folder, so all writers of one store must run this version or a later one.
@@ -119,7 +120,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a `Decimal` with an exponent past 38 either way, which ran for a long time or gave a wrong value; it now raises `ValueError`.
 - Fix a `datetime` or `Decimal` subclass whose methods return the wrong type, which crashed or gave a wrong value; it now raises `TypeError`.
 - Fix a lazy `clip` with a NaN bound on an integer column, which was refused; a NaN bound is a missing bound.
-- Fix `coro::with_timeout` giving a value after the time passed when the task never waits, such as a query that runs a slow UDF.
 - Fix a cancel that was lost when it came as a task began to wait, so the task waited its full time.
 
 ## [0.1.0] - 2026-12-22

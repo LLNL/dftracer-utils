@@ -173,15 +173,15 @@ TEST_CASE("with_timeout wakes a parked wait in a nested task") {
 
 TEST_CASE("with_timeout cancels a task that holds the only worker") {
     Runtime runtime(1);
+    // A query computes on the worker and only polls the cancel. Its first read
+    // can finish without a wait, so it may never suspend.
+    bool waits_first = false;
+    SUBCASE("after one wait") { waits_first = true; }
+    SUBCASE("with no wait at all") { waits_first = false; }
     std::atomic<bool> started{false};
     std::atomic<bool> saw_cancel{false};
-    // It computes on the worker and only polls the cancel. A query whose first
-    // wait is over at once does the same.
-    bool waits = false;
-    SUBCASE("after one wait") { waits = true; }
-    SUBCASE("from its start") {}
     auto busy = [&]() -> CoroTask<int> {
-        if (waits) co_await yield();
+        if (waits_first) co_await yield();
         started.store(true);
         const CancelView view = co_await this_coro::cancel_view;
         const auto until = dstd::steady_now() + 5s;
@@ -191,12 +191,22 @@ TEST_CASE("with_timeout cancels a task that holds the only worker") {
         co_return 7;
     };
     const auto start = dstd::steady_now();
-    auto result = runtime.block_on(with_timeout(busy(), 20ms));
+    auto result = runtime.block_on(with_timeout(busy(), 200ms));
     REQUIRE_FALSE(result);
     CHECK(result.error().condition() == dstd::Condition::Timeout);
     // On a busy machine the time can pass before the task starts.
     CHECK(saw_cancel.load() == started.load());
     CHECK(dstd::steady_now() - start < 2s);
+}
+
+TEST_CASE("with_timeout of no time keeps a value that is ready") {
+    Runtime runtime(2);
+    auto ready = []() -> CoroTask<int> { co_return 7; };
+    for (int round = 0; round < 200; ++round) {
+        auto result = runtime.block_on(with_timeout(ready(), 0ms));
+        REQUIRE(result);
+        CHECK(*result == 7);
+    }
 }
 
 TEST_CASE("with_timeout wakes a task parked on a channel, event or semaphore") {

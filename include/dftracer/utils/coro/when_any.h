@@ -10,6 +10,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <coroutine>
@@ -579,9 +580,21 @@ class WhenAnyTupleAwaitable {
         h.resume();
     }
 
+    template <std::size_t I>
+    bool is_running_timer() const noexcept {
+        auto& aw = std::get<I>(*state_->awaitables);
+        if constexpr (requires { aw.starts_first(); }) return aw.starts_first();
+        return false;
+    }
+
+    // Timers with time left start first: a child runs in place until its first
+    // wait, and one that computes without a wait must still see the cancel.
+    // The other timers keep their turn, so a ready value beats a zero timeout.
     template <std::size_t... Is>
     void launch_all(std::index_sequence<Is...>) {
-        (launch_one<Is>(), ...);
+        const std::array<bool, sizeof...(Is)> first{is_running_timer<Is>()...};
+        ((first[Is] ? launch_one<Is>() : void()), ...);
+        ((first[Is] ? void() : launch_one<Is>()), ...);
     }
 
    public:
@@ -809,6 +822,9 @@ class TimeoutAwaitable {
     /// Ends the wait early. Thread-safe. Does nothing once the wait is over.
     void cancel() noexcept { state_->cancel(); }
 
+    /// Whether when_any starts this wait before the others.
+    bool starts_first() const noexcept { return duration_ > Duration::zero(); }
+
     /// Calls @p hook with @p context on the timer thread when the time passes,
     /// before the waiter resumes, which may wait for a free worker. Set it
     /// before the wait starts.
@@ -829,6 +845,7 @@ class TimeoutAwaitable {
  * @endcode
  *
  * A null @p timer_service uses @ref process_timers, the process-wide one.
+ * In a when_any with other awaitables, a positive duration starts first.
  */
 template <typename Rep, typename Period>
 TimeoutAwaitable<std::chrono::duration<Rep, Period>> timeout(
