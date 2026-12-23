@@ -176,6 +176,14 @@ class ArgsMap {
     }
 
     const Map& raw() const { return data_; }
+
+    /// Hands each key and its value, to move from, to `fn`, then clears the
+    /// map as @ref clear does.
+    template <typename Fn>
+    void drain(Fn&& fn) {
+        for (auto& [k, v] : data_) fn(dstd::StringView(k), v);
+        clear();
+    }
 };
 
 }  // namespace dftracer::utils::trace

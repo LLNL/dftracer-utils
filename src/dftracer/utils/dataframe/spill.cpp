@@ -26,6 +26,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/string.h>
@@ -730,7 +731,8 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
     if (map == MAP_FAILED)
         return common::make_error<
             "spill: cannot map the spill file ({}); set {} to a usable "
-            "directory">(common::ErrorCode::Io, std::strerror(errno),
+            "directory">(common::ErrorCode::Io,
+                         dstd::internal::errno_error(errno, "mmap").message(),
                          common::constants::SPILL_DIR_ENV);
     Mapping* mapping = new Mapping{{}, map, region_bytes};
     memory::BlockRef region =
@@ -904,7 +906,7 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
     // children are written, the 8 B offsets of each level it writes and of
     // its own rows, which can pass its bytes when the values are narrow.
     memory::Reservation room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         std::size_t need = 0;
         constexpr std::size_t BLOB_COPIES = 3;
         constexpr std::size_t FLAT_COPY = 1;
@@ -1023,7 +1025,7 @@ dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
         piece.reserve(cols.size());
         // Under the hard cap a slice made FLAT is asked first.
         memory::Reservation room;
-        if (memory::config().hard_cap != 0) {
+        if (memory::explicit_hard_cap() != 0) {
             std::size_t need = 0;
             for (const Series& c : cols)
                 if (c.encoding() != Encoding::Flat || is_nested(c.type()))
@@ -1156,7 +1158,7 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     // Under the hard cap a read asks room for the buffers it grows and the
     // columns it decodes, about one raw copy, and drops it once they exist.
     memory::Reservation room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         std::size_t need = raw;
         if (raw > raw_cap_) need = dstd::bits::add_sat(need, raw);
         if (stored != raw && stored > stored_cap_)
@@ -1331,7 +1333,7 @@ dstd::Result<void> write_agg_run(AggState& state, dstd::CStringView path) {
             common::ErrorCode::Io, path);
     // Under the hard cap the write buffer is asked first.
     memory::Reservation room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         room = memory::detail::current_pool().try_reserve(
             AGG_RUN_WRITE_BUFFER_BYTES);
         if (!room)
@@ -1407,7 +1409,7 @@ dstd::Result<void> AggRunReader::advance() {
     // first and held until the state exists. Dyn cells grow the most when
     // read back, so every blob is asked as if it held them.
     memory::Reservation room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         const std::size_t need = dstd::bits::add_sat(
             dstd::bits::mul_sat(std::size_t{len}, 1 + DYN_GROWTH),
             group_fixed_);

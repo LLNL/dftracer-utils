@@ -185,6 +185,9 @@ TEST_SUITE("ChunkExtractor") {
 
         const dstd::String event = "{\"name\":\"read\",\"cat\":\"POSIX\"}";
         CHECK(event_of_line(event) == event);
+        // A JSON array puts a comma after a record or before it.
+        CHECK(event_of_line(event + ",") == event);
+        CHECK(event_of_line(" ," + event + " ") == event);
     }
 
     TEST_CASE("ChunkExtractor - plan_extraction_budget shares the budget") {

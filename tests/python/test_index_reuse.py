@@ -200,6 +200,11 @@ if how == "store":
     del batch
 elif how == "shards":
     ext.write_shard_set(root + "2", [index])
+elif how in ("discard", "discard_run"):
+    run = os.path.join(index, "shards", "run-1")
+    ext.build_index_batch([old], os.path.join(run, "0"))
+    if how == "discard":
+        ext.write_shard_set(root, [os.path.join(run, "0")])
 elif how in ("duql", "explain"):
     view = ext.TraceViewer([old], root)
     analyze = f'explain analyze from "{old}" | where dur > 100 | select name'
@@ -211,6 +216,8 @@ calls = {
     "lines": lambda: ext.CheckpointIndexer(old, index).get_num_lines(),
     "bloom": lambda: ext.CheckpointIndexer(old, index).has_bloom,
     "shards": lambda: ext.consolidate_shard_set(root + "2"),
+    "discard": lambda: ext.discard_shard_set(root),
+    "discard_run": lambda: ext.discard_shard_run(root, run),
     "store": stores.clear,
     "duql": lambda: view.duql(analyze, {}),
     "explain": lambda: view.explain_duql(analyze, {}),
@@ -241,7 +248,19 @@ builder.join()
 
 
 @pytest.mark.parametrize(
-    "how", ["build", "index", "lines", "bloom", "shards", "store", "duql", "explain"]
+    "how",
+    [
+        "build",
+        "index",
+        "lines",
+        "bloom",
+        "shards",
+        "discard",
+        "discard_run",
+        "store",
+        "duql",
+        "explain",
+    ],
 )
 def test_closing_a_store_lets_a_progress_callback_run(how, tmp_path):
     traces = [str(tmp_path / name / "a.pfw.gz") for name in ("old", "new")]

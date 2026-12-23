@@ -72,17 +72,6 @@ inline dstd::Optional<dstd::String> pending_extension(
     return logical;
 }
 
-/// A new build of @p logical in the index at @p index_path. A locked or
-/// read-only index gives an error, so the caller can skip the write instead of
-/// failing the query.
-inline dstd::Expected<trace::index::FileBuild, dstd::Error> open_rebuild(
-    dstd::PathView index_path, dstd::StringView logical) {
-    auto opened = trace::index::Index::open(
-        trace::index::normalize_index_root(index_path));
-    if (!opened) return dstd::Unexpected<dstd::Error>(opened.error());
-    return trace::index::rebuild(*opened, logical);
-}
-
 }  // namespace dftracer::utils::trace::index::extensions
 
 #endif  // DFTRACER_UTILS_TRACE_INDEX_EXTENSIONS_FOLD_FINALIZE_H

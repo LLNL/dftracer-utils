@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/hash/fnv1a.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/map.h>
@@ -64,6 +65,14 @@ void warn_skipped(dstd::PathView dir, dstd::StringView name,
     DFTRACER_UTILS_LOG_WARN(
         "store: skipping data file {}: {}", path.str(),
         unsupported ? "unsupported version" : "cannot be read");
+}
+
+/// The size of the file `name` of the open directory `dir`.
+dstd::Expected<std::uint64_t, dstd::Error> file_size_in(const dstd::Dir& dir,
+                                                        dstd::StringView name) {
+    auto found = dir.stat(name);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    return found->size;
 }
 
 bool has_data_file_suffix(dstd::StringView name) {
@@ -534,15 +543,17 @@ ScopeKey scope_of(const DirectoryKey& key) {
 }  // namespace
 
 dstd::Expected<Snapshot, dstd::Error> Snapshot::open(
-    dstd::PathView dir, dstd::SharedPtr<detail::VerifiedCommits> verified) {
+    dstd::PathView dir, dstd::SharedPtr<detail::VerifiedCommits> verified,
+    dstd::SharedPtr<const dstd::Dir> base) {
     Snapshot snapshot;
     snapshot.verified_ = std::move(verified);
-    auto loaded = snapshot.load(dir);
+    auto loaded = snapshot.load(dir, base);
     if (!loaded) return dstd::Unexpected<dstd::Error>(loaded.error());
     return snapshot;
 }
 
-dstd::Expected<void, dstd::Error> Snapshot::load(dstd::PathView dir) {
+dstd::Expected<void, dstd::Error> Snapshot::load(
+    dstd::PathView dir, const dstd::SharedPtr<const dstd::Dir>& base) {
     std::size_t cache_bytes =
         common::constants::store::STORE_DEFAULT_PAGE_CACHE_BYTES;
     if (common::Env::get<dstd::StringView>(
@@ -560,9 +571,14 @@ dstd::Expected<void, dstd::Error> Snapshot::load(dstd::PathView dir) {
     groups_ = dstd::make_unique<detail::GroupIndex>();
     const auto start = dstd::steady_now();
     dstd::Vector<dstd::String> names;
-    const auto dir_handle = dstd::Dir::open(dir);
-    if (!dir_handle) return io_error();
-    auto listing = dir_handle->entries();
+    dstd::Optional<dstd::Dir> by_path;
+    if (!base) {
+        auto opened = dstd::Dir::open(dir);
+        if (!opened) return io_error();
+        by_path.emplace(std::move(*opened));
+    }
+    const dstd::Dir& dir_handle = base ? *base : *by_path;
+    auto listing = dir_handle.entries();
     if (!listing) return io_error();
     for (const dstd::DirEntry& entry : *listing) {
         if (has_data_file_suffix(entry.name)) names.emplace_back(entry.name);
@@ -570,7 +586,7 @@ dstd::Expected<void, dstd::Error> Snapshot::load(dstd::PathView dir) {
     if (listing->error() != 0) return io_error();
     std::sort(names.begin(), names.end());
     // A summary that cannot be read only leaves every file to open as before.
-    auto summary = read_summary(dir);
+    auto summary = read_summary(dir, base.get());
     dstd::HashMap<dstd::String, const SummaryEntry*> summarized;
     if (summary) {
         for (const SummaryEntry& entry : *summary) {
@@ -590,7 +606,7 @@ dstd::Expected<void, dstd::Error> Snapshot::load(dstd::PathView dir) {
         const auto listed_entry = summarized.find(names[index]);
         if (listed_entry != summarized.end()) {
             auto reader =
-                DataFileReader::from_summary(path, *listed_entry->second);
+                DataFileReader::from_summary(path, *listed_entry->second, base);
             if (reader) {
                 detail::FileData& file =
                     opened[index].emplace(std::move(*reader));
@@ -600,11 +616,13 @@ dstd::Expected<void, dstd::Error> Snapshot::load(dstd::PathView dir) {
                 return;
             }
         }
-        auto reader = DataFileReader::open(path, FooterItems::Directory);
+        auto reader =
+            DataFileReader::open(path, FooterItems::Directory, base.get());
         if (!reader) {
             // Another process just created it and has not written its header,
             // or crashed before that. Either way it holds no commit.
-            const auto size = dstd::fs::file_size(path);
+            const auto size = base ? file_size_in(*base, names[index])
+                                   : dstd::fs::file_size(path);
             if (!size || *size >= FILE_HEADER_BYTES) {
                 open_errors[index] = reader.error();
             }
@@ -1120,6 +1138,73 @@ dstd::Expected<void, dstd::Error> Snapshot::walk_directory(
         visit);
 }
 
+namespace {
+
+/// Whether both cursors give the same value for every key both have, and no key
+/// that only one has unless its side may hold more.
+dstd::Expected<bool, dstd::Error> same_rows(ScanCursor left, ScanCursor right,
+                                            bool left_may_add,
+                                            bool right_may_add) {
+    while (!left.at_end() && !right.at_end()) {
+        const int order = compare_bytes(left.key(), right.key());
+        if (order != 0) {
+            if (!(order < 0 ? left_may_add : right_may_add)) return false;
+            (order < 0 ? left : right).next();
+            continue;
+        }
+        auto mine = left.value();
+        if (!mine) return dstd::Unexpected<dstd::Error>(mine.error());
+        auto theirs = right.value();
+        if (!theirs) return dstd::Unexpected<dstd::Error>(theirs.error());
+        if (compare_bytes(*mine, *theirs) != 0) return false;
+        left.next();
+        right.next();
+    }
+    if (left.error()) return dstd::Unexpected<dstd::Error>(*left.error());
+    if (right.error()) return dstd::Unexpected<dstd::Error>(*right.error());
+    return (left.at_end() || left_may_add) && (right.at_end() || right_may_add);
+}
+
+/// Whether the current copies of `scope` hold the same stamp, or both none.
+dstd::Expected<bool, dstd::Error> same_stamp(const Snapshot& left,
+                                             const Snapshot& right,
+                                             const NamespaceSpec& spec,
+                                             const ScopeKey& scope) {
+    const ByteView key(internal::STAMP_KEY);
+    auto mine = left.get_current(spec, scope, key);
+    if (!mine) return dstd::Unexpected<dstd::Error>(mine.error());
+    auto theirs = right.get_current(spec, scope, key);
+    if (!theirs) return dstd::Unexpected<dstd::Error>(theirs.error());
+    if (!*mine || !*theirs) return mine->has_value() == theirs->has_value();
+    return compare_bytes((*mine)->bytes(), (*theirs)->bytes()) == 0;
+}
+
+bool same_copy(const CopyInfo& a, const CopyInfo& b) {
+    if (a.state != b.state || a.params_hash != b.params_hash ||
+        a.sources.size() != b.sources.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.sources.size(); ++i) {
+        if (a.sources[i].mtime != b.sources[i].mtime ||
+            a.sources[i].size != b.sources[i].size ||
+            a.sources[i].hash != b.sources[i].hash) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool scope_generation_less(const ScopeGeneration& a, const ScopeGeneration& b) {
+    const int by_name = a.namespace_name.compare(b.namespace_name);
+    if (by_name != 0) return by_name < 0;
+    if (a.format_version != b.format_version) {
+        return a.format_version < b.format_version;
+    }
+    return compare_scopes(a.scope, b.scope) < 0;
+}
+
+}  // namespace
+
 dstd::Expected<dstd::Vector<ScopeGeneration>, dstd::Error>
 Snapshot::generations() const {
     struct Item {
@@ -1218,23 +1303,7 @@ dstd::Expected<PackPlan, dstd::Error> Snapshot::pack_plan(
     });
 
     const auto spec_of = [this](const DirectoryKey& key) {
-        NamespaceSpec spec;
-        spec.name = dstd::String(key.name.data(), key.name.size());
-        spec.format_version = key.format_version;
-        for (const detail::FileData& file : files_) {
-            for (const NamespaceItem& item : file.reader.index().namespaces) {
-                if (item.name != spec.name ||
-                    item.format_version != key.format_version) {
-                    continue;
-                }
-                spec.fold = static_cast<FoldKind>(item.fold_kind);
-                spec.codec = static_cast<PageCodec>(item.codec);
-                spec.durable = item.durable != 0;
-                spec.shared = item.shared != 0;
-                return spec;
-            }
-        }
-        return spec;
+        return declared_spec(key.name, key.format_version);
     };
 
     struct Group {
@@ -1597,6 +1666,10 @@ dstd::Expected<const detail::ScopeGroup*, dstd::Error> Snapshot::find_group(
                   }
                   return file_a.name.compare(file_b.name) < 0;
               });
+    for (const DirectoryDrop& drop : drops) {
+        group->drop_generation =
+            std::max(group->drop_generation, drop.generation);
+    }
     if (group->copies.empty()) {
         group->dropped = true;
     } else {
@@ -2542,22 +2615,147 @@ dstd::Expected<void, dstd::Error> Snapshot::materialize(
     return {};
 }
 
-dstd::Expected<dstd::Optional<Value>, dstd::Error> Snapshot::get(
-    const NamespaceSpec& spec, const ScopeKey& scope, ByteView key) const {
-    auto found = find_group(spec, scope);
+namespace {
+
+/// `read` of the group `found` when it holds a copy, else no value.
+template <class Read>
+dstd::Expected<dstd::Optional<Value>, dstd::Error> read_group(
+    const dstd::Expected<const detail::ScopeGroup*, dstd::Error>& found,
+    Read&& read) {
     if (!found) return dstd::Unexpected<dstd::Error>(found.error());
     const detail::ScopeGroup* group = *found;
     if (group == nullptr || group->dropped || group->copies.empty()) {
         return dstd::Optional<Value>{};
     }
-    if (!group->shared) {
-        return get_in_copy(group->copies[group->current], *group, key);
+    return read(*group);
+}
+
+}  // namespace
+
+dstd::Expected<dstd::Optional<Value>, dstd::Error> Snapshot::get(
+    const NamespaceSpec& spec, const ScopeKey& scope, ByteView key) const {
+    return read_group(
+        find_group(spec, scope),
+        [&](const detail::ScopeGroup& group)
+            -> dstd::Expected<dstd::Optional<Value>, dstd::Error> {
+            if (!group.shared) {
+                return get_in_copy(group.copies[group.current], group, key);
+            }
+            for (std::size_t c = group.copies.size();
+                 c-- > group.first_visible;) {
+                auto held = get_in_copy(group.copies[c], group, key);
+                if (!held || held->has_value()) return held;
+            }
+            return dstd::Optional<Value>{};
+        });
+}
+
+dstd::Expected<dstd::Optional<Value>, dstd::Error> Snapshot::get_current(
+    const NamespaceSpec& spec, const ScopeKey& scope, ByteView key) const {
+    return read_group(
+        find_group(spec, scope), [&](const detail::ScopeGroup& group) {
+            return get_in_copy(group.copies[group.current], group, key);
+        });
+}
+
+dstd::Expected<dstd::Vector<std::uint64_t>, dstd::Error> Snapshot::scope_mark(
+    const NamespaceSpec& spec, const ScopeKey& scope) const {
+    auto found = find_group(spec, scope);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    const detail::ScopeGroup* group = *found;
+    dstd::Vector<std::uint64_t> words;
+    if (group == nullptr) {
+        words.push_back(0);
+        return words;
     }
-    for (std::size_t c = group->copies.size(); c-- > group->first_visible;) {
-        auto held = get_in_copy(group->copies[c], *group, key);
-        if (!held || held->has_value()) return held;
+    words.push_back(1);
+    words.push_back(group->dropped ? 1 : 0);
+    words.push_back(group->drop_generation);
+    words.push_back(group->hidden.size());
+    if (group->dropped || group->copies.empty()) return words;
+    const std::size_t first =
+        group->shared ? group->first_visible : group->current;
+    for (std::size_t c = first; c <= group->current; ++c) {
+        const detail::CopyData& copy = group->copies[c];
+        const detail::FileData& file = files_[copy.file_index];
+        words.push_back(file.writer_random);
+        words.push_back(dstd::hash::fnv1a_hash(
+            dstd::StringView(file.name.data(), file.name.size())));
+        words.push_back(copy.local_id);
+        words.push_back(copy.generation);
+        words.push_back(static_cast<std::uint64_t>(copy.state));
+        words.push_back(copy.commits.size());
+        words.push_back(copy.commits.empty() ? 0
+                                             : copy.commits.back().sequence);
+        words.push_back(copy.erases.size());
     }
-    return dstd::Optional<Value>{};
+    return words;
+}
+
+dstd::Expected<std::uint64_t, dstd::Error> Snapshot::highest_generation(
+    const NamespaceSpec& spec, const ScopeKey& scope) const {
+#if DFTRACER_UTILS_TEST_PROBES
+    g_floor_reads.fetch_add(1, std::memory_order_relaxed);
+    if (g_fail_floor_reads.load()) {
+        return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Io));
+    }
+#endif
+    auto found = find_group(spec, scope);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    return *found == nullptr ? 0 : (*found)->highest_generation;
+}
+
+dstd::Expected<bool, dstd::Error> Snapshot::is_unpublished(
+    const NamespaceSpec& spec, const ScopeKey& scope) const {
+    auto found = find_group(spec, scope);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    return *found == nullptr ||
+           ((*found)->copies.empty() && (*found)->drop_generation == 0);
+}
+
+dstd::Expected<bool, dstd::Error> Snapshot::shows_only_above(
+    std::uint64_t generation, const NamespaceSpec& spec,
+    const ScopeKey& scope) const {
+    auto found = find_group(spec, scope);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    const detail::ScopeGroup* group = *found;
+    if (group == nullptr) return false;
+    // A shared namespace shows older copies too, down to the newest drop.
+    if (group->shared || group->dropped) {
+        return group->drop_generation > generation;
+    }
+    return group->copies[group->current].generation > generation;
+}
+
+dstd::Expected<bool, dstd::Error> Snapshot::hides_copy_of(
+    const Snapshot& other, const NamespaceSpec& spec,
+    const ScopeKey& scope) const {
+    auto mine = find_group(spec, scope);
+    if (!mine) return dstd::Unexpected<dstd::Error>(mine.error());
+    auto theirs = other.find_group(spec, scope);
+    if (!theirs) return dstd::Unexpected<dstd::Error>(theirs.error());
+    const detail::ScopeGroup* shown = *theirs;
+    if (*mine == nullptr || shown == nullptr || shown->dropped ||
+        shown->copies.empty()) {
+        return false;
+    }
+    const std::size_t oldest =
+        shown->shared ? shown->first_visible : shown->current;
+    return shown->copies[oldest].generation < (*mine)->drop_generation;
+}
+
+dstd::Expected<bool, dstd::Error> Snapshot::is_current_copy(
+    const NamespaceSpec& spec, const ScopeKey& scope, dstd::StringView file,
+    std::uint32_t local_id) const {
+    auto found = find_group(spec, scope);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    const detail::ScopeGroup* group = *found;
+    if (group == nullptr || group->dropped || group->copies.empty())
+        return false;
+    const detail::CopyData& copy = group->copies[group->current];
+    const detail::FileData& data = files_[copy.file_index];
+    return copy.state == CopyState::Ready && copy.local_id == local_id &&
+           dstd::StringView(data.name.data(), data.name.size()) == file;
 }
 
 dstd::Expected<dstd::Optional<Value>, dstd::Error> Snapshot::get_in_copy(
@@ -2962,6 +3160,21 @@ void ScopeCursor::next() {
 ScanCursor Snapshot::scan(const NamespaceSpec& spec,
                           dstd::Span<const ScopeKey> scopes, ByteView begin,
                           ByteView end) const {
+    return scan_scopes(spec, scopes, begin, end, false);
+}
+
+ScanCursor Snapshot::scan_current(const NamespaceSpec& spec,
+                                  const ScopeKey& scope, ByteView begin,
+                                  ByteView end) const {
+    const ScopeKey* single = &scope;
+    return scan_scopes(spec, dstd::Span<const ScopeKey>(single, 1), begin, end,
+                       true);
+}
+
+ScanCursor Snapshot::scan_scopes(const NamespaceSpec& spec,
+                                 dstd::Span<const ScopeKey> scopes,
+                                 ByteView begin, ByteView end,
+                                 bool current_only) const {
     ScanCursor cursor;
     cursor.snapshot_ = this;
     const auto keep = [](ByteView bytes, dstd::Vector<std::uint8_t>& out) {
@@ -2984,7 +3197,7 @@ ScanCursor Snapshot::scan(const NamespaceSpec& spec,
         if (group == nullptr || group->dropped || group->copies.empty()) {
             continue;
         }
-        if (group->shared) {
+        if (group->shared && !current_only) {
             // Arms merge by key, and Last takes the newest copy's value because
             // the arms of a key are visited in order.
             fold = FoldKind::Last;
@@ -3093,6 +3306,25 @@ dstd::Expected<dstd::Vector<NamespaceDecl>, dstd::Error> Snapshot::namespaces()
     return declared;
 }
 
+NamespaceSpec Snapshot::declared_spec(dstd::StringView name,
+                                      std::uint32_t format_version) const {
+    NamespaceSpec spec;
+    spec.name = dstd::String(name.data(), name.size());
+    spec.format_version = format_version;
+    for (const detail::FileData& file : files_) {
+        for (const NamespaceItem& item : file.reader.index().namespaces) {
+            if (item.name != spec.name || item.format_version != format_version)
+                continue;
+            spec.fold = static_cast<FoldKind>(item.fold_kind);
+            spec.codec = static_cast<PageCodec>(item.codec);
+            spec.durable = item.durable != 0;
+            spec.shared = item.shared != 0;
+            return spec;
+        }
+    }
+    return spec;
+}
+
 dstd::Expected<dstd::Vector<ScopeKey>, dstd::Error> Snapshot::namespace_scopes(
     const NamespaceSpec& spec) const {
     dstd::Vector<ScopeKey> scopes;
@@ -3121,6 +3353,138 @@ dstd::Expected<dstd::Vector<ScopeKey>, dstd::Error> Snapshot::namespace_scopes(
               });
     scopes.erase(std::unique(scopes.begin(), scopes.end()), scopes.end());
     return scopes;
+}
+
+dstd::Expected<dstd::Vector<internal::ScopeCopy>, dstd::Error> clashing_scopes(
+    const Snapshot& left, const Snapshot& right, std::size_t limit,
+    dstd::Span<const internal::ScopeCopy> settled, bool whole_builds) {
+    // A data file left out of either view could hold the scope that differs.
+    for (const Snapshot* view : {&left, &right}) {
+        if (view->skipped().empty()) continue;
+        const SkippedFile& first = view->skipped().front();
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error::from_format<"store: {} could not be opened "
+                                     "({}), so no scope is compared">(
+                dstd::Condition::Timeout, first.name, first.error.message()));
+    }
+    const auto listed = [](const Snapshot& view)
+        -> dstd::Expected<dstd::Vector<ScopeGeneration>, dstd::Error> {
+        auto all = view.generations();
+        if (!all) return all;
+        std::sort(all->begin(), all->end(), scope_generation_less);
+        return all;
+    };
+    auto mine = listed(left);
+    if (!mine) return dstd::Unexpected<dstd::Error>(mine.error());
+    auto theirs = listed(right);
+    if (!theirs) return dstd::Unexpected<dstd::Error>(theirs.error());
+    dstd::Vector<ScopeGeneration> known;
+    known.reserve(settled.size());
+    for (const internal::ScopeCopy& copy : settled)
+        known.push_back({copy.spec.name, copy.spec.format_version, copy.scope});
+    std::sort(known.begin(), known.end(), scope_generation_less);
+    // Equal scopes merge to what each side showed: the newest copy, or the
+    // newest put of a key, holds the same value on both sides.
+    const auto differs =
+        [&](const NamespaceSpec& spec,
+            const ScopeKey& scope) -> dstd::Expected<bool, dstd::Error> {
+        if (!same_copy(left.copy_info(spec, scope),
+                       right.copy_info(spec, scope))) {
+            return true;
+        }
+        bool left_may_add = false;
+        bool right_may_add = false;
+        if (spec.shared) {
+            const bool stamps = internal::owns_stamp(spec);
+            if (stamps) {
+                auto stamped = same_stamp(left, right, spec, scope);
+                if (!stamped.has_value()) return stamped;
+                if (!*stamped) return true;
+            }
+            auto left_hidden = right.hides_copy_of(left, spec, scope);
+            if (!left_hidden.has_value()) return left_hidden;
+            auto right_hidden = left.hides_copy_of(right, spec, scope);
+            if (!right_hidden.has_value()) return right_hidden;
+            const bool mixes = !(stamps && whole_builds);
+            left_may_add = mixes && !*left_hidden;
+            right_may_add = mixes && !*right_hidden;
+        }
+        auto same = same_rows(left.scan(spec, scope, ByteView{}, ByteView{}),
+                              right.scan(spec, scope, ByteView{}, ByteView{}),
+                              left_may_add, right_may_add);
+        if (!same.has_value()) return same;
+        return !*same;
+    };
+    dstd::Vector<internal::ScopeCopy> clashes;
+    NamespaceSpec spec;
+    bool same_kind = false;
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < mine->size() && j < theirs->size() && clashes.size() < limit) {
+        const ScopeGeneration& held = (*mine)[i];
+        if (scope_generation_less(held, (*theirs)[j])) {
+            ++i;
+            continue;
+        }
+        if (scope_generation_less((*theirs)[j], held)) {
+            ++j;
+            continue;
+        }
+        // The scopes come in namespace order, so each spec is looked up once.
+        if (spec.name != held.namespace_name ||
+            spec.format_version != held.format_version) {
+            spec = left.declared_spec(held.namespace_name, held.format_version);
+            same_kind =
+                spec.shared ==
+                right.declared_spec(spec.name, spec.format_version).shared;
+        }
+        bool clash = !same_kind;
+        bool passes = false;
+        for (const Snapshot* view : {&left, &right}) {
+            if (clash || passes) break;
+            auto unpublished = view->is_unpublished(spec, held.scope);
+            if (!unpublished.has_value())
+                return dstd::Unexpected<dstd::Error>(unpublished.error());
+            passes = *unpublished;
+        }
+        if (!clash && !passes &&
+            std::binary_search(known.begin(), known.end(), held,
+                               scope_generation_less)) {
+            auto newest = left.highest_generation(spec, held.scope);
+            if (!newest.has_value())
+                return dstd::Unexpected<dstd::Error>(newest.error());
+            auto newer = right.shows_only_above(*newest, spec, held.scope);
+            if (!newer.has_value())
+                return dstd::Unexpected<dstd::Error>(newer.error());
+            passes = *newer;
+        }
+        if (!clash && !passes) {
+            auto other = differs(spec, held.scope);
+            if (!other.has_value())
+                return dstd::Unexpected<dstd::Error>(other.error());
+            clash = *other;
+        }
+        if (clash) clashes.push_back({spec, held.scope, spec.shared});
+        ++i;
+        ++j;
+    }
+    return clashes;
+}
+
+dstd::Expected<dstd::Optional<dstd::String>, dstd::Error> conflicting_scope(
+    dstd::PathView a, dstd::PathView b,
+    dstd::Span<const internal::ScopeCopy> settled, bool whole_builds,
+    dstd::SharedPtr<const dstd::Dir> a_dir,
+    dstd::SharedPtr<const dstd::Dir> b_dir) {
+    using Found = dstd::Optional<dstd::String>;
+    auto left = Snapshot::open(a, nullptr, std::move(a_dir));
+    if (!left) return dstd::Unexpected<dstd::Error>(left.error());
+    auto right = Snapshot::open(b, nullptr, std::move(b_dir));
+    if (!right) return dstd::Unexpected<dstd::Error>(right.error());
+    auto clashes = clashing_scopes(*left, *right, 1, settled, whole_builds);
+    if (!clashes) return dstd::Unexpected<dstd::Error>(clashes.error());
+    if (clashes->empty()) return Found{};
+    return Found(std::move(clashes->front().spec.name));
 }
 
 }  // namespace dftracer::utils::store::engine

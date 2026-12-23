@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/vector.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
@@ -26,12 +27,22 @@ using ParallelForFn = void (*)(void* ctx, std::int64_t n, std::int64_t grain,
                                             std::int64_t end),
                                void* body_ctx);
 
+/// The threads a backend's fork-join runs on.
+using ParallelThreadsFn = std::size_t (*)(void* ctx);
+
 /// Install the backend (nullptr restores serial). Set once at startup.
-void set_parallel_backend(ParallelForFn fn, void* ctx);
+/// `threads` reports its thread count; a backend without one counts as the
+/// hardware's threads.
+void set_parallel_backend(ParallelForFn fn, void* ctx,
+                          ParallelThreadsFn threads = nullptr);
 
 /// Whether a backend is installed. Lets an op skip a parallel algorithm whose
 /// extra work (a merge pass) is pure overhead when everything would run serial.
 bool parallel_backend_installed();
+
+/// The threads parallel_for runs on from this thread: 1 with no backend or
+/// inside a serial scope.
+std::size_t parallel_threads();
 
 /// Install a backend that fans work out through the core coroutine runtime's
 /// thread pool (default_runtime()). One call at startup makes the data-parallel

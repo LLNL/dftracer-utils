@@ -14,6 +14,9 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <algorithm>
 #include <cassert>
@@ -1765,9 +1768,17 @@ Series text_views(const Series& c) {
     if (!c.valid() || c.is_json()) return Series{};
     const dftu_series& h = *c.handle();
     if (h.type != TypeId::String && h.type != TypeId::Binary) return Series{};
+    if (h.encoding == Encoding::View) return c.share();
+    // The views are a choice, not a need: under a hard cap that has no room
+    // for 16 bytes and a validity bit a row, the column stays as it is.
+    memory::Reservation room;
+    if (memory::explicit_hard_cap() != 0) {
+        const auto rows = static_cast<std::size_t>(h.length);
+        room = memory::detail::current_pool().try_reserve(rows * 16 +
+                                                          (rows + 7) / 8);
+        if (!room) return Series{};
+    }
     switch (h.encoding) {
-        case Encoding::View:
-            return c.share();
         case Encoding::Flat:
             return Series{flat_text_views(h)};
         case Encoding::Chunked: {
@@ -1857,15 +1868,26 @@ bool compacts_by_bits(const Series& c) {
 
 // The cells of `base` whose bit is set, in row order. A task owns whole
 // 64-row words, and its first output slot is the count of kept rows before
-// it, which the rising `idx` gives by a binary search.
+// it, which the rising `idx` gives by a binary search. A task that keeps most
+// of its rows reads the indices: a bit loop mispredicts once a word.
 template <class T, class Idx>
 void compact_cells(const T* src, T* dst, const std::uint8_t* bits,
                    std::int64_t n, const Idx* idx, std::int64_t count) {
     constexpr std::int64_t WORD_GRAIN = std::int64_t{1} << 12;
+    constexpr std::int64_t DENSE_PERCENT = 40;
     const std::int64_t words = (n + 63) / 64;
     parallel_for(words, WORD_GRAIN, [&](std::int64_t b, std::int64_t e) {
-        auto k = static_cast<std::size_t>(
-            std::lower_bound(idx, idx + count, static_cast<Idx>(b * 64)) - idx);
+        const Idx* const lo =
+            std::lower_bound(idx, idx + count, static_cast<Idx>(b * 64));
+        const Idx* const hi =
+            e * 64 >= n
+                ? idx + count
+                : std::lower_bound(lo, idx + count, static_cast<Idx>(e * 64));
+        auto k = static_cast<std::size_t>(lo - idx);
+        if ((hi - lo) * 100 >= (std::min(e * 64, n) - b * 64) * DENSE_PERCENT) {
+            for (const Idx* p = lo; p != hi; ++p) dst[k++] = src[*p];
+            return;
+        }
         for (std::int64_t w = b; w < e; ++w) {
             const std::int64_t row = w * 64;
             std::uint64_t x = 0;

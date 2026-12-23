@@ -15,11 +15,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   They are in `dftracer_utils_native/` and no longer in `dftracer/`, and each library ships once.
 - Name development builds after the next version, such as `0.1.1.dev2612230700`, and publish one after a night in which all tests pass.
 - Leave the example programs and plugins out of the wheels and the C++ packages, and build them only with the tests.
+- Make a hard memory cap the default: this library's heap now stops at 90 per cent of the process limit (the cgroup limit, else the memory of the machine), also when nothing calls `memory::configure()`.
+  Set `DFTRACER_UTILS_MEM_HARD_LIMIT` or `hard_cap` to choose the cap, and `hard_cap` to `memory::NO_HARD_CAP` to turn it off.
+  The cap covers only this library's heap, so use an operating system limit for a ceiling on a whole job.
+- Count the buffers of a JIT plugin batch and the rings of the io_uring backend under the hard memory cap.
+  A buffer that the cap refuses fails the batch with an out-of-memory error, where the batch lost rows or nulls with no error.
+- Make a float group sum or mean use plain adds in place of a Kahan sum, so every group-by takes less time.
+  The last digits may differ from pandas, and by more where large values of both signs cancel.
+  The same input and thread count give the same bits on every run, and an integer sum stays exact.
+- Make group-by take less time for few and many groups, integer, float and text keys, several keys and several aggregates, on one thread and on many, eager, lazy and streamed.
+- Make a lazy filter that keeps most rows, and a lazy filter before a group sum, take less time.
+- Make small plans and plans of many steps build and run in less time.
+- Make `group_by_dynamic` with tumbling windows check the time order in parallel.
+- Make an index built with no bloom tier record its args columns, so the schema calls of a trace viewer list every args column without a scan.
 
 ### Added
 
 - Add signed provenance to each file on PyPI and in the GitHub releases, which `gh attestation verify` checks.
 - Add `dftracer_plugin check` to the command that pip installs, which had only `new`, `build`, `ops` and `cflags`.
+- Add `DFTRACER_UTILS_STORE_SINGLE_WRITER=1`, which lets a store on a file system without advisory locks publish when only one process writes it.
+- Add typed null literals: `lit(None)` in `when(...).then(...).otherwise(...)` and `if_else` takes the type of the other arm, and `lit(None).cast(dtype)` is a null of that type.
+- Accept computed values in a lazy `group_by(...).agg(...)`, such as `(col("a") * col("b")).sum()`.
+- Add the C++ plan steps `defer_frame` and `LazyFrame::to_front(names)`, and `Source::has_columns`.
+
+### Removed
+
+- Remove `enable_aggregation_deterministic_ids`, `StringIntern::enable_deterministic_ids` and `StringIntern::try_get_or_insert`.
+  The shards of one index need no equal string ids, so drop the call.
 
 ### Fixed
 
@@ -28,6 +50,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.
   `distributed_index` with threaded Dask workers could stop this way.
 - Fix `with_timeout` and `when_any` with a timer that came too late for a task that starts to compute at once, such as a query over a slow plugin function.
+- Give the overflow message of pandas for an integer too large for a nullable column on Python 3.13 and later.
+- Fix lost, stale or mixed data when several processes change one store at once.
+  Each change now takes an advisory lock in the store folder, so all writers of one store must run this version or a later one.
+  A file system without advisory locks makes a change fail with `Unsupported`, and writers on several hosts need `flock` that holds across the cluster.
+  The guide "Write one store from several processes" lists the locks and the errors.
+- Fix index builds that ran at once on one file or one new index folder, which could mix or lose their data.
+- Fix `Store::adopt` of two folders that hold one scope with different data, which merged them in no fixed order; it now fails with `InvalidArgument` and moves nothing.
+  Two folders with different keys of one shared scope still merge.
+- Fix `distributed_index` with Dask workers in their own processes and `dftracer_view` over MPI, where the merge refused the shards because their builders still held them open.
+  A builder of your own calls `dftracer.utils.index.close_index_root` before another process merges its shard.
+- Fix `distributed_index` and `consolidate_shard_set` into an index that already holds a file or an aggregation with other settings, which failed; the shard now replaces it.
+- Fix an aggregated build into an index of merged shards, which could fail with "the id holds another string".
+- Fix `distributed_index` after a merge that failed: the next call finishes that merge before it reads its input files, keeps the aggregation config of those shards and needs no worker for it.
+  With `force=True` it removes those shards first.
+- Fix `distributed_index` calls that run at once on one `index_dir`, which used the same shard folders.
+  Each call now builds in a folder of its own.
+- Fix `distributed_index` after a task that failed: it now waits for the other tasks and removes its shards, so no later call merges them.
+- Fix `consolidate_shard_set`, which deleted the trace files of a shard whose index lies next to its traces.
+- Fix `consolidate_shard_set` into the index of one of its own shards, which deleted the merged index.
+- Fix `consolidate_shard_set` with a relative path or a link to a shard, which could report success without the shard.
+- Fix `distributed_index` with a Dask client that is not the default one.
+- Fix an append to a file whose aggregation or pruning data was missing or had other settings, which left the old chunks without it; such a file is now indexed whole.
+- Fix two index builds of one file at once, where rows of the slower build stayed next to those of the last one.
+- Fix a crash or a wrong name when a new string met an id that an index from disk already used.
+- Fix a cache store open of a removed or replaced folder, which could keep the old writer or hang a process with one worker thread.
+- Fix `DFTRACER_UTILS_INDEX_STAGE=always`, which did not stage when the scratch folder was on the mount of the index.
+- Fix a `ViewFile` whose `uncompressed_size` is below the size of the file, where the scan read past the size and could mark the index current.
+- Fix an `any()` filter that skipped chunks holding a match at an array position an older args record did not list.
+- Fix the args record that an export wrote for members an append replaced while the export ran.
+- Fix process aborts under a small hard memory cap; an allocation that does not fit now fails with `MemoryError` first.
+- Fix a burst of parallel tasks that woke sleeping workers one after another.
+- Fix a hang of `fork` while another thread starts or stops the process runtime.
+- Fix a hang in the child of a `fork` that opens a store while the parent was writing to it.
+- Fix a signed overflow in the rolling operations for a very large window.
+- Fix two hangs in comm: a shutdown that meets a wait on an unfinished operation, and a bulk transfer whose end starts the next one.
+- Fix the read of a Lustre stripe layout from two threads at once, which could mix the defaults of two file systems.
+- Fix a closed Python UDF that its own function can reach, which was never freed.
+- Fix the sum, mean, min and max of negative `decimal128` and `decimal256` values, and their cast to `float64`, which gave a value near zero or near 2^128.
+- Fix a float group sum or mean that gave `inf` when a partial sum passed the largest double and the full sum does not, in every group-by, `group_by_dynamic`, query and plugin fold.
+- Fix a `Float32` mean that was `inf` where the mean fits a `Float32`, and keep the sum, mean, min, max, first and last of a `Float32` column `Float32`.
+- Fix the mean of an integer column whose sum passes `2**53`, which was rounded twice.
+- Fix a group minimum or maximum of `-0.0` and `+0.0`, or of NaNs, that changed with the order of the rows; the minimum is now `-0.0` and the maximum `+0.0`.
+- Fix `set_union` over a chunked list column, which raised, and a merge of typed and untyped `set_union` partials, which mixed values with their text and now raises.
+- Fix lazy plans over `pivot`, `to_dummies` and `describe`, whose columns are known only when the plan runs: `loc`, `iloc`, `join`, `concat`, `rename`, `set_index`, `reset_index`, `drop_duplicates`, `group_by`, `rolling`, `resample`, `agg`, `asof`, `interval` and `compare_agg` after them now give the rows, index, types and errors of the eager frame.
+  These steps copy their arguments at the call, so a later change does not reach the plan.
+  An argument that is not a plain value, such as a callable or a numpy scalar, raises `TypeError` at the call.
+- Fix lazy steps on a frame with an index, such as `shift`, `sum`, `mean`, `agg`, `gather_every` and `drop_duplicates`, which read the index columns as data or dropped them.
+- Fix `cumsum`, `rank` and the other group-by transforms of a frame with an index, which ended the process, and their temporary columns, which could replace a data column of the same name.
+- Fix lazy plans over a trace scan that dropped the columns the scan finds beyond its schema in `set_index`, `reset_index` and `drop_duplicates`.
+- Fix a group-by with no key over a plan, which gave the wrong counts, no row for an empty input or `Float64` for every column.
+- Fix lazy plans with no rows, such as `head(0)`, `slice(0, 0)` or `to_dummies` of an empty frame, which lost their columns or ended the process.
+- Fix the types that `dtypes` and `output_schema()` give a column computed by a column op, which were the types of its input; a type that is known only when the plan runs shows as unknown.
+- Fix an option of a column op with the wrong type or out of range, which was read as another number; it now raises an error that names the option.
+- Fix a rolling op with a very large window, which ended the process.
+- Fix a Bool mask of another length than the frame, or a mask that is not Bool, which ended the process or returned wrong rows; it now raises, and `dftu_dataframe_filter` returns NULL and logs the reason.
+- Fix lazy plans of nested `concat` and `join` calls, whose time doubled with each level.
+- Fix `explain(analyze=True)` of a plan that waits for its data, which gave other row counts than `collect()` or raised.
+- Fix a Python process that did not exit when `collect_async()` or `stream()` was started and not read to the end.
+- Fix a failed `collect_async()` or `build_async()` handle, which lost its Python exception after the first `get()` or kept the caller's frame alive.
+- Fix a join of a plain plan with a lazy `pivot`, which ignored the memory budget.
+- Fix the first read of the columns of a trace with an index but no list of its fields, which ignored the memory budget of the plan.
+- Fix the right plan of a lazy `concat`, which ignored the memory budget of the whole plan.
+- Fix a possible crash when two threads collect the same trace plan for the first time at once.
+- Fix a hang when a Python step of a plan runs another plan after the process used a runtime of one thread.
+- Fix a trace key that holds a NUL byte, `[` or `]`, which a scan, a select or a DUQL quoted key read as null or did not find.
+  The column name writes a NUL as `\u0000` and a bracket as `\[` or `\]`.
+- Fix `cast("list<decimal128>")` and `cast("list<timestamp>")` with no parameters, which raised or lost the unit and zone.
+- Fix a `Decimal` with an exponent past 38 either way, which ran for a long time or gave a wrong value; it now raises `ValueError`.
+- Fix a `datetime` or `Decimal` subclass whose methods return the wrong type, which crashed or gave a wrong value; it now raises `TypeError`.
+- Fix a lazy `clip` with a NaN bound on an integer column, which was refused; a NaN bound is a missing bound.
 - Fix lost events in `CoroutineEventLog` when a worker goes idle often and nobody reads the log in between.
 
 ## [0.1.0] - 2026-12-22

@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/io/io_backend_factory.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 
@@ -22,6 +23,12 @@
 namespace dftracer::utils {
 
 namespace {
+
+// A hard memory cap keeps room for the heap of each worker before it starts,
+// besides the main thread, the monitor and the watchdog.
+void expect_worker_heaps(std::size_t threads) noexcept {
+    memory::detail::expect_heaps(threads + 3);
+}
 
 // One time slice of @p task. Our coroutines enter their own pool, anything else
 // charges the general pool.
@@ -41,6 +48,17 @@ inline void run_slice(coro::Executor& executor, memory::Pool& general,
     }
     if (hooks != nullptr) [[unlikely]] {
         hooks->suspend(hooks->user, task);
+    }
+}
+
+// What an idle thread keeps stays counted against the cap: its unused credit
+// always, and its freed pages, which only it can give back, when a reservation
+// waits for cap room.
+void give_back_idle_memory() noexcept {
+    if (memory::detail::cap_wait_parked()) [[unlikely]] {
+        memory::detail::trim_thread();
+    } else {
+        memory::detail::return_thread_credit();
     }
 }
 
@@ -78,6 +96,7 @@ ThreadPoolExecutor::ThreadPoolExecutor(const ExecutorConfig& config)
                        std::memory_order_relaxed);
     max_live_.store(threads + MAX_BLOCKING_REPLACEMENTS,
                     std::memory_order_relaxed);
+    expect_worker_heaps(threads);
     DFTRACER_UTILS_LOG_DEBUG(
         "Executor created with {} threads, idle_timeout={} s, "
         "deadlock_timeout={} s",
@@ -498,11 +517,13 @@ void ThreadPoolExecutor::exit_blocking() {
                                                std::memory_order_acquire)) {
         return;  // kept our permit
     }
-    // Handed off: reacquire a permit before resuming.
+    // Handed off: the task on this thread goes on at once, over the cap,
+    // and the permit goes back at the top of the worker loop. A wait for a
+    // permit here would park a thread whose caller may hold a lock that the
+    // stand-in now waits for.
     handed_off_workers_.fetch_sub(1, std::memory_order_acq_rel);
-    ctx->holds_permit = false;
     ctx->blk_state.store(BLK_NONE, std::memory_order_release);
-    if (acquire_permit(ctx)) ctx->holds_permit = true;
+    permits_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 void ThreadPoolExecutor::sysmon_loop() {
@@ -586,6 +607,9 @@ void ThreadPoolExecutor::check_lifo_stalls() noexcept {
                 inject_.push(task);
                 moved = true;
                 task = nullptr;
+#if DFTRACER_UTILS_TEST_PROBES
+                lifo_rescues_.fetch_add(1, std::memory_order_relaxed);
+#endif
             }
             lifo_in_transit_.fetch_sub(1, std::memory_order_seq_cst);
         }
@@ -626,6 +650,7 @@ void ThreadPoolExecutor::set_threads(std::size_t threads,
     thread_count_.store(threads, std::memory_order_release);
     max_live_.store(threads + MAX_BLOCKING_REPLACEMENTS,
                     std::memory_order_release);
+    expect_worker_heaps(threads);
     reserve_sleepers();
     min_workers_.store(floor, std::memory_order_release);
     // A shrink leaves permits below zero until running workers release them.
@@ -852,6 +877,11 @@ bool ThreadPoolExecutor::drive_until(
                 park = IDLE_PARK_MIN;
                 continue;
             }
+        }
+        // It waits next, idle as a parked worker is.
+        if (memory::detail::cap_wait_parked()) [[unlikely]]
+            memory::detail::trim_thread();
+        if (io_backend_) {
             // Nothing else reads this thread's ring while it waits here, and a
             // notify does not end this wait, so the shortest timeout.
             if (void* token = io_backend_->prepare_park()) {
@@ -1061,6 +1091,12 @@ void ThreadPoolExecutor::park_worker(WorkerContext* ctx) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     void* const io_token = io_backend_ ? io_backend_->prepare_park() : nullptr;
     const bool work = pending_tasks(false) != 0;
+    if (!work) {
+        give_back_idle_memory();
+#if DFTRACER_UTILS_TEST_PROBES
+        idle_parks_.fetch_add(1, std::memory_order_release);
+#endif
+    }
 
     if (ctx->idle_since_ns == 0) ctx->idle_since_ns = dstd::steady_now_ns();
     {
@@ -1122,11 +1158,21 @@ bool ThreadPoolExecutor::wake_sleeper(bool force) noexcept {
     return true;
 }
 
-void ThreadPoolExecutor::notify() noexcept {
+void ThreadPoolExecutor::notify(std::size_t queued) noexcept {
     // Pairs with the fence in park_worker.
     std::atomic_thread_fence(std::memory_order_seq_cst);
     coro::wake_parked_drivers();
-    if (searching_.load(std::memory_order_relaxed) > 0) return;
+    if (const std::size_t searching =
+            searching_.load(std::memory_order_relaxed);
+        searching > 0) {
+        // A searcher that finds work wakes the next worker only then, so the
+        // tasks of a burst (the helpers of a fork-join) would start one after
+        // another. A queue longer than the searchers wakes one more now.
+        if (queued > searching &&
+            idle_workers_.load(std::memory_order_relaxed) > 0)
+            wake_sleeper(true);
+        return;
+    }
     if (idle_workers_.load(std::memory_order_relaxed) > 0) {
         wake_sleeper(false);
         return;
@@ -1164,7 +1210,7 @@ void ThreadPoolExecutor::wake_all_workers() {
 void ThreadPoolExecutor::schedule_foreign(void* task) noexcept {
     foreign_enqueues_.fetch_add(1, std::memory_order_acq_rel);
     inject_.push(task);
-    notify();
+    notify(inject_.size_approx());
     foreign_enqueues_.fetch_sub(1, std::memory_order_release);
 }
 
@@ -1186,7 +1232,7 @@ void ThreadPoolExecutor::post(std::coroutine_handle<> handle) noexcept {
     // the stall check would move a task out of it.
     if (ctx->blocking_depth != 0) {
         core.queue.push_back(task, inject_);
-        notify();
+        notify(core.queue.size_approx());
         return;
     }
     // Taken from a slot that was empty, nothing new is stealable, and this
@@ -1194,7 +1240,7 @@ void ThreadPoolExecutor::post(std::coroutine_handle<> handle) noexcept {
     void* displaced = core.lifo.exchange(task, std::memory_order_acq_rel);
     if (displaced == nullptr) return;
     core.queue.push_back(displaced, inject_);
-    notify();
+    notify(core.queue.size_approx());
 }
 
 void ThreadPoolExecutor::post_yield(std::coroutine_handle<> handle) noexcept {
@@ -1207,7 +1253,7 @@ void ThreadPoolExecutor::post_yield(std::coroutine_handle<> handle) noexcept {
         return;
     }
     ctx->core->queue.push_back(task, inject_);
-    notify();
+    notify(ctx->core->queue.size_approx());
 }
 
 bool ThreadPoolExecutor::is_responsive() const {

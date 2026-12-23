@@ -48,6 +48,7 @@ class WriterExtents {
         TakenOverQuota,  ///< charged past the quota; the reservation may not
                          ///< hold them
         Busy,            ///< nothing charged: earlier bytes are not written yet
+        OverCap,         ///< nothing charged: the hard cap refused
     };
 
     /// @p quota_bytes is the most take() charges while anything is held. It
@@ -60,7 +61,8 @@ class WriterExtents {
     WriterExtents& operator=(WriterExtents&&) = delete;
 
     /// Charges @p bytes, or refuses them. Never blocks and never waits for
-    /// the pool: a refused reservation past the quota is taken anyway.
+    /// the pool: a refused reservation past the quota is taken anyway, unless
+    /// the hard cap refused it.
     Take take(std::uint64_t bytes);
     /// Lowers `held` by @p bytes, up to what it holds, and resumes every
     /// waiter of this count. Runs on the thread that completed the write.
@@ -140,8 +142,8 @@ class WriterExtents {
 
     /// The caller holds the mutex.
     bool ready_locked(std::uint64_t epoch) const noexcept;
-    bool grow(std::uint64_t bytes) noexcept;
-    void grow_forced(std::uint64_t bytes) noexcept;
+    memory::Status grow(std::uint64_t bytes) noexcept;
+    memory::Status grow_forced(std::uint64_t bytes) noexcept;
     void charge(std::uint64_t bytes) noexcept;
     void wake(dstd::Vector<Waiter>& waiters) noexcept;
 

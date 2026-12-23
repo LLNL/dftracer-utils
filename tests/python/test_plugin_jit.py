@@ -1058,3 +1058,27 @@ def test_jit_rejects_i64_expr_into_str_set():
             @jit.each_event
             def step(self, e):
                 self.m[(e.pid,)].observe(e.dur)
+
+
+@jit.plugin
+class HostBuffers:
+    by_name = jit.map(key=(jit.str_,), value=jit.count())
+    tot = jit.map(key=(jit.i64,), value=jit.sum())
+
+    @jit.each_event
+    def step(self, e):
+        if e.dur > 0:
+            self.by_name[(e.name,)] += 1
+            self.tot[(e.pid,)] += e.dur
+
+
+@requires_cxx
+def test_jit_batch_buffers_from_the_host_heap_give_the_same_result():
+    n = 40
+    run = run_plugin(HostBuffers, write_trace, n, STD_PIDS, ["fileA"])
+    names = pa.table(run.results["by_name"])
+    assert int(names.column("value").to_numpy(zero_copy_only=False).sum()) == n
+    tot = pa.table(run.results["tot"])
+    assert int(tot.column("value").to_numpy(zero_copy_only=False).sum()) == sum(
+        10 + i for i in range(n)
+    )

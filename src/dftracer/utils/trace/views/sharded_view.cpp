@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/memory_budget.h>
 #include <dftracer/utils/common/versions.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/when_all.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
+#include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/store/shard_manifest.h>
@@ -171,87 +174,274 @@ coro::CoroTask<dstd::Result<ExportStats>> ShardedView::aggregate_counters(
         });
 }
 
-dstd::Result<void> write_shard_set(dstd::PathView root,
-                                   dstd::Span<const dstd::Path> shard_dirs) {
-    dftracer::utils::trace::index::store::IndexShardManifest manifest;
+namespace {
+
+// The flock of the shard set of `root`. A manifest write and a consolidate
+// hold it, so a consolidate keeps the set from the adopt to the cleanup.
+dstd::Result<dstd::File> lock_shard_set(dstd::PathView root) {
+    // A directory that cannot be made fails the open below.
+    dstd::fs::create_directories(root).discard();
+    const dstd::Path path = root / ".shard_set.lock";
+    auto opened =
+        dstd::File::open(path, {.access = dstd::Access::ReadWrite,
+                                .creation = dstd::Creation::IfNeeded});
+    if (!opened) {
+        return common::make_error<"cannot open the shard set lock {}: {}">(
+            common::ErrorCode::Io, path.str(), opened.error().message());
+    }
+    auto locked = opened->lock();
+    // Without flock the set has no guard across processes, as the store
+    // itself under its single writer setting.
+    if (!locked && !locked.error().is(dstd::Condition::Unsupported)) {
+        return common::make_error<"cannot lock the shard set {}: {}">(
+            common::ErrorCode::Io, path.str(), locked.error().message());
+    }
+    return std::move(*opened);
+}
+
+using trace::index::store::IndexShardManifest;
+
+// The path without links, `.` and `..`, so two names of a folder compare equal.
+dstd::Path real_path(dstd::PathView path) {
+    auto real = dstd::fs::weakly_canonical(path);
+    if (real) return std::move(*real);
+    auto full = dstd::fs::absolute(path);
+    return dstd::normalize(full ? full->view() : path);
+}
+
+// `path` relative to `base`, or empty when it lies elsewhere or is `base`.
+// Both are real paths.
+dstd::Path path_below(dstd::PathView path, dstd::PathView base) {
+    dstd::Path rel = dstd::relative(path, base);
+    if (rel.str() == "." || rel.str().starts_with("..")) return {};
+    return rel;
+}
+
+// The index root of a shard of the set, which its entry may name by the
+// folder of its traces.
+dstd::Path root_of_shard(dstd::PathView root,
+                         const trace::index::store::IndexShardEntry& shard) {
+    return real_path(trace::index::normalize_index_root(root / shard.path));
+}
+
+// The caller holds the lock of the set.
+dstd::Result<IndexShardManifest> catalog_shards(
+    dstd::PathView root, dstd::Span<const dstd::Path> shard_dirs) {
+    IndexShardManifest manifest;
     manifest.format_version =
         static_cast<std::uint32_t>(DFTRACER_UTILS_INDEX_FORMAT_VERSION);
     manifest.shards.reserve(shard_dirs.size());
+    const dstd::Path real_root = real_path(root);
     for (const auto& dir : shard_dirs) {
-        auto snapshot = dftracer::utils::trace::index::plan::open_snapshot(dir);
+        auto snapshot = trace::index::plan::open_snapshot(dir);
         if (!snapshot) return snapshot.error();
         const auto indexed = snapshot->files();
         if (!indexed) return indexed.error();
 
-        dftracer::utils::trace::index::store::IndexShardEntry entry;
+        trace::index::store::IndexShardEntry entry;
         entry.file_count = static_cast<std::uint64_t>(indexed->size());
-
-        const dstd::Path rel = dstd::relative(dir, root);
-        entry.path = dstd::String((rel.empty() || rel.str().rfind("..", 0) == 0)
-                                      ? dir.str()
-                                      : rel.str());
+        entry.path = dstd::String(path_below(real_path(dir), real_root).str());
+        // A reader joins the entry to the root, so a shard elsewhere is
+        // absolute, and so is one whose folder below the root would name
+        // another index. It keeps its links, since the name tells an index from
+        // a folder of traces.
+        if (entry.path.empty() ||
+            root_of_shard(root, entry) !=
+                real_path(trace::index::normalize_index_root(dir))) {
+            auto full = dstd::fs::absolute(dir);
+            if (!full) return full.error();
+            entry.path = dstd::String(full->str());
+        }
         manifest.shards.push_back(std::move(entry));
     }
-    return dftracer::utils::trace::index::store::write_shard_manifest(root,
-                                                                      manifest);
+    auto written = trace::index::store::write_shard_manifest(root, manifest);
+    if (!written) return written.error();
+    return manifest;
 }
 
-dstd::Result<std::size_t> consolidate_shard_set(dstd::PathView root) {
-    auto read = manifest_at(root);
-    if (!read) return read.error();
-    const auto& manifest = *read;
-    if (!manifest) {
-        return common::make_error<"no shard manifest at {}">(
-            common::ErrorCode::Io,
-            dftracer::utils::trace::index::shard_manifest_path(root).str());
-    }
+// Removes the shards folder of `root` once it is empty. One that is a link
+// stays, since the next build writes through it.
+void remove_empty_shards_dir(dstd::PathView root) {
+    const dstd::Path shards = trace::index::shards_dir(real_path(root));
+    if (real_path(shards) == shards) dstd::fs::remove(shards).discard();
+}
 
+// Removes the index root of each shard with what is left of its store. A store
+// made again after its adopt is retired with its tree, under its lifecycle
+// lock and the shard set lock, so no open of the store sees its tree half
+// removed. A failed removal leaves only stray files.
+void remove_shards(dstd::PathView root, const IndexShardManifest& manifest,
+                   bool with_outside) {
+    const dstd::Path real_root = real_path(root);
+    const dstd::Path shards = real_path(trace::index::shards_dir(root));
+    for (const auto& shard : manifest.shards) {
+        const dstd::Path shard_root = root_of_shard(root, shard);
+        // A root that is one of its own shards holds the merged index now.
+        if (shard_root == real_root) continue;
+        const bool inside = !path_below(shard_root, shards).empty();
+        if (!inside && !with_outside) continue;
+        const dstd::Path store = trace::index::store_dir(shard_root);
+        const dstd::PathView stores[] = {store.view()};
+        auto removed =
+            dftracer::utils::store::internal::remove_tree(shard_root, stores);
+        if (!removed) {
+            DFTRACER_UTILS_LOG_WARN("shard set: keep {}: {}", shard_root.str(),
+                                    removed.error().format());
+        }
+        // The run folder of the shard goes with its last shard.
+        const dstd::PathView run = shard_root.view().parent();
+        if (inside && !path_below(run, shards).empty())
+            dstd::fs::remove(run).discard();
+    }
+    remove_empty_shards_dir(root);
+}
+
+// The caller holds the lock of the set.
+dstd::Result<std::size_t> merge_shards(dstd::PathView root,
+                                       const IndexShardManifest& manifest) {
     dstd::Vector<dstd::Path> shard_roots;
-    shard_roots.reserve(manifest->shards.size());
+    shard_roots.reserve(manifest.shards.size());
     std::size_t files = 0;
-    for (const auto& shard : manifest->shards) {
-        if (shard.empty()) continue;
-        shard_roots.push_back(root / shard.path);
+    for (const auto& shard : manifest.shards) {
+        // An entry with no file too: a rank may have built into the shard
+        // again since the manifest was written.
+        shard_roots.push_back(root_of_shard(root, shard));
         files += shard.file_count;
     }
 
-    dftracer::utils::trace::index::release_root(root);
+    trace::index::release_root(root);
     for (const auto& shard_root : shard_roots)
-        dftracer::utils::trace::index::release_root(shard_root);
+        trace::index::release_root(shard_root);
 
-    const dstd::Path target = dftracer::utils::trace::index::store_dir(root);
+    // Each adopt retires its shard store under the lifecycle lock and the
+    // fence of that store, so a writer of the shard fails and does not write
+    // into a directory that the cleanup removes.
     for (const auto& shard_root : shard_roots) {
-        auto adopted = dftracer::utils::store::Store::adopt(
-            dftracer::utils::trace::index::store_dir(shard_root), target);
+        auto adopted = trace::index::adopt_root(shard_root, root);
         if (!adopted) return adopted.error();
     }
-    dftracer::utils::trace::index::release_root(root);
+    trace::index::release_root(root);
 
-    // Cleanup after the merge, so a failed removal leaves only stray files.
-    dstd::fs::remove(dftracer::utils::trace::index::shard_manifest_path(root))
-        .discard();
-    for (const auto& shard : manifest->shards)
-        dstd::fs::remove_all(root / shard.path).discard();
-    dstd::fs::remove(dftracer::utils::trace::index::shards_dir(root)).discard();
+    dstd::fs::remove(trace::index::shard_manifest_path(root)).discard();
+    remove_shards(root, manifest, true);
     return files;
+}
+
+}  // namespace
+
+dstd::Result<void> write_shard_set(dstd::PathView root,
+                                   dstd::Span<const dstd::Path> shard_dirs) {
+    auto set_lock = lock_shard_set(root);
+    if (!set_lock) return set_lock.error();
+    auto manifest = catalog_shards(root, shard_dirs);
+    if (!manifest) return manifest.error();
+    return {};
+}
+
+dstd::Result<std::size_t> consolidate_shard_set(dstd::PathView root) {
+    auto set_lock = lock_shard_set(root);
+    if (!set_lock) return set_lock.error();
+    auto read = manifest_at(root);
+    if (!read) return read.error();
+    if (!*read) {
+        return common::make_error<"no shard manifest at {}">(
+            common::ErrorCode::Io,
+            trace::index::shard_manifest_path(root).str());
+    }
+    return merge_shards(root, **read);
+}
+
+dstd::Result<std::size_t> consolidate_shard_set(
+    dstd::PathView root, dstd::Span<const dstd::Path> shard_dirs) {
+    // The lock makes the root directory, so a new root is left alone.
+    if (shard_dirs.empty() && !trace::index::store::has_shard_manifest(root))
+        return 0;
+    auto set_lock = lock_shard_set(root);
+    if (!set_lock) return set_lock.error();
+
+    std::size_t files = 0;
+    dstd::Set<dstd::Path> merged;
+    auto pending = manifest_at(root);
+    if (!pending) return pending.error();
+    if (*pending) {
+        auto finished = merge_shards(root, **pending);
+        if (!finished) return finished.error();
+        files += *finished;
+        for (const auto& shard : (*pending)->shards)
+            merged.insert(root_of_shard(root, shard));
+    }
+
+    // Ranks use the same folders in every run, so the first merge may have
+    // taken what they built.
+    dstd::Vector<dstd::Path> left;
+    left.reserve(shard_dirs.size());
+    for (const auto& dir : shard_dirs) {
+        const dstd::Path shard_root =
+            real_path(trace::index::normalize_index_root(dir));
+        const auto held = dstd::fs::exists(trace::index::store_dir(shard_root));
+        if (!held.has_value()) return held.error();
+        if (*held) {
+            left.push_back(dir);
+        } else if (!merged.contains(shard_root)) {
+            return common::make_error<"no index store in shard {}">(
+                common::ErrorCode::Io, dir.str());
+        }
+    }
+    if (left.empty()) return files;
+    auto manifest = catalog_shards(root, left);
+    if (!manifest) return manifest.error();
+    auto own = merge_shards(root, *manifest);
+    if (!own) return own.error();
+    return files + *own;
+}
+
+dstd::Result<void> discard_shard_set(dstd::PathView root) {
+    if (!trace::index::store::has_shard_manifest(root)) return {};
+    auto set_lock = lock_shard_set(root);
+    if (!set_lock) return set_lock.error();
+    auto read = manifest_at(root);
+    // A manifest that cannot be read names no shard, and goes as well.
+    const IndexShardManifest named =
+        read && *read ? std::move(**read) : IndexShardManifest{};
+    // The manifest first, so no later merge reads a set that is half gone.
+    auto unlisted = dstd::fs::remove(trace::index::shard_manifest_path(root));
+    if (!unlisted.has_value()) return unlisted.error();
+    remove_shards(root, named, false);
+    return {};
+}
+
+dstd::Result<void> discard_shard_run(dstd::PathView root,
+                                     dstd::PathView run_dir) {
+    const dstd::Path shards = real_path(trace::index::shards_dir(root));
+    const dstd::Path run = real_path(run_dir);
+    if (path_below(run, shards).empty()) {
+        return common::make_error<"{} is not a folder below {}">(
+            common::ErrorCode::InvalidArgument, run_dir.str(), shards.str());
+    }
+    auto there = dstd::fs::exists(run);
+    if (!there.has_value()) return there.error();
+    if (!*there) return {};
+    auto set_lock = lock_shard_set(root);
+    if (!set_lock) return set_lock.error();
+    auto read = manifest_at(root);
+    if (!read) return read.error();
+    if (*read) {
+        for (const auto& shard : (*read)->shards)
+            if (!path_below(root_of_shard(root, shard), run).empty()) return {};
+    }
+    auto removed = dftracer::utils::store::internal::remove_tree(run, {});
+    if (!removed) return removed.error();
+    remove_empty_shards_dir(root);
+    return {};
 }
 
 namespace {
 
-// Copies the partials, per-file partials and column blocks of one file,
-// re-keying their dictionary ids into the consolidated table.
-dstd::Result<void> copy_agg_data(
-    const trace::index::Snapshot& source_db,
-    const trace::index::FileRef& source_file, trace::index::FileBuild& build,
-    const trace::index::schemas::dft::agg::AggInternTable& source,
-    trace::index::schemas::dft::agg::AggInternTable& target) {
-    dstd::Vector<std::uint32_t> referenced;
-    const auto remap = [&](std::uint32_t id) {
-        const std::uint32_t mapped =
-            target.intern.get_or_insert(source.intern.resolve(id));
-        referenced.push_back(mapped);
-        return mapped;
-    };
+// Copies the partials, per-file partials, column blocks and texts of one file.
+// The ids mean something only inside the file, so they stay as they are.
+dstd::Result<void> copy_agg_data(const trace::index::Snapshot& source_db,
+                                 const trace::index::FileRef& source_file,
+                                 trace::index::FileBuild& build) {
     dstd::Optional<dstd::Error> malformed;
     const auto valid_partial = [&](dstd::Span<const std::uint8_t> body,
                                    dstd::StringView what) {
@@ -269,8 +459,8 @@ dstd::Result<void> copy_agg_data(
             if (!valid_partial(body, "aggregation partial: malformed record"))
                 return false;
             trace::index::put_agg_partial(
-                build, chunk, remap(cat), remap(name), remap(host),
-                remap(extra), static_cast<std::uint8_t>(kind),
+                build, chunk, cat, name, host, extra,
+                static_cast<std::uint8_t>(kind),
                 dstd::StringView(reinterpret_cast<const char*>(body.data()),
                                  body.size()));
             return true;
@@ -287,11 +477,7 @@ dstd::Result<void> copy_agg_data(
                                "aggregation file partial: malformed record"))
                 return false;
             trace::index::put_agg_file_partial(
-                build, chunk,
-                file_id == trace::index::store::layout::agg_kind::NO_FILE
-                    ? file_id
-                    : remap(file_id),
-                static_cast<std::uint8_t>(kind),
+                build, chunk, file_id, static_cast<std::uint8_t>(kind),
                 dstd::StringView(reinterpret_cast<const char*>(body.data()),
                                  body.size()));
             return true;
@@ -299,18 +485,14 @@ dstd::Result<void> copy_agg_data(
     if (!walked) return walked.error();
     if (malformed) return *malformed;
 
-    // A column block keeps a block-local table of dictionary ids, which is
-    // rewritten before the copy.
     dstd::Vector<std::uint8_t> bytes;
     walked = trace::index::for_each_agg_chunk_columns(
         source_db, source_file,
         [&](std::uint64_t chunk,
             const trace::index::schemas::dft::agg::ChunkColumns& block) {
-            trace::index::schemas::dft::agg::ChunkColumns mapped = block;
-            for (std::uint32_t& id : mapped.ids) id = remap(id);
             bytes.clear();
             trace::index::schemas::dft::agg::encode_chunk_columns(
-                mapped, mapped.columns.size(), bytes);
+                block, block.columns.size(), bytes);
             trace::index::put_agg_chunk_columns(
                 build, chunk,
                 dstd::StringView(reinterpret_cast<const char*>(bytes.data()),
@@ -319,12 +501,11 @@ dstd::Result<void> copy_agg_data(
         });
     if (!walked) return walked.error();
 
-    std::sort(referenced.begin(), referenced.end());
-    referenced.erase(std::unique(referenced.begin(), referenced.end()),
-                     referenced.end());
-    for (const std::uint32_t id : referenced)
-        trace::index::put_agg_dictionary_entry(build, id,
-                                               target.intern.resolve(id));
+    dstd::HashMap<std::uint32_t, dstd::String> texts;
+    auto read = trace::index::agg_file_texts(source_db, source_file, texts);
+    if (!read) return read.error();
+    for (const auto& [id, text] : texts)
+        trace::index::put_agg_dictionary_entry(build, id, text);
     return {};
 }
 
@@ -343,7 +524,6 @@ dstd::Result<std::size_t> merge_shard_set(dstd::PathView root,
 
     const dstd::Path out_idx = internal::determine_index_path("x", out_root);
 
-    trace::index::schemas::dft::agg::AggInternTable out_intern;
     std::size_t files = 0;
     dstd::Optional<trace::index::schemas::dft::agg::tier::Config> config;
 
@@ -358,11 +538,6 @@ dstd::Result<std::size_t> merge_shard_set(dstd::PathView root,
                 const dstd::Path idx = root / shard.path;
                 auto snapshot = trace::index::plan::open_snapshot(idx);
                 if (!snapshot) co_return snapshot.error();
-                trace::index::schemas::dft::agg::AggInternTable shard_intern;
-                auto dictionary =
-                    trace::index::agg_dictionary(*snapshot, shard_intern);
-                if (!dictionary) co_return dictionary.error();
-
                 const auto shard_config =
                     trace::index::schemas::dft::agg::tier::read_config(
                         *snapshot);
@@ -394,8 +569,7 @@ dstd::Result<std::size_t> merge_shard_set(dstd::PathView root,
                             file, trace::index::store::IndexExtension::Agg,
                             config->params_hash) ==
                             trace::index::Freshness::Current) {
-                        auto copied = copy_agg_data(*snapshot, file, *build,
-                                                    shard_intern, out_intern);
+                        auto copied = copy_agg_data(*snapshot, file, *build);
                         if (!copied) co_return copied.error();
                         build->finish(trace::index::store::IndexExtension::Agg,
                                       config->params_hash);

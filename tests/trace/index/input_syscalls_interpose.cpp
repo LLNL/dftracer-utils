@@ -371,7 +371,18 @@ extern "C" int dftu_faccessat(int fd, const char* p, int mode, int fl) {
 extern "C" char* dftu_realpath(const char* p, char* out) __asm__("realpath");
 extern "C" char* dftu_realpath(const char* p, char* out) {
     char* const fail = nullptr;
+#if defined(__GLIBC__) && defined(__x86_64__)
+    // Plain dlsym gives the old realpath@GLIBC_2.2.5 on some glibc versions,
+    // which refuses a null buffer.
+    static RealpathFn fn = reinterpret_cast<RealpathFn>(
+        dlvsym(RTLD_NEXT, "realpath", "GLIBC_2.3"));
+    if (fn == nullptr) {
+        errno = ENOSYS;
+        return fail;
+    }
+#else
     DFTU_NEXT(RealpathFn, "realpath")
+#endif
     record(CallClass::Stat, p);
     return fn(p, out);
 }

@@ -312,6 +312,45 @@ void touch_last_used(dstd::PathView dir) {
     dstd::fs::set_mtime_ns(path, dstd::system_now_ns()).discard();
 }
 
+// Removes the view `dir`. Each index store inside it goes through the retire
+// path of the store: the view's own and the store of each rank's part
+// subdir, so a writer of one fails and does not write into the directory that
+// the removal deletes. The directory goes only when every retire held, by a
+// rename under the lifecycle locks of those stores.
+dstd::Expected<void, dstd::Error> remove_view(dstd::PathView dir) {
+    release_root(dir);
+    dstd::Vector<dstd::Path> roots;
+    roots.push_back(normalize_index_root(dir));
+    for (const dstd::Path& sub : list_kind(trace::index::view_parts_dir(dir),
+                                           dstd::fs::FileKind::Directory)) {
+        dstd::Path root =
+            normalize_index_root(trace::internal::determine_index_path(sub));
+        // A part subdir whose index is outside the view keeps it.
+        const dstd::StringView named = root.str();
+        const dstd::StringView inside = dir.str();
+        if (!named.starts_with(inside) || named.size() <= inside.size() ||
+            named[inside.size()] != '/') {
+            continue;
+        }
+        bool known = false;
+        for (const dstd::Path& seen : roots) known = known || seen == root;
+        if (!known) roots.push_back(std::move(root));
+    }
+    // The removal takes the lifecycle lock of each store, so it names the
+    // store directory of each index root.
+    dstd::Vector<dstd::Path> stores;
+    stores.reserve(roots.size());
+    for (const dstd::Path& root : roots) {
+        release_root(root);
+        stores.push_back(trace::index::store_dir(root));
+    }
+    dstd::Vector<dstd::PathView> views;
+    views.reserve(stores.size());
+    for (const dstd::Path& store : stores) views.push_back(store.view());
+    return remove_store_tree(
+        dir, dstd::Span<const dstd::PathView>(views.data(), views.size()));
+}
+
 // Removes the least recently used views under `root` until they hold at most
 // cache_max_bytes(); `keep` goes only when it alone is over the budget. Another
 // view whose lock is held (it is being built) stays.
@@ -343,8 +382,7 @@ void evict_views(dstd::PathView root, dstd::PathView keep) {
         const bool is_kept = e.dir.str() == keep.str();
         if (!is_kept) lock = lock_view_dir(e.dir);
         if (!lock.is_open() && !is_kept) return;
-        release_root(e.dir);
-        const auto removed = dstd::fs::remove_all(e.dir);
+        const auto removed = remove_view(e.dir);
         unlock_view_dir(lock);
         if (removed) total -= e.bytes;
     };
@@ -567,8 +605,12 @@ dstd::Optional<dstd::Vector<trace::views::ViewFile>> find_subsuming_view(
         // Evict a view built from a base that has since changed or vanished: it
         // can never be served again, and nobody reads a non-matching MV.
         if (manifest_is_stale(*m)) {
-            release_root(dir);
-            dstd::fs::remove_all(dir).discard();
+            // A view whose builder holds its lock stays.
+            dstd::File lock = lock_view_dir(dir);
+            if (lock.is_open()) {
+                remove_view(dir).discard();
+                unlock_view_dir(lock);
+            }
             continue;
         }
         if (!manifest_matches(*m, plan, q_bases)) continue;

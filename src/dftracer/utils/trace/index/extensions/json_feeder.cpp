@@ -4,6 +4,7 @@
 #include <dftracer/utils/trace/index/extensions/json_feeder.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 
+#include <atomic>
 #include <cmath>
 #include <variant>
 
@@ -19,8 +20,36 @@ dstd::StringView resolve_or_empty(
     return id == NO_ID ? dstd::StringView{} : intern.resolve(id);
 }
 
-dstd::String capture_path(dstd::StringView dim) {
-    return dstd::fmt<"args.{}">(dim);
+// Whether `e` keeps a whole array or object, past the decode's child limit,
+// at a path that holds `key` below it, so the value of `key` is not decoded.
+bool held_whole(const dftracer::utils::dstd::StringIntern& intern,
+                const trace::views::detail::FoldEvent& e, std::uint32_t key) {
+    using Special = trace::views::detail::FoldEvent::Special;
+    for (const auto& s : e.specials) {
+        if (s.top ||
+            (s.kind != Special::JsonObject && s.kind != Special::JsonArray))
+            continue;
+        const dstd::StringView whole = intern.resolve(s.key);
+        const dstd::StringView k = intern.resolve(key);
+        if (k.size() > whole.size() && k[whole.size()] == '.' &&
+            k.starts_with(whole))
+            return true;
+    }
+    return false;
+}
+
+// A number no other event, on any thread, gets. Each thread takes a block of
+// them at a time, so an event costs no atomic.
+std::uint64_t next_event_stamp() {
+    constexpr std::uint64_t BLOCK = std::uint64_t{1} << 20;
+    static std::atomic<std::uint64_t> blocks{0};
+    thread_local std::uint64_t next = 0;
+    thread_local std::uint64_t end = 0;
+    if (next == end) {
+        next = blocks.fetch_add(BLOCK, std::memory_order_relaxed) + 1;
+        end = next + BLOCK - 1;
+    }
+    return next++;
 }
 
 }  // namespace
@@ -30,10 +59,11 @@ JsonFeeder::JsonFeeder(dftracer::utils::dstd::StringIntern& intern,
                        bool captures_nested)
     : intern_(&intern), config_(&config) {
     extra_keys_.reserve(config.extra_dimensions.size());
+    // A nested dimension is captured under its flattened args key.
     for (const dstd::String& dim : config.extra_dimensions)
         extra_keys_.push_back(intern_->get_or_insert(
-            captures_nested && trace::views::detail::is_nested_path(dim)
-                ? capture_path(dim)
+            captures_nested && build::is_nested_dimension(dim)
+                ? dstd::fmt<"args.{}">(dim)
                 : dim));
     auto_skip_.insert(extra_keys_.begin(), extra_keys_.end());
     for (const dstd::String& dim : config.extra_dimensions)
@@ -50,9 +80,13 @@ JsonFeeder::JsonFeeder(dftracer::utils::dstd::StringIntern& intern,
 
 void JsonFeeder::feed_auto(AutoChunk& chunk,
                            const trace::views::detail::FoldEvent& e) const {
+    // Two args can share one flattened key; the event counts once.
+    const std::uint64_t stamp = next_event_stamp();
     for (const auto& [k, v] : e.args) {
         if (auto_skip_.count(k)) continue;
         AutoField& f = chunk[k];
+        if (f.stamp == stamp) --f.stats.present;
+        f.stamp = stamp;
         if (const auto* i = std::get_if<std::int64_t>(&v)) {
             BV::observe_value(f.stats, *i);
         } else if (const auto* u = std::get_if<std::uint64_t>(&v)) {
@@ -117,6 +151,7 @@ void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
             BV::observe_data(chunk, cache, e.name_id, e.cat_id, name, cat,
                              e.pid, e.tid, e.ts, e.dur, e.has_dur, hhash, fhash,
                              shash);
+            if (e.loose != 0) BV::observe_loose(chunk, e.loose);
             // A record without a top-level dur (an aggregated one) matches
             // `dur` on args.dur, so the dur zone covers it too.
             if (!e.has_dur)
@@ -138,9 +173,14 @@ void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
         } else
             ++chunk.statistics.total_events;
 
+        // A dotted key and a list item can share one flattened key, so
+        // every value under it widens the stats; the event counts once.
         for (std::size_t x = 0; x < extra_keys_.size(); ++x) {
+            bool seen = false;
             for (const auto& [k, v] : e.args) {
                 if (k != extra_keys_[x]) continue;
+                if (seen) --chunk.extra_dim_stats[x].present;
+                seen = true;
                 if (const auto* i = std::get_if<std::int64_t>(&v))
                     BV::observe_extra(chunk, x, *i);
                 else if (const auto* u = std::get_if<std::uint64_t>(&v))
@@ -150,7 +190,12 @@ void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
                 else
                     BV::observe_extra(
                         chunk, x, intern_->resolve(std::get<std::uint32_t>(v)));
-                break;
+            }
+            if (!e.specials.empty() &&
+                held_whole(*intern_, e, extra_keys_[x])) {
+                auto& ds = chunk.extra_dim_stats[x];
+                if (!seen) ++ds.present;
+                ds.opaque = true;
             }
         }
         feed_auto(auto_chunk, e);

@@ -15,8 +15,7 @@
 #include <limits>
 
 // The exact columns of the records of one (file, chunk) that the partials keep.
-// Strings are indexes into a block-local table of dictionary ids, so a sharded
-// merge remaps a block by rewriting that table.
+// Strings are indexes into a block-local table of the file's dictionary ids.
 namespace dftracer::utils::trace::index::schemas::dft::agg {
 
 enum class ColumnKind : std::uint8_t { Int64 = 0, Uint64 = 1, Double = 2 };

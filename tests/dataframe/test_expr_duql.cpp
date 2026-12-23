@@ -3,6 +3,7 @@
 // numbers compare exactly across integer and double columns.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/expr_ok.h>
 #include <dataframe/frame_values.h>
 #include <dftracer/utils/common/config.h>
@@ -867,6 +868,86 @@ TEST_CASE("literals broadcast to a column of their type") {
                                     dataframe::expr_lit_null(TypeId::Int64)),
               {&i})) == Opt<std::int64_t>{dstd::nullopt, dstd::nullopt});
     CHECK(refused(dataframe::expr_lit_null(TypeId::List), {&i}));
+}
+
+TEST_CASE("an untyped null literal takes the type of the other select arm") {
+    const Series cond = bools({true, false, true});
+    const Expr untyped = dataframe::expr_lit_null(TypeId::Unknown);
+    const auto c1 = [] { return dataframe::expr_col(1); };
+    auto arms = [&](const Series& x, bool null_first) -> Series {
+        Series out =
+            run(null_first ? dataframe::expr_select(c0(), untyped, c1())
+                           : dataframe::expr_select(c0(), c1(), untyped),
+                {&cond, &x});
+        CHECK(out.type() == x.type());
+        CHECK(out.length() == 3);
+        CHECK(out.null_count() == (null_first ? 2 : 1));
+        return out;
+    };
+    for (const bool first : {false, true}) {
+        CAPTURE(first);
+        const Series i32 = column(TypeId::Int32, Opt<std::int32_t>{1, 2, 3});
+        arms(i32, first);
+        CHECK(as_ints(arms(ints({1, 2, 3}), first)) ==
+              (first ? Opt<std::int64_t>{dstd::nullopt, 2, dstd::nullopt}
+                     : Opt<std::int64_t>{1, dstd::nullopt, 3}));
+        CHECK(as_dbls(arms(dbls({1.5, 2.5, 3.5}), first)) ==
+              (first ? Opt<double>{dstd::nullopt, 2.5, dstd::nullopt}
+                     : Opt<double>{1.5, dstd::nullopt, 3.5}));
+        CHECK(as_strs(arms(strs({"a", "b", "c"}), first)) ==
+              (first ? Opt<dstd::String>{dstd::nullopt, "b", dstd::nullopt}
+                     : Opt<dstd::String>{"a", dstd::nullopt, "c"}));
+        CHECK(as_bools(arms(bools({true, true, false}), first)) ==
+              (first ? Opt<bool>{dstd::nullopt, true, dstd::nullopt}
+                     : Opt<bool>{true, dstd::nullopt, false}));
+        const std::int64_t raw[] = {10, 20, 30};
+        const Series dec = dataframe::test_types::make_decimal128(raw, 18, 2);
+        const Series d = arms(dec, first);
+        CHECK(d.data_type() == dec.data_type());
+    }
+    // A scalar arm gives its literal type.
+    CHECK(as_ints(run(dataframe::expr_select(
+                          c0(), dataframe::expr_lit(std::int64_t{7}), untyped),
+                      {&cond})) == Opt<std::int64_t>{7, dstd::nullopt, 7});
+    CHECK(as_dbls(run(
+              dataframe::expr_select(c0(), untyped, dataframe::expr_lit(0.5)),
+              {&cond})) == Opt<double>{dstd::nullopt, 0.5, dstd::nullopt});
+    // A cast gives it the cast's type.
+    const Series cast_out =
+        run(dataframe::expr_cast(TypeId::Float64, untyped), {&cond});
+    CHECK(cast_out.type() == TypeId::Float64);
+    CHECK(cast_out.null_count() == 3);
+    // With no type beside it, it is refused.
+    CHECK(refused(untyped, {&cond}));
+    CHECK(refused(dataframe::expr_select(c0(), untyped, untyped), {&cond}));
+}
+
+TEST_CASE("a cast types an all-null select and a null of any cast type") {
+    const Series cond = bools({true, false, true});
+    const Expr untyped = dataframe::expr_lit_null(TypeId::Unknown);
+    const Series both =
+        run(dataframe::expr_cast(
+                TypeId::Int64, dataframe::expr_select(c0(), untyped, untyped)),
+            {&cond});
+    CHECK(both.type() == TypeId::Int64);
+    CHECK(both.length() == 3);
+    CHECK(both.null_count() == 3);
+    // The condition still has to be Bool.
+    const Series ints3 = ints({1, 2, 3});
+    CHECK(refused(
+        dataframe::expr_cast(TypeId::Int64,
+                             dataframe::expr_select(c0(), untyped, untyped)),
+        {&ints3}));
+    const Series bin =
+        run(dataframe::expr_cast(TypeId::Binary, untyped), {&cond});
+    CHECK(bin.type() == TypeId::Binary);
+    CHECK(bin.null_count() == 3);
+    // A Bool literal arm keeps the Bool type.
+    const Series flag = run(
+        dataframe::expr_select(c0(), dataframe::expr_lit_bool(true), untyped),
+        {&cond});
+    CHECK(flag.type() == TypeId::Bool);
+    CHECK(as_bools(flag) == Opt<bool>{true, dstd::nullopt, true});
 }
 
 TEST_CASE("infer_type agrees with the node types") {

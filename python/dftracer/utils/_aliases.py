@@ -152,7 +152,7 @@ ADAPTERS = {
         "drop_duplicates",
         "take",
     ),
-    "LazyFrame": ("sort_values",),
+    "LazyFrame": ("sort_values", "drop_duplicates"),
 }
 
 PANDAS: Tuple[Alias, ...] = (

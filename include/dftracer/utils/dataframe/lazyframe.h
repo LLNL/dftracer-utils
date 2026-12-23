@@ -55,7 +55,7 @@ struct MorselDyn {
 struct Morsel {
     dstd::Vector<Series> columns;
     std::int64_t rows = 0;
-    /// -1 when the producer keeps none.
+    /// -1 when the producer keeps none. With `numbered`, row_id() instead.
     std::int64_t batch_index = -1;
     /// Null for a positional morsel (the common case).
     dstd::UniquePtr<MorselDyn> dyn;
@@ -64,7 +64,19 @@ struct Morsel {
     Ordering ordering = Ordering::Unordered;
     /// Valid only when `ordering == ByColumn`: an index into `columns`.
     bool ordered_descending = false;
+    /// Whether batch_index holds row_id().
+    bool numbered = false;
     std::int32_t ordered_column = -1;
+
+    /// The source's row id of row 0, rows numbered in input order with gaps
+    /// allowed, so rows that arrive in any order still compare by place; -1
+    /// when the producer keeps none. An op that drops rows keeps it, one that
+    /// reorders or adds rows resets it.
+    std::int64_t row_id() const { return numbered ? batch_index : -1; }
+    void set_row_id(std::int64_t id) {
+        batch_index = id;
+        numbered = true;
+    }
 
     /// The per-column names, empty for a positional morsel.
     const dstd::Vector<std::uint32_t>& name_ids() const {
@@ -185,6 +197,9 @@ struct ScanRequest {
     /// What Source::plan gave for this request, or none for a source without a
     /// plan. A source that planned scans as planned: its votes are the scan's.
     dstd::Optional<ScanPlan> plan;
+    /// The plan reads a row of each group by its place, such as first(): a
+    /// source that reads in parallel hands the rows out in source order.
+    bool ordered = false;
 };
 
 /// What Source::scan gives: a fresh async Cursor plus, per @ref ScanRequest
@@ -290,6 +305,9 @@ class Source {
     virtual ~Source() = default;
     /// The column names and types, without a scan (index/catalog/footer).
     virtual Schema schema() const = 0;
+    /// Whether schema() lists a column. The default builds the schema to tell;
+    /// a source that knows without it overrides this.
+    virtual bool has_columns() const { return !schema().fields.empty(); }
     /// Open a Cursor honoring `req`. When req.projection is non-empty the
     /// cursor's morsels carry exactly those columns in that order; the returned
     /// ScanResult.filters reports, per req.filter, how completely it was
@@ -398,6 +416,31 @@ class Source {
     /// with the others like it, so it does not hold the streaming members
     /// back. The default is true.
     virtual bool streams_in_batch() const { return true; }
+    // Last of the virtuals, so the slots before it keep their place.
+    /// Whether declared column `name` takes its place among the undeclared
+    /// columns, by name, as a scan that knew its type would return it. Asked
+    /// only when undeclared_columns() is true.
+    virtual bool named_in_rest(dstd::StringView name) const {
+        (void)name;
+        return false;
+    }
+    /// The names of every column this source returns, declared or not, when
+    /// it can list them without running its scan (an index lists them), and
+    /// dstd::nullopt when it cannot. A join of a plan over this source reads
+    /// it to tell which column of the right side takes the join suffix. Asked
+    /// only when undeclared_columns() is true. The default says nothing.
+    virtual dstd::Optional<dstd::Vector<dstd::String>> held_names() const {
+        return dstd::nullopt;
+    }
+    /// This source with every read it runs held to `bytes`, also one that only
+    /// finds its columns while a plan is built (0: the automatic budget).
+    /// LazyFrame::memory_budget() puts it in the plan. The default, nullptr,
+    /// says the source reads nothing before scan(), which gets the budget.
+    virtual dstd::SharedPtr<const Source> with_memory_budget(
+        std::uint64_t bytes) const {
+        (void)bytes;
+        return nullptr;
+    }
 
     /// Convenience: the schema's column names. Non-virtual; a caller that only
     /// needs names reads this instead of building a full scan.
@@ -415,6 +458,7 @@ class InMemorySource : public Source {
    public:
     explicit InMemorySource(DataFrame frame);
     Schema schema() const override;
+    bool has_columns() const override { return !frame_->columns.empty(); }
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override;
     const DataFrame* as_frame() const override { return frame_.get(); }
     dstd::Span<const dstd::SharedString> index_names() const override;
@@ -437,6 +481,39 @@ class LazyGroupBy;
 namespace detail {
 struct PlanAccess;
 struct IndexDecl;
+
+/// Whether the schema of a plan lists a column, as the ops of the plan leave
+/// it: kept op by op, so that it is known without building the schema.
+enum class SchemaState : std::uint8_t {
+    /// As the source's: only ops that keep the column count.
+    Source,
+    /// No column: the ops name the output by the data they read.
+    Empty,
+    /// At least one column.
+    Filled,
+    /// Only the schema can say.
+    Unknown
+};
+
+/// What the ops of a plan say about its column names. Each op sets its part
+/// when it is added, so that a builder reads it in constant time and does not
+/// walk the plan.
+struct PlanFlags {
+    /// A key of a column name that the schema lists, or 0 when no op settled
+    /// one. A drop that does not name it leaves the schema filled.
+    std::uint64_t listed = 0;
+    /// Some columns are named by the data the plan reads, and no later op
+    /// names its whole output (a pivot, to_dummies or describe, or a join or
+    /// concat of a plan that is so).
+    bool named = false;
+    /// The plan can return columns beyond its schema, from its ops.
+    bool rest = false;
+    /// Like `rest`, with the source's own undeclared columns counted.
+    bool rest_from_source = false;
+    /// A pivot, to_dummies or describe is in the plan or in a plan it reads.
+    bool names_columns = false;
+    SchemaState schema = SchemaState::Source;
+};
 }  // namespace detail
 
 class LazyFrame {
@@ -495,6 +572,8 @@ class LazyFrame {
     /// this frame's rows. Streams: each morsel consumes the matching mask
     /// slice. Named apart from filter(Expr) - a mask column is data, not a
     /// predicate to compile - so the two never collide at a call site.
+    /// `mask` must be Bool, or have no rows: another type is an error kept as
+    /// @ref status(). A mask of another length than the rows fails the run.
     LazyFrame filter_mask(Series mask) const;
     /// Reverses row order, as DataFrame::reverse. Not streaming: every row
     /// must be resident before it can be reordered.
@@ -589,8 +668,16 @@ class LazyFrame {
     /// only the distinct key set. A NotFound error (kept as @ref status()) for
     /// a subset name the schema lacks, when the schema is known.
     LazyFrame unique(dstd::Vector<dstd::String> subset = {}) const;
-    /// Alias of unique().
+    /// The pandas name of unique(): with a `subset` it is unique(subset); with
+    /// none, the rows are compared on every column that is not an index
+    /// column, the columns a source returns beyond its schema included, and
+    /// the first row of each kind keeps its index.
     LazyFrame drop_duplicates(dstd::Vector<dstd::String> subset = {}) const;
+    /// `names` first, in their order, then every other column in its order, the
+    /// columns a source returns beyond its schema among them: how a frame
+    /// shows its index columns once they are plain columns. A name that is no
+    /// column is skipped. Streams.
+    LazyFrame to_front(dstd::Vector<dstd::String> names) const;
     /// A deterministic n-row sample (mix64 min-hash). Streaming: bounded to n
     /// rows regardless of input size.
     LazyFrame sample(std::int64_t n, std::uint64_t seed = 0) const;
@@ -772,6 +859,20 @@ class LazyFrame {
     /// declare.
     bool has_undeclared_columns() const;
 
+    /// Whether some columns of the plan are named by the data it reads, not
+    /// by its schema: it holds the columns of a pivot, to_dummies or describe,
+    /// or joins or concatenates plans that do. A column of a source that its
+    /// schema does not declare does not count. An op that must know every
+    /// column (shift, sum, describe) refuses such a plan.
+    bool holds_packed_columns() const;
+
+    /// Whether the plan lists a column whose type only the data settles: it
+    /// reads a pivot, to_dummies or describe, and a later step (a select of
+    /// names, a step that names its columns) listed the columns without their
+    /// types. A step that picks columns by type (a sum, a mean, a window over
+    /// every value column) cannot choose them from such a plan.
+    bool holds_untyped_columns() const;
+
     /// The optimized plan as text (source then one op per line), for
     /// introspection and tests.
     dstd::String explain() const;
@@ -841,22 +942,25 @@ class LazyFrame {
 
    private:
     friend struct detail::PlanAccess;
+    // The flags of `ops` over `source` are found by walking the ops once.
     LazyFrame(dstd::SharedPtr<const Source> source,
               dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
               std::uint64_t memory_budget = 0,
               dstd::SharedPtr<const dstd::Error> error = nullptr,
-              dstd::SharedPtr<const detail::IndexDecl> index = nullptr)
+              dstd::SharedPtr<const detail::IndexDecl> index = nullptr);
+    // The same plan with other parts; the ops are the ones `flags` is of.
+    LazyFrame(dstd::SharedPtr<const Source> source,
+              dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
+              std::uint64_t memory_budget,
+              dstd::SharedPtr<const dstd::Error> error,
+              dstd::SharedPtr<const detail::IndexDecl> index,
+              detail::PlanFlags flags)
         : source_(std::move(source)),
           ops_(std::move(ops)),
           memory_budget_(memory_budget),
           error_(std::move(error)),
-          index_(std::move(index)) {}
-    // Clone with a new op list, preserving the source, budget, error and the
-    // declared index.
-    LazyFrame with_ops(dstd::Vector<dstd::SharedPtr<const LazyOp>> ops) const {
-        return LazyFrame(source_, std::move(ops), memory_budget_, error_,
-                         index_);
-    }
+          index_(std::move(index)),
+          flags_(flags) {}
     LazyFrame with_op(LazyOp op) const;
     // The ops over a resident frame, whole-column: an op with an eager form
     // runs it, any other runs its own cursor over the frame as one morsel.
@@ -876,6 +980,7 @@ class LazyFrame {
     // The index set by with_index and the op count it applies after; null
     // when the plan only carries its source's index.
     dstd::SharedPtr<const detail::IndexDecl> index_;
+    detail::PlanFlags flags_;
 };
 
 /// The two-step lazy group-by: a plan and its key columns, with the
@@ -993,6 +1098,33 @@ class LazyGroupBy {
 
 /// Free-function form of DataFrame::lazy(), for `lazy(df)` call sites.
 LazyFrame lazy(DataFrame frame);
+
+/// Makes the plan of an op from the plan that holds the frame its input
+/// collected to.
+using PlanBuilder = dstd::Function<dstd::Result<LazyFrame>(LazyFrame)>;
+
+/// `plan` followed by an op that waits for its input: when the plan runs, its
+/// ops before the op collect to a frame, `build` gets a plan over that frame
+/// and returns the plan of the op, and the plan runs on from it. Nothing runs
+/// when this returns, so an op over columns that only the data names
+/// (after pivot, to_dummies or describe) sees them as they are. `label` names
+/// the op in explain() and in errors. `names` are the columns of its output
+/// when they are known before it runs, else none.
+LazyFrame defer(const LazyFrame& plan, dstd::String label, PlanBuilder build,
+                dstd::Vector<dstd::String> names = {});
+
+/// Makes the frame of an op from the frame its input collected to.
+using FrameStep = dstd::Function<dstd::Result<DataFrame>(DataFrame)>;
+
+/// `plan` followed by an op that is a function of the frame its input
+/// collected to, such as an eager `loc` or `iloc`: when the plan runs, the ops
+/// before it collect to a frame, with its index, `step` gets that frame and
+/// returns the frame of the op, and the plan runs on from it. Every op after it
+/// is replayed over that frame, as after @ref defer. `names` are the columns of
+/// its output when they are known before it runs, else none; `step` must give
+/// exactly those columns, as the ops after it are planned over them.
+LazyFrame defer_frame(const LazyFrame& plan, dstd::String label, FrameStep step,
+                      dstd::Vector<dstd::String> names = {});
 
 /// Collect every plan, one @ref DataFrame per plan in input order. After each
 /// plan is optimized, plans whose sources share a Source::batch_key() read

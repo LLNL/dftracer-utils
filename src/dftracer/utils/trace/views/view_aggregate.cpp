@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -14,6 +15,7 @@
 #include <dftracer/utils/trace/views/view_scan.h>
 
 #include <algorithm>
+#include <mutex>
 #include <utility>
 
 namespace dftracer::utils::trace::views::detail {
@@ -72,9 +74,13 @@ AggSchema make_agg_schema(const ViewPlan& plan) {
 }
 
 const AggSchema& ensure_schema(const ViewPlan& plan) {
-    if (!plan.schema)
-        plan.schema = dstd::make_shared<AggSchema>(make_agg_schema(plan));
-    return *plan.schema;
+    plan.schema.update([&plan](const dstd::SharedPtr<const AggSchema>& held) {
+        return held ? held
+                    : dstd::SharedPtr<const AggSchema>(
+                          dstd::make_shared<AggSchema>(make_agg_schema(plan)));
+    });
+    // The plan holds it, so it outlives this copy of the pointer.
+    return *plan.schema.get();
 }
 
 namespace {
@@ -100,9 +106,13 @@ resolver_column(GroupKey::Kind kind) {
     }
 }
 
-const dftracer::utils::trace::index::plan::GroupResolver* ensure_resolver(
-    const ViewPlan& plan) {
-    if (plan.resolver) return plan.resolver.get();
+dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
+ensure_resolver(const ViewPlan& plan) {
+    // The fold slices of one scan ask at once; the first builds it and the
+    // rest wait, so no slice's resolver is replaced under it.
+    static std::mutex build_mu;
+    const std::lock_guard<std::mutex> lock(build_mu);
+    if (auto held = plan.resolver.get()) return held;
     dstd::Vector<dftracer::utils::trace::index::plan::GroupResolver::Column>
         columns;
     for (const auto& gk : plan.group_by)
@@ -115,10 +125,11 @@ const dftracer::utils::trace::index::plan::GroupResolver* ensure_resolver(
             index = trace::internal::determine_index_path(f.file_path);
         files.push_back({f.file_path, std::move(index)});
     }
-    plan.resolver =
+    auto built =
         dstd::make_shared<dftracer::utils::trace::index::plan::GroupResolver>(
             files, columns);
-    return plan.resolver.get();
+    plan.resolver.set(built);
+    return built;
 }
 
 dstd::String resolve_group_value(
@@ -192,7 +203,12 @@ dstd::String group_col_name(const GroupKey& gk) {
             return "host_name";
         case GroupKey::Kind::Rank:
             return "rank";
-        case GroupKey::Kind::Arg:
+        case GroupKey::Kind::Arg: {
+            // The raw key's column, named as a select names it.
+            dstd::String name;
+            common::append_column_key(name, gk.arg);
+            return name;
+        }
         case GroupKey::Kind::Field:
         case GroupKey::Kind::Expr:
             return gk.arg;

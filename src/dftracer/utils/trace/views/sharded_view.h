@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -85,8 +86,12 @@ dstd::Result<void> write_shard_set(dstd::PathView root,
 
 /// Merge the shards the root's `shards.json` names into the root's own store,
 /// by moving each shard's data files, and return the number of trace files the
-/// shards indexed. Removes the manifest and the emptied shard directories once
-/// every file moved, so a later query over `root` opens one index.
+/// shards indexed. Removes the manifest and the emptied index root of each
+/// shard once every file moved, so a later query over `root` opens one index.
+/// A shard is the newer build: what it holds replaces what the root held for
+/// the same trace file, as trace::index::adopt_root says. Every writer of a
+/// shard, in any process, must be closed first, as with
+/// trace::index::close_root.
 ///
 /// An Io error result when the root has no manifest, and the error of the move
 /// when a file cannot move: the files that did not move stay in their shard,
@@ -95,9 +100,28 @@ dstd::Result<void> write_shard_set(dstd::PathView root,
 /// shard.
 dstd::Result<std::size_t> consolidate_shard_set(dstd::PathView root);
 
+/// Finish the merge of the manifest that is there, if any, then catalog
+/// `shard_dirs` in a new one and merge it, all under one lock, so no other
+/// caller comes between. An empty list only finishes a merge, and a root with
+/// none gives 0. When the first merge fails, `shard_dirs` stay as they are and
+/// no manifest names them.
+dstd::Result<std::size_t> consolidate_shard_set(
+    dstd::PathView root, dstd::Span<const dstd::Path> shard_dirs);
+
+/// Remove the root's `shards.json` and the shards it names without a merge. A
+/// shard outside `<root>/shards/` is only taken off the list. No set is no
+/// error.
+dstd::Result<void> discard_shard_set(dstd::PathView root);
+
+/// Remove `run_dir`, the folder below `<root>/shards/` that holds the shards of
+/// one build. It stays when the manifest names a shard in it, since a later
+/// call merges that one. No folder is no error.
+dstd::Result<void> discard_shard_run(dstd::PathView root,
+                                     dstd::PathView run_dir);
+
 /// Merge a shard set's aggregation tiers into one consolidated tier index at
-/// `out_root` WITHOUT re-reading traces. Each shard's tier is re-keyed into a
-/// unified intern dictionary and combined by the merge operator, so the result
+/// `out_root` WITHOUT re-reading traces. Each file keeps its rows and its own
+/// dictionary, so the result
 /// answers tier-covered queries from one index, while the shards stay in place.
 /// Returns the number of files cataloged, or the error of the manifest, a shard
 /// or the write.

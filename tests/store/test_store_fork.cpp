@@ -10,11 +10,16 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
+#include <dftracer/utils/store/transaction.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -275,13 +280,109 @@ TEST_CASE(
     CHECK(child->has_value());
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+namespace {
+
+std::atomic<bool> g_fence_entered{false};
+std::atomic<bool> g_fence_leave{false};
+
+/// Keeps the first fence that is entered until the test lets it go.
+void hold_first_fence(internal::FencePoint point) {
+    if (point != internal::FencePoint::Held) return;
+    if (g_fence_entered.exchange(true)) return;
+    while (!g_fence_leave.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+std::atomic<int> g_states_seen{0};
+
+void count_scanned_states(internal::FencePoint point) {
+    if (point == internal::FencePoint::RegistryScan) g_states_seen.fetch_add(1);
+}
+
+}  // namespace
+
+TEST_CASE("a child of a fork during a fence takes its own fence") {
+    if (TSAN_BUILD) return;
+    dftu_utils_test::ScopedTestDir dir("store_fork_fence");
+    // Only the flush below records the rows, so it enters the fence.
+    internal::hold_record_tasks(true);
+    Opened store(dir.path(), spec());
+    auto& [opened, ns] = store;
+    const ScopeKey parent_scope = scope_of("/traces/parent.pfw");
+    REQUIRE(put(*opened, *ns, parent_scope, "k", "parent").has_value());
+
+    g_fence_entered.store(false);
+    g_fence_leave.store(false);
+    internal::set_fence_probe(&hold_first_fence);
+    auto flushed = default_runtime().submit(opened->flush());
+    while (!g_fence_entered.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        internal::set_fence_probe(nullptr);
+        internal::hold_record_tasks(false);
+        ::alarm(CHILD_LIMIT_SECONDS);
+        ::_exit(child_writes_own_copy(*opened, *ns, dir.path()));
+    }
+    g_fence_leave.store(true);
+    const auto done = flushed.get();
+    internal::set_fence_probe(nullptr);
+    internal::hold_record_tasks(false);
+    REQUIRE(pid > 0);
+    CHECK(done.has_value());
+    CHECK(wait_for(pid) == 0);
+}
+
+TEST_CASE("a child that removes a store looks at no state of its parent") {
+    if (TSAN_BUILD) return;
+    dftu_utils_test::ScopedTestDir dir("store_fork_scan");
+    dftu_utils_test::ScopedTestDir other_dir("store_fork_scan_other");
+    Opened store(dir.path(), spec());
+    Opened other(other_dir.path(), spec());
+
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        ::alarm(CHILD_LIMIT_SECONDS);
+        auto mine = Store::open(dstd::PathView(dir.path()));
+        if (!mine) ::_exit(1);
+        g_states_seen.store(0);
+        internal::set_fence_probe(&count_scanned_states);
+        const auto removed = internal::remove_root(dir.path());
+        if (!removed.has_value() || !*removed) ::_exit(2);
+        ::_exit(g_states_seen.load() == 1 ? 0 : 3);
+    }
+    CHECK(wait_for(pid) == 0);
+}
+#endif
+
+namespace {
+
+int open_descriptors() {
+    int open = 0;
+    for (int fd = 0; fd < 1024; ++fd) {
+        if (::fcntl(fd, F_GETFD) != -1) ++open;
+    }
+    return open;
+}
+
+}  // namespace
+
 TEST_CASE("a child skips an inherited handle at close and when it drops it") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_exit");
+    dftu_utils_test::ScopedTestDir closed_dir("store_fork_closed");
     Opened store(dir.path(), spec());
     auto& [opened, ns] = store;
     REQUIRE(put(*opened, *ns, scope_of("/traces/parent.pfw"), "k", "v")
                 .has_value());
+
+    Opened closed(closed_dir.path(), spec());
+    REQUIRE(put(*closed.opened, *closed.ns, scope_of("/traces/a.pfw"), "k", "v")
+                .has_value());
+    REQUIRE(run(closed.opened->close()).has_value());
 
     const pid_t exits = ::fork();
     REQUIRE(exits >= 0);
@@ -301,6 +402,26 @@ TEST_CASE("a child skips an inherited handle at close and when it drops it") {
         ::_exit(0);
     }
     CHECK(wait_for(drops) == 0);
+
+    // A task of the parent may still hold the closed store at a fork, but not
+    // for long.
+    bool given_back = false;
+    for (int i = 0; i < 100 && !given_back; ++i) {
+        if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const pid_t pid = ::fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            ::alarm(CHILD_LIMIT_SECONDS);
+            const int before = open_descriptors();
+            {
+                Store gone = std::move(*closed.opened);
+            }
+            // The directory and the lock file.
+            ::_exit(open_descriptors() == before - 2 ? 0 : 1);
+        }
+        given_back = wait_for(pid) == 0;
+    }
+    CHECK(given_back);
 
     REQUIRE(run(opened->close()).has_value());
     auto view = opened->snapshot();

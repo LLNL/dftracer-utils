@@ -37,6 +37,9 @@ struct ChunkDimensionStats {
     /// Whether the text of a value is an unsigned integer, so its bounds
     /// compare as numbers (pid and tid).
     bool numeric_text = false;
+    /// Whether a record holds the dimension inside a value the decode kept
+    /// whole, so its values are unknown and no zone or count proves anything.
+    bool opaque = false;
 
     static constexpr std::uint32_t NO_SLOT = CountsBuilder::NO_SLOT;
 

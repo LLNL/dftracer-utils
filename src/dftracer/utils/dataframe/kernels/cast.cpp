@@ -391,6 +391,48 @@ Series cast(const Series& v, TypeId target) {
         dftu_series_cast(v.handle(), static_cast<dftu_dtype>(target))};
 }
 
+bool cast_supported(TypeId src, TypeId dst) {
+    // Bool casts as Int64 does; a text column parses as Int64 or Float64 and
+    // casts from there. The kernel runs the second cast, so a pair it refuses
+    // there is refused here.
+    if (src == TypeId::Bool && is_numeric(dst))
+        return cast_supported(TypeId::Int64, dst);
+    if (src == dst && !is_numeric(src)) return true;
+    if (same_offset_family(src, dst)) return true;
+    if ((src == TypeId::String && dst == TypeId::Binary) ||
+        (src == TypeId::LargeString && dst == TypeId::LargeBinary) ||
+        (src == TypeId::Binary && dst == TypeId::String) ||
+        (src == TypeId::LargeBinary && dst == TypeId::LargeString))
+        return true;
+    if (dst == TypeId::String && (src == TypeId::Bool || is_plain_number(src)))
+        return true;
+    if (dst == TypeId::Bool && is_plain_number(src)) return true;
+    if ((src == TypeId::String || src == TypeId::LargeString) &&
+        is_numeric(dst)) {
+        const TypeId mid = is_integral(dst) ? TypeId::Int64 : TypeId::Float64;
+        return dst == mid || cast_supported(mid, dst);
+    }
+    switch (src) {
+        case TypeId::Timestamp:
+        case TypeId::Duration:
+        case TypeId::Date64:
+        case TypeId::Time64:
+            src = TypeId::Int64;
+            break;
+        case TypeId::Date32:
+        case TypeId::Time32:
+            src = TypeId::Int32;
+            break;
+        default:
+            break;
+    }
+    if (!is_numeric(src) || !is_numeric(dst)) return false;
+    if ((src == TypeId::Decimal128 || src == TypeId::Decimal256) &&
+        dst != TypeId::Float64)
+        return false;
+    return dst != TypeId::Decimal128 && dst != TypeId::Decimal256;
+}
+
 }  // namespace dftracer::utils::dataframe
 
 dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {

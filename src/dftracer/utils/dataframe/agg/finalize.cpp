@@ -815,11 +815,16 @@ static DataFrame finalize_columns(const AggState& st_in,
             out.columns.push_back(Series::strings(v));
         } else if (agg_is_bitwise(sp.op)) {
             const int slot = st.spec_bw[s];
-            const TypeId t =
+            TypeId t =
                 slot >= 0 && st.bw_type[static_cast<std::size_t>(slot)] !=
                                  TypeId::Unknown
                     ? st.bw_type[static_cast<std::size_t>(slot)]
                     : TypeId::Int64;
+            if (slot >= 0 &&
+                (st.bw_sign[static_cast<std::size_t>(slot)] & BW_MIXED))
+                t = st.bw_sign[static_cast<std::size_t>(slot)] & BW_BIG
+                        ? TypeId::Uint64
+                        : TypeId::Int64;
             std::size_t width = 8;
             if (t == TypeId::Int8 || t == TypeId::Uint8) width = 1;
             if (t == TypeId::Int16 || t == TypeId::Uint16) width = 2;
@@ -1028,13 +1033,29 @@ static DataFrame finalize_columns(const AggState& st_in,
             out.columns.push_back(Series::flat_i64(v.data(), ng));
         } else if (sp.op == AggOp::Sum || sp.op == AggOp::Min ||
                    sp.op == AggOp::Max) {
-            auto exact = [&](const FieldStat& f) -> std::int64_t {
+            // A light state with no wrapped integer sum holds each cell's
+            // value in one word, which is read without the field stat.
+            const bool direct =
+                st.light_on && st.light_carry.empty() && fi >= 0;
+            const std::uint8_t cell = sp.op == AggOp::Sum ? AggState::LIGHT_SUM
+                                      : sp.op == AggOp::Min
+                                          ? AggState::LIGHT_MIN
+                                          : AggState::LIGHT_MAX;
+            auto word = [&](std::int64_t g) {
+                return st.light_word(static_cast<std::size_t>(g),
+                                     static_cast<std::size_t>(fi), cell);
+            };
+            auto exact_at = [&](std::int64_t g) -> std::int64_t {
+                if (direct) return std::bit_cast<std::int64_t>(word(g));
+                const FieldStat f = fs_at(g);
                 return sp.op == AggOp::Sum   ? f.esum
                        : sp.op == AggOp::Min ? f.emin
                                              : f.emax;
             };
-            auto approx = [&](const FieldStat& f) -> double {
-                return sp.op == AggOp::Sum   ? f.sum
+            auto approx_at = [&](std::int64_t g) -> double {
+                if (direct) return std::bit_cast<double>(word(g));
+                const FieldStat f = fs_at(g);
+                return sp.op == AggOp::Sum   ? f.total()
                        : sp.op == AggOp::Min ? f.min
                                              : f.max;
             };
@@ -1047,8 +1068,15 @@ static DataFrame finalize_columns(const AggState& st_in,
                 valid.assign(static_cast<std::size_t>((ng + 7) / 8), 0);
                 bool any_null = false;
                 for (std::int64_t g = 0; g < ng; ++g) {
-                    const FieldStat& f = fs_at(g);
-                    if (sp.op == AggOp::Sum ? f.esum_fits() : f.n > 0)
+                    bool has;
+                    if (direct)
+                        has = sp.op == AggOp::Sum ||
+                              st.light_count(static_cast<std::size_t>(g),
+                                             static_cast<std::size_t>(fi)) != 0;
+                    else
+                        has = sp.op == AggOp::Sum ? fs_at(g).esum_fits()
+                                                  : fs_at(g).n > 0;
+                    if (has)
                         valid[static_cast<std::size_t>(g >> 3)] |=
                             static_cast<std::uint8_t>(1u << (g & 7));
                     else
@@ -1061,27 +1089,27 @@ static DataFrame finalize_columns(const AggState& st_in,
             if (dom == FieldStatDomain::U64) {
                 out.columns.push_back(filled_column<std::uint64_t>(
                     TypeId::Uint64, ng, validity, [&](std::int64_t g) {
-                        return std::bit_cast<std::uint64_t>(exact(fs_at(g)));
+                        return std::bit_cast<std::uint64_t>(exact_at(g));
                     }));
             } else if (dom == FieldStatDomain::I64 &&
                        is_temporal_type(want.id)) {
                 dstd::Vector<std::int64_t> v(static_cast<std::size_t>(ng));
                 for (std::int64_t g = 0; g < ng; ++g)
-                    v[static_cast<std::size_t>(g)] = exact(fs_at(g));
+                    v[static_cast<std::size_t>(g)] = exact_at(g);
                 out.columns.push_back(temporal_column(want, v, validity));
             } else if (dom == FieldStatDomain::I64) {
                 out.columns.push_back(filled_column<std::int64_t>(
                     TypeId::Int64, ng, validity,
-                    [&](std::int64_t g) { return exact(fs_at(g)); }));
+                    [&](std::int64_t g) { return exact_at(g); }));
             } else if (want.id == TypeId::Float32) {
                 out.columns.push_back(filled_column<float>(
                     TypeId::Float32, ng, validity, [&](std::int64_t g) {
-                        return static_cast<float>(approx(fs_at(g)));
+                        return static_cast<float>(approx_at(g));
                     }));
             } else {
                 out.columns.push_back(filled_column<double>(
                     TypeId::Float64, ng, validity,
-                    [&](std::int64_t g) { return approx(fs_at(g)); }));
+                    [&](std::int64_t g) { return approx_at(g); }));
             }
         } else {  // Mean/Var/Std/Skew/Kurt -> Float64
             // Each moment needs that many present values to exist at all
@@ -1100,33 +1128,49 @@ static DataFrame finalize_columns(const AggState& st_in,
             dstd::Vector<std::uint8_t> valid(
                 static_cast<std::size_t>((ng + 7) / 8), 0);
             bool any_missing = false;
+            // The mean of a light float field is its sum word over its count.
+            const bool light_mean = st.light_on && fi >= 0 &&
+                                    sp.op == AggOp::Mean &&
+                                    dom == FieldStatDomain::F64;
             for (std::int64_t g = 0; g < ng; ++g) {
-                const FieldStat& f = fs_at(g);
                 double r = 0.0;
-                switch (sp.op) {
-                    case AggOp::Mean:
-                        r = f.mean();
-                        break;
-                    case AggOp::Var:
-                        r = f.variance(true);
-                        break;
-                    case AggOp::Std:
-                        r = f.stddev(true);
-                        break;
-                    case AggOp::Skew:
-                        r = f.skewness();
-                        break;
-                    case AggOp::SkewUnbiased:
-                        r = f.skewness_unbiased();
-                        break;
-                    case AggOp::KurtUnbiased:
-                        r = f.kurtosis_unbiased();
-                        break;
-                    default:
-                        r = f.kurtosis();
+                std::uint64_t held = 0;
+                if (light_mean) {
+                    const auto slot = static_cast<std::size_t>(g);
+                    held = st.light_count(slot, static_cast<std::size_t>(fi));
+                    if (held != 0)
+                        r = std::bit_cast<double>(st.light_word(
+                                slot, static_cast<std::size_t>(fi),
+                                AggState::LIGHT_SUM)) /
+                            static_cast<double>(held);
+                } else {
+                    const FieldStat f = fs_at(g);
+                    held = f.n;
+                    switch (sp.op) {
+                        case AggOp::Mean:
+                            r = f.mean();
+                            break;
+                        case AggOp::Var:
+                            r = f.variance(true);
+                            break;
+                        case AggOp::Std:
+                            r = f.stddev(true);
+                            break;
+                        case AggOp::Skew:
+                            r = f.skewness();
+                            break;
+                        case AggOp::SkewUnbiased:
+                            r = f.skewness_unbiased();
+                            break;
+                        case AggOp::KurtUnbiased:
+                            r = f.kurtosis_unbiased();
+                            break;
+                        default:
+                            r = f.kurtosis();
+                    }
                 }
                 v[static_cast<std::size_t>(g)] = r;
-                if (f.n >= needed)
+                if (held >= needed)
                     valid[static_cast<std::size_t>(g >> 3)] |=
                         static_cast<std::uint8_t>(1u << (g & 7));
                 else
@@ -1146,9 +1190,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                     TypeId::Float32, ng, any_missing ? valid.data() : nullptr,
                     [&](std::int64_t g) {
                         const FieldStat& f = fs_at(g);
-                        return f.n == 0 ? 0.0F
-                                        : static_cast<float>(f.sum) /
-                                              static_cast<float>(f.n);
+                        return f.n == 0 ? 0.0F : float32_mean(f.total(), f.n);
                     }));
             } else {
                 out.columns.push_back(Series::flat_f64(
@@ -1246,7 +1288,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                         double r = 0.0;
                         switch (d.op) {
                             case AggOp::Sum:
-                                r = f->sum;
+                                r = f->total();
                                 break;
                             case AggOp::Min:
                                 r = f->n ? f->min : 0.0;

@@ -14,7 +14,6 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_core.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_fold.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <doctest/doctest.h>
 #include <mmix_lcg.h>
 #include <trace/index/schemas/dft/agg/agg_events.h>

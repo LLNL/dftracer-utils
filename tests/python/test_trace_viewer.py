@@ -193,6 +193,15 @@ class TestTraceViewer:
             assert events.height == 5
             assert "CM" not in events.to_dict()["name"]
 
+    @pytest.mark.parametrize("sep", [",\n", "\n,", "\n , "])
+    def test_time_metric_reads_each_comma_layout(self, tmp_path, sep):
+        event = '{"name":"e","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"ph":1,"args":{}}'
+        metric = '{"name":"CM","cat":"c","pid":1,"tid":1,"ts":0,"ph":4,"args":{"name":"time_metric","value":"NS"}}'
+        path = tmp_path / "layout.pfw.gz"
+        with gzip.open(path, "wt") as f:
+            f.write("[\n" + event + sep + metric + "\n]\n")
+        assert TraceViewer(str(path)).time_metric() == "ns"
+
     def test_time_metric_defaults_to_us(self):
         with Environment(lines=200) as env:
             gz = _indexed(env)
@@ -1637,3 +1646,28 @@ def test_rewritten_trace_reads_its_new_content(tmp_path):
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
     assert rows('cat == "B"') == 15000
     assert rows('cat == "A"') == 0
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "window name { r = row_number() }",
+        "derive x = dur + 1",
+        "derive x = dur + 1 | window name { r = row_number() } | where r > 0",
+    ],
+)
+def test_first_query_keeps_the_column_order_of_later_ones(tmp_path, query):
+    # The first query on a trace reads its args before the index exists.
+    path = tmp_path / "t.pfw.gz"
+    with gzip.open(path, "wt") as f:
+        f.write("[\n")
+        for i in range(4):
+            event = {"id": i, "name": "read", "cat": "POSIX", "pid": 1, "tid": 2}
+            event.update({"ts": 100 + i, "dur": 5, "ph": "X"})
+            event["args"] = {"zz": i, "aa": "f", "mm": 1.5, "fhash": "h"}
+            f.write(json.dumps(event) + "\n")
+    viewer = TraceViewer(str(path))
+    first = viewer.duql(query).collect()
+    second = viewer.duql(query).collect()
+    assert first.columns == second.columns
+    assert first.columns.index("args.zz") < first.columns.index("x" if "derive" in query else "r")

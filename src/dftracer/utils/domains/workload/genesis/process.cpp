@@ -30,6 +30,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/lines/sources/async_streaming_gz_line_generator.h>
 #include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/line.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/runtime/io/io.h>
@@ -782,13 +783,11 @@ class GroupReader {
         return {};
     }
 
-    GResult<void> handle_line(dstd::StringView file, dstd::StringView line) {
-        while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
-            line.remove_prefix(1);
-        while (!line.empty() && (line.back() == ',' || line.back() == ' ' ||
-                                 line.back() == '\r'))
-            line.remove_suffix(1);
-        if (line.empty() || line.front() != '{') return {};
+    GResult<void> handle_line(dstd::StringView file, dstd::StringView text) {
+        dstd::StringView line;
+        if (!json::trim_and_validate_with_comma(text, line) ||
+            line.front() != '{')
+            return {};
         simdjson::dom::object o;
         if (parser_.parse(line.data(), line.size()).get(o) !=
                 simdjson::SUCCESS &&

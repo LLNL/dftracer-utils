@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 
@@ -44,8 +45,9 @@ Error direct_refused(StringView path) {
 /// Unsupported.
 Error space_error(int error, StringView what) {
     if (error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP)
-        return Error(Condition::Unsupported,
-                     internal::make_message(what, {}, std::strerror(error)));
+        return Error(
+            Condition::Unsupported,
+            internal::make_message(what, {}, internal::errno_text(error)));
     return internal::errno_error(error, what);
 }
 
@@ -172,6 +174,25 @@ Expected<File, Error> File::open(PathView path, OpenOptions options) {
     static_cast<void>(bypass);
 #endif
     return file;
+}
+
+Expected<File, Error> File::open_at(const File& dir, StringView name,
+                                    OpenOptions options) {
+    if (options.caching == Caching::Bypass) {
+        return Unexpected(Error(Condition::Unsupported,
+                                "open_at: no cache bypass relative to a "
+                                "directory"));
+    }
+    auto flags = native_open_flags(options);
+    if (!flags) return Unexpected(flags.error());
+    const internal::PathCString c_name(name);
+    int fd = -1;
+    do {
+        fd = ::openat(dir.handle_, c_name.c_str(), *flags,
+                      static_cast<mode_t>(options.mode));
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return Unexpected(internal::errno_error(errno, name));
+    return File(fd);
 }
 
 std::uint32_t File::direct_alignment(PathView path) {
@@ -312,6 +333,40 @@ Expected<std::size_t, Error> File::append(ByteView data) const {
 }
 
 Expected<fs::FileStat, Error> File::stat() const { return stat_of(handle_); }
+
+Expected<fs::FileStat, Error> File::stat_at(StringView name) const {
+    const internal::PathCString c_name(name);
+    struct stat st{};
+    if (::fstatat(handle_, c_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return Unexpected(internal::errno_error(errno, name));
+    }
+    return internal::make_file_stat(st);
+}
+
+Expected<std::uint64_t, Error> File::link_count() const {
+    struct stat st{};
+    if (::fstat(handle_, &st) != 0) {
+        return Unexpected(internal::errno_error(errno, "fstat"));
+    }
+    return static_cast<std::uint64_t>(st.st_nlink);
+}
+
+Expected<void, Error> File::remove_at(StringView name) const {
+    const internal::PathCString c_name(name);
+    if (::unlinkat(handle_, c_name.c_str(), 0) != 0) {
+        return Unexpected(internal::errno_error(errno, name));
+    }
+    return {};
+}
+
+Expected<void, Error> File::rename_at(StringView from, StringView to) const {
+    const internal::PathCString c_from(from);
+    const internal::PathCString c_to(to);
+    if (::renameat(handle_, c_from.c_str(), handle_, c_to.c_str()) != 0) {
+        return Unexpected(internal::errno_error(errno, from));
+    }
+    return {};
+}
 
 Expected<fs::FileStat, Error> File::stat_of(NativeHandle handle) {
     struct stat st{};
@@ -461,6 +516,15 @@ Expected<bool, Error> File::try_lock() const {
     if (rc == 0) return true;
     if (errno == EWOULDBLOCK) return false;
     return Unexpected(internal::errno_error(errno, "flock"));
+}
+
+Expected<void, Error> File::lock() const {
+    int rc = -1;
+    do {
+        rc = ::flock(handle_, LOCK_EX);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) return Unexpected(internal::errno_error(errno, "flock"));
+    return {};
 }
 
 Expected<void, Error> File::unlock() const {

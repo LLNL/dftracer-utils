@@ -172,4 +172,27 @@ TEST_SUITE("trace-config") {
             CHECK(cfgs[0].args["cfg.compression"].get<std::uint64_t>() == 1);
         }
     }
+
+    TEST_CASE("the time metric and the end event under each comma layout") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const char* const layouts[][2] = {
+            {"", ",\n"}, {",", "\n"}, {" ,", " \n"}};
+        for (const auto& [before, after] : layouts) {
+            CAPTURE(before);
+            dstd::String body = "[\n";
+            body += dstd::String(before) + complete(0) + after;
+            body += dstd::String(before) +
+                    R"({"name":"CM","cat":"dftracer","pid":1,"tid":1,"ts":1,)"
+                    R"("ph":4,"args":{"name":"time_metric","value":"NS"}})" +
+                    after;
+            body += dstd::String(before) + end_event(1, true) + after;
+            body += "]\n";
+            const dstd::Path gz = make_gz(env, body);
+            CHECK(read_time_metric(gz) == TimeMetric::Ns);
+            auto cfgs = read_trace_config(gz);
+            REQUIRE(cfgs.size() == 1);
+            CHECK(cfgs[0].args["num_events"].get<std::uint64_t>() == 41);
+        }
+    }
 }

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/simd.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/lookup.h>
@@ -45,27 +47,41 @@ bool in_window(bool has_ts, double ts, double dur, const ViewDefinition& view) {
     return ts < end && ts + dur > begin;
 }
 
+// The time a schema time field holds, in microseconds; empty when it holds
+// no number and no ISO-8601 text.
+dstd::Optional<double> role_time(simdjson::dom::element t,
+                                 const ViewDefinition& view) {
+    double ts = 0;
+    if (t.get_double().get(ts) == simdjson::SUCCESS)
+        return ts * view.time_factor;
+    dstd::StringView text;
+    if (t.get_string().get(text) != simdjson::SUCCESS) return dstd::nullopt;
+    const auto us = dftracer::utils::trace::index::iso8601_micros(text);
+    if (!us) return dstd::nullopt;
+    return static_cast<double>(*us);
+}
+
+// The value the raw keys of a schema path reach, as has_path reads them.
+JsonValue at_raw_path(simdjson::dom::element root, dstd::StringView path) {
+    static thread_local dstd::String scratch;
+    return JsonValue(root).at_column(
+        dftracer::utils::common::column_name_view(path, scratch));
+}
+
 // The window test for a schema's time field, in its unit.
 bool in_role_window(simdjson::dom::element root, const ViewDefinition& view) {
-    const JsonValue json(root);
-    const JsonValue t = json.at(view.time_path);
-    double ts = 0;
-    if (t.is_number()) {
-        ts = t.get<double>() * view.time_factor;
-    } else if (t.is_string()) {
-        const auto us = dftracer::utils::trace::index::iso8601_micros(
-            t.get<dstd::StringView>());
-        if (!us) return false;
-        ts = static_cast<double>(*us);
-    } else {
-        return false;
-    }
+    const JsonValue t = at_raw_path(root, view.time_path);
+    if (!t.exists()) return false;
+    const auto ts = role_time(t.raw(), view);
+    if (!ts) return false;
     double dur = 0;
     if (view.window_overlap && !view.duration_path.empty()) {
-        const JsonValue d = json.at(view.duration_path);
-        if (d.is_number()) dur = d.get<double>() * view.duration_factor;
+        const JsonValue d = at_raw_path(root, view.duration_path);
+        double v = 0;
+        if (d.exists() && d.raw().get_double().get(v) == simdjson::SUCCESS)
+            dur = v * view.duration_factor;
     }
-    return in_window(true, ts, dur, view);
+    return in_window(true, *ts, dur, view);
 }
 
 bool in_window(simdjson::dom::element root, const ViewDefinition& view) {
@@ -77,6 +93,17 @@ bool in_window(simdjson::dom::element root, const ViewDefinition& view) {
         root["dur"].get_double().get(dur) != simdjson::SUCCESS)
         dur = 0;
     return in_window(has_ts, ts, dur, view);
+}
+
+// `line` from its record on: past the comma a JSON-array trace may put
+// before a record instead of after the one before.
+dstd::StringView past_lead_comma(dstd::StringView line) {
+    if (!line.empty() && line[0] == '{') return line;
+    std::size_t at = 0;
+    while (at < line.size() &&
+           (line[at] == ' ' || line[at] == '\t' || line[at] == '\r'))
+        ++at;
+    return at < line.size() && line[at] == ',' ? line.substr(at + 1) : line;
 }
 
 // The length of the record on a line: without trailing blanks and the comma
@@ -110,15 +137,15 @@ detail::DecodeOptions by_path_options(const ViewScannerInput& input,
 // captures schema needs every leaf, so it gets no projection.
 void decode_into(detail::FoldEvent& ev, simdjson::dom::element root,
                  const ViewScannerInput& input, bool schema,
-                 detail::DecodeHints& hints) {
+                 detail::DecodeHints& hints, dstd::StringView line) {
     if (input.view.by_path) {
         detail::decode_record_into(ev, root, *input.fold_intern,
                                    by_path_options(input, schema, hints));
         return;
     }
-    detail::extract_fold_event_into(ev, root, *input.fold_intern,
-                                    input.fold_needs_args,
-                                    input.fold_extra_fields, schema, &hints);
+    detail::extract_fold_event_into(
+        ev, root, *input.fold_intern, input.fold_needs_args,
+        input.fold_extra_fields, schema, &hints, line);
 }
 
 // As decode_into, reading the record on demand, for a line the DOM parser
@@ -138,59 +165,61 @@ void decode_into(detail::FoldEvent& ev, json::Value& record,
                                     input.fold_extra_fields, schema, &hints);
 }
 
-bool in_role_window(json::Value& root, const ViewDefinition& view) {
-    double ts = 0;
-    const bool has_ts =
-        json::at_path(root, view.time_path, [&](json::Value& t) {
-            switch (t.type()) {
-                case json::Value::Type::Int:
-                case json::Value::Type::Double: {
-                    const auto d = t.as_double();
-                    if (!d) return false;
-                    ts = *d * view.time_factor;
-                    return true;
-                }
-                case json::Value::Type::String: {
-                    const auto text = t.as_string();
-                    const auto us =
-                        text ? dftracer::utils::trace::index::iso8601_micros(
-                                   *text)
-                             : dstd::nullopt;
-                    if (!us) return false;
-                    ts = static_cast<double>(*us);
-                    return true;
-                }
-                default:
-                    return false;
-            }
-        });
-    if (!has_ts) return false;
-    double dur = 0;
-    if (view.window_overlap && !view.duration_path.empty())
-        json::at_path(root, view.duration_path, [&](json::Value& d) {
-            const auto number = d.type() == json::Value::Type::Int ||
-                                        d.type() == json::Value::Type::Double
-                                    ? d.as_double()
-                                    : dstd::nullopt;
-            if (number) dur = *number * view.duration_factor;
-            return number.has_value();
-        });
-    return in_window(true, ts, dur, view);
+dstd::Optional<double> number_of(json::Value& v) {
+    const json::Value::Type type = v.type();
+    if (type != json::Value::Type::Int && type != json::Value::Type::Double)
+        return dstd::nullopt;
+    return v.as_double();
 }
 
-bool in_window(json::Value& root, const ViewDefinition& view) {
+bool in_role_window(json::Value& root, const ViewDefinition& view) {
+    auto time = [&](json::Value& t) -> dstd::Optional<double> {
+        if (t.type() == json::Value::Type::String) {
+            const auto text = t.as_string();
+            const auto us =
+                text ? dftracer::utils::trace::index::iso8601_micros(*text)
+                     : dstd::nullopt;
+            if (!us) return dstd::nullopt;
+            return static_cast<double>(*us);
+        }
+        const auto d = number_of(t);
+        if (!d) return dstd::nullopt;
+        return *d * view.time_factor;
+    };
+    const auto ts = json::at_raw_path(root, view.time_path, time);
+    if (!ts || !*ts) return false;
+    double dur = 0;
+    if (view.window_overlap && !view.duration_path.empty()) {
+        auto number = [](json::Value& d) { return number_of(d); };
+        const auto d = json::at_raw_path(root, view.duration_path, number);
+        if (d && *d) dur = **d * view.duration_factor;
+    }
+    return in_window(true, **ts, dur, view);
+}
+
+// The number member `key` of a record: the first member of that name, also
+// when its name is written with an escape ("ts").
+// `plain` is true for a line known to hold no backslash.
+dstd::Optional<double> number_member(json::Value& root, dstd::StringView key,
+                                     bool plain) {
+    // A plain lookup resumes where the last one stopped, so it starts over.
+    if (plain) json::detail::ValueAccess::rewind(root);
+    if (auto t = plain ? root.find(key) : root.find_first(key))
+        return t->as_double();
+    return dstd::nullopt;
+}
+
+bool in_window(json::Value& root, const ViewDefinition& view, bool plain) {
     if (!view.window) return true;
     if (!view.time_path.empty()) return in_role_window(root, view);
     double ts = 0, dur = 0;
     bool has_ts = false;
-    if (auto t = root.find("ts"))
-        if (const auto d = t->as_double()) {
-            ts = *d;
-            has_ts = true;
-        }
+    if (const auto d = number_member(root, "ts", plain)) {
+        ts = *d;
+        has_ts = true;
+    }
     if (view.window_overlap)
-        if (auto t = root.find("dur"))
-            if (const auto d = t->as_double()) dur = *d;
+        if (const auto d = number_member(root, "dur", plain)) dur = *d;
     return in_window(has_ts, ts, dur, view);
 }
 
@@ -225,6 +254,8 @@ struct LineScan {
     dftracer::utils::dstd::InternCache* cache;
     json::Document& document;
     dftracer::utils::json::RecordParser& parser;
+    // Whether the line may hold a backslash, so a name written with an escape.
+    bool escaped = true;
 };
 
 void emit_event(LineScan& ls, dstd::StringView line) {
@@ -255,7 +286,7 @@ void scan_decoded(LineScan& ls, json::Value& event, dstd::StringView line) {
             match = true;
         } else if (ev.ts == 0 || (view.window_overlap && !ev.has_dur)) {
             json::detail::ValueAccess::rewind(event);
-            match = in_window(event, view);
+            match = in_window(event, view, !ls.escaped);
         } else {
             match = in_window(true, static_cast<double>(ev.ts),
                               static_cast<double>(ev.dur), view);
@@ -287,8 +318,10 @@ void scan_line(LineScan& ls, dstd::StringView line) {
         scan_decoded(ls, event, line);
         return;
     }
-    const RecordPhase phase =
-        input.view.by_path ? RecordPhase::Unknown : trace::event_phase(event);
+    const RecordPhase phase = input.view.by_path ? RecordPhase::Unknown
+                              : ls.escaped
+                                  ? trace::event_phase(event)
+                                  : trace::event_phase_of_plain_line(event);
     const bool metadata = phase == RecordPhase::Metadata;
     bool match;
     if (metadata) {
@@ -297,7 +330,7 @@ void scan_line(LineScan& ls, dstd::StringView line) {
                  !(input.view.filter_metadata || input.view.metadata_records) ||
                  query_matches(event, **ls.query, input.view.args_fallback));
     } else {
-        match = in_window(event, input.view) &&
+        match = in_window(event, input.view, !ls.escaped) &&
                 (!ls.use_query ||
                  query_matches(event, **ls.query, input.view.args_fallback));
     }
@@ -361,7 +394,7 @@ void scan_dom_line(LineScan& ls, dstd::StringView line) {
     }
     if (!match) return;
     decode_into(ls.pool.append(), root, input,
-                !metadata && input.fold_capture_schema, ls.hints);
+                !metadata && input.fold_capture_schema, ls.hints, line);
     batch.values_unconverted += ls.pool.back().unconverted;
     if (input.fold_keep_raw) emit_event(ls, line);
     batch.events_matched++;
@@ -408,11 +441,6 @@ ViewScannerInput& ViewScannerInput::with_batch_size(std::size_t sz) {
     return *this;
 }
 
-ViewScannerInput& ViewScannerInput::with_event_batch_size(std::size_t sz) {
-    event_batch_size = sz;
-    return *this;
-}
-
 ViewScannerInput& ViewScannerInput::with_view(const ViewDefinition& v) {
     view = v;
     return *this;
@@ -431,8 +459,8 @@ struct EventProbe {
     double dur = 0;
 };
 
-static EventProbe probe_event(dstd::StringView text,
-                              const ViewDefinition& view) {
+static EventProbe probe_event(dstd::StringView text, const ViewDefinition& view,
+                              bool escaped) {
     const char* const data = text.data();
     const std::size_t n = text.size();
     thread_local simdjson::ondemand::parser parser;
@@ -448,14 +476,50 @@ static EventProbe probe_event(dstd::StringView text,
         code = parser.iterate(padbuf.data(), n, padbuf.size()).get(doc);
     }
     if (code) return p;
+    // A key written with an escape ("ph") is the same key; the lookups
+    // below compare the written bytes, so such a line reads its keys decoded.
+    if (escaped) {
+        simdjson::ondemand::object obj;
+        if (doc.get_object().get(obj)) return p;
+        // The first member of a name wins, whatever its spelling.
+        bool got_ph = false, got_ts = false, got_dur = false;
+        for (auto field : obj) {
+            dstd::StringView key;
+            if (field.unescaped_key().get(key)) continue;
+            if (key == "ph" && !got_ph) {
+                got_ph = true;
+                auto v = field.value();
+                if (!v.error()) p.phase = read_phase(v.value_unsafe());
+            } else if (view.window && key == "ts" && !got_ts) {
+                got_ts = true;
+                p.has_ts =
+                    field.value().get_double().get(p.ts) == simdjson::SUCCESS;
+            } else if (view.window && view.window_overlap && key == "dur" &&
+                       !got_dur) {
+                got_dur = true;
+                if (field.value().get_double().get(p.dur) != simdjson::SUCCESS)
+                    p.dur = 0;
+            }
+            if (got_ph && (!view.window || got_ts) &&
+                (!(view.window && view.window_overlap) || got_dur))
+                break;
+        }
+        return p;
+    }
+    // Each lookup starts from the first member: a lookup resumes where the
+    // last one stopped, and would find a later copy of a repeated name.
     auto f = doc.find_field_unordered("ph");
     if (!f.error()) p.phase = read_phase(f.value_unsafe());
     if (!view.window) return p;
+    doc.rewind();
     p.has_ts = doc.find_field_unordered("ts").get_double().get(p.ts) ==
                simdjson::SUCCESS;
-    if (view.window_overlap && doc.find_field_unordered("dur").get_double().get(
-                                   p.dur) != simdjson::SUCCESS)
-        p.dur = 0;
+    if (view.window_overlap) {
+        doc.rewind();
+        if (doc.find_field_unordered("dur").get_double().get(p.dur) !=
+            simdjson::SUCCESS)
+            p.dur = 0;
+    }
     return p;
 }
 
@@ -566,19 +630,21 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
             (!input.view.window || input.view.time_path.empty());
         while (pos < bytes_read) {
             const char* line_start = data + pos;
-            const char* newline = static_cast<const char*>(
-                memchr(line_start, '\n', bytes_read - pos));
             // Chunks end on a line boundary; bytes after the last newline
             // are the file's last line, which has none.
-            if (!newline) newline = data + bytes_read;
-            std::size_t line_size = newline - line_start;
-            const dstd::StringView raw(line_start, line_size);
+            const char* const newline =
+                data +
+                dstd::simd::find_line_end(dstd::StringView(data, bytes_read),
+                                          pos, scan.escaped);
+            const dstd::StringView raw = past_lead_comma(dstd::StringView(
+                line_start, static_cast<std::size_t>(newline - line_start)));
+            const std::size_t line_size = raw.size();
 
             if (whole_lines) {
                 const std::size_t record = record_size(raw);
-                if (record > 0 && !trace::reader::internal::is_whole_record(
-                                      whole_parser, whole_document,
-                                      dstd::StringView(line_start, record))) {
+                if (record > 0 &&
+                    !trace::reader::internal::is_whole_record(
+                        whole_parser, whole_document, raw.substr(0, record))) {
                     ++batch.lines_invalid;
                     pos = (newline - data) + 1;
                     continue;
@@ -590,11 +656,14 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
             // targeted phase probe replaces the full DOM parse. Fold mode needs
             // the full parse to build the FoldEvent, so it skips this.
             if (line_size > 0 && probe_lines) {
-                const char* s = line_start;
-                const char* e = line_start + line_size;
-                while (s < e && (*s == ' ' || *s == '\t')) ++s;
+                const char* s = raw.data();
+                const char* e = raw.data() + line_size;
+                while (s < e &&
+                       (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n'))
+                    ++s;
                 if (s < e && *s == '{') {
-                    const EventProbe p = probe_event(raw, input.view);
+                    const EventProbe p =
+                        probe_event(raw, input.view, scan.escaped);
                     if (input.view.by_path ||
                         p.phase != RecordPhase::Metadata) {
                         batch.events_scanned++;

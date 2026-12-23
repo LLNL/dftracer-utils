@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/memory_budget.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/when_all.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
@@ -20,6 +22,8 @@
 #include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/json_escape.h>
+#include <dftracer/utils/json/path_index.h>
+#include <dftracer/utils/json/path_walk.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/memory/budget.h>
@@ -85,6 +89,11 @@ struct Ids {
     }
 };
 
+template <std::size_t N>
+bool key_is(dstd::StringView key, const char (&literal)[N]) {
+    return key.size() == N - 1 && std::memcmp(key.data(), literal, N - 1) == 0;
+}
+
 std::uint32_t intern_string(Ids& ids, simdjson::dom::element val) {
     if (!val.is_string()) return dftracer::utils::dstd::StringIntern::NO_ID;
     return ids.get_or_insert(val.get_string().value_unsafe());
@@ -132,39 +141,643 @@ std::uint8_t leaf_type_tag(simdjson::dom::element v) {
     return static_cast<std::uint8_t>(t);
 }
 
-// Walk `v` to every scalar or null leaf, emitting (interned dotted path ->
-// PathType) into ev.schema_leaves. Objects recurse by key (a.b.c), arrays by
-// index (a.0.b), so the harvest lists every column a row fold emits. `path` is
-// a reused buffer (restored on return).
-void enumerate_leaves(dstd::String& path, simdjson::dom::element v,
-                      dftracer::utils::dstd::StringIntern& intern,
-                      FoldEvent& ev) {
+// A walk with or without a FlatKeyGuard, chosen when the walk is compiled.
+template <bool GUARDED>
+struct Guarded {
+    static constexpr bool value = GUARDED;
+};
+
+// Runs `walk` with the guard, out of line so the walk with no guard stays
+// small where it is inlined.
+template <class Walk>
+DFTRACER_UTILS_NOINLINE void walk_guarded(const Walk& walk) {
+    trace::internal::parse_walks::guard_walk();
+    walk(Guarded<true>{});
+}
+
+// Whether the member name `name` holds a dot.
+DFTRACER_UTILS_ALWAYS_INLINE inline bool dotted_name(dstd::StringView name) {
+    trace::internal::parse_walks::name_read(name.size());
+    return name_has_dot(name);
+}
+
+// The name of `field`, as json::detail::read_key reads it, and in `dot` whether
+// it holds a dot. One pass tests the raw name for a backslash and a dot, eight
+// bytes at a time. A load may pass the end of the name into the text after it
+// and the parse padding; those bytes are masked off.
+DFTRACER_UTILS_ALWAYS_INLINE inline dstd::Optional<dstd::StringView>
+read_key_dot(const simdjson::ondemand::field& field, dstd::StringArena& arena,
+             bool& dot) {
+    constexpr std::uint64_t ONES = 0x0101010101010101ULL;
+    constexpr std::uint64_t HIGH = 0x8080808080808080ULL;
+    const auto zero_bytes = [](std::uint64_t word) {
+        return (word - ONES) & ~word & HIGH;
+    };
+    const dstd::StringView raw = field.escaped_key();
+    trace::internal::parse_walks::name_read(raw.size());
+    const char* p = raw.data();
+    std::size_t left = raw.size();
+    std::uint64_t slashes = 0;
+    std::uint64_t dots = 0;
+    while (left > 0) {
+        std::uint64_t word;
+        std::memcpy(&word, p, 8);
+        const std::uint64_t mask = left >= 8
+                                       ? ~std::uint64_t{0}
+                                       : ~std::uint64_t{0} >> (64 - 8 * left);
+        slashes |=
+            zero_bytes(word ^ (ONES * static_cast<std::uint64_t>('\\'))) & mask;
+        dots |=
+            zero_bytes(word ^ (ONES * static_cast<std::uint64_t>('.'))) & mask;
+        if (left <= 8) break;
+        p += 8;
+        left -= 8;
+    }
+    if (slashes == 0) {
+        dot = dots != 0;
+        return raw;
+    }
+    const auto name = json::detail::decode_string(raw, arena);
+    dot = name && name_has_dot(*name);
+    return name;
+}
+
+// Past this many members, the names of an object are compared sorted.
+constexpr std::size_t SIBLING_SCAN_MAX = 64;
+
+DFTRACER_UTILS_ALWAYS_INLINE inline unsigned char lead_byte(
+    dstd::StringView name) {
+    return name.empty() ? '.' : static_cast<unsigned char>(name[0]);
+}
+
+// One bit of a 64-bit filter for the names whose first byte is `lead` and
+// whose size is `size`.
+DFTRACER_UTILS_ALWAYS_INLINE inline std::uint64_t lead_size_bit(
+    unsigned char lead, std::size_t size) {
+    return std::uint64_t{1} << (((lead & 7u) << 3) | (size & 7u));
+}
+
+using trace::detail::name_bit;
+
+// The member names of one object, a bit each: an equal name sets a bit twice.
+struct NameBits {
+    std::uint64_t seen = 0;
+    std::uint64_t count = 0;
+    // The bits of the names that a dotted name extends at a dot.
+    std::uint64_t prefixes = 0;
+
+    DFTRACER_UTILS_ALWAYS_INLINE void add(dstd::StringView name) {
+        seen |= name_bit(name);
+        ++count;
+    }
+
+    /// Whether a bit was set twice, as by two equal names.
+    DFTRACER_UTILS_ALWAYS_INLINE bool twice() const {
+        return count >
+               static_cast<std::uint64_t>(dstd::bits::popcount_u64(seen));
+    }
+
+    /// Notes the names that the dotted `name` extends at a dot.
+    DFTRACER_UTILS_NOINLINE void add_prefixes(dstd::StringView name) {
+        const unsigned lead = static_cast<unsigned char>(name[0]);
+        for (std::size_t p = 0; p < name.size(); ++p)
+            if (name[p] == '.')
+                prefixes |= std::uint64_t{1} << ((lead + (p << 3)) & 63u);
+    }
+
+    /// Whether two names may be equal, or one may extend another at a dot.
+    DFTRACER_UTILS_ALWAYS_INLINE bool meet() const {
+        return twice() || (prefixes & seen) != 0;
+    }
+};
+
+// Whether two of the `n` member names at `names` are equal, from a sorted
+// copy, for an object too large for the filters.
+DFTRACER_UTILS_NOINLINE bool sorted_names_repeat(const dstd::StringView* names,
+                                                 std::size_t n) {
+    static thread_local dftracer::utils::dstd::Vector<dstd::StringView> sorted;
+    sorted.assign(names, names + n);
+    std::sort(sorted.begin(), sorted.end());
+    return std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end();
+}
+
+// Whether two of the `n` member names at `names` are equal. A filter by
+// first byte and size finds the few names that need a compare.
+DFTRACER_UTILS_NOINLINE bool names_repeat(const dstd::StringView* names,
+                                          std::size_t n) {
+    if (n > SIBLING_SCAN_MAX) return sorted_names_repeat(names, n);
+    std::uint64_t seen = 0;
+    std::uint64_t twice = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t bit = name_bit(names[i]);
+        twice |= seen & bit;
+        seen |= bit;
+    }
+    if (twice == 0) return false;
+    for (std::size_t i = 1; i < n; ++i) {
+        if ((twice & name_bit(names[i])) == 0) continue;
+        for (std::size_t j = 0; j < i; ++j)
+            if (names[j] == names[i]) return true;
+    }
+    return false;
+}
+
+// names_clash() from a sorted copy, for an object too large for the filters.
+DFTRACER_UTILS_NOINLINE bool sorted_names_clash(const dstd::StringView* names,
+                                                std::size_t n) {
+    static thread_local dftracer::utils::dstd::Vector<dstd::StringView> sorted;
+    sorted.assign(names, names + n);
+    std::sort(sorted.begin(), sorted.end());
+    if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+        return true;
+    for (const dstd::StringView name : sorted)
+        for (std::size_t p = 0; p < name.size(); ++p)
+            if (name[p] == '.' &&
+                std::binary_search(sorted.begin(), sorted.end(),
+                                   name.substr(0, p)))
+                return true;
+    return false;
+}
+
+// Whether two of the `n` member names at `names` are equal, or one is a
+// dot-prefix of the other, so their flattened keys may meet.
+// Filters by first byte and size find the few names that need a compare.
+DFTRACER_UTILS_NOINLINE bool names_clash(const dstd::StringView* names,
+                                         std::size_t n) {
+    if (n > SIBLING_SCAN_MAX) return sorted_names_clash(names, n);
+    std::uint64_t leads = 0;
+    std::uint64_t leads_twice = 0;
+    std::uint64_t sizes = 0;
+    std::uint64_t sizes_twice = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char c = lead_byte(names[i]);
+        const std::uint64_t lead = std::uint64_t{1} << (c & 63u);
+        leads_twice |= leads & lead;
+        leads |= lead;
+        const std::uint64_t size = lead_size_bit(c, names[i].size());
+        sizes_twice |= sizes & size;
+        sizes |= size;
+    }
+    if (leads_twice == 0) return false;
+    for (std::size_t i = 0; i < n; ++i) {
+        const dstd::StringView name = names[i];
+        const unsigned char c = lead_byte(name);
+        if ((leads_twice >> (c & 63u) & 1u) == 0) continue;
+        const std::size_t size = name.size();
+        bool maybe = (sizes_twice & lead_size_bit(c, size)) != 0 ||
+                     (size > 0 && name[0] == '.');
+        for (std::size_t p = 1; !maybe && p < size; ++p)
+            maybe = name[p] == '.' && (sizes & lead_size_bit(c, p)) != 0;
+        if (!maybe) continue;
+        for (std::size_t j = 0; j < n; ++j) {
+            const dstd::StringView other = names[j];
+            const std::size_t m = other.size();
+            if (j == i || m > size || lead_byte(other) != c) continue;
+            if (m == size ? j > i && other == name
+                          : name[m] == '.' &&
+                                std::memcmp(other.data(), name.data(), m) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+// Whether a name of the `n` member names at `names`, other than the name at
+// `at`, is equal to it or a dot-prefix of it.
+DFTRACER_UTILS_NOINLINE bool name_meets(const dstd::StringView* names,
+                                        std::size_t n, std::size_t at) {
+    const dstd::StringView name = names[at];
+    const std::size_t size = name.size();
+    const unsigned char c = lead_byte(name);
+    for (std::size_t j = 0; j < n; ++j) {
+        const dstd::StringView other = names[j];
+        const std::size_t m = other.size();
+        if (j == at || m > size || lead_byte(other) != c) continue;
+        if (m == size ? other == name
+                      : name[m] == '.' &&
+                            std::memcmp(other.data(), name.data(), m) == 0)
+            return true;
+    }
+    return false;
+}
+
+// Whether the member at `at` repeats an earlier one, so a later walk keeps
+// not its value but the first.
+DFTRACER_UTILS_NOINLINE bool name_before(const dstd::StringView* names,
+                                         std::size_t at) {
+    const dstd::StringView name = names[at];
+    const std::size_t size = name.size();
+    const unsigned char c = lead_byte(name);
+    for (std::size_t j = 0; j < at; ++j)
+        if (names[j].size() == size && lead_byte(names[j]) == c &&
+            std::memcmp(names[j].data(), name.data(), size) == 0)
+            return true;
+    return false;
+}
+
+// What a walk with no guard notes to tell whether its record needs the
+// guard: the member names of the objects it is inside, and whether the
+// members of one object hold names that may meet.
+struct ClashScan {
+    /// Holds the names from 0 to `used`; its size is the room it has. Null
+    /// until the first take(), which finds it with `find`.
+    dftracer::utils::dstd::Vector<dstd::StringView>* names = nullptr;
+    dftracer::utils::dstd::Vector<dstd::StringView>& (*find)() = nullptr;
+    /// The data and size of `names`.
+    dstd::StringView* data = nullptr;
+    std::size_t room = 0;
+    std::size_t used = 0;
+    bool found = false;
+
+    /// Use the room `names` has from an earlier walk.
+    DFTRACER_UTILS_ALWAYS_INLINE ClashScan& reuse() {
+        if (names) {
+            data = names->data();
+            room = names->size();
+        }
+        return *this;
+    }
+
+    /// Take room for `n` names past `used` and return where they start.
+    DFTRACER_UTILS_ALWAYS_INLINE std::size_t take(std::size_t n) {
+        const std::size_t start = used;
+        used += n;
+        if (used > room) grow();
+        return start;
+    }
+
+    DFTRACER_UTILS_NOINLINE void grow() {
+        if (!names) names = &find();
+        if (names->size() < used) names->resize(used);
+        data = names->data();
+        room = names->size();
+    }
+
+    /// Note `name` past `used`.
+    DFTRACER_UTILS_ALWAYS_INLINE void push(dstd::StringView name) {
+        const std::size_t at = take(1);
+        data[at] = name;
+    }
+};
+
+// Lists the first `count` member names of `obj` in room taken from `scan`,
+// and returns where they start.
+DFTRACER_UTILS_NOINLINE std::size_t list_names(simdjson::dom::object obj,
+                                               std::size_t count,
+                                               ClashScan& scan) {
+    const std::size_t start = scan.take(obj.size());
+    std::size_t at = start;
+    for (auto member : obj) {
+        if (at == start + count) break;
+        scan.data[at++] = member.key;
+    }
+    return start;
+}
+
+// Whether the members of `obj` hold names that may meet, as names_clash.
+DFTRACER_UTILS_NOINLINE bool siblings_clash(simdjson::dom::object obj,
+                                            ClashScan& scan) {
+    const std::size_t n = obj.size();
+    const std::size_t start = scan.take(n);
+    std::size_t at = start;
+    for (auto member : obj) scan.data[at++] = member.key;
+    scan.used = start;
+    return names_clash(scan.data + start, n);
+}
+
+// The member names of one object that a walk with no guard lists for
+// names_clash, from its first dotted name on.
+struct ObjectNames {
+    ClashScan* scan;
+    NameBits bits = {};
+    std::size_t members = 0;
+    std::size_t start = 0;
+    std::size_t at = 0;
+    bool dotted = false;
+
+    // Notes the member `key` of `obj`, which holds a dot when `dot`.
+    DFTRACER_UTILS_ALWAYS_INLINE void add(simdjson::dom::object obj,
+                                          dstd::StringView key, bool dot) {
+        bits.add(key);
+        if (dot && !dotted) {
+            dotted = true;
+            members = obj.size();
+            if (members <= SIBLING_SCAN_MAX) {
+                start =
+                    at == 0 ? scan->take(members) : list_names(obj, at, *scan);
+                at += start;
+            }
+        }
+        if (dotted && members <= SIBLING_SCAN_MAX) scan->data[at] = key;
+        ++at;
+    }
+
+    // Notes in `scan` whether the names of `obj` may meet. With no dotted
+    // name, only two equal names may, which the bits rule out mostly.
+    DFTRACER_UTILS_ALWAYS_INLINE void finish(simdjson::dom::object obj) {
+        if (!dotted) {
+            if (bits.twice() && !scan->found)
+                scan->found = siblings_clash(obj, *scan);
+            return;
+        }
+        if (members > SIBLING_SCAN_MAX) {
+            if (!scan->found) scan->found = siblings_clash(obj, *scan);
+            return;
+        }
+        scan->used = start;
+        if (!scan->found)
+            scan->found = names_clash(scan->data + start, at - start);
+    }
+};
+
+// The member names of the objects a walk with the guard is inside. A member
+// whose name an earlier member of its object has is skipped: the first member
+// of a name is its value.
+class SiblingNames {
+   public:
+    /// Where the names of an object opened now start.
+    std::size_t open() const { return names_.size(); }
+
+    /// Whether `name` repeats a name of the object opened at `start`; else it
+    /// is noted.
+    bool repeat(std::size_t start, dstd::StringView name) {
+        const std::size_t count = names_.size() - start;
+        const std::uint64_t bit = name_bit(name);
+        const std::uint64_t seen = count > 0 ? bits_.back() : 0;
+        if (count < WIDE) {
+            // Only a name whose bit an earlier sibling set needs a compare.
+            if (seen & bit)
+                for (std::size_t i = start; i < names_.size(); ++i)
+                    if (names_[i] == name) return true;
+        } else {
+            // A wide object looks its names up, so its walk stays linear.
+            if (count == WIDE)
+                for (std::size_t i = start; i < names_.size(); ++i)
+                    wide_.insert({start, names_[i]});
+            if (!wide_.insert({start, name}).second) return true;
+        }
+        names_.push_back(name);
+        bits_.push_back(seen | bit);
+        return false;
+    }
+
+    /// Drops the names of the object opened at `start`.
+    void close(std::size_t start) {
+        if (names_.size() - start >= WIDE)
+            for (std::size_t i = start; i < names_.size(); ++i)
+                wide_.erase({start, names_[i]});
+        names_.resize(start);
+        bits_.resize(start);
+    }
+
+   private:
+    static constexpr std::size_t WIDE = 32;
+    dftracer::utils::dstd::Vector<dstd::StringView> names_;
+    // The name bits of each name's object up to and with it.
+    dftracer::utils::dstd::Vector<std::uint64_t> bits_;
+    dstd::HashSet<dstd::Pair<std::size_t, dstd::StringView>> wide_;
+};
+
+SiblingNames& sibling_names() {
+    static thread_local SiblingNames names;
+    return names;
+}
+
+// The names of one object in `names`, dropped when a walk leaves it, also on
+// a read error.
+struct SiblingScope {
+    SiblingNames* names;
+    std::size_t first;
+
+    explicit SiblingScope(SiblingNames* n)
+        : names(n), first(n ? n->open() : 0) {}
+    ~SiblingScope() {
+        if (names) names->close(first);
+    }
+    SiblingScope(const SiblingScope&) = delete;
+    SiblingScope& operator=(const SiblingScope&) = delete;
+
+    /// Whether `name` repeats a name of the object; false with no `names`.
+    DFTRACER_UTILS_ALWAYS_INLINE bool repeats(dstd::StringView name) const {
+        return names && names->repeat(first, name);
+    }
+};
+
+// FlatKeyGuard::enter and leave, for a walk that may have no guard.
+DFTRACER_UTILS_ALWAYS_INLINE inline std::size_t enter_guard(
+    FlatKeyGuard* keys, dstd::StringView path, std::size_t key_size) {
+    return keys ? keys->enter(path, key_size) : 0;
+}
+DFTRACER_UTILS_ALWAYS_INLINE inline void leave_guard(FlatKeyGuard* keys,
+                                                     std::size_t mark) {
+    if (keys) keys->leave(mark);
+}
+
+// Where a walk with no guard and no DecodeHints lists member names.
+dftracer::utils::dstd::Vector<dstd::StringView>& clash_names() {
+    static thread_local dftracer::utils::dstd::Vector<dstd::StringView> names;
+    return names;
+}
+
+// The value a decoder keeps under each flattened key of the record it reads.
+FlatKeyGuard& flat_key_guard() {
+    static thread_local FlatKeyGuard guard;
+    return guard;
+}
+
+// The most positions of an args object or a record whose keys are remembered.
+constexpr std::size_t MAX_KEY_POSITIONS = 64;
+
+// Whether the first and last sizeof(T) bytes of two `n`-byte keys match.
+template <class T>
+bool same_ends(dstd::StringView first, dstd::StringView second) {
+    const char* const a = first.data();
+    const char* const b = second.data();
+    const std::size_t n = first.size();
+    T a0, a1, b0, b1;
+    std::memcpy(&a0, a, sizeof(T));
+    std::memcpy(&b0, b, sizeof(T));
+    std::memcpy(&a1, a + n - sizeof(T), sizeof(T));
+    std::memcpy(&b1, b + n - sizeof(T), sizeof(T));
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+}
+
+// Two overlapping loads cover a key of up to 16 bytes without a library call.
+bool same_bytes(dstd::StringView first, dstd::StringView second) {
+    const char* const a = first.data();
+    const char* const b = second.data();
+    const std::size_t n = first.size();
+    if (n >= 8) {
+        if (n > 16) return std::memcmp(a, b, n) == 0;
+        return same_ends<std::uint64_t>(first, second);
+    }
+    if (n >= 4) return same_ends<std::uint32_t>(first, second);
+    for (std::size_t i = 0; i < n; ++i)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
+// Keep `key` in `slot` of `slots`, with no id and whether it holds a dot.
+DFTRACER_UTILS_NOINLINE void hold_key(DecodeHints::KeySlots& slots,
+                                      DecodeHints::KeyAt& slot,
+                                      dstd::StringView key) {
+    slot.id = dftracer::utils::dstd::StringIntern::NO_ID;
+    slot.key.assign(key.data(), key.size());
+    slot.dotted = slots.names && dotted_name(key);
+    ++slots.writes;
+}
+
+// Remember `key` in `slot` of `slots` with its id.
+template <class Resolve>
+DFTRACER_UTILS_NOINLINE void remember_key(DecodeHints::KeySlots& slots,
+                                          DecodeHints::KeyAt& slot,
+                                          dstd::StringView key,
+                                          Resolve& resolve) {
+    if (slot.key.size() != key.size() || !same_bytes(slot.key, key))
+        hold_key(slots, slot, key);
+    slot.id = resolve(key);
+}
+
+// Keep `key`, the key at `pos`, in its slot for the next record.
+DFTRACER_UTILS_ALWAYS_INLINE inline void key_seen(DecodeHints::KeySlots& slots,
+                                                  std::size_t pos,
+                                                  dstd::StringView key) {
+    if (pos >= MAX_KEY_POSITIONS) return;
+    if (pos >= slots.at.size()) slots.at.resize(pos + 1);
+    DecodeHints::KeyAt& slot = slots.at[pos];
+    if (slot.key.size() != key.size() || !same_bytes(slot.key, key))
+        hold_key(slots, slot, key);
+}
+
+// The id the previous record had for the same key at `pos`, else
+// `resolve(key)`, which is remembered. With `dotted`, it is set when the key
+// holds a dot.
+template <class Resolve>
+DFTRACER_UTILS_ALWAYS_INLINE inline std::uint32_t key_at(
+    DecodeHints::KeySlots& slots, std::size_t pos, dstd::StringView key,
+    Resolve&& resolve, bool* dotted = nullptr) {
+    if (pos >= MAX_KEY_POSITIONS) {
+        if (dotted && !*dotted) *dotted = dotted_name(key);
+        return resolve(key);
+    }
+    if (pos >= slots.at.size()) slots.at.resize(pos + 1);
+    DecodeHints::KeyAt& slot = slots.at[pos];
+    if (slot.id == dftracer::utils::dstd::StringIntern::NO_ID ||
+        slot.key.size() != key.size() || !same_bytes(slot.key, key))
+        remember_key(slots, slot, key, resolve);
+    if (dotted) *dotted = *dotted || slot.dotted;
+    return slot.id;
+}
+
+// Where a walk of nested values sends its leaves, its guard and its clash
+// scan, passed as one so the walk keeps its arguments in registers.
+struct NestedWalk {
+    dftracer::utils::dstd::StringIntern& intern;
+    FoldEvent& ev;
+    DecodeHints* leaves = nullptr;
+    FlatKeyGuard* keys = nullptr;
+    ClashScan* clash = nullptr;
+    // With `slots`, the id of the leaf at place `*at` of the walk is kept
+    // there for the next record.
+    DecodeHints::KeySlots* slots = nullptr;
+    std::size_t* at = nullptr;
+
+    std::uint32_t leaf_id(dstd::StringView path) const {
+        if (!slots) return intern.get_or_insert(path);
+        return key_at(*slots, (*at)++, path, [&](dstd::StringView k) {
+            return intern.get_or_insert(k);
+        });
+    }
+};
+
+// The path of a member or element below `path`, as event.h flatten_arg names
+// it. Each returns the length to cut `path` back to.
+std::size_t enter_key(dstd::String& path, dstd::StringView key) {
+    const std::size_t base = path.size();
+    path.push_back('.');
+    path.append(key);
+    return base;
+}
+
+std::size_t enter_index(dstd::String& path, std::size_t index) {
+    const std::size_t base = path.size();
+    path.push_back('.');
+    dftracer::utils::trace::detail::append_index(path, index);
+    return base;
+}
+
+// Walk `v` to every scalar, null or empty container below it, each to `Leaf`
+// with its dotted path (a.b.c, a.0.b); `path` is a reused buffer with the
+// member's path, and its last `member` bytes name the member that holds `v`.
+// With `clash`, it is set when an object below may hold meeting keys.
+template <auto Leaf>
+void walk_nested(const NestedWalk& w, dstd::String& path,
+                 simdjson::dom::element v,
+                 std::size_t member = FlatKeyGuard::NO_MEMBER) {
+    FlatKeyGuard* const keys = w.keys;
+    ClashScan* const clash = w.clash;
+    const bool step = keys && member != FlatKeyGuard::NO_MEMBER;
     simdjson::dom::object obj;
     if (v.get_object().get(obj) == simdjson::SUCCESS && obj.size() > 0) {
+        const std::size_t mark = step ? keys->enter(path, member) : 0;
+        ObjectNames names{clash};
+        SiblingNames* const siblings = keys ? &sibling_names() : nullptr;
+        const std::size_t first = siblings ? siblings->open() : 0;
         for (auto kv : obj) {
-            const std::size_t base = path.size();
-            if (base) path.push_back('.');
-            path.append(kv.key);
-            enumerate_leaves(path, kv.value, intern, ev);
+            if (clash)
+                names.add(obj, kv.key, !names.dotted && dotted_name(kv.key));
+            if (siblings && siblings->repeat(first, kv.key)) continue;
+            const std::size_t base = enter_key(path, kv.key);
+            walk_nested<Leaf>(w, path, kv.value, kv.key.size());
             path.resize(base);
         }
+        if (siblings) siblings->close(first);
+        if (step) keys->leave(mark);
+        if (clash) names.finish(obj);
         return;
     }
     simdjson::dom::array arr;
     if (v.get_array().get(arr) == simdjson::SUCCESS && arr.size() > 0) {
+        const std::size_t mark = step ? keys->enter(path, member) : 0;
         std::size_t i = 0;
         for (auto el : arr) {
-            const std::size_t base = path.size();
-            if (base) path.push_back('.');
-            dftracer::utils::trace::detail::append_index(path, i++);
-            enumerate_leaves(path, el, intern, ev);
+            const std::size_t base = enter_index(path, i++);
+            walk_nested<Leaf>(w, path, el);
             path.resize(base);
         }
+        if (step) keys->leave(mark);
         return;
     }
-    if (!path.empty())
-        ev.schema_leaves.emplace_back(intern_leaf_path(intern, path),
-                                      leaf_type_tag(v));
+    Leaf(w, path, v, member);
+}
+
+// walk_nested into ev.schema_leaves. With `keys`, a leaf no decode keeps is
+// left out.
+DFTRACER_UTILS_ALWAYS_INLINE inline void schema_leaf(const NestedWalk& w,
+                                                     dstd::StringView path,
+                                                     simdjson::dom::element v,
+                                                     std::size_t member) {
+    if (path.empty()) return;
+    const std::uint32_t id = intern_leaf_path(w.intern, path);
+    if (w.keys && !w.keys->admit_member(w.ev, id, path, member)) return;
+    if (w.keys) w.keys->note_leaf(w.ev.schema_leaves.size());
+    w.ev.schema_leaves.emplace_back(id, leaf_type_tag(v));
+}
+
+// The leaves a schema walk keeps, one per flattened key, while a decoder's
+// own guard is in use.
+FlatKeyGuard& flat_leaf_guard() {
+    static thread_local FlatKeyGuard guard;
+    return guard;
+}
+
+// The leaf of the top-level scalar member `key`, at `id`, unless `keys` keeps
+// another value of its flattened key.
+void top_leaf(FoldEvent& ev, FlatKeyGuard* keys, std::uint32_t id,
+              dstd::StringView key, simdjson::dom::element v) {
+    if (keys && !keys->admit_member(ev, id, key, key.size())) return;
+    if (keys) keys->note_leaf(ev.schema_leaves.size());
+    ev.schema_leaves.emplace_back(id, leaf_type_tag(v));
 }
 
 std::uint32_t arg_leaf_id(DecodeHints& h,
@@ -228,28 +841,18 @@ bool is_axis_key(dstd::StringView k, bool skip_args) {
     }
 }
 
-void append_arg_leaf(FoldEvent& ev, std::uint32_t key_id, dstd::StringView key,
-                     simdjson::dom::element v, Ids& ids, DecodeHints* leaves) {
+// The value of the member whose name is the last `member` bytes of `key`.
+DFTRACER_UTILS_ALWAYS_INLINE inline void append_arg_leaf(
+    FoldEvent& ev, std::uint32_t key_id, dstd::StringView key,
+    simdjson::dom::element v, Ids& ids, DecodeHints* leaves,
+    FlatKeyGuard* keys = nullptr,
+    std::size_t member = FlatKeyGuard::NO_MEMBER) {
+    if (keys && !keys->admit_member(ev, key_id, key, member)) return;
     append_scalar_arg(ev.args, ev.specials, key_id, v, ids);
-    if (leaves)
-        ev.schema_leaves.emplace_back(
-            arg_leaf_id(*leaves, ids.intern, key_id, key), leaf_type_tag(v));
-}
-
-// The path of a member or element below `path`, as event.h flatten_arg names
-// it. Each returns the length to cut `path` back to.
-std::size_t enter_key(dstd::String& path, dstd::StringView key) {
-    const std::size_t base = path.size();
-    path.push_back('.');
-    path.append(key);
-    return base;
-}
-
-std::size_t enter_index(dstd::String& path, std::size_t index) {
-    const std::size_t base = path.size();
-    path.push_back('.');
-    dftracer::utils::trace::detail::append_index(path, index);
-    return base;
+    if (!leaves) return;
+    if (keys) keys->note_leaf(ev.schema_leaves.size());
+    ev.schema_leaves.emplace_back(arg_leaf_id(*leaves, ids.intern, key_id, key),
+                                  leaf_type_tag(v));
 }
 
 // The fixed fields of `ev` from `s`, which holds phase, pid, tid, ts, dur,
@@ -262,6 +865,7 @@ void set_fold_scalars(FoldEvent& ev, const Scalars& s, Ids& ids) {
     ev.ts = s.ts;
     ev.dur = s.dur;
     ev.has_dur = s.has_dur;
+    ev.loose = s.loose;
     if (!s.cat.empty()) ev.cat_id = ids.get_or_insert(s.cat);
     if (!s.name.empty()) ev.name_id = ids.get_or_insert(s.name);
 }
@@ -284,38 +888,21 @@ void set_fold_scalars(FoldEvent& ev, const Scalars& s, Ids& ids,
     ev.ts = s.ts;
     ev.dur = s.dur;
     ev.has_dur = s.has_dur;
+    ev.loose = s.loose;
     if (!s.cat.empty() && !(head.done && head.cat == s.cat))
         ev.cat_id = ids.get_or_insert(s.cat);
     if (!s.name.empty() && !(head.done && head.name == s.name))
         ev.name_id = ids.get_or_insert(s.name);
 }
 
-// Flatten a nested arg into dotted scalar keys named as event.h flatten_arg
-// names them: objects "a.b", arrays "a.0". `path` holds the key so far.
-void flatten_nested_arg(dstd::String& path, simdjson::dom::element v,
-                        dftracer::utils::dstd::StringIntern& intern,
-                        FoldEvent& ev, DecodeHints* leaves = nullptr) {
-    simdjson::dom::object obj;
-    if (v.get_object().get(obj) == simdjson::SUCCESS && obj.size() > 0) {
-        for (auto kv : obj) {
-            const std::size_t base = enter_key(path, kv.key);
-            flatten_nested_arg(path, kv.value, intern, ev, leaves);
-            path.resize(base);
-        }
-        return;
-    }
-    simdjson::dom::array arr;
-    if (v.get_array().get(arr) == simdjson::SUCCESS && arr.size() > 0) {
-        std::size_t i = 0;
-        for (auto el : arr) {
-            const std::size_t base = enter_index(path, i++);
-            flatten_nested_arg(path, el, intern, ev, leaves);
-            path.resize(base);
-        }
-        return;
-    }
-    Ids ids{intern, nullptr};
-    append_arg_leaf(ev, intern.get_or_insert(path), path, v, ids, leaves);
+// walk_nested into scalar args, keyed as event.h flatten_arg names them.
+DFTRACER_UTILS_ALWAYS_INLINE inline void nested_arg(const NestedWalk& w,
+                                                    dstd::StringView path,
+                                                    simdjson::dom::element v,
+                                                    std::size_t member) {
+    Ids ids{w.intern, nullptr};
+    append_arg_leaf(w.ev, w.leaf_id(path), path, v, ids, w.leaves, w.keys,
+                    member);
 }
 
 }  // namespace
@@ -323,7 +910,7 @@ void flatten_nested_arg(dstd::String& path, simdjson::dom::element v,
 void flatten_container(FoldEvent& ev, dstd::String path,
                        simdjson::dom::element v,
                        dftracer::utils::dstd::StringIntern& intern) {
-    flatten_nested_arg(path, v, intern, ev);
+    walk_nested<nested_arg>(NestedWalk{intern, ev}, path, v);
 }
 
 namespace {
@@ -354,7 +941,8 @@ void insert_leaf(JsonNode& root, dstd::StringView rel, dstd::String text) {
     n->leaf = std::move(text);
 }
 
-// Members keyed 0..n-1 form an array, anything else an object.
+// Members keyed 0..n-1 form an array, anything else an object. The keys are
+// distinct canonical indexes, so each item slot is set once.
 void put_node(dstd::String& out, const JsonNode& n) {
     if (n.is_leaf) {
         out += n.leaf;
@@ -363,12 +951,12 @@ void put_node(dstd::String& out, const JsonNode& n) {
     dstd::Vector<const JsonNode*> items(n.kids.size(), nullptr);
     bool array = true;
     for (const auto& [k, kid] : n.kids) {
-        const dstd::Optional<std::size_t> at = dstd::from_chars<std::size_t>(k);
-        if (!at || *at >= items.size()) {
+        std::size_t at = 0;
+        if (!json::detail::read_digit_key(k, at) || at >= items.size()) {
             array = false;
             break;
         }
-        items[*at] = &kid;
+        items[at] = &kid;
     }
     if (array) {
         out += '[';
@@ -445,7 +1033,7 @@ bool is_json_text(FoldEvent::Special s) {
 
 }  // namespace
 
-dstd::Optional<duql::Cell> container_cell(
+dstd::Optional<dstd::String> container_text(
     const FoldEvent& ev, const dftracer::utils::dstd::StringIntern& intern,
     dstd::StringView path) {
     const dstd::StringView bare = common::strip_args_prefix(path);
@@ -474,12 +1062,20 @@ dstd::Optional<duql::Cell> container_cell(
         if (!root.kids.empty()) {
             dstd::String text;
             put_node(text, root);
-            const bool array = text.front() == '[';
-            return duql::Cell::json(
-                dftracer::utils::json::canonical_json_text(text), array);
+            return text;
         }
     }
     return dstd::nullopt;
+}
+
+dstd::Optional<duql::Cell> container_cell(
+    const FoldEvent& ev, const dftracer::utils::dstd::StringIntern& intern,
+    dstd::StringView path) {
+    dstd::Optional<dstd::String> text = container_text(ev, intern, path);
+    if (!text) return dstd::nullopt;
+    const bool array = text->front() == '[';
+    return duql::Cell::json(dftracer::utils::json::canonical_json_text(*text),
+                            array);
 }
 
 void FoldPortBus::publish(std::uint64_t key, const void* data,
@@ -507,11 +1103,17 @@ void FoldPortBus::clear() {
     frame.reset();
 }
 
+namespace {
+void build_args(FoldEvent& ev, simdjson::dom::object args, Ids& ids,
+                bool needs_args, DecodeHints* leaves, DecodeHints& hints);
+}  // namespace
+
 void build_fold_event_into(FoldEvent& ev, const DFTracerEvent& scalars,
                            simdjson::dom::element args, bool has_args,
                            dftracer::utils::dstd::StringIntern& intern,
                            bool needs_args, DecodeHints* leaves,
-                           dftracer::utils::dstd::InternCache* cache) {
+                           dftracer::utils::dstd::InternCache* cache,
+                           DecodeHints* hints) {
     if (!needs_args) leaves = nullptr;
     Ids ids{intern, cache};
     reset_fold_event(ev);
@@ -523,41 +1125,83 @@ void build_fold_event_into(FoldEvent& ev, const DFTracerEvent& scalars,
     // so they are always harvested; the rest only when a fold asks.
     simdjson::dom::object members;
     if (args.get_object().get(members)) return;
-    for (auto field : members) {
-        dstd::StringView key = field.key;
-        if (key == "fhash" || key == "hhash") {
-            const std::uint32_t id = intern_string(ids, field.value);
-            (key == "fhash" ? ev.fhash_id : ev.hhash_id) = id;
-            if (leaves)
-                ev.schema_leaves.emplace_back(
-                    arg_leaf_id(*leaves, intern, ids.get_or_insert(key), key),
-                    leaf_type_tag(field.value));
-        } else if (needs_args) {
-            const simdjson::dom::element v = field.value;
-            switch (v.type()) {
-                case simdjson::dom::element_type::OBJECT:
-                case simdjson::dom::element_type::ARRAY: {
-                    dstd::String path(key);
-                    flatten_nested_arg(path, v, intern, ev, leaves);
-                    break;
+    if (hints) {
+        build_args(ev, members, ids, needs_args, leaves, *hints);
+        return;
+    }
+    // A walk with no guard notes in `scan` an object whose members' flattened
+    // keys may meet, so the args are walked again with the guard.
+    ClashScan scan{nullptr, &clash_names};
+    const auto walk = [&](auto guarded) {
+        FlatKeyGuard* const keys =
+            decltype(guarded)::value ? &flat_key_guard() : nullptr;
+        ClashScan* const meet = keys ? nullptr : &scan;
+        if (keys) keys->clear(intern);
+        bool dotted = false;
+        NameBits bits;
+        SiblingNames* const siblings = keys ? &sibling_names() : nullptr;
+        const std::size_t first = siblings ? siblings->open() : 0;
+        bool lanes[2] = {false, false};
+        for (auto field : members) {
+            dstd::StringView key = field.key;
+            if (!keys && !dotted) dotted = dotted_name(key);
+            if (!keys) bits.add(key);
+            if (siblings && siblings->repeat(first, key)) continue;
+            if (key == "fhash" || key == "hhash") {
+                // The first member of a name is its value.
+                bool& seen = lanes[key[0] == 'h'];
+                if (seen) continue;
+                seen = true;
+                const std::uint32_t id = intern_string(ids, field.value);
+                (key == "fhash" ? ev.fhash_id : ev.hhash_id) = id;
+                if (leaves)
+                    ev.schema_leaves.emplace_back(
+                        arg_leaf_id(*leaves, intern, ids.get_or_insert(key),
+                                    key),
+                        leaf_type_tag(field.value));
+            } else if (needs_args) {
+                const simdjson::dom::element v = field.value;
+                switch (v.type()) {
+                    case simdjson::dom::element_type::OBJECT:
+                    case simdjson::dom::element_type::ARRAY: {
+                        dstd::String path(key);
+                        walk_nested<nested_arg>(
+                            NestedWalk{intern, ev, leaves, keys, meet}, path, v,
+                            key.size());
+                        break;
+                    }
+                    default:
+                        append_arg_leaf(ev, ids.get_or_insert(key), key, v, ids,
+                                        leaves, keys, key.size());
                 }
-                default:
-                    append_arg_leaf(ev, ids.get_or_insert(key), key, v, ids,
-                                    leaves);
             }
         }
-    }
+        if (siblings) siblings->close(first);
+        if (keys) {
+            keys->finish(ev);
+            return;
+        }
+        if (needs_args && (dotted || bits.twice()) && !scan.found)
+            scan.found = siblings_clash(members, scan);
+    };
+    walk(Guarded<false>{});
+    if (!scan.found) return;
+    ev.args.clear();
+    ev.specials.clear();
+    ev.schema_leaves.clear();
+    walk_guarded(walk);
 }
 
 void extract_fold_event_into(FoldEvent& ev, simdjson::dom::element root,
                              dftracer::utils::dstd::StringIntern& intern,
                              bool needs_args,
                              const dstd::Vector<dstd::String>* extra_fields,
-                             bool capture_schema, DecodeHints* hints) {
+                             bool capture_schema, DecodeHints* hints,
+                             dstd::StringView line) {
     DFTracerEvent scalars;
     simdjson::dom::element args;
     bool has_args = false;
-    if (!DFTracerEvent::parse_scalars(root, scalars, args, has_args)) {
+    if (!DFTracerEvent::parse_scalars(root, scalars, args, has_args, line)) {
         reset_fold_event(ev);
         return;
     }
@@ -566,7 +1210,7 @@ void extract_fold_event_into(FoldEvent& ev, simdjson::dom::element root,
             ? hints
             : nullptr;
     build_fold_event_into(ev, scalars, args, has_args, intern, needs_args,
-                          leaves);
+                          leaves, nullptr, hints);
     if (extra_fields)
         for (const auto& name : *extra_fields)
             capture_extra_field(ev, root, intern, name);
@@ -589,6 +1233,7 @@ struct FoldScalars {
     std::uint64_t ts = 0;
     std::uint64_t dur = 0;
     bool has_dur = false;
+    std::uint8_t loose = 0;
     dstd::StringView cat;
     dstd::StringView name;
 };
@@ -665,7 +1310,8 @@ bool is_key(dstd::StringView key, const char (&name)[N]) {
 
 enum class Field : std::uint8_t { Used, Ignored, Error };
 
-// Reads an unsigned integer field. Anything else is Ignored and leaves `out`.
+// Reads an unsigned integer field, in any spelling of its value such as 7.7e1.
+// Anything else is Ignored and leaves `out`.
 Field read_unsigned(OnDemandValue& v, std::uint64_t& out) {
     // A failed get_uint64 leaves the value unread for the general path below.
     std::uint64_t plain;
@@ -687,7 +1333,18 @@ Field read_unsigned(OnDemandValue& v, std::uint64_t& out) {
         out = n.u;
         return Field::Used;
     }
+    if (n.kind == Number::Kind::Double && whole_unsigned(v, out))
+        return Field::Used;
     return Field::Ignored;
+}
+
+// As read_unsigned, marking `axis` loose on a value it ignores. False on a
+// read error.
+bool read_axis(OnDemandValue& v, std::uint64_t& out, std::uint8_t& loose,
+               LooseAxis axis) {
+    const Field read = read_unsigned(v, out);
+    if (read == Field::Ignored) mark_loose(loose, axis);
+    return read != Field::Error;
 }
 
 // A scalar leaf as the DOM classifies it: an integer that fits int64 is Int,
@@ -914,53 +1571,170 @@ bool read_phase_value(OnDemandValue& v, dstd::StringArena& arena,
     return true;
 }
 
-// The most positions of an args object or a record whose keys are remembered.
-constexpr std::size_t MAX_KEY_POSITIONS = 64;
-
-// Whether the first and last sizeof(T) bytes of two `n`-byte keys match.
-template <class T>
-bool same_ends(dstd::StringView first, dstd::StringView second) {
-    const char* const a = first.data();
-    const char* const b = second.data();
-    const std::size_t n = first.size();
-    T a0, a1, b0, b1;
-    std::memcpy(&a0, a, sizeof(T));
-    std::memcpy(&b0, b, sizeof(T));
-    std::memcpy(&a1, a + n - sizeof(T), sizeof(T));
-    std::memcpy(&b1, b + n - sizeof(T), sizeof(T));
-    return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+// Whether the members of `args`, whose keys all went past
+// `hints.arg_key_at`, hold names that may meet, kept in `hints.args_clash`.
+DFTRACER_UTILS_NOINLINE bool remember_args_clash(DecodeHints& hints,
+                                                 simdjson::dom::object args,
+                                                 std::size_t members,
+                                                 ClashScan& scan) {
+    const bool slotted = members <= MAX_KEY_POSITIONS;
+    const bool clash = siblings_clash(args, scan);
+    hints.args_clash = {slotted ? hints.arg_key_at.writes : ~std::uint64_t{0},
+                        members, clash};
+    return clash;
 }
 
-// Two overlapping loads cover a key of up to 16 bytes without a library call.
-bool same_bytes(dstd::StringView first, dstd::StringView second) {
-    const char* const a = first.data();
-    const char* const b = second.data();
-    const std::size_t n = first.size();
-    if (n >= 8) {
-        if (n > 16) return std::memcmp(a, b, n) == 0;
-        return same_ends<std::uint64_t>(first, second);
+// As remember_args_clash, from the memo while the slots hold its names.
+DFTRACER_UTILS_ALWAYS_INLINE inline bool args_clash(DecodeHints& hints,
+                                                    simdjson::dom::object args,
+                                                    ClashScan& scan) {
+    const DecodeHints::ClashMemo& memo = hints.args_clash;
+    const std::size_t members = args.size();
+    if (memo.writes == hints.arg_key_at.writes && memo.members == members)
+        return memo.clash;
+    return remember_args_clash(hints, args, members, scan);
+}
+
+// The args walk of a DFTracer record the DOM parser read, with the slots of
+// `hints`: with `keys`, under the guard; without, noting in `scan` an object
+// whose members' flattened keys may meet.
+DFTRACER_UTILS_ALWAYS_INLINE inline void walk_dom_args(
+    FoldEvent& ev, simdjson::dom::object args, Ids& ids, bool needs_args,
+    DecodeHints* leaves, DecodeHints& hints, FlatKeyGuard* keys,
+    ClashScan& scan) {
+    dftracer::utils::dstd::StringIntern& intern = ids.intern;
+    const auto key_id = [&](dstd::StringView key) {
+        return ids.get_or_insert(key);
+    };
+    ClashScan* const meet = keys ? nullptr : &scan;
+    if (keys) keys->clear(intern);
+    SiblingNames* const siblings = keys ? &sibling_names() : nullptr;
+    const std::size_t first = siblings ? siblings->open() : 0;
+    std::size_t pos = 0;
+    std::size_t nested_at = 0;
+    bool lanes[2] = {false, false};
+    for (auto field : args) {
+        const dstd::StringView key = field.key;
+        const simdjson::dom::element v = field.value;
+        const std::size_t at = pos++;
+        if (siblings && siblings->repeat(first, key)) continue;
+        if (key_is(key, "fhash") || key_is(key, "hhash")) {
+            // The first member of a name is its value; a later one keeps
+            // its slot.
+            bool& seen = lanes[key[0] == 'h'];
+            if (seen) {
+                if (!keys) key_seen(hints.arg_key_at, at, key);
+                continue;
+            }
+            seen = true;
+            const std::uint32_t id = intern_string(ids, v);
+            (key[0] == 'f' ? ev.fhash_id : ev.hhash_id) = id;
+            if (leaves)
+                ev.schema_leaves.emplace_back(
+                    arg_leaf_id(*leaves, intern,
+                                key_at(hints.arg_key_at, at, key, key_id), key),
+                    leaf_type_tag(v));
+            else if (!keys)
+                key_seen(hints.arg_key_at, at, key);
+        } else if (needs_args) {
+            switch (v.type()) {
+                case simdjson::dom::element_type::OBJECT:
+                case simdjson::dom::element_type::ARRAY: {
+                    if (!keys) key_seen(hints.arg_key_at, at, key);
+                    dstd::String nested(key);
+                    walk_nested<nested_arg>(
+                        NestedWalk{intern, ev, leaves, keys, meet,
+                                   &hints.nested_key_at, &nested_at},
+                        nested, v, key.size());
+                    break;
+                }
+                default:
+                    append_arg_leaf(ev,
+                                    key_at(hints.arg_key_at, at, key, key_id),
+                                    key, v, ids, leaves, keys, key.size());
+            }
+        }
     }
-    if (n >= 4) return same_ends<std::uint32_t>(first, second);
-    for (std::size_t i = 0; i < n; ++i)
-        if (a[i] != b[i]) return false;
+    if (siblings) siblings->close(first);
+    if (keys) {
+        keys->finish(ev);
+        return;
+    }
+    // Each member's key went past its slot, so slots unchanged since the
+    // memo hold the memo's names and this object's.
+    if (needs_args && !scan.found) scan.found = args_clash(hints, args, scan);
+}
+
+// walk_dom_args() under the guard, out of line as few records need it.
+DFTRACER_UTILS_NOINLINE void walk_dom_args_guarded(
+    FoldEvent& ev, simdjson::dom::object args, Ids& ids, bool needs_args,
+    DecodeHints* leaves, DecodeHints& hints, ClashScan& scan) {
+    walk_dom_args(ev, args, ids, needs_args, leaves, hints, &hints.keys, scan);
+}
+
+// build_fold_event_into's walk of `args` with `hints`.
+void build_args(FoldEvent& ev, simdjson::dom::object args, Ids& ids,
+                bool needs_args, DecodeHints* leaves, DecodeHints& hints) {
+    ClashScan scan{&hints.walk_names};
+    scan.reuse();
+    walk_dom_args(ev, args, ids, needs_args, leaves, hints, nullptr, scan);
+    if (!scan.found) return;
+    ev.args.clear();
+    ev.specials.clear();
+    ev.schema_leaves.clear();
+    walk_dom_args_guarded(ev, args, ids, needs_args, leaves, hints, scan);
+}
+
+// Pushes the member names of `object`, read again from its start, onto
+// `scan`. False when the object cannot be read.
+DFTRACER_UTILS_NOINLINE bool push_object_names(
+    simdjson::ondemand::object& object, dstd::StringArena& arena,
+    ClashScan& scan) {
+    if (object.reset().error()) return false;
+    for (auto member : object) {
+        simdjson::ondemand::field field;
+        if (std::move(member).get(field)) return false;
+        const auto key = json::detail::read_key(field, arena);
+        if (!key) return false;
+        scan.push(*key);
+    }
     return true;
 }
 
-// The id the previous record had for the same key at `pos`, else
-// `resolve(key)`, which is remembered.
-template <class Resolve>
-std::uint32_t key_at(dftracer::utils::dstd::Vector<DecodeHints::KeyAt>& slots,
-                     std::size_t pos, dstd::StringView key, Resolve&& resolve) {
-    if (pos >= MAX_KEY_POSITIONS) return resolve(key);
-    if (pos >= slots.size()) slots.resize(pos + 1);
-    DecodeHints::KeyAt& slot = slots[pos];
-    if (slot.id != dftracer::utils::dstd::StringIntern::NO_ID &&
-        slot.key.size() == key.size() && same_bytes(slot.key, key))
-        return slot.id;
-    slot.id = resolve(key);
-    slot.key.assign(key.data(), key.size());
-    return slot.id;
+// As remember_args_clash, for an args object read on demand of `members`
+// members whose keys went past `hints.arg_key_at`. The slots hold no names
+// past them, so the names of a larger `object` are read from it again.
+DFTRACER_UTILS_NOINLINE bool remember_slot_clash(
+    DecodeHints& hints, std::size_t members, ClashScan& scan,
+    simdjson::ondemand::object& object, dstd::StringArena& arena) {
+    const std::size_t start = scan.used;
+    const bool slotted = members <= MAX_KEY_POSITIONS;
+    if (slotted) {
+        scan.take(members);
+        for (std::size_t i = 0; i < members; ++i)
+            scan.data[start + i] = hints.arg_key_at.at[i].key;
+    }
+    // An object that cannot be read again takes the guard, which fails too.
+    const bool clash = (!slotted && !push_object_names(object, arena, scan)) ||
+                       names_clash(scan.data + start, scan.used - start);
+    scan.used = start;
+    hints.args_clash = {slotted ? hints.arg_key_at.writes : ~std::uint64_t{0},
+                        members, clash};
+    return clash;
 }
+
+// As remember_slot_clash, from the memo while the slots hold its names.
+DFTRACER_UTILS_ALWAYS_INLINE inline bool slot_args_clash(
+    DecodeHints& hints, std::size_t members, ClashScan& scan,
+    simdjson::ondemand::object& object, dstd::StringArena& arena) {
+    const DecodeHints::ClashMemo& memo = hints.args_clash;
+    if (memo.writes == hints.arg_key_at.writes && memo.members == members)
+        return memo.clash;
+    return remember_slot_clash(hints, members, scan, object, arena);
+}
+
+using enum trace::detail::TopMember;
+using trace::detail::first_member;
 
 // Where a reader without DecodeHints of its own keeps the leaves it defers.
 DecodeHints& scratch_hints() {
@@ -995,17 +1769,21 @@ class OnDemandReader {
     // Whether the walk found a phase, which makes the line an event.
     bool has_event() const { return has_event_; }
 
-    // False on a read error. The last of a repeated top-level key wins, as in
-    // the DOM form; so does the last args object, which discards what an
-    // earlier one added.
+    // False on a read error. The first member of a top-level name is its
+    // value, as in the DOM form.
     bool run(simdjson::ondemand::object& object) {
         FoldScalars s;
         bool has_ph = false;
-        bool has_args = false;
+        std::uint32_t fixed = 0;
         std::size_t top_pos = 0;
+        NameBits top_bits;
         if (schema_) {
             scratch_->deferred.clear();
             scratch_->deferred_text.clear();
+            scratch_->deferred_steps.clear();
+            scratch_->deferred_names.clear();
+            scratch_->deferred_begins.clear();
+            leaf_keys().clear(plain_.intern, FlatKeyGuard::Keys::Leaves);
         }
         for (auto member : object) {
             simdjson::ondemand::field field;
@@ -1019,11 +1797,13 @@ class OnDemandReader {
             switch (key->size()) {
                 case 2:
                     if (is_key(*key, "ph")) {
+                        if (!first_member(fixed, TopPh)) continue;
                         if (!read_phase(v, s.phase)) return false;
                         has_ph = true;
                         leaf = counted = false;
                     } else if (is_key(*key, "ts")) {
-                        if (read_unsigned(v, s.ts) == Field::Error)
+                        if (!first_member(fixed, TopTs)) continue;
+                        if (!read_axis(v, s.ts, s.loose, LooseAxis::Ts))
                             return false;
                         leaf = counted = false;
                     } else if (is_key(*key, "id")) {
@@ -1032,40 +1812,43 @@ class OnDemandReader {
                     break;
                 case 3:
                     if (is_key(*key, "pid")) {
-                        if (read_unsigned(v, s.pid) == Field::Error)
+                        if (!first_member(fixed, TopPid)) continue;
+                        if (!read_axis(v, s.pid, s.loose, LooseAxis::Pid))
                             return false;
                         leaf = counted = false;
                     } else if (is_key(*key, "tid")) {
-                        if (read_unsigned(v, s.tid) == Field::Error)
+                        if (!first_member(fixed, TopTid)) continue;
+                        if (!read_axis(v, s.tid, s.loose, LooseAxis::Tid))
                             return false;
                         leaf = counted = false;
                     } else if (is_key(*key, "cat")) {
+                        if (!first_member(fixed, TopCat)) continue;
                         if (!read_string_field(v, s.cat)) return false;
                     } else if (is_key(*key, "dur")) {
+                        if (!first_member(fixed, TopDur)) continue;
                         std::uint64_t dur;
                         const Field read = read_unsigned(v, dur);
                         if (read == Field::Error) return false;
                         if (read == Field::Used) {
                             s.dur = dur;
                             s.has_dur = true;
+                        } else {
+                            mark_loose(s.loose, LooseAxis::Dur);
                         }
                         leaf = counted = false;
                     }
                     break;
                 case 4:
                     if (is_key(*key, "name")) {
+                        if (!first_member(fixed, TopName)) continue;
                         if (!read_string_field(v, s.name)) return false;
                     } else if (is_key(*key, "args")) {
+                        if (!first_member(fixed, TopArgs)) continue;
                         OnDemandType type;
                         if (v.type().get(type)) return false;
                         in_args = true;
                         if (type != OnDemandType::object) break;
-                        if (has_args) {
-                            discard_args();
-                        } else {
-                            trace::internal::parse_walks::args_walk();
-                        }
-                        has_args = true;
+                        trace::internal::parse_walks::args_walk();
                         if (has_ph) intern_head(s);
                         if (schema_)
                             args_deferred_at_ = scratch_->deferred.size();
@@ -1077,8 +1860,11 @@ class OnDemandReader {
                     break;
             }
             const std::size_t pos = counted ? top_pos++ : 0;
-            if (leaf && !defer_top(*key, v, in_args, pos)) return false;
+            if (!leaf) continue;
+            open_member(*key, top_bits);
+            if (!defer_top(*key, v, in_args, pos)) return false;
         }
+        if (schema_) close_members(0, top_bits);
         if (!has_ph) {
             reset_fold_event(ev_);
             return true;
@@ -1093,10 +1879,12 @@ class OnDemandReader {
     // together in one walk of the root and one of args; a name the walk cannot
     // settle on its own is resolved alone, reading `event` from its start
     // again. False on a read error.
-    bool capture_all(json::Value& event, dstd::Span<const dstd::String> names) {
+    DFTRACER_UTILS_NOINLINE bool capture_all(
+        json::Value& event, dstd::Span<const dstd::String> names) {
         for (std::size_t from = 0; from < names.size(); from += BATCH) {
             const std::size_t count = std::min(BATCH, names.size() - from);
-            if (!capture_batch(event, names.data() + from, count)) return false;
+            if (!capture_batch(event, names.data() + from, count, from))
+                return false;
         }
         return true;
     }
@@ -1127,101 +1915,43 @@ class OnDemandReader {
         return Step::Missing;
     }
 
-    Step element_at(OnDemandValue& array_value, std::size_t index,
-                    OnDemandValue& out) {
-        simdjson::ondemand::array array;
-        if (array_value.get_array().get(array)) return Step::Error;
-        const simdjson::error_code code = array.at(index).get(out);
-        if (code == simdjson::INDEX_OUT_OF_BOUNDS) return Step::Missing;
-        return code ? Step::Error : Step::Found;
-    }
-
-    // The value at `path` below `start`, as JsonValue::at resolves it. With
-    // `start_object`, the object cursor of `start` is kept there when the
-    // first step opens it, and `opened` says so, so the caller can search it
-    // again.
-    Step resolve(OnDemandValue start, dstd::CStringView path,
+    // The value at `path` below `start`, as JsonValue::at_column resolves
+    // it. With `start_object`, the object cursor of `start` is kept there
+    // when the first step opens it, and `opened` says so, so the caller can
+    // search it again. A `rest` path is the tail after a first key: its
+    // leading dot only ends that key.
+    Step resolve(OnDemandValue start, dstd::CStringView path, std::size_t id,
                  OnDemandValue& out,
                  simdjson::ondemand::object* start_object = nullptr,
-                 bool* opened = nullptr) {
-        OnDemandValue current = start;
-        bool at_start = true;
-        const char* p = path.c_str();
-        while (*p) {
-            if (*p == '.') {
-                ++p;
-                continue;
-            }
-            OnDemandType type;
-            if (current.type().get(type) || type == OnDemandType::unknown)
-                return Step::Error;
-            OnDemandValue next;
-            if (*p == '[') {
-                ++p;
-                std::size_t index = 0;
-                bool any = false;
-                while (*p >= '0' && *p <= '9') {
-                    index = index * 10 + static_cast<std::size_t>(*p - '0');
-                    ++p;
-                    any = true;
-                }
-                if (*p == ']') ++p;
-                if (!any || type != OnDemandType::array) return Step::Missing;
-                const Step step = element_at(current, index, next);
-                if (step != Step::Found) return step;
-                current = next;
-                at_start = false;
-                continue;
-            }
-            const char* const begin = p;
-            while (*p && *p != '.' && *p != '[') ++p;
-            const dstd::StringView key(begin,
-                                       static_cast<std::size_t>(p - begin));
-            Step step = Step::Missing;
-            if (type == OnDemandType::object) {
-                simdjson::ondemand::object local;
-                simdjson::ondemand::object& object =
-                    at_start && start_object ? *start_object : local;
-                if (current.get_object().get(object)) return Step::Error;
-                if (at_start && opened) *opened = true;
-                step = find_key(object, key, next);
-                if (step == Step::Missing && *p == '.') {
-                    const char* run_end = p;
-                    while (*run_end && *run_end != '[') ++run_end;
-                    for (const char* end = run_end; end > p;) {
-                        if (object.reset().error()) return Step::Error;
-                        step = find_key(
-                            object,
-                            dstd::StringView(
-                                begin, static_cast<std::size_t>(end - begin)),
-                            next);
-                        if (step == Step::Found) {
-                            p = end;
-                            break;
-                        }
-                        if (step == Step::Error) return step;
-                        --end;
-                        while (end > p && *end != '.') --end;
-                    }
-                }
-            } else if (type == OnDemandType::array) {
-                bool digits = !key.empty();
-                std::size_t index = 0;
-                for (char c : key) {
-                    if (c < '0' || c > '9') {
-                        digits = false;
-                        break;
-                    }
-                    index = index * 10 + static_cast<std::size_t>(c - '0');
-                }
-                if (digits) step = element_at(current, index, next);
-            }
-            if (step != Step::Found) return step;
-            current = next;
-            at_start = false;
+                 bool* opened = nullptr, bool rest = false) {
+        if (path.empty()) {
+            out = start;
+            return Step::Found;
         }
-        out = current;
-        return Step::Found;
+        const bool plain = json::detail::plain_key(path.view());
+        const json::detail::PathKey whole{0, path.size()};
+        dstd::StringView joined = path.view();
+        dstd::Span<const json::detail::PathKey> keys(&whole, 1);
+        if (!plain) {
+            const JoinedPath& j = joined_path(path.view(), rest, id);
+            if (!j.ok) return Step::Missing;
+            joined = j.joined;
+            keys = j.keys;
+        }
+        auto name = [&](simdjson::ondemand::field& field) {
+            return json::detail::read_key(field, arena_);
+        };
+        json::detail::OnDemandPathWalk walk(joined, keys, name,
+                                            pending_scratch());
+        switch (walk.descend(start, 0, out, start_object, opened)) {
+            case json::detail::WalkStep::Found:
+                return Step::Found;
+            case json::detail::WalkStep::Missing:
+                return Step::Missing;
+            case json::detail::WalkStep::Error:
+                break;
+        }
+        return Step::Error;
     }
 
     static constexpr std::size_t BATCH = 32;
@@ -1238,7 +1968,6 @@ class OnDemandReader {
         const dstd::String* name = nullptr;
         dstd::CStringView path;
         std::size_t seg_size = 0;
-        std::size_t run_size = 0;
         dstd::CStringView path_after_segment() const {
             return dstd::CStringView::unchecked(path.view().substr(seg_size));
         }
@@ -1253,6 +1982,7 @@ class OnDemandReader {
         bool root_flat = false;
         bool args_flat = false;
         bool in_args = false;
+        bool whole_at_root = false;
         Chunk root;
         Chunk args;
         Chunk whole;
@@ -1266,6 +1996,9 @@ class OnDemandReader {
     // The capture of `found` under `name`, appended to the sink.
     bool emit_found(OnDemandValue& found, dstd::StringView name,
                     bool schema_field) {
+        // Events hold flattened keys, so the capture is stored under the key
+        // `name` spells, as capture_extra_field does.
+        name = common::flat_key_view(name, emit_scratch());
         const std::uint32_t key_id = ids_.get_or_insert(name);
         auto& into = schema_field ? out_->top_fields : out_->args;
         OnDemandType type;
@@ -1275,7 +2008,7 @@ class OnDemandReader {
             type == OnDemandType::object || type == OnDemandType::array;
         if (container && !schema_field) {
             path_.assign(name);
-            return flatten(found, type);
+            return flatten<Walk::Plain>(found, type);
         }
         if (container) {
             bool empty;
@@ -1320,15 +2053,18 @@ class OnDemandReader {
         return ok;
     }
 
-    // Where JsonValue::at and the args fallback put `name`, for a name resolved
-    // alone, on the line read from its start.
-    Step locate(json::Value& event, dstd::CStringView name, bool schema_field,
-                OnDemandValue& found) {
+    // Where JsonValue::at_column and the args fallback put `name`, for a name
+    // resolved alone, on the line read from its start. `at_root` says whether
+    // the event root holds it.
+    Step locate(json::Value& event, dstd::CStringView name, std::size_t id,
+                bool schema_field, OnDemandValue& found, bool& at_root) {
         OnDemandValue root;
         if (!open(event, root)) return Step::Error;
         simdjson::ondemand::object root_object;
         bool opened = false;
-        Step step = resolve(root, name.c_str(), found, &root_object, &opened);
+        Step step =
+            resolve(root, name.c_str(), id, found, &root_object, &opened);
+        at_root = step == Step::Found;
         if (step == Step::Missing && !schema_field &&
             !dftracer::utils::common::has_args_prefix(name)) {
             OnDemandValue args;
@@ -1339,18 +2075,31 @@ class OnDemandReader {
                 return Step::Error;
             }
             step = find_key(root_object, "args", args);
-            if (step == Step::Found) step = resolve(args, name.c_str(), found);
+            if (step == Step::Found)
+                step = resolve(args, name.c_str(), id, found);
         }
         return step;
     }
 
     // Whether `key` is a longer dotted key that JsonValue::at would try for
-    // the name of `slot` when its first segment is missing.
+    // the name of `slot`: its first keys joined by dots, a list step `[n]`
+    // read as `.n`.
     static bool dotted_candidate(const Slot& slot, dstd::StringView key) {
-        return key.size() > slot.seg_size && key.size() <= slot.run_size &&
-               std::memcmp(slot.path.c_str(), key.data(), key.size()) == 0 &&
-               (key.size() == slot.run_size ||
-                slot.path.c_str()[key.size()] == '.');
+        if (key.size() <= slot.seg_size) return false;
+        const char* p = slot.path.c_str();
+        std::size_t k = 0;
+        while (*p && k < key.size()) {
+            if (*p == '[') {
+                if (key[k++] != '.') return false;
+                ++p;
+                while (*p >= '0' && *p <= '9' && k < key.size())
+                    if (key[k++] != *p++) return false;
+                if (*p == ']') ++p;
+                continue;
+            }
+            if (key[k++] != *p++) return false;
+        }
+        return k == key.size() && (*p == '\0' || *p == '.' || *p == '[');
     }
 
     static bool is_seg(const Slot& slot, dstd::StringView key) {
@@ -1405,8 +2154,11 @@ class OnDemandReader {
                     --open;
                     OnDemandValue found;
                     const Step step =
-                        resolve(child, slot.path_after_segment(), found);
+                        resolve(child, slot.path_after_segment(), first_id_ + i,
+                                found, nullptr, nullptr, true);
                     if (step == Step::Error) return false;
+                    // A longer dotted member may hold it.
+                    if (step == Step::Missing) slot.merged = false;
                     if (step == Step::Found &&
                         !emit_chunk(found, slot, slot.args))
                         return false;
@@ -1431,7 +2183,9 @@ class OnDemandReader {
     }
 
     bool capture_batch(json::Value& event, const dstd::String* names,
-                       std::size_t n) {
+                       std::size_t n, std::size_t first_id) {
+        // The place of names[0] in the capture list, which keys the path joins.
+        first_id_ = first_id;
         Slot slots[BATCH];
         FoldEvent& scratch = capture_scratch();
         scratch.args.clear();
@@ -1450,9 +2204,10 @@ class OnDemandReader {
             const char* p = slot.path.c_str();
             while (*p && *p != '.' && *p != '[') ++p;
             slot.seg_size = static_cast<std::size_t>(p - slot.path.c_str());
-            while (*p && *p != '[') ++p;
-            slot.run_size = static_cast<std::size_t>(p - slot.path.c_str());
-            slot.merged = slot.seg_size > 0;
+            // The merged walks compare member names with the path bytes, so a
+            // name with an escape is walked alone.
+            slot.merged =
+                slot.seg_size > 0 && names[i].find('\\') == dstd::String::npos;
         }
         std::size_t merged = 0;
         for (std::size_t i = 0; i < n; ++i) {
@@ -1487,9 +2242,11 @@ class OnDemandReader {
                     if (is_seg(slot, key)) {
                         slot.root_done = true;
                         OnDemandValue found;
-                        const Step step =
-                            resolve(child, slot.path_after_segment(), found);
+                        const Step step = resolve(
+                            child, slot.path_after_segment(), first_id_ + i,
+                            found, nullptr, nullptr, true);
                         if (step == Step::Error) return false;
+                        if (step == Step::Missing) slot.merged = false;
                         if (step == Step::Found) {
                             slot.root_found = true;
                             if (!emit_chunk(found, slot, slot.root))
@@ -1517,7 +2274,8 @@ class OnDemandReader {
             if (slot.merged) continue;
             OnDemandValue found;
             const Step step =
-                locate(event, *slot.name, slot.schema_field, found);
+                locate(event, *slot.name, first_id_ + i, slot.schema_field,
+                       found, slot.whole_at_root);
             if (step == Step::Error) return false;
             if (step == Step::Found && !emit_chunk(found, slot, slot.whole))
                 return false;
@@ -1528,15 +2286,13 @@ class OnDemandReader {
                                  : slot.root_found ? slot.root
                                                    : slot.args;
             if (!chunk.valid) continue;
-            const std::uint32_t key_id = ids_.get_or_insert(*slot.name);
-            auto& into = slot.schema_field ? ev_.top_fields : ev_.args;
-            bool present = false;
-            for (const auto& [k, existing] : into)
-                present = present || k == key_id;
-            for (const auto& special : ev_.specials)
-                present = present || (special.key == key_id &&
-                                      special.top == slot.schema_field);
-            if (present) continue;
+            if (!take_capture_key(
+                    ev_,
+                    ids_.get_or_insert(
+                        common::flat_key_view(*slot.name, cand_scratch())),
+                    slot.schema_field, *slot.name,
+                    slot.merged ? slot.root_found : slot.whole_at_root))
+                continue;
             for (std::uint32_t k = chunk.args0; k < chunk.args1; ++k)
                 ev_.args.push_back(scratch.args[k]);
             for (std::uint32_t k = chunk.top0; k < chunk.top1; ++k)
@@ -1556,7 +2312,7 @@ class OnDemandReader {
         return true;
     }
 
-    // A string field keeps its last string value; another type leaves it.
+    // A string field reads a string value; another type leaves it unset.
     bool read_string_field(OnDemandValue& v, dstd::StringView& out) {
         OnDemandType type;
         if (v.type().get(type) || type == OnDemandType::unknown) return false;
@@ -1567,50 +2323,162 @@ class OnDemandReader {
         return read_phase_value(v, arena_, out);
     }
 
-    void discard_args() {
-        // The DOM form lists the leaves of an args object that a later one
-        // replaces among the top-level ones when the later one has none.
-        if (!ev_.schema_leaves.empty()) {
-            dstd::Vector<DecodeHints::DeferredLeaf> listed;
-            for (const auto& [id, tag] : ev_.schema_leaves) {
-                DecodeHints::DeferredLeaf leaf;
-                leaf.id = id;
-                leaf.tag = tag;
-                leaf.resolved = true;
-                leaf.in_args = true;
-                listed.push_back(leaf);
-            }
-            auto& deferred = scratch_->deferred;
-            deferred.insert(deferred.begin() + args_deferred_at_,
-                            listed.begin(), listed.end());
-        }
-        ev_.args.clear();
-        ev_.specials.clear();
-        ev_.schema_leaves.clear();
-        args_walked_ = false;
-        ev_.fhash_id = dftracer::utils::dstd::StringIntern::NO_ID;
-        ev_.hhash_id = dftracer::utils::dstd::StringIntern::NO_ID;
-    }
+    // How a read of the args treats flattened keys that meet: not at all, by
+    // noting the member names for a check (the top-level ones in the key slots
+    // of the hints with `Slots`), or with the guard.
+    enum class Walk : std::uint8_t { Plain, Scan, Slots, Guarded };
+
+    // What the event holds before its args are read.
+    struct ArgsMark {
+        std::size_t args;
+        std::size_t specials;
+        std::size_t leaves;
+        std::size_t deferred;
+        std::size_t deferred_text;
+        std::size_t deferred_steps;
+        std::uint32_t fhash_id;
+        std::uint32_t hhash_id;
+        bool args_walked;
+    };
 
     // fhash/hhash are group dimensions even for folds that want no other args,
     // so they are always harvested; the rest only when a fold asks.
     bool read_args(OnDemandValue& args) {
         simdjson::ondemand::object object;
         if (args.get_object().get(object)) return false;
+        // Only the args a fold or a schema reads can hold two values of one
+        // flattened key. A first walk with no guard notes whether they may;
+        // only then are the args read again with the guard.
+        if (!needs_args_ && !schema_)
+            return read_arg_members<Walk::Plain>(object);
+        const ArgsMark mark = mark_args();
+        ClashScan scan{hints_ ? &hints_->walk_names : nullptr, &clash_names};
+        clash_ = &scan.reuse();
+        const bool ok = hints_ && needs_args_
+                            ? read_arg_members<Walk::Slots>(object)
+                            : read_arg_members<Walk::Scan>(object);
+        clash_ = nullptr;
+        if (!ok || !scan.found) return ok;
+        return read_args_guarded(object, mark);
+    }
+
+    // Reads the args again with the guard, after taking out what the first
+    // read added.
+    DFTRACER_UTILS_NOINLINE bool read_args_guarded(
+        simdjson::ondemand::object& object, const ArgsMark& mark) {
+        trace::internal::parse_walks::guard_walk();
+        back_to(mark);
+        if (object.reset().error()) return false;
+        keys_ = &flat_key_guard();
+        keys_->clear(plain_.intern);
+        const bool ok = read_arg_members<Walk::Guarded>(object);
+        keys_->finish(*out_, walk_);
+        if (!walk_)
+            for (const auto& lost : keys_->lost())
+                if (lost.leaf < scratch_->deferred.size())
+                    scratch_->deferred[lost.leaf] = DecodeHints::DeferredLeaf{};
+        keys_ = nullptr;
+        return ok;
+    }
+
+    ArgsMark mark_args() const {
+        return {ev_.args.size(),
+                ev_.specials.size(),
+                ev_.schema_leaves.size(),
+                scratch_->deferred.size(),
+                scratch_->deferred_text.size(),
+                scratch_->deferred_steps.size(),
+                ev_.fhash_id,
+                ev_.hhash_id,
+                args_walked_};
+    }
+
+    // Takes out what a read of the args added after `mark`.
+    DFTRACER_UTILS_NOINLINE void back_to(const ArgsMark& mark) {
+        ev_.args.resize(mark.args);
+        ev_.specials.resize(mark.specials);
+        ev_.schema_leaves.resize(mark.leaves);
+        scratch_->deferred.resize(mark.deferred);
+        scratch_->deferred_text.resize(mark.deferred_text);
+        scratch_->deferred_steps.resize(mark.deferred_steps);
+        ev_.fhash_id = mark.fhash_id;
+        ev_.hhash_id = mark.hhash_id;
+        args_walked_ = mark.args_walked;
+    }
+
+    // With `names`, notes the member name `key`, which holds a dot when
+    // `dot`.
+    DFTRACER_UTILS_ALWAYS_INLINE static void note_name(ClashScan* names,
+                                                       dstd::StringView key,
+                                                       bool dot,
+                                                       NameBits& bits) {
+        if (!names) return;
+        names->push(key);
+        bits.add(key);
+        if (dot) bits.add_prefixes(key);
+    }
+
+    // Opens `member` as `field` and gives its name, noted in `names`; nothing
+    // on a read error.
+    template <class Member>
+    DFTRACER_UTILS_ALWAYS_INLINE dstd::Optional<dstd::StringView> open_member(
+        Member& member, simdjson::ondemand::field& field, ClashScan* names,
+        NameBits& bits) {
+        if (std::move(member).get(field)) return dstd::nullopt;
+        bool dot = false;
+        const auto key = names ? read_key_dot(field, arena_, dot)
+                               : json::detail::read_key(field, arena_);
+        if (key) note_name(names, *key, dot, bits);
+        return key;
+    }
+
+    // With `names`, notes whether the names of the object from `start` may
+    // meet, and drops them. The bits rule out most objects.
+    DFTRACER_UTILS_ALWAYS_INLINE static void end_names(ClashScan* names,
+                                                       std::size_t start,
+                                                       const NameBits& bits) {
+        if (!names) return;
+        if (bits.meet() && !names->found)
+            names->found =
+                names_clash(names->data + start, names->used - start);
+        names->used = start;
+    }
+
+    template <Walk W>
+    bool read_arg_members(simdjson::ondemand::object& object) {
         bool any = false;
         std::size_t at = 0;
+        FlatKeyGuard* const keys = W == Walk::Guarded ? keys_ : nullptr;
+        // With hints, the key slots hold the names of the first walk, so a
+        // record with the names of the last one checks nothing.
+        DecodeHints* const slots = W == Walk::Slots ? hints_ : nullptr;
+        ClashScan* const names = W == Walk::Scan ? clash_ : nullptr;
+        const std::size_t start = names ? names->used : 0;
+        SiblingNames* const siblings =
+            W == Walk::Guarded ? &sibling_names() : nullptr;
+        const SiblingScope scope(siblings);
+        NameBits bits;
+        bool lanes[2] = {false, false};
         for (auto member : object) {
             any = true;
             const std::size_t pos = at++;
             simdjson::ondemand::field field;
-            if (std::move(member).get(field)) return false;
-            const auto key = json::detail::read_key(field, arena_);
+            const auto key = open_member(member, field, names, bits);
             if (!key) return false;
+            if (scope.repeats(*key)) continue;
             OnDemandValue v = field.value();
             OnDemandType type;
             if (v.type().get(type)) return false;
             if (key->size() == 5 &&
                 (is_key(*key, "fhash") || is_key(*key, "hhash"))) {
+                // The first member of a name is its value; a later one keeps
+                // its slot.
+                bool& seen = lanes[(*key)[0] == 'h'];
+                if (seen) {
+                    if (slots && !walk_) key_seen(slots->arg_key_at, pos, *key);
+                    continue;
+                }
+                seen = true;
                 std::uint32_t id = dftracer::utils::dstd::StringIntern::NO_ID;
                 if (type == OnDemandType::string) {
                     dstd::StringView text;
@@ -1618,6 +2486,7 @@ class OnDemandReader {
                     id = ids_.get_or_insert(text);
                 }
                 (is_key(*key, "fhash") ? ev_.fhash_id : ev_.hhash_id) = id;
+                if (slots && !walk_) key_seen(slots->arg_key_at, pos, *key);
                 if (walk_) {
                     std::uint8_t tag;
                     if (!value_tag(v, type, tag)) return false;
@@ -1629,19 +2498,34 @@ class OnDemandReader {
                     return false;
                 }
             } else if (needs_args_) {
+                const std::size_t mark = enter_guard(keys, *key, key->size());
                 if (type == OnDemandType::object ||
                     type == OnDemandType::array) {
+                    if (slots) key_seen(slots->arg_key_at, pos, *key);
                     path_.assign(*key);
-                    if (!flatten(v, type)) return false;
+                    if (!flatten < W == Walk::Slots ? Walk::Scan
+                                                    : W > (v, type))
+                        return false;
                 } else {
                     const std::uint32_t id = key_id(pos, *key);
                     std::uint8_t tag;
-                    if (!read_scalar(id, v, type, ids_, tag)) return false;
-                    note_leaf(id, *key, tag);
+                    const bool in = admit<W>(id);
+                    if (!(in ? read_scalar(id, v, type, ids_, tag)
+                             : value_tag(v, type, tag)))
+                        return false;
+                    if (in) note_leaf(id, *key, tag);
                 }
+                leave_guard(keys, mark);
             } else if (schema_ && !enumerate_arg(*key, v, type)) {
                 return false;
             }
+        }
+        if (slots) {
+            if (!clash_->found)
+                clash_->found =
+                    slot_args_clash(*slots, at, *clash_, object, arena_);
+        } else {
+            end_names(names, start, bits);
         }
         if (!schema_) return true;
         if (!any)
@@ -1667,10 +2551,12 @@ class OnDemandReader {
                    std::uint8_t tag) {
         if (!schema_ || out_ != &ev_) return;
         if (walk_) {
+            if (keys_) keys_->note_leaf(ev_.schema_leaves.size());
             ev_.schema_leaves.emplace_back(
                 arg_leaf_id(*hints_, plain_.intern, key_id, key), tag);
             return;
         }
+        if (keys_) keys_->note_leaf(scratch_->deferred.size());
         enum_path_.assign("args.");
         enum_path_.append(key);
         defer_path(enum_path_, tag, true);
@@ -1684,6 +2570,18 @@ class OnDemandReader {
         leaf.composed = true;
         leaf.in_args = in_args;
         scratch_->deferred_text.append(path);
+        defer(leaf);
+    }
+
+    // Defers `leaf`, walked as the path of the leaf walk now.
+    void defer(DecodeHints::DeferredLeaf& leaf) {
+        const auto steps = leaf_keys().entered_literal()
+                               ? leaf_keys().steps()
+                               : dstd::Span<const FlatKeyGuard::Step>();
+        leaf.steps_at = scratch_->deferred_steps.size();
+        leaf.steps = steps.size();
+        scratch_->deferred_steps.insert(scratch_->deferred_steps.end(),
+                                        steps.begin(), steps.end());
         scratch_->deferred.push_back(leaf);
     }
 
@@ -1692,19 +2590,21 @@ class OnDemandReader {
                    std::size_t pos) {
         OnDemandType type;
         if (v.type().get(type)) return false;
+        enum_path_.assign(key);
+        const std::size_t mark = leaf_keys().enter(enum_path_, key.size());
+        bool ok = true;
         if (type == OnDemandType::object || type == OnDemandType::array) {
-            enum_path_.assign(key);
-            return enumerate(v, type, 0, in_args);
+            ok = enumerate(v, type, 0, in_args);
+        } else {
+            DecodeHints::DeferredLeaf leaf;
+            ok = value_tag(v, type, leaf.tag);
+            leaf.key = key;
+            leaf.pos = pos;
+            leaf.in_args = in_args;
+            if (ok) defer(leaf);
         }
-        std::uint8_t tag;
-        if (!value_tag(v, type, tag)) return false;
-        DecodeHints::DeferredLeaf leaf;
-        leaf.key = key;
-        leaf.pos = pos;
-        leaf.tag = tag;
-        leaf.in_args = in_args;
-        scratch_->deferred.push_back(leaf);
-        return true;
+        leaf_keys().leave(mark);
+        return ok;
     }
 
     // The leaves of the argument `key`, deferred as "args.<key>...".
@@ -1712,10 +2612,13 @@ class OnDemandReader {
                        OnDemandType type) {
         enum_path_.assign("args.");
         enum_path_.append(key);
-        return enumerate(v, type, 0, true);
+        const std::size_t mark = leaf_keys().enter(enum_path_, key.size());
+        const bool ok = enumerate(v, type, 0, true);
+        leaf_keys().leave(mark);
+        return ok;
     }
 
-    // Defers every leaf of `v` under enum_path_ as enumerate_leaves lists the
+    // Defers every leaf of `v` under enum_path_ as schema_leaf lists the
     // DOM element: a non-empty container by its members, anything else, an
     // empty container included, as a leaf of its own. A container below the
     // depth limit is a leaf.
@@ -1730,22 +2633,29 @@ class OnDemandReader {
             if (type == OnDemandType::object) {
                 simdjson::ondemand::object object;
                 if (v.get_object().get(object)) return false;
+                const std::size_t start = scratch_->deferred_names.size();
+                NameBits bits;
                 for (auto member : object) {
                     any = true;
                     simdjson::ondemand::field field;
                     if (std::move(member).get(field)) return false;
                     const auto key = json::detail::read_key(field, arena_);
                     if (!key) return false;
+                    open_member(*key, bits);
                     OnDemandValue child = field.value();
                     OnDemandType child_type;
                     if (child.type().get(child_type)) return false;
                     const std::size_t base = enum_path_.size();
-                    if (base) enum_path_.push_back('.');
+                    enum_path_.push_back('.');
                     enum_path_.append(*key);
+                    const std::size_t mark =
+                        leaf_keys().enter(enum_path_, key->size());
                     if (!enumerate(child, child_type, depth + 1, in_args))
                         return false;
+                    leaf_keys().leave(mark);
                     enum_path_.resize(base);
                 }
+                close_members(start, bits);
             } else {
                 simdjson::ondemand::array array;
                 if (v.get_array().get(array)) return false;
@@ -1757,7 +2667,7 @@ class OnDemandReader {
                     OnDemandType child_type;
                     if (child.type().get(child_type)) return false;
                     const std::size_t base = enum_path_.size();
-                    if (base) enum_path_.push_back('.');
+                    enum_path_.push_back('.');
                     dftracer::utils::trace::detail::append_index(enum_path_,
                                                                  index++);
                     if (!enumerate(child, child_type, depth + 1, in_args))
@@ -1773,11 +2683,48 @@ class OnDemandReader {
         return true;
     }
 
+    // Notes that the member `key` defers its leaves from here on.
+    DFTRACER_UTILS_ALWAYS_INLINE void open_member(dstd::StringView key,
+                                                  NameBits& bits) {
+        bits.add(key);
+        scratch_->deferred_names.push_back(key);
+        scratch_->deferred_begins.push_back(scratch_->deferred.size());
+    }
+
+    // Ends the object whose member names begin at `start`. The first member
+    // of a name is its value, so each later one defers no leaf.
+    DFTRACER_UTILS_ALWAYS_INLINE void close_members(std::size_t start,
+                                                    const NameBits& bits) {
+        auto& names = scratch_->deferred_names;
+        if (bits.twice() &&
+            names_repeat(names.data() + start, names.size() - start))
+            drop_repeated_members(start);
+        names.resize(start);
+        scratch_->deferred_begins.resize(start);
+    }
+
+    DFTRACER_UTILS_NOINLINE void drop_repeated_members(std::size_t start) {
+        const auto& names = scratch_->deferred_names;
+        const auto& begins = scratch_->deferred_begins;
+        dstd::HashSet<dstd::StringView> seen;
+        for (std::size_t i = start; i < names.size(); ++i) {
+            if (seen.insert(names[i]).second) continue;
+            const std::size_t end = i + 1 < names.size()
+                                        ? begins[i + 1]
+                                        : scratch_->deferred.size();
+            for (std::size_t k = begins[i]; k < end; ++k)
+                scratch_->deferred[k] = DecodeHints::DeferredLeaf{};
+        }
+    }
+
     // Lists the deferred leaves, interning their paths after everything else
     // the event interned. The leaves under args are dropped when the args walk
     // listed them.
     void emit_deferred() {
         const bool args_listed = walk_ && args_walked_;
+        // The leaves the args walk listed hold their keys too, so a top-level
+        // `args.a` loses to the arg `a`.
+        leaf_keys().clear(plain_.intern, FlatKeyGuard::Keys::Leaves);
         for (const auto& leaf : scratch_->deferred) {
             if (leaf.in_args && args_listed) continue;
             std::uint32_t id;
@@ -1799,8 +2746,17 @@ class OnDemandReader {
             } else {
                 id = intern_leaf_path(plain_.intern, leaf.key);
             }
+            // One leaf per flattened key, of the value a decode keeps.
+            if (!leaf_keys().admit_at(
+                    ev_, id,
+                    dstd::Span<const FlatKeyGuard::Step>(
+                        scratch_->deferred_steps.data() + leaf.steps_at,
+                        leaf.steps)))
+                continue;
+            leaf_keys().note_leaf(ev_.schema_leaves.size());
             ev_.schema_leaves.emplace_back(id, leaf.tag);
         }
+        leaf_keys().finish(ev_);
     }
 
     // Interns the cat and name of the event ahead of its args, as the DOM form
@@ -1816,22 +2772,32 @@ class OnDemandReader {
 
     // The members or elements of `container` under path_, one leaf each. An
     // empty array or object is a leaf of its own.
+    template <Walk W>
     bool flatten(OnDemandValue& container, OnDemandType type) {
         bool any = false;
         if (type == OnDemandType::object) {
             simdjson::ondemand::object object;
             if (container.get_object().get(object)) return false;
+            FlatKeyGuard* const keys = W == Walk::Guarded ? keys_ : nullptr;
+            ClashScan* const names = W == Walk::Scan ? clash_ : nullptr;
+            const std::size_t start = names ? names->used : 0;
+            SiblingNames* const siblings = keys ? &sibling_names() : nullptr;
+            const SiblingScope scope(siblings);
+            NameBits bits;
             for (auto member : object) {
                 any = true;
                 simdjson::ondemand::field field;
-                if (std::move(member).get(field)) return false;
-                const auto key = json::detail::read_key(field, arena_);
+                const auto key = open_member(member, field, names, bits);
                 if (!key) return false;
+                if (scope.repeats(*key)) continue;
                 const std::size_t base = enter_key(path_, *key);
+                const std::size_t mark = enter_guard(keys, path_, key->size());
                 OnDemandValue v = field.value();
-                if (!flatten_member(v)) return false;
+                if (!flatten_member<W>(v)) return false;
+                leave_guard(keys, mark);
                 path_.resize(base);
             }
+            end_names(names, start, bits);
         } else {
             simdjson::ondemand::array array;
             if (container.get_array().get(array)) return false;
@@ -1841,12 +2807,13 @@ class OnDemandReader {
                 OnDemandValue v;
                 if (element.get(v)) return false;
                 const std::size_t base = enter_index(path_, index++);
-                if (!flatten_member(v)) return false;
+                if (!flatten_member<W>(v)) return false;
                 path_.resize(base);
             }
         }
         if (!any) {
             const std::uint32_t id = plain_.get_or_insert(path_);
+            if (!admit<W>(id)) return true;
             out_->specials.push_back({id,
                                       type == OnDemandType::object
                                           ? FoldEvent::Special::EmptyObject
@@ -1857,27 +2824,53 @@ class OnDemandReader {
         return true;
     }
 
+    template <Walk W>
     bool flatten_member(OnDemandValue& v) {
         OnDemandType type;
         if (v.type().get(type)) return false;
         if (type == OnDemandType::object || type == OnDemandType::array) {
-            if (depth_ + 1 >= MAX_READ_DEPTH) return keep_raw(v, type);
+            if (depth_ + 1 >= MAX_READ_DEPTH) return keep_raw<W>(v, type);
             ++depth_;
-            const bool ok = flatten(v, type);
+            const bool ok = flatten<W>(v, type);
             --depth_;
             return ok;
         }
-        const std::uint32_t id = plain_.get_or_insert(path_);
+        const std::uint32_t id = nested_id();
         std::uint8_t tag;
-        if (!read_scalar(id, v, type, plain_, tag)) return false;
-        note_leaf(id, path_, tag);
+        const bool in = admit<W>(id);
+        if (!(in ? read_scalar(id, v, type, plain_, tag)
+                 : value_tag(v, type, tag)))
+            return false;
+        if (in) note_leaf(id, path_, tag);
         return true;
     }
 
+    // The id of path_, the path of a leaf below an args member, which the
+    // previous record's leaf at the same place gives without a lookup.
+    std::uint32_t nested_id() {
+        if (!hints_) return plain_.get_or_insert(path_);
+        return key_at(
+            hints_->nested_key_at, nested_at_++, path_,
+            [&](dstd::StringView k) { return plain_.get_or_insert(k); });
+    }
+
+    // Whether the leaf at `id` goes into the event, as the DOM form keeps one
+    // value per flattened key of the args it decodes.
+    template <Walk W>
+    bool admit(std::uint32_t id) {
+        return W != Walk::Guarded || admit_guarded(id);
+    }
+
+    DFTRACER_UTILS_NOINLINE bool admit_guarded(std::uint32_t id) {
+        return keys_->admit(*out_, id);
+    }
+
     // A container below the depth limit stays under its path as its JSON text.
+    template <Walk W>
     bool keep_raw(OnDemandValue& v, OnDemandType type) {
         const std::uint32_t id = plain_.get_or_insert(path_);
         const char* const token = v.raw_json_token().data();
+        if (!admit<W>(id)) return true;
         out_->args.emplace_back(
             id,
             plain_.get_or_insert(json::detail::value_extent(dstd::StringView(
@@ -1987,6 +2980,17 @@ class OnDemandReader {
     dstd::StringArena& arena_;
     dstd::String path_;
     std::size_t depth_ = 0;
+    // Set while the args of the event are read, not for a capture: the guard,
+    // or for a first read with no guard, the names it notes.
+    FlatKeyGuard* keys_ = nullptr;
+    ClashScan* clash_ = nullptr;
+    // The place of the next leaf below an args member in the walk.
+    std::size_t nested_at_ = 0;
+    FlatKeyGuard* leaf_keys_ = nullptr;
+    FlatKeyGuard& leaf_keys() {
+        if (!leaf_keys_) leaf_keys_ = &flat_leaf_guard();
+        return *leaf_keys_;
+    }
     bool schema_;
     // The leaves of a non-empty args object go straight into schema_leaves.
     bool walk_;
@@ -1995,7 +2999,45 @@ class OnDemandReader {
     DecodeHints* hints_;
     DecodeHints* scratch_;
     InternedHead head_;
+    std::size_t first_id_ = 0;
     dstd::String enum_path_;
+    // Decoded keys of escaped column names. A reader lives for one record, so
+    // the buffers live on the thread.
+    static dstd::String* key_scratches() {
+        static thread_local dstd::String scratches[3];
+        return scratches;
+    }
+    static dstd::String& key_scratch() { return key_scratches()[0]; }
+    static dstd::String& cand_scratch() { return key_scratches()[1]; }
+    static dstd::String& emit_scratch() { return key_scratches()[2]; }
+    // A capture path joined once: the same paths come every record.
+    struct JoinedPath {
+        dstd::String path;
+        bool ok = false;
+        dstd::String joined;
+        dstd::Vector<json::detail::PathKey> keys;
+    };
+    // The join of `path`, capture name `id` whole or its `rest`, from the
+    // thread's cache, which holds one entry per name and form, so it grows to
+    // the longest name list and never evicts. The reference holds until the
+    // next call.
+    static const JoinedPath& joined_path(dstd::StringView path, bool rest,
+                                         std::size_t id) {
+        static thread_local dstd::Vector<JoinedPath> paths;
+        const std::size_t at = id * 2 + (rest ? 1 : 0);
+        if (at >= paths.size()) paths.resize(at + 1);
+        JoinedPath& j = paths[at];
+        if (j.path == path) return j;
+        j.path.assign(path);
+        j.ok = json::detail::join_path(path, true, rest, j.joined, j.keys,
+                                       key_scratch());
+        return j;
+    }
+    // The members a path walk tries after the shorter names.
+    static dstd::Vector<json::detail::PendingMember>& pending_scratch() {
+        static thread_local dstd::Vector<json::detail::PendingMember> pending;
+        return pending;
+    }
 };
 
 }  // namespace
@@ -2056,10 +3098,32 @@ bool append_dftracer_record(FoldEventBuffer& batch, json::Value& record,
 
 namespace {
 
+// What a declared field's value set on the event besides its arg.
+enum class RoleEffect : std::uint8_t { Ts, Dur, Pid, Tid, Name, Unconverted };
+
+struct RoleEffectAt {
+    std::uint32_t id;
+    RoleEffect what;
+};
+
+dstd::Vector<RoleEffectAt>& role_effects() {
+    static thread_local dstd::Vector<RoleEffectAt> effects;
+    return effects;
+}
+
 // The leaves of `v` under exact path `path`: scalars into ev.args and, with
 // `schema`, every leaf, null included, into ev.schema_leaves. With `paths`
 // (sorted), only those leaves, descending only toward them and stopping once
 // `left` of them remain to find.
+// Filters that pass every path.
+constexpr DecodeHints::PathFilters PASS_ALL_PATHS{
+    .sizes = ~std::uint64_t{0},
+    .leads = {~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0},
+              ~std::uint64_t{0}},
+    .segment_leads = {~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0},
+                      ~std::uint64_t{0}},
+    .root_lead_count = 3};
+
 struct LeafDecode {
     dftracer::utils::dstd::StringIntern& intern;
     FoldEvent& ev;
@@ -2077,8 +3141,122 @@ struct LeafDecode {
     bool skip_never;
     // Interns the paths and string values of a record read on demand.
     dftracer::utils::dstd::InternCache* cache;
+    // Which of `paths` this record has reached; a dotted key and a list item
+    // can share one, so each counts once off `left`.
+    dstd::Vector<std::uint8_t>* reached;
+    // The guard, or null for a walk with no guard, which notes in `clash` an
+    // object whose members' flattened keys may meet and counts in `literals`
+    // the dotted member names of the path walked now. `literal_reached` is
+    // whether it reached one of `paths` through a dotted name.
+    FlatKeyGuard* keys = nullptr;
+    dstd::Vector<RoleEffectAt>* effects = nullptr;
+    ClashScan* clash = nullptr;
+    std::size_t literals = 0;
+    bool literal_reached = false;
+    // Whether no member after the walk's end can reach a path it reached
+    // through a dotted name, so the walk ends there.
+    bool rest_clear = false;
+    // The values the walk with no guard kept or walked into.
+    std::size_t reads = 0;
+    // The place of the next leaf of the walk in the path slots of `hints`.
+    std::size_t leaf_at = 0;
+    // Filters of `paths`, so most paths a record holds and no projection
+    // lists need no search.
+    const DecodeHints::PathFilters* filters = &PASS_ALL_PATHS;
+
+    dstd::Optional<std::size_t> listed(dstd::StringView path) const;
+    // Whether one of the projected paths extends the argument at a dot.
+    bool below(dstd::StringView path) const;
 
     Ids ids() const { return Ids{intern, cache}; }
+
+    // The id of `path`, the path of the leaf the walk reaches now, which the
+    // previous record's leaf at the same place gives without a lookup.
+    template <class Resolve>
+    std::uint32_t path_id(dstd::StringView path, Resolve&& resolve) {
+        if (!hints) return resolve(path);
+        return key_at(hints->path_key_at, leaf_at++, path, resolve);
+    }
+
+    // Whether the value at `id` is kept: one per flattened key. A value that
+    // loses takes back the roles it set.
+    bool admit(std::uint32_t id) { return !keys || admit_guarded(id); }
+
+    // admit() with the guard, out of line so the walk with no guard stays
+    // small.
+    DFTRACER_UTILS_NOINLINE bool admit_guarded(std::uint32_t id) {
+        const std::size_t lost = keys->lost().size();
+        const bool in = keys->admit(ev, id);
+        if (keys->lost().size() != lost && !effects->empty())
+            take_back(keys->lost().subspan(lost));
+        return in;
+    }
+
+    // The schema leaf of the value admit() let in last.
+    void leaf(std::uint32_t id, std::uint8_t tag) {
+        if (!schema) return;
+        if (keys) keys->note_leaf(ev.schema_leaves.size());
+        ev.schema_leaves.emplace_back(id, tag);
+    }
+
+    // leaf() for the DOM value `v`, whose tag is found only with a schema.
+    void leaf(std::uint32_t id, simdjson::dom::element v) {
+        if (schema) leaf(id, leaf_type_tag(v));
+    }
+
+    // What bind_leaf set from the value at `id`.
+    void note_effect(std::uint32_t id, RoleEffect what) {
+        if (keys) effects->push_back({id, what});
+    }
+
+    // The value at `id` that admit() let in last left nothing in `args`.
+    void hold_empty(std::uint32_t id) {
+        if (keys) keys->hold_empty(id);
+    }
+
+    void take_back(dstd::Span<const FlatKeyGuard::Lost> lost) {
+        for (const auto& l : lost)
+            for (auto& e : *effects) {
+                if (e.id != l.id) continue;
+                switch (e.what) {
+                    case RoleEffect::Ts:
+                        ev.ts = 0;
+                        break;
+                    case RoleEffect::Dur:
+                        ev.dur = 0;
+                        ev.has_dur = false;
+                        break;
+                    case RoleEffect::Pid:
+                        ev.pid = 0;
+                        break;
+                    case RoleEffect::Tid:
+                        ev.tid = 0;
+                        break;
+                    case RoleEffect::Name:
+                        ev.name_id = dftracer::utils::dstd::StringIntern::NO_ID;
+                        break;
+                    case RoleEffect::Unconverted:
+                        --ev.unconverted;
+                        break;
+                }
+                e.id = dftracer::utils::dstd::StringIntern::NO_ID;
+            }
+    }
+
+    // A path reached through a dotted member name does not end a walk with
+    // the guard: a nested value later in the record beats it. A walk with no
+    // guard ends there, then checks every name of the objects it leaves, as
+    // a later value reaches the path only through a name that clashes.
+    void reach(std::size_t pos) {
+        if (keys) {
+            if (keys->literal()) return;
+        } else if (literals > 0) {
+            literal_reached = true;
+        }
+        if ((*reached)[pos]) return;
+        (*reached)[pos] = 1;
+        --left;
+    }
 
     // The declared field at `path`, found at `pos` in `paths` when set, or
     // remembered by the leaf's path id in `hints`.
@@ -2134,14 +3312,14 @@ const dftracer::utils::trace::index::FieldSpec* LeafDecode::json_field(
     dstd::StringView path) {
     std::size_t pos = 0;
     if (paths) {
-        const auto at = position(*paths, path);
+        const auto at = listed(path);
         if (!at) return nullptr;
         pos = *at;
     }
     const auto* f = field(path, pos);
     if (!f || f->type != dftracer::utils::trace::index::FieldType::Json)
         return nullptr;
-    if (paths) --left;
+    if (paths) reach(pos);
     return f;
 }
 
@@ -2243,7 +3421,10 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
     auto keep = [&] { append_leaf_arg(d.ev.args, d.ev.specials, id, v, ids); };
     // A null in the record is null in every type.
     auto unconverted = [&] {
-        if (v.kind != K::Null) ++d.ev.unconverted;
+        if (v.kind == K::Null) return;
+        d.hold_empty(id);
+        ++d.ev.unconverted;
+        d.note_effect(id, RoleEffect::Unconverted);
     };
     // False when `n` is not a whole number.
     auto as_int = [&](const duql::Number& n) {
@@ -2262,7 +3443,12 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
         f.type == trace::index::FieldType::String && v.kind == K::String) {
         if (const auto us = trace::index::iso8601_micros(v.text)) {
             d.ev.args.emplace_back(id, *us);
-            if (*us >= 0) d.ev.ts = static_cast<std::uint64_t>(*us);
+            if (*us >= 0) {
+                d.ev.ts = static_cast<std::uint64_t>(*us);
+                d.note_effect(id, RoleEffect::Ts);
+            }
+        } else {
+            d.hold_empty(id);
         }
         return;
     }
@@ -2323,13 +3509,16 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
         case trace::index::Role::None:
             break;
         case trace::index::Role::Time:
-            if (micros && *micros >= 0)
+            if (micros && *micros >= 0) {
                 d.ev.ts = static_cast<std::uint64_t>(std::llround(*micros));
+                d.note_effect(id, RoleEffect::Ts);
+            }
             break;
         case trace::index::Role::Duration:
             if (micros && *micros >= 0) {
                 d.ev.dur = static_cast<std::uint64_t>(std::llround(*micros));
                 d.ev.has_dur = true;
+                d.note_effect(id, RoleEffect::Dur);
             }
             break;
         case trace::index::Role::Entity:
@@ -2344,14 +3533,18 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
             else if (const auto* sid = std::get_if<std::uint32_t>(&value))
                 lane = static_cast<std::uint64_t>(
                     trace::index::entity_id(d.intern.resolve(*sid)));
-            (f.role == trace::index::Role::Entity ? d.ev.pid : d.ev.tid) = lane;
+            const bool entity = f.role == trace::index::Role::Entity;
+            (entity ? d.ev.pid : d.ev.tid) = lane;
+            d.note_effect(id, entity ? RoleEffect::Pid : RoleEffect::Tid);
             break;
         }
         case trace::index::Role::Name:
             if (!d.ev.args.empty() && d.ev.args.back().first == id)
                 if (const auto* sid =
-                        std::get_if<std::uint32_t>(&d.ev.args.back().second))
+                        std::get_if<std::uint32_t>(&d.ev.args.back().second)) {
                     d.ev.name_id = *sid;
+                    d.note_effect(id, RoleEffect::Name);
+                }
             break;
     }
 }
@@ -2363,26 +3556,40 @@ bool wanted_below(dstd::Span<const dstd::String> paths, dstd::StringView path) {
     return false;
 }
 
+dstd::Optional<std::size_t> LeafDecode::listed(dstd::StringView path) const {
+    if ((filters->sizes & lead_size_bit(lead_byte(path), path.size())) == 0)
+        return dstd::nullopt;
+    return position(*paths, path);
+}
+
+bool LeafDecode::below(dstd::StringView path) const {
+    const unsigned char c = lead_byte(path);
+    if ((filters->leads[c >> 6] >> (c & 63u) & 1u) == 0) return false;
+    return wanted_below(*paths, path);
+}
+
 // A declared json field at an object or array: its canonical text, keyed by
-// the field's path; the leaves below are decoded as well.
-void capture_json(dstd::StringView path, simdjson::dom::element v,
+// the field's path; the leaves below are decoded as well. True when the path
+// is such a field.
+bool capture_json(dstd::StringView path, simdjson::dom::element v,
                   LeafDecode& d) {
-    if (!d.json_field(path)) return;
+    if (!d.json_field(path)) return false;
+    const std::uint32_t id = d.intern.get_or_insert(path);
+    if (!d.admit(id)) return true;
     dstd::String text;
     dftracer::utils::json::append_canonical_json(text, v);
-    const std::uint32_t id = d.intern.get_or_insert(path);
     d.ev.args.emplace_back(id, d.intern.get_or_insert(text));
     d.ev.specials.push_back({id, v.is_array()
                                      ? FoldEvent::Special::JsonArray
                                      : FoldEvent::Special::JsonObject});
+    return true;
 }
 
 // An array or object past max_children: one leaf of its canonical text.
 void collapse(dstd::StringView path, simdjson::dom::element v, LeafDecode& d) {
     const std::uint32_t id = d.intern.get_or_insert(path);
-    // A declared json field already holds its text.
-    if (!d.ev.args.empty() && d.ev.args.back().first == id) return;
-    if (d.schema) d.ev.schema_leaves.emplace_back(id, leaf_type_tag(v));
+    if (!d.admit(id)) return;
+    d.leaf(id, v);
     dstd::String text;
     dftracer::utils::json::append_canonical_json(text, v);
     d.ev.args.emplace_back(id, d.intern.get_or_insert(text));
@@ -2394,59 +3601,93 @@ void collapse(dstd::StringView path, simdjson::dom::element v, LeafDecode& d) {
 // An empty array or object at a decoded path, for filters.
 void note_empty(dstd::StringView path, simdjson::dom::element v,
                 LeafDecode& d) {
-    if (path.empty() || (d.paths && !position(*d.paths, path))) return;
+    if (path.empty() || (d.paths && !d.listed(path))) return;
     const std::uint32_t id = d.intern.get_or_insert(path);
-    if (d.schema) d.ev.schema_leaves.emplace_back(id, leaf_type_tag(v));
+    if (!d.admit(id)) return;
+    d.leaf(id, v);
     d.ev.specials.push_back({id, v.is_array()
                                      ? FoldEvent::Special::EmptyArray
                                      : FoldEvent::Special::EmptyObject});
 }
 
-void decode_leaves(dstd::String& path, simdjson::dom::element v,
-                   LeafDecode& d) {
+// `root` is the record itself; any other value is reached by a key, which may
+// be empty. A value at the empty path, a top-level empty key, is no column, as
+// no read can name it.
+template <bool GUARDED>
+void decode_leaves(dstd::String& path, simdjson::dom::element v, LeafDecode& d,
+                   bool root = true) {
     if (d.paths && d.left == 0) return;
-    const bool container = !path.empty() && (v.is_object() || v.is_array());
+    const bool container = !root && (v.is_object() || v.is_array());
     // A listed path that holds an array or object: a filter reads all of it,
     // and the pass below captures its json text.
-    const bool listed = d.paths && container && position(*d.paths, path);
-    if (d.json && container && !listed) capture_json(path, v, d);
+    const auto listed =
+        d.paths && container ? d.listed(path) : dstd::Optional<std::size_t>{};
+    // A declared json field holds its text already, so a collapse adds none.
+    const bool captured =
+        d.json && container && !listed && capture_json(path, v, d);
     if (listed) {
         const auto* paths = std::exchange(d.paths, nullptr);
         const auto* fields = std::exchange(d.path_fields, nullptr);
-        decode_leaves(path, v, d);
+        decode_leaves<GUARDED>(path, v, d, root);
         d.paths = paths;
         d.path_fields = fields;
-        --d.left;
+        d.reach(*listed);
         return;
     }
     simdjson::dom::object obj;
     if (v.get_object().get(obj) == simdjson::SUCCESS) {
-        if (obj.size() == 0) return note_empty(path, v, d);
-        if (d.paths && !path.empty() && !wanted_below(*d.paths, path)) return;
+        if (obj.size() == 0) return root ? void() : note_empty(path, v, d);
+        if (d.paths && !root && !d.below(path)) return;
         if (d.max_children && !path.empty() && obj.size() > d.max_children)
-            return collapse(path, v, d);
+            return captured ? void() : collapse(path, v, d);
+        NameBits bits;
+        [[maybe_unused]] SiblingNames* const siblings =
+            GUARDED ? &sibling_names() : nullptr;
+        [[maybe_unused]] std::size_t first = 0;
+        if constexpr (GUARDED) first = siblings->open();
         for (auto kv : obj) {
+            if constexpr (GUARDED) {
+                if (siblings->repeat(first, kv.key)) continue;
+            } else {
+                bits.add(kv.key);
+            }
             const std::size_t base = path.size();
-            if (base) path.push_back('.');
+            if (!root) path.push_back('.');
             path.append(kv.key);
-            decode_leaves(path, kv.value, d);
+            if constexpr (GUARDED) {
+                const std::size_t mark = d.keys->enter(path, kv.key.size());
+                decode_leaves<GUARDED>(path, kv.value, d, false);
+                d.keys->leave(mark);
+            } else {
+                // A path read in part needs each name's dot for reach().
+                const bool dot = dotted_name(kv.key);
+                if (dot) bits.add_prefixes(kv.key);
+                d.literals += dot;
+                decode_leaves<GUARDED>(path, kv.value, d, false);
+                d.literals -= dot;
+            }
             path.resize(base);
-            if (d.paths && d.left == 0) return;
+            if (d.paths && d.left == 0) break;
+        }
+        if constexpr (GUARDED) {
+            siblings->close(first);
+        } else if ((bits.meet() || d.literal_reached) && !d.clash->found) {
+            d.clash->found = siblings_clash(obj, *d.clash);
         }
         return;
     }
     simdjson::dom::array arr;
     if (v.get_array().get(arr) == simdjson::SUCCESS) {
-        if (arr.size() == 0) return note_empty(path, v, d);
-        if (d.paths && !path.empty() && !wanted_below(*d.paths, path)) return;
+        if (arr.size() == 0) return root ? void() : note_empty(path, v, d);
+        if (d.paths && !root && !d.below(path)) return;
         if (d.max_children && !path.empty() && arr.size() > d.max_children)
-            return collapse(path, v, d);
+            return captured ? void() : collapse(path, v, d);
         std::size_t i = 0;
         for (auto el : arr) {
             const std::size_t base = path.size();
-            if (base) path.push_back('.');
+            if (!root) path.push_back('.');
             dftracer::utils::trace::detail::append_index(path, i++);
-            decode_leaves(path, el, d);
+            decode_leaves<GUARDED>(path, el, d, false);
             path.resize(base);
             if (d.paths && d.left == 0) return;
         }
@@ -2455,18 +3696,20 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v,
     if (path.empty()) return;
     std::size_t pos = 0;
     if (d.paths) {
-        const auto at = position(*d.paths, path);
+        const auto at = d.listed(path);
         if (!at) return;
         pos = *at;
-        --d.left;
+        d.reach(pos);
     }
-    const std::uint32_t id = d.intern.get_or_insert(path);
-    if (d.schema) d.ev.schema_leaves.emplace_back(id, leaf_type_tag(v));
+    const std::uint32_t id = d.path_id(
+        path, [&](dstd::StringView k) { return d.intern.get_or_insert(k); });
+    if (!d.admit(id)) return;
+    d.leaf(id, v);
+    if (!v.is_null() && d.never_indexed(path)) return;
     if (v.is_null()) {
         d.ev.specials.push_back({id, FoldEvent::Special::NullValue});
         return;
     }
-    if (d.never_indexed(path)) return;
     if (d.record_schema)
         if (const auto* f = d.field(path, pos, id)) {
             bind_leaf(*f, id, leaf_of(v), d);
@@ -2475,9 +3718,61 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v,
     append_scalar_arg(d.ev.args, d.ev.specials, id, v, d.intern);
 }
 
+// Builds `f` for `paths`, which the list at `list` holds.
+DFTRACER_UTILS_NOINLINE void fill_path_filters(
+    dstd::Span<const dstd::String> paths, const void* list,
+    DecodeHints::PathFilters& f) {
+    f = DecodeHints::PathFilters{};
+    f.paths = list;
+    f.data = paths.data();
+    f.count = paths.size();
+    const auto set = [](std::uint64_t* bits, unsigned char c) {
+        bits[c >> 6] |= std::uint64_t{1} << (c & 63u);
+    };
+    // A byte that may follow a closing quote cannot tell an opening one.
+    const auto add_root = [&f](unsigned char c) {
+        for (std::uint8_t i = 0; i < f.root_lead_count && i < 2; ++i)
+            if (f.root_leads[i] == c) return;
+        const bool follows = c == ':' || c == ',' || c == '}' || c == ']' ||
+                             c == ' ' || c == '\t' || c == '\n' || c == '\r';
+        if (follows) f.root_lead_count = 3;
+        if (f.root_lead_count < 2) f.root_leads[f.root_lead_count] = c;
+        if (f.root_lead_count < 3) ++f.root_lead_count;
+    };
+    for (const auto& p : paths) {
+        const unsigned char c = lead_byte(p);
+        f.sizes |= lead_size_bit(c, p.size());
+        set(f.leads, c);
+        if (!name_has_dot(p)) continue;
+        // A name that starts at an empty segment is empty or starts with
+        // a dot; the byte after the quote that opens an empty name is a quote.
+        add_root(static_cast<unsigned char>(p[0]));
+        if (p[0] == '.') add_root('"');
+        for (std::size_t i = 0; i <= p.size(); ++i) {
+            if (i > 0 && p[i - 1] != '.') continue;
+            if (i == p.size() || p[i] == '.') {
+                set(f.segment_leads, '"');
+                set(f.segment_leads, '.');
+            } else {
+                set(f.segment_leads, static_cast<unsigned char>(p[i]));
+            }
+        }
+    }
+}
+
+// Sizes `reached` to `n` paths, none of them reached.
+DFTRACER_UTILS_ALWAYS_INLINE inline void clear_reached(
+    dstd::Vector<std::uint8_t>& reached, std::size_t n) {
+    if (reached.size() != n) reached.resize(n);
+    if (n != 0) std::memset(reached.data(), 0, n);
+}
+
 LeafDecode make_leaf_decode(FoldEvent& ev, dstd::StringIntern& intern,
                             const DecodeOptions& options,
-                            dstd::InternCache* cache) {
+                            dstd::InternCache* cache,
+                            dstd::Vector<std::uint8_t>& reached,
+                            dstd::Optional<DecodeHints::PathFilters>& scratch,
+                            ClashScan* clash = nullptr) {
     const auto* paths = options.paths;
     const auto* record_schema = options.record_schema;
     const auto* fields = paths ? options.path_fields : nullptr;
@@ -2488,18 +3783,41 @@ LeafDecode make_leaf_decode(FoldEvent& ev, dstd::StringIntern& intern,
                                return f &&
                                       f->type == trace::index::FieldType::Json;
                            });
-    return LeafDecode{intern,
-                      ev,
-                      options.capture_schema,
-                      paths,
-                      paths ? paths->size() : 0,
-                      record_schema,
-                      fields,
-                      json,
-                      options.max_children,
-                      options.hints,
-                      options.skip_never_indexed,
-                      cache};
+    LeafDecode d{intern,
+                 ev,
+                 options.capture_schema,
+                 paths,
+                 paths ? paths->size() : 0,
+                 record_schema,
+                 fields,
+                 json,
+                 options.max_children,
+                 options.hints,
+                 options.skip_never_indexed,
+                 cache,
+                 &reached};
+    if (paths && paths->size() <= MAX_KEY_POSITIONS) {
+        DecodeHints::PathFilters* f = nullptr;
+        if (options.hints) {
+            f = &options.hints->path_filters;
+            if (f->paths != paths || f->data != paths->data() ||
+                f->count != paths->size())
+                fill_path_filters(*paths, paths, *f);
+        } else {
+            f = &scratch.emplace();
+            fill_path_filters(*paths, paths, *f);
+        }
+        d.filters = f;
+    }
+    if (clash) {
+        d.clash = clash;
+        return d;
+    }
+    d.effects = &role_effects();
+    d.effects->clear();
+    d.keys = &flat_key_guard();
+    d.keys->clear(intern, FlatKeyGuard::Keys::Both, &ev);
+    return d;
 }
 
 // decode_leaves over a record that is read once, forward.
@@ -2510,27 +3828,114 @@ class PathReader {
         : d_(d),
           ids_(d.ids()),
           path_(path),
+          begin_(rest.data()),
           end_(rest.data() + rest.size()),
           arena_(arena) {}
 
     // False on a read error. `path_` holds the path of the container.
     bool members(simdjson::ondemand::object& object) {
+        if (d_.keys) return walk_members<true, false>(object);
+        return d_.paths ? walk_members<false, true>(object)
+                        : walk_members<false, false>(object);
+    }
+
+    // members() with the guard or, with no GUARDED, a walk that notes the
+    // names of the object in `d_.clash`. PATHS is whether d_.paths is set.
+    template <bool GUARDED, bool PATHS>
+    bool walk_members(simdjson::ondemand::object& object) {
         bool any = false;
+        const std::size_t start = GUARDED ? 0 : d_.clash->used;
+        // The names whose values the walk keeps: only those can repeat or
+        // meet another name into what it keeps. A walk with no paths keeps
+        // all of them, and notes only the dotted ones here.
+        Readers readers;
+        // With no paths, the names of the object, a bit each.
+        NameBits bits;
+        const SiblingScope scope(GUARDED ? &sibling_names() : nullptr);
+        // After a walk with no guard ends past a path reached through a dotted
+        // name, the names left are only noted. The first member of a name is
+        // its value, so only the names before them can repeat into what the
+        // walk keeps.
+        bool names_only = false;
+        std::size_t kept = 0;
         for (auto member : object) {
             any = true;
             simdjson::ondemand::field field;
             if (std::move(member).get(field)) return false;
-            const auto key = json::detail::read_key(field, arena_);
+            bool dot = false;
+            const auto key = read_key_dot(field, arena_, dot);
             if (!key) return false;
             const std::size_t base = path_.size();
-            if (base) path_.push_back('.');
-            path_.append(*key);
+            if constexpr (!GUARDED) {
+                if (names_only) {
+                    d_.clash->push(*key);
+                    if (dot) {
+                        enter(*key);
+                        if (read(at_))
+                            readers.add(d_.clash->used - 1 - start, true);
+                        path_.resize(base);
+                    }
+                    continue;
+                }
+            }
+            if constexpr (GUARDED) {
+                if (scope.names->repeat(scope.first, *key)) continue;
+            }
+            enter(*key);
             OnDemandValue child = field.value();
-            if (!value(child)) return false;
+            if constexpr (GUARDED) {
+                if (!guarded_value(child, key->size())) return false;
+            } else {
+                d_.clash->push(*key);
+                const std::size_t reads = d_.reads;
+                // A path read in part needs each name's dot for reach().
+                if (dot) {
+                    ++d_.literals;
+                    if (!value(child)) return false;
+                    --d_.literals;
+                } else if (!value(child)) {
+                    return false;
+                }
+                const std::size_t place = d_.clash->used - 1 - start;
+                if constexpr (PATHS) {
+                    if ((place != 0 || dot) && d_.reads != reads)
+                        readers.add(place, dot);
+                } else {
+                    bits.add(*key);
+                    if (dot) {
+                        bits.add_prefixes(*key);
+                        readers.add(place, dot);
+                    }
+                }
+            }
             path_.resize(base);
-            if (done()) return true;
+            if (!done()) continue;
+            if (GUARDED || !d_.literal_reached || d_.rest_clear) break;
+            if (rest_clear(*key)) {
+                d_.rest_clear = true;
+                break;
+            }
+            names_only = true;
+            kept = d_.clash->used - start;
         }
-        if (!any) note_empty(false);
+        if constexpr (!GUARDED) {
+            ClashScan& scan = *d_.clash;
+            if (scan.found) {
+            } else if constexpr (PATHS) {
+                if (readers.count)
+                    scan.found = readers.found(
+                        scan, start, names_only ? kept : scan.used - start);
+            } else if (bits.meet()) {
+                const std::size_t n = scan.used - start;
+                scan.found = (n > 1 && names_repeat(scan.data + start, n)) ||
+                             (readers.count && readers.meet(scan, start));
+            }
+            scan.used = start;
+        }
+        if (!any && depth_ > 0) {
+            at_ = path_;
+            note_empty(false);
+        }
         return true;
     }
 
@@ -2542,18 +3947,257 @@ class PathReader {
             OnDemandValue child;
             if (element.get(child)) return false;
             const std::size_t base = path_.size();
-            if (base) path_.push_back('.');
+            if (depth_ > 0) path_.push_back('.');
             dftracer::utils::trace::detail::append_index(path_, i++);
+            at_ = path_;
             if (!value(child)) return false;
             path_.resize(base);
             if (done()) return true;
         }
-        if (!any) note_empty(true);
+        if (!any && depth_ > 0) {
+            at_ = path_;
+            note_empty(true);
+        }
         return true;
     }
 
    private:
     bool done() const { return d_.paths && d_.left == 0; }
+
+    // Points `at_` at the path of the member `key` of the object whose path
+    // `path_` holds. A member of the root is its own path.
+    void enter(dstd::StringView key) {
+        if (depth_ == 0) {
+            at_ = key;
+            return;
+        }
+        path_.push_back('.');
+        path_.append(key);
+        at_ = path_;
+    }
+
+    // Puts the path of the container walked next in `path_`.
+    void descend() {
+        if (at_.data() != path_.data()) path_.assign(at_.data(), at_.size());
+        ++depth_;
+    }
+
+    // Whether the walk keeps a value at or below `path`.
+    bool read(dstd::StringView path) const {
+        return !d_.paths || d_.listed(path) || d_.below(path);
+    }
+
+    // The places of the names of one object whose values the walk keeps.
+    struct Readers {
+        static constexpr std::size_t MAX = 4;
+        std::uint32_t at[MAX];
+        // Bit i is set when the name at at[i] has a dot.
+        std::uint32_t dotted = 0;
+        std::size_t count = 0;
+
+        void add(std::size_t place, bool dot) {
+            if (count < MAX) {
+                at[count] = static_cast<std::uint32_t>(place);
+                dotted |= static_cast<std::uint32_t>(dot) << count;
+            }
+            ++count;
+        }
+
+        // Whether one of them repeats a name before it, or with a dot is
+        // equal to or extends at a dot another of the names of `scan` from
+        // `start`. The first `kept` names are the ones the walk read.
+        DFTRACER_UTILS_NOINLINE bool found(const ClashScan& scan,
+                                           std::size_t start,
+                                           std::size_t kept) const {
+            const dstd::StringView* names = scan.data + start;
+            const std::size_t n = scan.used - start;
+            if (count > MAX) {
+                if (names_repeat(names, kept)) return true;
+                for (std::size_t i = 0; i < n; ++i)
+                    if (name_has_dot(names[i])) return names_clash(names, n);
+                return false;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t p = at[i];
+                if (dotted >> i & 1u ? name_meets(names, n, p)
+                                     : name_before(names, p))
+                    return true;
+            }
+            return false;
+        }
+
+        // Whether one of them, all dotted, meets another of the names of
+        // `scan` from `start`. A filter by first byte and size finds the names
+        // that need a compare.
+        DFTRACER_UTILS_NOINLINE bool meet(const ClashScan& scan,
+                                          std::size_t start) const {
+            const dstd::StringView* names = scan.data + start;
+            const std::size_t n = scan.used - start;
+            if (n > SIBLING_SCAN_MAX || count > MAX)
+                return names_clash(names, n);
+            std::uint64_t sizes = 0;
+            std::uint64_t twice = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::uint64_t bit =
+                    lead_size_bit(lead_byte(names[i]), names[i].size());
+                twice |= sizes & bit;
+                sizes |= bit;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                const dstd::StringView name = names[at[i]];
+                const unsigned char c = lead_byte(name);
+                bool maybe = (twice & lead_size_bit(c, name.size())) != 0;
+                for (std::size_t p = 0; !maybe && p < name.size(); ++p)
+                    maybe =
+                        name[p] == '.' && (sizes & lead_size_bit(c, p)) != 0;
+                if (maybe && name_meets(names, n, at[i])) return true;
+            }
+            return false;
+        }
+    };
+
+    // Whether no later member can reach a path of d_.paths: the text after
+    // `key` holds no escape and no quoted name made of whole segments of a
+    // path (at the root, of its start). It is read eight bytes at a time; a
+    // load may pass the end into the parse padding.
+    DFTRACER_UTILS_NOINLINE bool rest_clear(dstd::StringView key) const {
+        const char* p = key.data() + key.size();
+        if (key.data() < begin_ || p >= end_) return false;
+        // Past the closing quote of `key`.
+        ++p;
+        if (depth_ == 0 && d_.filters->root_lead_count <= 2)
+            return root_rest_clear(
+                dstd::StringView(p, static_cast<std::size_t>(end_ - p)));
+        // Quotes open and close strings in turn, as no escape is left;
+        // `inside` is all ones within a string.
+        std::uint64_t inside = 0;
+        for (; p < end_; p += 8) {
+            std::uint64_t word;
+            std::memcpy(&word, p, 8);
+            const std::uint64_t mask =
+                tail_mask(static_cast<std::size_t>(end_ - p));
+            if (maybe_zero(word ^ spread('\\')) & mask) return false;
+            const std::uint64_t quotes = exact_zero(word ^ spread('"')) & mask;
+            if (quotes == 0) continue;
+            // The count of quotes up to each byte, odd in bit 0 of the byte.
+            std::uint64_t odd = quotes >> 7;
+            odd ^= odd << 8;
+            odd ^= odd << 16;
+            odd ^= odd << 32;
+            odd ^= inside;
+            inside = (odd >> 56) * ONES;
+            for (std::uint64_t opens = quotes & (odd << 7); opens != 0;
+                 opens &= opens - 1) {
+                const char* const open =
+                    p + (dstd::bits::ctz_u64(opens) >> 3) + 1;
+                if (open >= end_) return false;
+                const auto c = static_cast<unsigned char>(*open);
+                if ((d_.filters->segment_leads[c >> 6] >> (c & 63u) & 1u) == 0)
+                    continue;
+                const auto* close = static_cast<const char*>(std::memchr(
+                    open, '"', static_cast<std::size_t>(end_ - open)));
+                if (!close) return false;
+                const dstd::StringView name(
+                    open, static_cast<std::size_t>(close - open));
+                for (const auto& path : *d_.paths)
+                    if (segment_run(path, name)) return false;
+            }
+        }
+        return true;
+    }
+
+    // rest_clear() of the root object for the text `rest`, which ends at
+    // `end_`. A quote before one of the root leads of d_.filters opens a
+    // string, as no such byte follows a closing one.
+    bool root_rest_clear(dstd::StringView rest) const {
+        const DecodeHints::PathFilters& f = *d_.filters;
+        const char* p = rest.data();
+        const std::uint64_t lead0 = spread(f.root_leads[0]);
+        const std::uint64_t lead1 =
+            spread(f.root_leads[f.root_lead_count > 1 ? 1 : 0]);
+        for (; p < end_; p += 8) {
+            std::uint64_t word;
+            std::uint64_t next;
+            std::memcpy(&word, p, 8);
+            std::memcpy(&next, p + 1, 8);
+            const std::uint64_t mask =
+                tail_mask(static_cast<std::size_t>(end_ - p));
+            if (maybe_zero(word ^ spread('\\')) & mask) return false;
+            std::uint64_t opens =
+                maybe_zero(word ^ spread('"')) &
+                (maybe_zero(next ^ lead0) | maybe_zero(next ^ lead1)) & mask;
+            for (; opens != 0; opens &= opens - 1) {
+                const char* const open =
+                    p + (dstd::bits::ctz_u64(opens) >> 3) + 1;
+                const dstd::StringView name(
+                    open, static_cast<std::size_t>(end_ - open));
+                for (const auto& path : *d_.paths)
+                    if (opens_run(name, path)) return false;
+            }
+        }
+        return true;
+    }
+
+    static constexpr std::uint64_t ONES = 0x0101010101010101ULL;
+    static constexpr std::uint64_t HIGH = 0x8080808080808080ULL;
+
+    static std::uint64_t spread(unsigned char c) {
+        return ONES * static_cast<std::uint64_t>(c);
+    }
+
+    // Marks the zero bytes of `word`, and may mark a byte past a zero one.
+    static std::uint64_t maybe_zero(std::uint64_t word) {
+        return (word - ONES) & ~word & HIGH;
+    }
+
+    // Marks exactly the zero bytes of `word`.
+    static std::uint64_t exact_zero(std::uint64_t word) {
+        return ~(((word & ~HIGH) + ~HIGH) | word) & HIGH;
+    }
+
+    // The first `left` bytes of a word of eight.
+    static std::uint64_t tail_mask(std::size_t left) {
+        return left >= 8 ? ~std::uint64_t{0}
+                         : ~std::uint64_t{0} >> (64 - 8 * left);
+    }
+
+    // Whether the name that starts `text` may be the first one or more
+    // whole segments of `path`. It may be when `text` ends first.
+    static bool opens_run(dstd::StringView text, dstd::StringView path) {
+        std::size_t k = 0;
+        for (; k < path.size(); ++k) {
+            if (k >= text.size()) return true;
+            if (text[k] != path[k]) break;
+        }
+        if (k >= text.size()) return true;
+        return text[k] == '"' && (k == path.size() || path[k] == '.');
+    }
+
+    // Whether `name` is one or more whole segments of the dotted `path`.
+    static bool segment_run(dstd::StringView path, dstd::StringView name) {
+        if (name.empty())
+            return path.empty() || path.front() == '.' || path.back() == '.' ||
+                   path.find("..") != dstd::StringView::npos;
+        if (name.size() > path.size()) return false;
+        for (std::size_t at = path.find(name); at != dstd::StringView::npos;
+             at = path.find(name, at + 1)) {
+            const std::size_t end = at + name.size();
+            if ((at == 0 || path[at - 1] == '.') &&
+                (end == path.size() || path[end] == '.'))
+                return true;
+        }
+        return false;
+    }
+
+    // value() under the guard, for the member whose name of `size` bytes ends
+    // the path.
+    DFTRACER_UTILS_NOINLINE bool guarded_value(OnDemandValue& v,
+                                               std::size_t size) {
+        const std::size_t mark = d_.keys->enter(at_, size);
+        if (!value(v)) return false;
+        d_.keys->leave(mark);
+        return true;
+    }
 
     bool value(OnDemandValue& v) {
         if (done()) return true;
@@ -2562,34 +4206,40 @@ class PathReader {
         if (type != OnDemandType::object && type != OnDemandType::array)
             return leaf(v, type);
         const bool is_array = type == OnDemandType::array;
-        const bool json_field = d_.json && !path_.empty();
+        const bool json_field = d_.json;
         const char* const token =
             json_field || d_.max_children ? v.raw_json_token().data() : nullptr;
         const dstd::StringView start =
             token ? dstd::StringView(token,
                                      static_cast<std::size_t>(end_ - token))
                   : dstd::StringView();
-        const bool listed =
-            d_.paths && !path_.empty() && position(*d_.paths, path_);
-        if (json_field && !listed) capture_json(start, is_array);
+        const auto listed =
+            d_.paths ? d_.listed(at_) : dstd::Optional<std::size_t>{};
+        // A declared json field holds its text already, so a collapse adds
+        // none.
+        const bool captured =
+            json_field && !listed && capture_json(start, is_array);
+        d_.reads += captured;
         if (listed) {
+            ++d_.reads;
             const auto* paths = std::exchange(d_.paths, nullptr);
             const auto* fields = std::exchange(d_.path_fields, nullptr);
             const bool ok = value(v);
             d_.paths = paths;
             d_.path_fields = fields;
-            --d_.left;
+            d_.reach(*listed);
             return ok;
         }
-        if (d_.paths && !path_.empty() && !wanted_below(*d_.paths, path_))
-            return true;
+        if (d_.paths && !d_.below(at_)) return true;
+        ++d_.reads;
         if (depth_ >= MAX_READ_DEPTH) {
             const char* const at = v.raw_json_token().data();
-            return collapse(
-                dstd::StringView(at, static_cast<std::size_t>(end_ - at)),
-                is_array, true);
+            return captured ||
+                   collapse(dstd::StringView(
+                                at, static_cast<std::size_t>(end_ - at)),
+                            is_array, true);
         }
-        const bool counted = d_.max_children && !path_.empty();
+        const bool counted = d_.max_children && !at_.empty();
         std::size_t count = 0;
         if (is_array) {
             simdjson::ondemand::array array;
@@ -2600,9 +4250,10 @@ class PathReader {
                     note_empty(true);
                     return true;
                 }
-                if (count > d_.max_children) return collapse(start, true);
+                if (count > d_.max_children)
+                    return captured || collapse(start, true);
             }
-            ++depth_;
+            descend();
             const bool ok = elements(array);
             --depth_;
             return ok;
@@ -2615,9 +4266,10 @@ class PathReader {
                 note_empty(false);
                 return true;
             }
-            if (count > d_.max_children) return collapse(start, false);
+            if (count > d_.max_children)
+                return captured || collapse(start, false);
         }
-        ++depth_;
+        descend();
         const bool ok = members(object);
         --depth_;
         return ok;
@@ -2629,27 +4281,27 @@ class PathReader {
     }
 
     // A declared json field at an object or array: its canonical text, keyed
-    // by the field's path; the leaves below are decoded as well.
-    void capture_json(dstd::StringView start, bool is_array) {
-        if (!d_.json_field(path_)) return;
+    // by the field's path; the leaves below are decoded as well. True when the
+    // path is such a field.
+    bool capture_json(dstd::StringView start, bool is_array) {
+        if (!d_.json_field(at_)) return false;
+        const std::uint32_t id = ids_.get_or_insert(at_);
+        if (!d_.admit(id)) return true;
         const dstd::String text = canonical_text(start);
-        const std::uint32_t id = ids_.get_or_insert(path_);
         d_.ev.args.emplace_back(id, ids_.get_or_insert(text));
         d_.ev.specials.push_back({id, is_array
                                           ? FoldEvent::Special::JsonArray
                                           : FoldEvent::Special::JsonObject});
+        return true;
     }
 
     // An array or object past max_children, or below the depth limit: one
     // leaf of its canonical text, or of its text as written when `raw`.
     bool collapse(dstd::StringView start, bool is_array, bool raw = false) {
         using dftracer::utils::trace::index::store::PathType;
-        const std::uint32_t id = ids_.get_or_insert(path_);
-        // A declared json field already holds its text.
-        if (!d_.ev.args.empty() && d_.ev.args.back().first == id) return true;
-        if (d_.schema)
-            d_.ev.schema_leaves.emplace_back(
-                id, static_cast<std::uint8_t>(is_array ? PathType::Array
+        const std::uint32_t id = ids_.get_or_insert(at_);
+        if (!d_.admit(id)) return true;
+        d_.leaf(id, static_cast<std::uint8_t>(is_array ? PathType::Array
                                                        : PathType::Object));
         const dstd::String text =
             raw ? dstd::String(json::detail::value_extent(start))
@@ -2664,11 +4316,10 @@ class PathReader {
     // An empty array or object at a decoded path, for filters.
     void note_empty(bool is_array) {
         using dftracer::utils::trace::index::store::PathType;
-        if (path_.empty() || (d_.paths && !position(*d_.paths, path_))) return;
-        const std::uint32_t id = ids_.get_or_insert(path_);
-        if (d_.schema)
-            d_.ev.schema_leaves.emplace_back(
-                id, static_cast<std::uint8_t>(is_array ? PathType::Array
+        if (at_.empty() || (d_.paths && !d_.listed(at_))) return;
+        const std::uint32_t id = ids_.get_or_insert(at_);
+        if (!d_.admit(id)) return;
+        d_.leaf(id, static_cast<std::uint8_t>(is_array ? PathType::Array
                                                        : PathType::Object));
         d_.ev.specials.push_back({id, is_array
                                           ? FoldEvent::Special::EmptyArray
@@ -2676,25 +4327,29 @@ class PathReader {
     }
 
     bool leaf(OnDemandValue& v, OnDemandType type) {
-        if (path_.empty()) return true;
+        if (at_.empty()) return true;
         std::size_t pos = 0;
         if (d_.paths) {
-            const auto at = position(*d_.paths, path_);
+            const auto at = d_.listed(at_);
             if (!at) return true;
+            ++d_.reads;
             pos = *at;
-            --d_.left;
+            d_.reach(pos);
         }
         Leaf scalar;
         if (!read_leaf(v, type, arena_, scalar)) return false;
-        const std::uint32_t id = ids_.get_or_insert(path_);
-        if (d_.schema) d_.ev.schema_leaves.emplace_back(id, leaf_tag(scalar));
-        if (scalar.kind == Leaf::Kind::Null) {
+        const std::uint32_t id = d_.path_id(
+            at_, [&](dstd::StringView k) { return ids_.get_or_insert(k); });
+        if (!d_.admit(id)) return true;
+        if (d_.schema) d_.leaf(id, leaf_tag(scalar));
+        const bool null = scalar.kind == Leaf::Kind::Null;
+        if (!null && d_.never_indexed(at_)) return true;
+        if (null) {
             d_.ev.specials.push_back({id, FoldEvent::Special::NullValue});
             return true;
         }
-        if (d_.never_indexed(path_)) return true;
         if (d_.record_schema)
-            if (const auto* f = d_.field(path_, pos, id)) {
+            if (const auto* f = d_.field(at_, pos, id)) {
                 bind_leaf(*f, id, scalar, d_);
                 return true;
             }
@@ -2704,7 +4359,11 @@ class PathReader {
 
     LeafDecode& d_;
     Ids ids_;
+    // The path of the container walked now; empty at the root.
     dstd::String& path_;
+    // The path of the value walked now.
+    dstd::StringView at_;
+    const char* begin_;
     const char* end_;
     dstd::StringArena& arena_;
     std::size_t depth_ = 0;
@@ -2712,90 +4371,188 @@ class PathReader {
 
 }  // namespace
 
-void decode_record_into(FoldEvent& ev, simdjson::dom::element root,
-                        dftracer::utils::dstd::StringIntern& intern,
-                        const DecodeOptions& options) {
-    reset_fold_event(ev);
+namespace {
+
+enum class PathRead { Done, Clash };
+
+// The by-path decode of one record: `read(d, path)` walks it into the decode
+// `d` and gives false when the record does not read. With `clash`, the walk
+// has no guard, and Clash says that it met an object whose members' flattened
+// keys may meet.
+template <class Read>
+DFTRACER_UTILS_ALWAYS_INLINE inline PathRead decode_by_path(
+    FoldEvent& ev, dftracer::utils::dstd::StringIntern& intern,
+    const DecodeOptions& options, dftracer::utils::dstd::InternCache* cache,
+    ClashScan* clash, Read&& read) {
     ev.phase = RecordPhase::Complete;
     ev.by_path = true;
-    LeafDecode d = make_leaf_decode(ev, intern, options, nullptr);
     DecodeHints* const hints = options.hints;
+    dstd::Vector<std::uint8_t> local_reached;
+    auto& reached = hints ? hints->reached : local_reached;
+    clear_reached(reached, options.paths ? options.paths->size() : 0);
+    dstd::Optional<DecodeHints::PathFilters> filters;
+    LeafDecode d =
+        make_leaf_decode(ev, intern, options, cache, reached, filters, clash);
     if (hints) ev.args.reserve(hints->args);
     dstd::String local_path;
     dstd::String& path = hints ? hints->path : local_path;
     path.clear();
-    decode_leaves(path, root, d);
+    if (!read(d, path)) return PathRead::Done;
+    if (clash && clash->found) return PathRead::Clash;
+    if (d.keys) d.keys->finish(ev);
     if (hints) hints->args = ev.args.size();
+    return PathRead::Done;
 }
+
+PathRead decode_dom_record(FoldEvent& ev, simdjson::dom::element root,
+                           dftracer::utils::dstd::StringIntern& intern,
+                           const DecodeOptions& options, ClashScan* clash) {
+    reset_fold_event(ev);
+    return decode_by_path(ev, intern, options, nullptr, clash,
+                          [&](LeafDecode& d, dstd::String& path) {
+                              if (clash) {
+                                  decode_leaves<false>(path, root, d);
+                              } else {
+                                  trace::internal::parse_walks::guard_walk();
+                                  decode_leaves<true>(path, root, d);
+                              }
+                              return true;
+                          });
+}
+
+}  // namespace
+
+void decode_record_into(FoldEvent& ev, simdjson::dom::element root,
+                        dftracer::utils::dstd::StringIntern& intern,
+                        const DecodeOptions& options) {
+    // Two flattened keys meet only through members of one object whose
+    // names are equal or one a dot-prefix of the other.
+    ClashScan scan{options.hints ? &options.hints->walk_names : nullptr,
+                   &clash_names};
+    scan.reuse();
+    if (decode_dom_record(ev, root, intern, options, &scan) == PathRead::Done)
+        return;
+    decode_dom_record(ev, root, intern, options, nullptr);
+}
+
+namespace {
+
+// decode_record_into over a record read on demand, as decode_by_path.
+DFTRACER_UTILS_ALWAYS_INLINE inline PathRead read_path_record(
+    FoldEvent& ev, json::Value& record,
+    dftracer::utils::dstd::StringIntern& intern, const DecodeOptions& options,
+    dftracer::utils::dstd::InternCache* cache, ClashScan* clash) {
+    reset_fold_event(ev);
+    json::detail::ValueWalk walk;
+    if (!json::detail::ValueAccess::begin_value(record, walk))
+        return PathRead::Done;
+    return decode_by_path(
+        ev, intern, options, cache, clash,
+        [&](LeafDecode& d, dstd::String& path) DFTRACER_UTILS_ALWAYS_INLINE {
+            PathReader reader(d, path, walk.rest, *walk.strings);
+            bool ok = true;
+            OnDemandType type;
+            if (walk.value.type().get(type)) {
+                ok = false;
+            } else if (type == OnDemandType::object) {
+                simdjson::ondemand::object object;
+                ok = !walk.value.get_object().get(object) &&
+                     reader.members(object);
+            } else if (type == OnDemandType::array) {
+                simdjson::ondemand::array array;
+                ok = !walk.value.get_array().get(array) &&
+                     reader.elements(array);
+            }
+            if (ok && json::detail::ValueAccess::end_object(record))
+                return true;
+            json::detail::ValueAccess::mark_broken(record);
+            reset_fold_event(ev);
+            return false;
+        });
+}
+
+// read_path_record() with the guard, out of line as few records need it.
+DFTRACER_UTILS_NOINLINE void read_guarded_path_record(
+    FoldEvent& ev, json::Value& record,
+    dftracer::utils::dstd::StringIntern& intern, const DecodeOptions& options,
+    dftracer::utils::dstd::InternCache* cache) {
+    trace::internal::parse_walks::guard_walk();
+    read_path_record(ev, record, intern, options, cache, nullptr);
+}
+
+}  // namespace
 
 void decode_record_into(FoldEvent& ev, json::Value& record,
                         dftracer::utils::dstd::StringIntern& intern,
                         const DecodeOptions& options,
                         dftracer::utils::dstd::InternCache* cache) {
-    reset_fold_event(ev);
-    json::detail::ValueWalk walk;
-    if (!json::detail::ValueAccess::begin_value(record, walk)) return;
-    ev.phase = RecordPhase::Complete;
-    ev.by_path = true;
-    LeafDecode d = make_leaf_decode(ev, intern, options, cache);
-    DecodeHints* const hints = options.hints;
-    if (hints) ev.args.reserve(hints->args);
-    dstd::String local_path;
-    dstd::String& path = hints ? hints->path : local_path;
-    path.clear();
-    PathReader reader(d, path, walk.rest, *walk.strings);
-    bool ok = true;
-    OnDemandType type;
-    if (walk.value.type().get(type)) {
-        ok = false;
-    } else if (type == OnDemandType::object) {
-        simdjson::ondemand::object object;
-        ok = !walk.value.get_object().get(object) && reader.members(object);
-    } else if (type == OnDemandType::array) {
-        simdjson::ondemand::array array;
-        ok = !walk.value.get_array().get(array) && reader.elements(array);
-    }
-    if (!ok || !json::detail::ValueAccess::end_object(record)) {
-        json::detail::ValueAccess::mark_broken(record);
-        reset_fold_event(ev);
-        return;
-    }
-    if (hints) hints->args = ev.args.size();
+    ClashScan scan{options.hints ? &options.hints->walk_names : nullptr,
+                   &clash_names};
+    scan.reuse();
+    if (read_path_record(ev, record, intern, options, cache, &scan) ==
+        PathRead::Clash)
+        read_guarded_path_record(ev, record, intern, options, cache);
 }
 
-void capture_schema_leaves(FoldEvent& ev, simdjson::dom::element root,
-                           dftracer::utils::dstd::StringIntern& intern,
-                           bool skip_args, DecodeHints* hints) {
+namespace {
+
+// capture_schema_leaves over the members of `obj`, with the guard `keys` or,
+// with `clash`, a walk with no guard.
+void capture_leaves(FoldEvent& ev, simdjson::dom::object obj,
+                    dftracer::utils::dstd::StringIntern& intern, bool skip_args,
+                    DecodeHints* hints, FlatKeyGuard* keys, ClashScan* clash) {
     // The axis and structural keys are not catalog paths.
-    simdjson::dom::object obj;
-    if (root.get_object().get(obj) != simdjson::SUCCESS) return;
     dstd::String path;
+    ObjectNames names{clash};
+    const SiblingScope scope(keys ? &sibling_names() : nullptr);
     for (auto kv : obj) {
         const dstd::StringView k = kv.key;
+        if (clash) names.add(obj, k, !names.dotted && dotted_name(k));
+        if (scope.names && scope.names->repeat(scope.first, k)) continue;
         if (is_axis_key(k, skip_args)) continue;
         const auto type = kv.value.type();
         if (hints && !k.empty() &&
             type != simdjson::dom::element_type::OBJECT &&
             type != simdjson::dom::element_type::ARRAY) {
-            ev.schema_leaves.emplace_back(top_leaf_id(*hints, intern, k),
-                                          leaf_type_tag(kv.value));
+            top_leaf(ev, keys, top_leaf_id(*hints, intern, k), k, kv.value);
             continue;
         }
         path.assign(k);
-        enumerate_leaves(path, kv.value, intern, ev);
+        walk_nested<schema_leaf>(NestedWalk{intern, ev, nullptr, keys, clash},
+                                 path, kv.value, k.size());
     }
+    if (clash) names.finish(obj);
+}
+
+}  // namespace
+
+void capture_schema_leaves(FoldEvent& ev, simdjson::dom::element root,
+                           dftracer::utils::dstd::StringIntern& intern,
+                           bool skip_args, DecodeHints* hints) {
+    simdjson::dom::object obj;
+    if (root.get_object().get(obj) != simdjson::SUCCESS) return;
+    // Most records hold no names that meet, so a walk with no guard lists
+    // their leaves; the guard walks again only a record whose names may.
+    ClashScan scan{hints ? &hints->walk_names : nullptr, &clash_names};
+    scan.reuse();
+    const std::size_t mark = ev.schema_leaves.size();
+    capture_leaves(ev, obj, intern, skip_args, hints, nullptr, &scan);
+    if (!scan.found) return;
+    ev.schema_leaves.resize(mark);
+    trace::internal::parse_walks::guard_walk();
+    FlatKeyGuard& keys = flat_leaf_guard();
+    keys.clear(intern, FlatKeyGuard::Keys::Leaves);
+    capture_leaves(ev, obj, intern, skip_args, hints, &keys, nullptr);
+    keys.finish(ev);
 }
 
 namespace {
 
-template <std::size_t N>
-bool key_is(dstd::StringView key, const char (&literal)[N]) {
-    return key.size() == N - 1 && std::memcmp(key.data(), literal, N - 1) == 0;
-}
-
-bool read_uint(simdjson::dom::element v, std::uint64_t& out) {
+bool read_uint(simdjson::dom::element v, std::uint64_t& out,
+               dstd::StringView line, dstd::StringView key) {
     std::uint64_t n = 0;
-    if (v.get_uint64().get(n) != simdjson::SUCCESS) return false;
+    if (v.get_uint64().get(n) != simdjson::SUCCESS)
+        return whole_unsigned(v, out, line, key);
     out = n;
     return true;
 }
@@ -2814,8 +4571,9 @@ bool counts_as_event(simdjson::dom::element root) {
     if (root.get_object().get(top) != simdjson::SUCCESS) return false;
     RecordPhase phase = RecordPhase::Unknown;
     bool has_ph = false;
+    // The first "ph" counts, as everywhere a record is read.
     for (auto field : top) {
-        if (key_is(field.key, "ph")) {
+        if (!has_ph && key_is(field.key, "ph")) {
             phase = trace::read_phase(field.value);
             has_ph = true;
         }
@@ -2840,7 +4598,8 @@ bool counts_as_event(json::Value& record) {
             ok = false;
             break;
         }
-        if (key->size() == 2 && key_is(*key, "ph")) {
+        // The first "ph" counts; the walk goes on, so a bad line is still seen.
+        if (!has_ph && key->size() == 2 && key_is(*key, "ph")) {
             OnDemandValue v = field.value();
             if (!read_phase_value(v, *walk.strings, phase)) {
                 ok = false;
@@ -2860,13 +4619,15 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
                             dftracer::utils::dstd::StringIntern& intern,
                             bool needs_args, bool capture_schema,
                             DecodeHints& hints,
-                            dftracer::utils::dstd::InternCache* cache) {
+                            dftracer::utils::dstd::InternCache* cache,
+                            dstd::StringView line) {
     simdjson::dom::object top;
     if (root.get_object().get(top) != simdjson::SUCCESS) return false;
     trace::internal::parse_walks::record_walk();
 
     RecordPhase phase = RecordPhase::Unknown;
     std::uint64_t pid = 0, tid = 0, ts = 0, dur = 0;
+    std::uint8_t loose = 0;
     dstd::StringView cat, name;
     bool has_ph = false;
     bool has_dur = false;
@@ -2875,7 +4636,8 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
     hints.walked.clear();
 
     // The axis keys are not catalog paths. Every other key is kept, in order,
-    // for the leaf pass below.
+    // for the leaf pass below. The first member of a name is its value.
+    std::uint32_t fixed = 0;
     for (auto field : top) {
         const dstd::StringView key = field.key;
         const simdjson::dom::element val = field.value;
@@ -2883,11 +4645,14 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
         switch (key.size()) {
             case 2:
                 if (key_is(key, "ph")) {
+                    if (!first_member(fixed, TopPh)) continue;
                     phase = trace::read_phase(val);
                     has_ph = true;
                     leaf = false;
                 } else if (key_is(key, "ts")) {
-                    read_uint(val, ts);
+                    if (!first_member(fixed, TopTs)) continue;
+                    if (!read_uint(val, ts, line, key))
+                        mark_loose(loose, LooseAxis::Ts);
                     leaf = false;
                 } else if (key_is(key, "id")) {
                     leaf = false;
@@ -2895,22 +4660,33 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
                 break;
             case 3:
                 if (key_is(key, "pid")) {
-                    read_uint(val, pid);
+                    if (!first_member(fixed, TopPid)) continue;
+                    if (!read_uint(val, pid, line, key))
+                        mark_loose(loose, LooseAxis::Pid);
                     leaf = false;
                 } else if (key_is(key, "tid")) {
-                    read_uint(val, tid);
+                    if (!first_member(fixed, TopTid)) continue;
+                    if (!read_uint(val, tid, line, key))
+                        mark_loose(loose, LooseAxis::Tid);
                     leaf = false;
                 } else if (key_is(key, "dur")) {
-                    if (read_uint(val, dur)) has_dur = true;
+                    if (!first_member(fixed, TopDur)) continue;
+                    if (read_uint(val, dur, line, key))
+                        has_dur = true;
+                    else
+                        mark_loose(loose, LooseAxis::Dur);
                     leaf = false;
                 } else if (key_is(key, "cat")) {
+                    if (!first_member(fixed, TopCat)) continue;
                     read_text(val, cat);
                 }
                 break;
             case 4:
                 if (key_is(key, "name")) {
+                    if (!first_member(fixed, TopName)) continue;
                     read_text(val, name);
                 } else if (key_is(key, "args")) {
+                    if (!first_member(fixed, TopArgs)) continue;
                     if (val.get_object().get(args) == simdjson::SUCCESS)
                         has_args = true;
                 }
@@ -2931,71 +4707,88 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
     ev.ts = ts;
     ev.dur = dur;
     ev.has_dur = has_dur;
+    ev.loose = loose;
     if (!cat.empty()) ev.cat_id = ids.get_or_insert(cat);
     if (!name.empty()) ev.name_id = ids.get_or_insert(name);
 
     // A non-empty args object is walked once, for the event and its leaves.
     const bool args_walked = has_args && args.size() > 0;
-    if (has_args) {
-        trace::internal::parse_walks::args_walk();
-        DecodeHints* const leaves =
-            needs_args && args_walked && capture_schema ? &hints : nullptr;
-        const auto key_id = [&](dstd::StringView key) {
-            return ids.get_or_insert(key);
-        };
-        std::size_t pos = 0;
-        for (auto field : args) {
-            const dstd::StringView key = field.key;
-            const simdjson::dom::element v = field.value;
-            const std::size_t at = pos++;
-            if (key_is(key, "fhash") || key_is(key, "hhash")) {
-                const std::uint32_t id = intern_string(ids, v);
-                (key[0] == 'f' ? ev.fhash_id : ev.hhash_id) = id;
-                if (leaves)
-                    ev.schema_leaves.emplace_back(
-                        arg_leaf_id(*leaves, intern,
-                                    key_at(hints.arg_key_at, at, key, key_id),
-                                    key),
-                        leaf_type_tag(v));
-            } else if (needs_args) {
-                switch (v.type()) {
-                    case simdjson::dom::element_type::OBJECT:
-                    case simdjson::dom::element_type::ARRAY: {
-                        dstd::String nested(key);
-                        flatten_nested_arg(nested, v, intern, ev, leaves);
-                        break;
-                    }
-                    default:
-                        append_arg_leaf(
-                            ev, key_at(hints.arg_key_at, at, key, key_id), key,
-                            v, ids, leaves);
-                }
-            }
-        }
-    }
+    if (has_args) trace::internal::parse_walks::args_walk();
+    DecodeHints* const leaves =
+        needs_args && args_walked && capture_schema ? &hints : nullptr;
+    // A walk with no guard notes in `scan` an object whose members' flattened
+    // keys may meet, so the record is walked again with the guard.
+    ClashScan scan{&hints.walk_names};
+    scan.reuse();
+    bool& clash = scan.found;
+    const auto args_walk = [&](auto guarded) {
+        if (!has_args) return;
+        walk_dom_args(ev, args, ids, needs_args, leaves, hints,
+                      decltype(guarded)::value ? &hints.keys : nullptr, scan);
+    };
 
-    if (!capture_schema) return true;
     // Like capture_schema_leaves with skip_args. Every args key is skipped
     // when the args walk emitted the leaves, else args is a leaf in place.
     const bool args_in_walk = needs_args && args_walked;
-    std::size_t at = 0;
-    for (const auto& [key, val] : hints.walked) {
-        const std::size_t pos = at++;
-        if (args_in_walk && key_is(key, "args")) continue;
-        const auto type = val.type();
-        if (!key.empty() && type != simdjson::dom::element_type::OBJECT &&
-            type != simdjson::dom::element_type::ARRAY) {
-            ev.schema_leaves.emplace_back(key_at(hints.top_key_at, pos, key,
-                                                 [&](dstd::StringView k) {
-                                                     return top_leaf_id(
-                                                         hints, intern, k);
-                                                 }),
-                                          leaf_type_tag(val));
-            continue;
+    const auto leaf_walk = [&](auto guarded) {
+        if (!capture_schema) return;
+        FlatKeyGuard* const leaf_keys =
+            decltype(guarded)::value ? &hints.leaf_keys : nullptr;
+        bool dotted = false;
+        bool* const seen = leaf_keys ? nullptr : &dotted;
+        ClashScan* const meet = leaf_keys ? nullptr : &scan;
+        if (leaf_keys) leaf_keys->clear(intern, FlatKeyGuard::Keys::Leaves);
+        NameBits bits;
+        SiblingNames* const siblings = leaf_keys ? &sibling_names() : nullptr;
+        const std::size_t first = siblings ? siblings->open() : 0;
+        std::size_t at = 0;
+        for (const auto& [key, val] : hints.walked) {
+            const std::size_t pos = at++;
+            if (siblings) {
+                if (siblings->repeat(first, key)) continue;
+            } else {
+                bits.add(key);
+            }
+            if (args_in_walk && key_is(key, "args")) continue;
+            const auto type = val.type();
+            if (!key.empty() && type != simdjson::dom::element_type::OBJECT &&
+                type != simdjson::dom::element_type::ARRAY) {
+                top_leaf(ev, leaf_keys,
+                         key_at(
+                             hints.top_key_at, pos, key,
+                             [&](dstd::StringView k) {
+                                 return top_leaf_id(hints, intern, k);
+                             },
+                             seen),
+                         key, val);
+                continue;
+            }
+            if (seen && !dotted) dotted = dotted_name(key);
+            hints.path.assign(key);
+            walk_nested<schema_leaf>(
+                NestedWalk{intern, ev, nullptr, leaf_keys, meet}, hints.path,
+                val, key.size());
         }
-        hints.path.assign(key);
-        enumerate_leaves(hints.path, val, intern, ev);
+        if (siblings) siblings->close(first);
+        if (leaf_keys) leaf_keys->finish(ev);
+        if ((dotted || bits.twice()) && !clash)
+            clash = siblings_clash(top, scan);
+    };
+    const auto walk = [&](auto guarded) {
+        args_walk(guarded);
+        leaf_walk(guarded);
+    };
+    // Two flattened keys meet only through members of one object whose names
+    // are equal or one a dot-prefix of the other. With no line given, the
+    // record always takes the guard.
+    if (!line.empty()) {
+        walk(Guarded<false>{});
+        if (!clash) return true;
     }
+    ev.args.clear();
+    ev.specials.clear();
+    ev.schema_leaves.clear();
+    walk_guarded(walk);
     return true;
 }
 
@@ -3051,6 +4844,7 @@ struct FuseWorkerCtx {
     bool any_wants_raw;
     bool any_wants_fold_event;
     bool any_wants_schema;
+    bool all_want_schema;
     bool skip_never_indexed;
     DynamicPrune* dyn_prune;
     coro::AsyncSemaphore* gate;
@@ -3104,7 +4898,8 @@ coro::CoroTask<dstd::Result<void>> fuse_worker(FuseWorkerCtx ctx,
             continue;
         }
 
-        const std::uint64_t reserve = unit_reserve_bytes(ctx.units[i]);
+        const std::uint64_t reserve =
+            unit_reserve_bytes(ctx.units[i], ctx.all_want_schema);
         co_await ctx.budget_sem.acquire(reserve);
         ScanPermit permit{ctx.budget_sem, reserve};
         // A narrow() may land while this unit waits for the budget, and with
@@ -3126,6 +4921,8 @@ coro::CoroTask<dstd::Result<void>> fuse_worker(FuseWorkerCtx ctx,
         sin.fold_needs_args = ctx.any_needs_args;
         sin.fold_keep_raw = ctx.any_wants_raw && ctx.any_wants_fold_event;
         sin.fold_capture_schema = ctx.any_wants_schema;
+        if (ctx.all_want_schema)
+            sin.with_batch_size(common::constants::scan::SCHEMA_BATCH_BYTES);
         sin.fold_skip_never_indexed = ctx.skip_never_indexed;
         if (!ctx.extra_fields.empty())
             sin.fold_extra_fields = &ctx.extra_fields;
@@ -3142,6 +4939,9 @@ coro::CoroTask<dstd::Result<void>> fuse_worker(FuseWorkerCtx ctx,
             }
             auto batch = std::move(**next);
             auto* b = &batch;
+#if DFTRACER_UTILS_TEST_PROBES
+            if (auto* probe = g_scan_unit_probe.load()) probe(unit, false);
+#endif
             if (is_cancelled(ctx.plan)) {
                 complete = false;
                 break;
@@ -3176,6 +4976,9 @@ coro::CoroTask<dstd::Result<void>> fuse_worker(FuseWorkerCtx ctx,
         pending.mark_complete(ctx.units[i].file_path,
                               ctx.units[i].checkpoint_idx);
         pending.seal();
+#if DFTRACER_UTILS_TEST_PROBES
+        if (auto* probe = g_scan_unit_probe.load()) probe(unit, true);
+#endif
     }
     co_return dstd::Result<void>{};
 }
@@ -3229,7 +5032,6 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
     auto gathered = co_await gather_units(plan, vdef, skipped);
     if (!gathered) co_return gathered.error();
     auto units = std::move(*gathered);
-    for (std::size_t i = 0; i < units.size(); ++i) units[i].seq = i;
     const std::uint64_t cap =
         limit > 0 ? limit : std::numeric_limits<std::uint64_t>::max();
     std::atomic<std::uint64_t> produced{0};
@@ -3250,10 +5052,12 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
     bool any_wants_raw = false;
     bool any_wants_fold_event = false;
     bool any_wants_schema = false;
+    bool all_want_schema = true;
     bool skip_never_indexed = true;
     for (auto* f : folds) {
         any_needs_args |= f->needs_args();
         any_wants_schema |= f->wants_schema();
+        all_want_schema &= f->wants_schema();
         skip_never_indexed &= !f->reads_never_indexed();
         if (f->wants_raw())
             any_wants_raw = true;
@@ -3312,6 +5116,7 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
                       any_wants_raw,
                       any_wants_fold_event,
                       any_wants_schema,
+                      all_want_schema,
                       skip_never_indexed,
                       dyn_prune,
                       gate};

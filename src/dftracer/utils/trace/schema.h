@@ -156,9 +156,18 @@ inline RecordPhase read_phase(json::Value& v) {
     }
 }
 /// The phase of the record `event`, or Unknown when it has no readable "ph".
+/// A key written with an escape ("ph") is the same key, and the first member
+/// of that name wins.
 inline RecordPhase event_phase(json::Value& event) {
-    auto ph = event.find("ph");
-    return ph ? read_phase(*ph) : RecordPhase::Unknown;
+    if (auto ph = event.find_first("ph")) return read_phase(*ph);
+    return RecordPhase::Unknown;
+}
+
+/// @ref event_phase for a line that the caller knows holds no backslash, so
+/// no name is written with an escape and @ref json::Value::find is enough.
+inline RecordPhase event_phase_of_plain_line(json::Value& event) {
+    if (auto ph = event.find("ph")) return read_phase(*ph);
+    return RecordPhase::Unknown;
 }
 
 inline RecordPhase read_phase(json::JsonParser& parser,

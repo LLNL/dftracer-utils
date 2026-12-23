@@ -168,9 +168,11 @@ class ThreadPoolExecutor final : public TaskExecutor {
     // gets its permit back on its own.
     std::atomic<std::size_t> handed_off_workers_{0};
 #if DFTRACER_UTILS_TEST_PROBES
+    std::atomic<std::size_t> idle_parks_{0};
     std::atomic<std::size_t> blocking_regions_{0};
     std::atomic<std::size_t> handoffs_{0};
     std::atomic<std::size_t> replacement_spawns_{0};
+    std::atomic<std::size_t> lifo_rescues_{0};
 #endif
     // Workers parked in acquire_permit waiting for a slot.
     std::atomic<std::size_t> permit_waiters_{0};
@@ -362,6 +364,11 @@ class ThreadPoolExecutor final : public TaskExecutor {
         return permits_.load(std::memory_order_acquire);
     }
 #if DFTRACER_UTILS_TEST_PROBES
+    /// For tests: parks with no work, counted after the worker gave its
+    /// credit back and before it waits.
+    std::size_t idle_parks() const {
+        return idle_parks_.load(std::memory_order_acquire);
+    }
     /// For tests: blocking regions entered, blocked workers whose permit the
     /// sysmon took, and replacement threads started for them.
     std::size_t blocking_regions() const {
@@ -372,6 +379,10 @@ class ThreadPoolExecutor final : public TaskExecutor {
     }
     std::size_t replacement_spawns() const {
         return replacement_spawns_.load(std::memory_order_acquire);
+    }
+    /// For tests: tasks the sysmon moved out of a LIFO slot that sat unrun.
+    std::size_t lifo_rescues() const {
+        return lifo_rescues_.load(std::memory_order_acquire);
     }
 #endif
     std::size_t blocked_workers() const {
@@ -441,8 +452,10 @@ class ThreadPoolExecutor final : public TaskExecutor {
     void schedule_foreign(void* task) noexcept;
 
     /// A task became stealable: wake a parked worker unless one is searching.
-    /// The caller has published the task.
-    void notify() noexcept;
+    /// The caller has published the task. `queued` is the length of the queue
+    /// the task went into: past the searching workers, a parked one wakes for
+    /// it too, so the tasks of a burst start together.
+    void notify(std::size_t queued = 0) noexcept;
     /// Takes one parked worker and counts it as searching. Without @p force it
     /// gives up when a worker is searching already.
     bool wake_sleeper(bool force) noexcept;

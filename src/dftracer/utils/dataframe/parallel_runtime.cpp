@@ -20,10 +20,13 @@ void runtime_backend(void*, std::int64_t n, std::int64_t grain,
         dstd::fatal("parallel_for: the runtime stopped during a fork-join");
     }
 }
+// The cap, not the live workers of an elastic pool, and read without making
+// the runtime, so a caller can size its work before it forks any.
+std::size_t runtime_threads(void*) { return default_runtime_threads(); }
 }  // namespace
 
 void install_runtime_parallel_backend() {
-    set_parallel_backend(runtime_backend, nullptr);
+    set_parallel_backend(runtime_backend, nullptr, runtime_threads);
 }
 
 }  // namespace dftracer::utils::dataframe

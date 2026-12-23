@@ -86,6 +86,11 @@ class BloomCore {
         /// Nonzero where extra dimension `e` keeps no bloom for this chunk,
         /// so a probe answers "may match"; the file then keeps none for it.
         dstd::Vector<std::uint8_t> extra_bloom_skip;
+        /// Where fixed bloom `b` keeps no bloom for this chunk, as
+        /// extra_bloom_skip.
+        std::array<bool, BfCount> fixed_bloom_skip{};
+        /// A ts or dur the chunk holds no value of, so it keeps no te zone.
+        bool te_opaque = false;
         ChunkStatistics statistics;
         trace::index::store::ChunkMetadata metadata;
         std::size_t events_processed = 0;
@@ -159,6 +164,10 @@ class BloomCore {
                              std::uint64_t ts, std::uint64_t dur, bool has_dur,
                              dstd::StringView hhash, dstd::StringView fhash,
                              dstd::StringView shash);
+    /// Marks the fixed dimensions of `loose` (bits of @ref trace::LooseAxis)
+    /// as holding a value the chunk does not know, so it keeps no zone, count
+    /// or bloom of them and a filter on them never prunes it.
+    static void observe_loose(ChunkState& chunk, std::uint8_t loose);
     /// One value of extra dimension `e` (init_chunk_state's extra_dims
     /// order): its canonical hash joins the bloom and its value the zone,
     /// kept in the dimension's own type. A dimension that holds both numbers
@@ -228,6 +237,8 @@ class BloomCore {
 
         ChunkStatistics statistics;
         dstd::Vector<trace::index::extensions::BloomBuilder> fixed_blooms;
+        /// A chunk kept no bloom for fixed bloom `b`, so the file has none.
+        std::array<bool, BfCount> fixed_bloom_skip{};
         dftracer::utils::dstd::StringViewMap<ExtraBloom> extras;
         std::uint64_t chunks = 0;
         dstd::Vector<unsigned char> blob;
@@ -255,11 +266,12 @@ class BloomCore {
 
     /// Writes the file-level records, the catalog and the manifest entries
     /// of tier_extensions. `extra_dims` are the dimensions the file keeps.
+    /// A null `catalog` writes none and leaves the catalog unfinished.
     /// Returns the file statistics.
     static ChunkStatistics finish_file(
         trace::index::FileBuild& build, FileAccumulator& acc,
         const ChunkIndexerConfig& config,
-        dstd::Span<const dstd::String> extra_dims, const Catalog& catalog);
+        dstd::Span<const dstd::String> extra_dims, const Catalog* catalog);
 };
 
 }  // namespace dftracer::utils::trace::index::schemas::dft

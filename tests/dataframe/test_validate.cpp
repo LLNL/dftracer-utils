@@ -263,7 +263,7 @@ TEST_CASE("validate: a broken column names the column and the rule") {
     SUBCASE("large string offsets are read as int64") {
         const std::int32_t narrow[] = {0, 1, 2};
         auto* col = new_column(TypeId::LargeString, 2);
-        set_offsets(col, narrow, 2 * sizeof(std::int64_t));
+        set_offsets(col, narrow, sizeof(narrow));
         set_data(col, "ab", 2);
         CHECK(names(validate(Series{col}), "offset buffer",
                     "3 entries of 8 bytes"));

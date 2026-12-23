@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -174,9 +175,9 @@ class GroupTransformCore {
                      std::uint8_t* ook, NumClass& produced,
                      WindowOverflow& overflow) {
         // A float product of a chunk can overflow or vanish where the row
-        // order does not (0 * inf), and a float sum adds with Kahan
-        // compensation in row order, as pandas does, so both keep the row
-        // loop.
+        // order does not (0 * inf), and a float running sum adds in row order
+        // (a Float32 one with Kahan compensation, as pandas does), so both
+        // keep the row loop.
         if (!chunkable(kind_) || n < 2 * CHUNK_ROWS ||
             !parallel_backend_installed() ||
             ((kind_ == GroupwiseOp::CumProd || kind_ == GroupwiseOp::CumSum) &&
@@ -876,6 +877,19 @@ class TransformPassCursor : public Cursor {
     GroupKeys keys_state_;
 };
 
+// The name of the row column a spooled input is sorted back by: one that no
+// column of the input or the output has.
+dstd::String free_row_column(dstd::Span<const dstd::String> input,
+                             dstd::Span<const dstd::String> output) {
+    dstd::String name = "__dftu_trow__";
+    const auto taken = [&](dstd::StringView n) {
+        return std::find(input.begin(), input.end(), n) != input.end() ||
+               std::find(output.begin(), output.end(), n) != output.end();
+    };
+    while (taken(name)) name += "_";
+    return name;
+}
+
 // The native group transform of a plan step. Unbounded budgets stream through
 // the hash pass. Under a budget the input is spooled first; when it stays in
 // memory and its groups fit a quarter of the budget, the hash pass runs over
@@ -970,11 +984,12 @@ class NativeTransformCursor : public Cursor {
                 std::move(*reader), keys_, false, false, core());
             co_return dstd::Result<void>{};
         }
+        const dstd::String row_column = free_row_column(sch_, out_names_);
         dstd::Vector<dstd::String> names = sch_;
-        names.emplace_back(ROW_COLUMN);
+        names.push_back(row_column);
         dstd::Vector<dstd::String> sort_keys;
         for (std::size_t k : keys_) sort_keys.push_back(sch_[k]);
-        sort_keys.emplace_back(ROW_COLUMN);
+        sort_keys.push_back(row_column);
         auto reader = spool.reader();
         if (!reader) co_return reader.error();
         auto sorted = make_sort_merge(
@@ -982,11 +997,11 @@ class NativeTransformCursor : public Cursor {
             dstd::Vector<bool>(sort_keys.size(), false), budget_);
         if (!sorted) co_return sorted.error();
         dstd::Vector<dstd::String> pass_names = out_names_;
-        pass_names.emplace_back(ROW_COLUMN);
+        pass_names.push_back(row_column);
         auto pass = dstd::make_unique<TransformPassCursor>(
             std::move(*sorted), keys_, true, true, core());
         auto restored = make_sort_merge(std::move(pass), pass_names,
-                                        dstd::Vector<dstd::String>{ROW_COLUMN},
+                                        dstd::Vector<dstd::String>{row_column},
                                         dstd::Vector<bool>{false}, budget_);
         if (!restored) co_return restored.error();
         dstd::Vector<std::size_t> pick(out_names_.size());
@@ -995,8 +1010,6 @@ class NativeTransformCursor : public Cursor {
                                                  std::move(pick));
         co_return dstd::Result<void>{};
     }
-
-    static constexpr const char* ROW_COLUMN = "__dftu_trow__";
 
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;

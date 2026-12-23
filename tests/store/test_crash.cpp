@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -35,6 +36,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <utility>
 
@@ -79,6 +81,8 @@ constexpr std::uint64_t HEADER_CRC_BYTES = 16;
 /// Reference R_m carries the header of its m-th commit, so an extent of the log
 /// that no applied record names cannot change a dump.
 constexpr std::size_t FAILURE_REPORTS = 4;
+/// Threads that check images at most: past these the disk is the limit.
+constexpr std::size_t MAX_CHECKERS = 8;
 
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 constexpr bool SANITIZED = true;
@@ -809,15 +813,24 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
         fold_spec("sums", FoldKind::SumI64), durable_spec("durable"),
         put_spec("raw", 0), put_spec("big", 0)};
 
-    // One directory and one file, truncated before every image: a fresh
-    // directory per image would be several thousand directory trees.
-    const dstd::Path image_dir = dir.path() / "images";
-    REQUIRE(dstd::fs::create_directories(image_dir).has_value());
-    const dstd::Path image_path = image_dir / file_name;
-    const auto dump_of = [&](dstd::StringView bytes) {
-        write_bytes(image_path.str(), bytes);
+    // One directory and one file per checking thread, truncated before every
+    // image: a fresh directory per image would be several thousand trees.
+    const auto image_dir_of = [&](std::size_t checker) {
+        dstd::Path image_dir = dir.path() / dstd::fmt<"images-{}">(checker);
+        REQUIRE(dstd::fs::create_directories(image_dir).has_value());
+        return image_dir;
+    };
+    // No REQUIRE in here: a throw would end the process on a checking thread.
+    const auto dump_of = [&](const dstd::Path& image_dir,
+                             dstd::StringView bytes) {
+        write_bytes((image_dir / file_name).str(), bytes);
         auto snapshot = store::engine::Snapshot::open(image_dir.str());
-        REQUIRE(snapshot.has_value());
+        if (!snapshot.has_value()) {
+            Dumped refused;
+            refused.error = dstd::fmt<"open {}">(
+                static_cast<int>(snapshot.error().condition()));
+            return refused;
+        }
         return dump_snapshot(*snapshot, specs);
     };
 
@@ -825,6 +838,7 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
     // the header of the m-th commit and every extent of the log. A commit's
     // header is written right after its record, so the m-th header names the
     // m-th record.
+    const dstd::Path reference_dir = image_dir_of(0);
     dstd::Vector<dstd::String> texts;
     dstd::Vector<Dump> refs;
     for (std::size_t m = 0; m <= record_at.size(); ++m) {
@@ -845,7 +859,8 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
                 applied.emplace_back(i, whole_size(log[i]));
             }
         }
-        Dumped dumped = dump_of(render_image(applied, log, final_bytes));
+        Dumped dumped =
+            dump_of(reference_dir, render_image(applied, log, final_bytes));
         REQUIRE(dumped.ok);
         texts.push_back(dumped.text());
         refs.push_back(std::move(dumped.dump));
@@ -914,26 +929,28 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
                              {"lost", 0, 0, 0, false, false},
                              {"reordered", 0, 0, 0, false, false}};
 
+    // Guards `stats`, `failures` and `reported`.
+    std::mutex stats_mutex;
     std::size_t failures = 0;
     std::size_t reported = 0;
-    std::size_t header_inversions = 0;
-    std::size_t header_scans = 0;
-    std::size_t whole_file_skips = 0;
-    std::size_t lost_with_copies = 0;
-    std::size_t big_dropped = 0;
-    std::size_t durable_lost = 0;
-    std::size_t durable_kept_images = 0;
-    std::size_t summary_records_lost = 0;
+    std::atomic<std::size_t> header_inversions{0};
+    std::atomic<std::size_t> header_scans{0};
+    std::atomic<std::size_t> whole_file_skips{0};
+    std::atomic<std::size_t> lost_with_copies{0};
+    std::atomic<std::size_t> big_dropped{0};
+    std::atomic<std::size_t> durable_lost{0};
+    std::atomic<std::size_t> durable_kept_images{0};
+    std::atomic<std::size_t> summary_records_lost{0};
 
     // `exact` is the one m an image must reach when the tear left no usable
     // header, and SIZE_MAX when any m in the range will do. `expected` holds
     // the dump the image must equal for m from `lo` up.
-    const auto verify = [&](std::size_t which, std::size_t kill, std::size_t lo,
-                            dstd::Span<const dstd::String> expected,
-                            dstd::StringView image,
-                            std::size_t exact) -> std::size_t {
+    const auto verify =
+        [&](const dstd::Path& image_dir, std::size_t which, std::size_t kill,
+            std::size_t lo, dstd::Span<const dstd::String> expected,
+            dstd::StringView image, std::size_t exact) -> std::size_t {
         const std::size_t hi = lo + expected.size() - 1;
-        Dumped dumped = dump_of(image);
+        Dumped dumped = dump_of(image_dir, image);
         if (lo > 0 && dumped.skipped > 0) ++whole_file_skips;
         const dstd::String text = dumped.text();
         std::size_t seen = SIZE_MAX;
@@ -942,6 +959,7 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
             seen = lo + i;
         }
         const bool matched = seen != SIZE_MAX;
+        const std::lock_guard<std::mutex> lock(stats_mutex);
         VariantStats& stat = stats[which];
         ++stat.images;
         if (matched) {
@@ -962,7 +980,7 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
                 ++reported;
                 const dstd::Path root =
                     dstd::fs::temp_directory() / "dftu_store_crash_failure";
-                REQUIRE(dstd::fs::create_directories(root).has_value());
+                CHECK(dstd::fs::create_directories(root).has_value());
                 const dstd::String tag = dstd::fmt<"{}-k{}">(stat.name, kill);
                 write_bytes((root / dstd::fmt<"{}.dfs">(tag)).str(), image);
                 write_bytes((root / dstd::fmt<"{}.log">(tag)).str(),
@@ -984,122 +1002,140 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
     };
 
     const std::size_t step = SANITIZED ? 4 : 1;
-    for (std::size_t k = 0; k <= log.size(); k += step) {
-        const std::size_t from = unsynced_from(log, k);
-        const std::size_t m_lo = records_below(record_at, from);
-        const std::size_t m_hi = records_below(record_at, k);
+    std::atomic<std::size_t> next_kill{0};
+    const auto check_kills = [&](const dstd::Path& image_dir) {
+        for (std::size_t k = next_kill.fetch_add(step); k <= log.size();
+             k = next_kill.fetch_add(step)) {
+            const std::size_t from = unsynced_from(log, k);
+            const std::size_t m_lo = records_below(record_at, from);
+            const std::size_t m_hi = records_below(record_at, k);
 
-        // a. every write of the prefix, in order, whole.
-        dstd::Vector<dstd::Pair<std::size_t, std::uint64_t>> applied;
-        applied.reserve(k);
-        for (std::size_t i = 0; i < k; ++i) {
-            applied.emplace_back(i, whole_size(log[i]));
-        }
-        // Every write is whole, so the reader reaches the newest record, or the
-        // one before it when the header of the newest is not written yet.
-        const std::size_t in_order_lo =
-            std::max(m_lo, m_hi == 0 ? std::size_t{0} : m_hi - 1);
-        verify(0, k, in_order_lo, range_texts(in_order_lo, m_hi),
-               render_image(applied, log, final_bytes), SIZE_MAX);
-
-        // b. the last unsynced write keeps a prefix. The write is the last one
-        // applied, so no applied record names it. A torn header leaves a crc
-        // that does not cover its content, so the reader must fall back to the
-        // scan and reach every whole record of the prefix.
-        const std::size_t tear = last_write_below(log, k);
-        if (tear < k && tear >= from) {
-            std::mt19937_64 rng(seed_of(k, 1, 0));
-            const std::uint64_t keep = torn_prefix(log[tear], rng);
-            applied.clear();
+            // a. every write of the prefix, in order, whole.
+            dstd::Vector<dstd::Pair<std::size_t, std::uint64_t>> applied;
+            applied.reserve(k);
             for (std::size_t i = 0; i < k; ++i) {
-                applied.emplace_back(i, i == tear ? keep : whole_size(log[i]));
+                applied.emplace_back(i, whole_size(log[i]));
             }
-            const bool torn_header =
-                log[tear].kind == engine::io_fault::WriteKind::Header;
-            // A prefix below the crc field leaves the previous header, crc and
-            // all, and below the tail fields it leaves the new crc over the old
-            // tail. Only a prefix that covers the crc field makes the header
-            // fail its crc, and then the reader has to scan.
-            const bool scan_needed = torn_header && keep >= HEADER_CRC_BYTES;
-            const std::size_t exact = scan_needed ? m_hi : SIZE_MAX;
-            if (scan_needed) ++header_scans;
-            verify(1, k, m_lo, range_texts(m_lo, m_hi),
-                   render_image(applied, log, final_bytes), exact);
-        }
+            // Every write is whole, so the reader reaches the newest record, or
+            // the one before it when the header of the newest is not written
+            // yet.
+            const std::size_t in_order_lo =
+                std::max(m_lo, m_hi == 0 ? std::size_t{0} : m_hi - 1);
+            verify(image_dir, 0, k, in_order_lo, range_texts(in_order_lo, m_hi),
+                   render_image(applied, log, final_bytes), SIZE_MAX);
 
-        // c. an unsynced write is lost with probability 1/2, once per seed. A
-        // lost extent leaves the copies of the record that names it unreadable,
-        // and a lost big value leaves its segment pointing at gone bytes.
-        for (std::size_t seed = 0; seed < LOST_SEEDS; ++seed) {
-            std::mt19937_64 rng(seed_of(k, 2, seed));
-            dstd::Vector<char> dropped(log.size(), 0);
-            bool dropped_extent = false;
-            dstd::Vector<dstd::Pair<std::size_t, std::uint64_t>> kept;
-            kept.reserve(k);
-            for (std::size_t i = 0; i < k; ++i) {
-                const engine::io_fault::Event& event = log[i];
-                const bool droppable = !is_sync(event) && i >= from;
-                if (droppable && (rng() % 2) == 0) {
-                    dropped[i] = 1;
-                    if (event.kind == engine::io_fault::WriteKind::Extent) {
-                        dropped_extent = true;
+            // b. the last unsynced write keeps a prefix. The write is the last
+            // one applied, so no applied record names it. A torn header leaves
+            // a crc that does not cover its content, so the reader must fall
+            // back to the scan and reach every whole record of the prefix.
+            const std::size_t tear = last_write_below(log, k);
+            if (tear < k && tear >= from) {
+                std::mt19937_64 rng(seed_of(k, 1, 0));
+                const std::uint64_t keep = torn_prefix(log[tear], rng);
+                applied.clear();
+                for (std::size_t i = 0; i < k; ++i) {
+                    applied.emplace_back(i,
+                                         i == tear ? keep : whole_size(log[i]));
+                }
+                const bool torn_header =
+                    log[tear].kind == engine::io_fault::WriteKind::Header;
+                // A prefix below the crc field leaves the previous header, crc
+                // and all, and below the tail fields it leaves the new crc over
+                // the old tail. Only a prefix that covers the crc field makes
+                // the header fail its crc, and then the reader has to scan.
+                const bool scan_needed =
+                    torn_header && keep >= HEADER_CRC_BYTES;
+                const std::size_t exact = scan_needed ? m_hi : SIZE_MAX;
+                if (scan_needed) ++header_scans;
+                verify(image_dir, 1, k, m_lo, range_texts(m_lo, m_hi),
+                       render_image(applied, log, final_bytes), exact);
+            }
+
+            // c. an unsynced write is lost with probability 1/2, once per seed.
+            // A lost extent leaves the copies of the record that names it
+            // unreadable, and a lost big value leaves its segment pointing at
+            // gone bytes.
+            for (std::size_t seed = 0; seed < LOST_SEEDS; ++seed) {
+                std::mt19937_64 rng(seed_of(k, 2, seed));
+                dstd::Vector<char> dropped(log.size(), 0);
+                bool dropped_extent = false;
+                dstd::Vector<dstd::Pair<std::size_t, std::uint64_t>> kept;
+                kept.reserve(k);
+                for (std::size_t i = 0; i < k; ++i) {
+                    const engine::io_fault::Event& event = log[i];
+                    const bool droppable = !is_sync(event) && i >= from;
+                    if (droppable && (rng() % 2) == 0) {
+                        dropped[i] = 1;
+                        if (event.kind == engine::io_fault::WriteKind::Extent) {
+                            dropped_extent = true;
+                        }
+                        if (event.kind == engine::io_fault::WriteKind::Big)
+                            ++big_dropped;
+                        continue;
                     }
-                    if (event.kind == engine::io_fault::WriteKind::Big)
-                        ++big_dropped;
-                    continue;
+                    kept.emplace_back(i, whole_size(event));
                 }
-                kept.emplace_back(i, whole_size(event));
+                const LostOracle oracle =
+                    lost_oracle(model, refs, dropped, record_at, m_lo, m_hi);
+                durable_lost += oracle.durable_lost;
+                summary_records_lost += oracle.summary_records_lost;
+                if (dropped_extent && oracle.durable_kept > 0)
+                    ++durable_kept_images;
+                const std::size_t seen =
+                    verify(image_dir, 2, k, m_lo, oracle.expected,
+                           render_image(kept, log, final_bytes), SIZE_MAX);
+                if (seen != SIZE_MAX && seen - m_lo < oracle.lost.size() &&
+                    oracle.lost[seen - m_lo] > 0) {
+                    ++lost_with_copies;
+                }
             }
-            const LostOracle oracle =
-                lost_oracle(model, refs, dropped, record_at, m_lo, m_hi);
-            durable_lost += oracle.durable_lost;
-            summary_records_lost += oracle.summary_records_lost;
-            if (dropped_extent && oracle.durable_kept > 0)
-                ++durable_kept_images;
-            const std::size_t seen =
-                verify(2, k, m_lo, oracle.expected,
-                       render_image(kept, log, final_bytes), SIZE_MAX);
-            if (seen != SIZE_MAX && seen - m_lo < oracle.lost.size() &&
-                oracle.lost[seen - m_lo] > 0) {
-                ++lost_with_copies;
-            }
-        }
 
-        // d. the unsynced writes in a random order, once per seed. The second
-        // seed reverses them. Only the header is written at an offset twice, so
-        // only the order of the headers can change what the file says.
-        for (std::size_t seed = 0; seed < REORDER_SEEDS; ++seed) {
-            std::mt19937_64 rng(seed_of(k, 3, seed));
-            dstd::Vector<std::size_t> order;
-            order.reserve(k);
-            dstd::Vector<std::size_t> shuffled;
-            for (std::size_t i = 0; i < k; ++i) {
-                if (i < from) {
-                    order.push_back(i);
-                } else {
-                    shuffled.push_back(i);
+            // d. the unsynced writes in a random order, once per seed. The
+            // second seed reverses them. Only the header is written at an
+            // offset twice, so only the order of the headers can change what
+            // the file says.
+            for (std::size_t seed = 0; seed < REORDER_SEEDS; ++seed) {
+                std::mt19937_64 rng(seed_of(k, 3, seed));
+                dstd::Vector<std::size_t> order;
+                order.reserve(k);
+                dstd::Vector<std::size_t> shuffled;
+                for (std::size_t i = 0; i < k; ++i) {
+                    if (i < from) {
+                        order.push_back(i);
+                    } else {
+                        shuffled.push_back(i);
+                    }
                 }
-            }
-            std::shuffle(shuffled.begin(), shuffled.end(), rng);
-            if (seed != 0) std::reverse(shuffled.begin(), shuffled.end());
-            order.insert(order.end(), shuffled.begin(), shuffled.end());
-            dstd::Vector<dstd::Pair<std::size_t, std::uint64_t>> reordered;
-            reordered.reserve(order.size());
-            std::size_t highest_header = 0;
-            bool inverted = false;
-            for (const std::size_t i : order) {
-                if (log[i].kind == engine::io_fault::WriteKind::Header &&
-                    !is_sync(log[i])) {
-                    if (highest_header > i) inverted = true;
-                    highest_header = std::max(highest_header, i);
+                std::shuffle(shuffled.begin(), shuffled.end(), rng);
+                if (seed != 0) std::reverse(shuffled.begin(), shuffled.end());
+                order.insert(order.end(), shuffled.begin(), shuffled.end());
+                dstd::Vector<dstd::Pair<std::size_t, std::uint64_t>> reordered;
+                reordered.reserve(order.size());
+                std::size_t highest_header = 0;
+                bool inverted = false;
+                for (const std::size_t i : order) {
+                    if (log[i].kind == engine::io_fault::WriteKind::Header &&
+                        !is_sync(log[i])) {
+                        if (highest_header > i) inverted = true;
+                        highest_header = std::max(highest_header, i);
+                    }
+                    reordered.emplace_back(i, whole_size(log[i]));
                 }
-                reordered.emplace_back(i, whole_size(log[i]));
+                if (inverted) ++header_inversions;
+                verify(image_dir, 3, k, m_lo, range_texts(m_lo, m_hi),
+                       render_image(reordered, log, final_bytes), SIZE_MAX);
             }
-            if (inverted) ++header_inversions;
-            verify(3, k, m_lo, range_texts(m_lo, m_hi),
-                   render_image(reordered, log, final_bytes), SIZE_MAX);
         }
+    };
+    const std::size_t checkers = std::clamp<std::size_t>(
+        dstd::Thread::hardware_concurrency(), 1, MAX_CHECKERS);
+    dstd::Vector<dstd::Thread> threads;
+    for (std::size_t c = 0; c < checkers; ++c) {
+        threads.emplace_back([&check_kills, image_dir = image_dir_of(c)] {
+            check_kills(image_dir);
+        });
     }
+    for (dstd::Thread& thread : threads) thread.join();
 
     for (const VariantStats& stat : stats) {
         std::printf("crash variant %s: images=%zu m=%zu..%zu lowered=%d\n",
@@ -1109,12 +1145,12 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
     std::printf(
         "crash lost coverage: images_with_lost_copies=%zu bigs_dropped=%zu "
         "durable_kept_images=%zu durable_lost=%zu summary_records_lost=%zu\n",
-        lost_with_copies, big_dropped, durable_kept_images, durable_lost,
-        summary_records_lost);
+        lost_with_copies.load(), big_dropped.load(), durable_kept_images.load(),
+        durable_lost.load(), summary_records_lost.load());
 
     CHECK(failures == 0);
-    CHECK(header_inversions > 0);
-    CHECK(header_scans > 0);
+    CHECK(header_inversions.load() > 0);
+    CHECK(header_scans.load() > 0);
     for (const VariantStats& stat : stats) {
         CHECK(stat.images > 0);
     }
@@ -1126,12 +1162,12 @@ TEST_CASE("crash: a kill point leaves only whole commits") {
     // is dropped in at least one, a durable copy the writer synced before its
     // record is never one of them, and no image is skipped whole once a commit
     // is durable.
-    CHECK(lost_with_copies > 0);
-    CHECK(big_dropped > 0);
-    CHECK(durable_lost == 0);
+    CHECK(lost_with_copies.load() > 0);
+    CHECK(big_dropped.load() > 0);
+    CHECK(durable_lost.load() == 0);
     // A commit record a checkpoint summary names is lost in at least one
     // image, and its copies read Bad there.
-    CHECK(summary_records_lost > 0);
-    CHECK(durable_kept_images > 0);
-    CHECK(whole_file_skips == 0);
+    CHECK(summary_records_lost.load() > 0);
+    CHECK(durable_kept_images.load() > 0);
+    CHECK(whole_file_skips.load() == 0);
 }

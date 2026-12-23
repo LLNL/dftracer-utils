@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
@@ -40,13 +41,24 @@ std::int64_t count(const Series& v) { return dftu_series_count(v.handle()); }
 dstd::Result<double> mean(const Series& v) {
     const dstd::Result<dftu_scalar> total_sum = sum(v);
     if (!total_sum) return total_sum.error();
-    const double total = scalar_value<double>(*total_sum);
     const std::int64_t n = count(v);
     if (n == 0) return 0.0;
-    // pandas divides a float32 sum by a float32 count.
-    if (v.type() == TypeId::Float32)
-        return static_cast<double>(static_cast<float>(total) /
-                                   static_cast<float>(n));
+    // An integer sum divides as it is, so the mean is rounded once.
+    if (total_sum->kind == DFTU_SCALAR_TAG_I64)
+        return rounded_mean(static_cast<dstd::int128_t>(total_sum->value.i),
+                            static_cast<std::uint64_t>(n));
+    if (total_sum->kind == DFTU_SCALAR_TAG_U64)
+        return rounded_mean(static_cast<dstd::int128_t>(total_sum->value.u),
+                            static_cast<std::uint64_t>(n));
+    double total = scalar_value<double>(*total_sum);
+    // pandas divides a float32 sum by a float32 count. A float32 sum that
+    // passed the largest float is added again in doubles, so a mean that fits
+    // a float is not inf.
+    if (v.type() == TypeId::Float32) {
+        if (!std::isfinite(total)) total = float32_wide_sum(v);
+        return static_cast<double>(
+            float32_mean(total, static_cast<std::uint64_t>(n)));
+    }
     return total / static_cast<double>(n);
 }
 
@@ -88,6 +100,32 @@ using sum_acc_t = std::conditional_t<
     std::is_floating_point_v<T>, T,
     std::conditional_t<std::is_unsigned_v<T>, std::uint64_t, std::int64_t>>;
 
+// The sum of the valid cells of a float column, added in `Acc`.
+template <class Acc, class T, class At>
+double float_sum(const dftracer::utils::dataframe::ColumnCells<T>& rows, At at,
+                 std::int64_t n) {
+    const auto value = [&](std::int64_t i) { return static_cast<Acc>(at(i)); };
+    if (!rows.maybe_null())
+        return static_cast<double>(
+            dftracer::utils::dataframe::pairwise_sum<Acc>(value, 0, n));
+    // Each run between two nulls is one pairwise sum, added from the left, as
+    // numpy sums with `where=` (pandas on a Float64 column; a numpy float64
+    // column with NaN sums zeros in their place).
+    Acc total = 0;
+    for (std::int64_t i = 0; i < n;) {
+        if (!rows.valid(i)) {
+            ++i;
+            continue;
+        }
+        std::int64_t end = i + 1;
+        while (end < n && rows.valid(end)) ++end;
+        total +=
+            dftracer::utils::dataframe::pairwise_sum<Acc>(value, i, end - i);
+        i = end;
+    }
+    return static_cast<double>(total);
+}
+
 template <class T, class At>
 void reduce_rows(const dftracer::utils::dataframe::ColumnCells<T>& rows, At at,
                  std::int64_t n, std::int32_t op, dftu_scalar& out) {
@@ -98,32 +136,8 @@ void reduce_rows(const dftracer::utils::dataframe::ColumnCells<T>& rows, At at,
 
     if constexpr (std::is_floating_point_v<T>) {
         if (op == DFTU_REDUCE_SUM) {
-            using Acc = sum_acc_t<T>;
-            const auto value = [&](std::int64_t i) {
-                return static_cast<Acc>(at(i));
-            };
             out.kind = DFTU_SCALAR_TAG_F64;
-            if (!has_null) {
-                out.value.d = static_cast<double>(
-                    dftracer::utils::dataframe::pairwise_sum<Acc>(value, 0, n));
-                return;
-            }
-            // Each run between two nulls is one pairwise sum, added from the
-            // left, as numpy sums with `where=` (pandas on a Float64 column;
-            // a numpy float64 column with NaN sums zeros in their place).
-            Acc total = 0;
-            for (std::int64_t i = 0; i < n;) {
-                if (!rows.valid(i)) {
-                    ++i;
-                    continue;
-                }
-                std::int64_t end = i + 1;
-                while (end < n && rows.valid(end)) ++end;
-                total += dftracer::utils::dataframe::pairwise_sum<Acc>(value, i,
-                                                                       end - i);
-                i = end;
-            }
-            out.value.d = static_cast<double>(total);
+            out.value.d = float_sum<sum_acc_t<T>>(rows, at, n);
             return;
         }
     }
@@ -151,14 +165,28 @@ void reduce_rows(const dftracer::utils::dataframe::ColumnCells<T>& rows, At at,
         }
     }
 
-    // NaN is skipped, as polars and pandas do: a NaN never wins a compare,
-    // so only the seed must not be one. All NaN gives NaN.
-    const auto is_nan = [](T x) {
-        if constexpr (std::is_floating_point_v<T>)
-            return std::isnan(x);
-        else
-            return false;
-    };
+    // A float folds as the group-by does (fold_min, fold_max): NaN is
+    // skipped, the min keeps -0.0 and the max +0.0, and all NaN gives the NaN
+    // with the smallest bits, so the result does not depend on the row order.
+    if constexpr (std::is_floating_point_v<T>) {
+        const bool to_min = op == DFTU_REDUCE_MIN;
+        bool found = false;
+        T best{};
+        for (std::int64_t i = 0; i < n; ++i) {
+            if (has_null && !rows.valid(i)) continue;
+            const T x = at(i);
+            if (!found) {
+                best = x;
+                found = true;
+            } else if (to_min) {
+                dftracer::utils::dataframe::fold_min(best, x);
+            } else {
+                dftracer::utils::dataframe::fold_max(best, x);
+            }
+        }
+        store_domain<T>(out, best);
+        return;
+    }
     const bool is_min = (op == DFTU_REDUCE_MIN);
     T best{};
     if (has_null) {
@@ -168,7 +196,7 @@ void reduce_rows(const dftracer::utils::dataframe::ColumnCells<T>& rows, At at,
             const T x = at(i);
             if (!found) {
                 best = x;
-                found = !is_nan(x);
+                found = true;
             } else if (is_min) {
                 if (x < best) best = x;
             } else if (x > best) {
@@ -176,16 +204,14 @@ void reduce_rows(const dftracer::utils::dataframe::ColumnCells<T>& rows, At at,
             }
         }
     } else if (n > 0) {
-        std::int64_t s = 0;
-        while (s + 1 < n && is_nan(at(s))) ++s;
         // op hoisted out of the loop so each stays a branch-free min/max
         // reduction the compiler can vectorize.
-        best = at(s);
+        best = at(0);
         if (is_min) {
-            for (std::int64_t i = s + 1; i < n; ++i)
+            for (std::int64_t i = 1; i < n; ++i)
                 if (at(i) < best) best = at(i);
         } else {
-            for (std::int64_t i = s + 1; i < n; ++i)
+            for (std::int64_t i = 1; i < n; ++i)
                 if (at(i) > best) best = at(i);
         }
     }
@@ -579,6 +605,14 @@ bool scalar_less(const dftu_scalar& a, const dftu_scalar& b) {
 // (a U64 chunk against an I64 one) combines as double.
 
 dftu_scalar combine_scalar(dftu_scalar acc, const dftu_scalar& r, int op) {
+    if ((op == DFTU_REDUCE_MIN || op == DFTU_REDUCE_MAX) &&
+        acc.kind == DFTU_SCALAR_TAG_F64 && r.kind == DFTU_SCALAR_TAG_F64) {
+        if (op == DFTU_REDUCE_MIN)
+            dftracer::utils::dataframe::fold_min(acc.value.d, r.value.d);
+        else
+            dftracer::utils::dataframe::fold_max(acc.value.d, r.value.d);
+        return acc;
+    }
     if (op == DFTU_REDUCE_MIN) return scalar_less(r, acc) ? r : acc;
     if (op == DFTU_REDUCE_MAX) return scalar_less(acc, r) ? r : acc;
     if (acc.kind != r.kind) {
@@ -901,6 +935,17 @@ std::int64_t arg_by_chunk(const dftu_series& v, bool is_min) {
 }
 
 }  // namespace
+
+namespace dftracer::utils::dataframe {
+
+double float32_wide_sum(const Series& v) {
+    const dftu_series& h = *v.handle();
+    const ColumnCells<float> rows(h);
+    return rows.read(
+        [&](auto at) { return float_sum<double>(rows, at, h.length); });
+}
+
+}  // namespace dftracer::utils::dataframe
 
 dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
     using dftracer::utils::dataframe::Encoding;

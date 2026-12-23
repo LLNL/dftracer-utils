@@ -22,7 +22,10 @@ Condition condition_from_errno(int error) noexcept;
 /// "first -> second: text", with the arrow part only when @p second is set.
 String make_message(StringView first, StringView second, StringView text);
 
-/// An error with the condition of @p error and its strerror text.
+/// The system's text for @p error, safe to call from several threads.
+String errno_text(int error);
+
+/// An error with the condition of @p error and its system text.
 Error errno_error(int error, StringView first, StringView second = {});
 
 /// The error of an unlink that failed on the new temporary file at @p path.

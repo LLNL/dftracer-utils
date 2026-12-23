@@ -97,7 +97,7 @@ void persist(const CacheKey& key,
     if (!db) return;
     const auto bytes = native_bytes(parts);
     if (!bytes) return;
-    (void)trace::index::cache::persist_lookup(*db, key.sig, *bytes);
+    trace::index::cache::persist_lookup(*db, key.sig, *bytes).discard();
 }
 
 // The frame in `slot`, computed once under `mu`.

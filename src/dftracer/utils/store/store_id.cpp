@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/store/store_id.h>
 
 #include <algorithm>
@@ -43,20 +44,44 @@ bool is_hex_prefix(dstd::StringView text, std::uint64_t& value) {
     return true;
 }
 
-dstd::Path id_path(const dstd::Path& dir) { return dir / STORE_ID_FILE; }
+/// The whole content of the file `name` in the open directory `dir`.
+dstd::Expected<dstd::String, dstd::Error> read_at(const dstd::File& dir,
+                                                  dstd::StringView name) {
+    auto file = dstd::File::open_at(dir, name, dstd::OpenOptions{});
+    if (!file) return dstd::Unexpected<dstd::Error>(file.error());
+    auto size = file->size();
+    if (!size) return dstd::Unexpected<dstd::Error>(size.error());
+    dstd::String text(static_cast<std::size_t>(*size), '\0');
+    auto read = file->read_at(
+        0, dstd::Span<std::uint8_t>(
+               reinterpret_cast<std::uint8_t*>(text.data()), text.size()));
+    if (!read) return dstd::Unexpected<dstd::Error>(read.error());
+    text.resize(*read);
+    return text;
+}
 
 /// Replaces store.id with a whole file in one rename, so no reader sees a
 /// short one.
-bool replace_store_id(const dstd::Path& dir, std::uint64_t id) {
+bool replace_store_id(const dstd::File& dir, std::uint64_t id) {
     const dstd::String name =
         dstd::fmt<"{}.{:016x}.tmp">(STORE_ID_FILE, random_bits());
-    const dstd::Path temp = dir / name;
     const dstd::String text = dstd::fmt<"{:016x}">(id);
-    if (!dstd::fs::write_file(temp.view(), text).has_value()) return false;
-    if (dstd::fs::rename(temp.view(), id_path(dir).view()).has_value()) {
-        return true;
+    {
+        auto temp =
+            dstd::File::open_at(dir, name,
+                                {.access = dstd::Access::Write,
+                                 .creation = dstd::Creation::OnlyIfNew});
+        if (!temp) return false;
+        const bool written =
+            temp->write_all_at(0, {text.data(), text.size()}).has_value();
+        temp->close().discard();
+        if (!written) {
+            dir.remove_at(name).discard();
+            return false;
+        }
     }
-    dstd::fs::remove(temp.view()).discard();
+    if (dir.rename_at(name, STORE_ID_FILE).has_value()) return true;
+    dir.remove_at(name).discard();
     return false;
 }
 
@@ -70,12 +95,11 @@ bool path_is_gone(const dstd::Error& error) {
     return error.is(dstd::Condition::NotFound);
 }
 
-StoreIdRead read_store_id(const dstd::Path& dir) {
-    const dstd::Path file = id_path(dir);
+StoreIdRead read_store_id(const dstd::File& dir) {
     const std::uint64_t started = dstd::steady_now_ns();
     std::chrono::milliseconds pause{1};
     for (;;) {
-        const auto text = dstd::fs::read_file(file.view());
+        const auto text = read_at(dir, STORE_ID_FILE);
         if (!text) {
             return {path_is_gone(text.error()) ? IdFile::Missing
                                                : IdFile::Unreadable,
@@ -100,27 +124,26 @@ StoreIdRead read_store_id(const dstd::Path& dir) {
     }
 }
 
-bool ensure_marker_file(const dstd::Path& dir, std::uint64_t id) {
-    const dstd::Path marker = dir / marker_file_name(id);
-    if (dstd::fs::stat(marker.view())) return true;
-    dstd::OpenOptions options;
-    options.access = dstd::Access::Write;
-    options.creation = dstd::Creation::OnlyIfNew;
-    auto made = dstd::File::open(marker.view(), options);
+bool ensure_marker_file(const dstd::File& dir, std::uint64_t id) {
+    const dstd::String marker = marker_file_name(id);
+    if (dir.stat_at(marker)) return true;
+    auto made = dstd::File::open_at(
+        dir, marker,
+        {.access = dstd::Access::Write, .creation = dstd::Creation::OnlyIfNew});
     if (made) made->close().discard();
-    return dstd::fs::stat(marker.view()).has_value();
+    return dir.stat_at(marker).has_value();
 }
 
-std::uint64_t ensure_store_id(const dstd::Path& dir, IdFile* seen) {
+std::uint64_t ensure_store_id(const dstd::File& dir, IdFile* seen) {
     StoreIdRead found = read_store_id(dir);
     if (seen) *seen = found.state;
     if (found.state == IdFile::Missing) {
         const std::uint64_t mine = random_bits();
         const dstd::String text = dstd::fmt<"{:016x}">(mine);
-        dstd::OpenOptions options;
-        options.access = dstd::Access::Write;
-        options.creation = dstd::Creation::OnlyIfNew;
-        auto made = dstd::File::open(id_path(dir).view(), options);
+        auto made =
+            dstd::File::open_at(dir, STORE_ID_FILE,
+                                {.access = dstd::Access::Write,
+                                 .creation = dstd::Creation::OnlyIfNew});
         if (made) {
             const bool written =
                 made->write_all_at(0, {text.data(), text.size()}).has_value();
@@ -139,15 +162,6 @@ std::uint64_t ensure_store_id(const dstd::Path& dir, IdFile* seen) {
         found = read_store_id(dir);
         if (seen) *seen = found.state;
     }
-    if (found.state == IdFile::Found && ensure_marker_file(dir, found.id)) {
-        return found.id;
-    }
-    return 0;
-}
-
-std::uint64_t existing_store_id(const dstd::Path& dir, IdFile* seen) {
-    const StoreIdRead found = read_store_id(dir);
-    if (seen) *seen = found.state;
     if (found.state == IdFile::Found && ensure_marker_file(dir, found.id)) {
         return found.id;
     }

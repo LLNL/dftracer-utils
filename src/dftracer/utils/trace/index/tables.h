@@ -20,7 +20,6 @@
 #include <dftracer/utils/trace/index/gzip/member.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/chunk_columns.h>
 #include <dftracer/utils/trace/index/schemas/dft/chunk_statistics.h>
 #include <dftracer/utils/trace/index/schemas/dft/statistics.h>
@@ -76,6 +75,7 @@ struct PluginCopy {
     dstd::String name;
     std::uint32_t version = 0;
     std::uint64_t params_hash = 0;
+    /// Ready and current for the file's members, as extension_current.
     bool ready = false;
 };
 
@@ -97,17 +97,20 @@ dstd::Result<dstd::Optional<dstd::String>> restart_window(
 dstd::Result<dstd::Optional<store::FileMetadataResult>> file_metadata(
     const Snapshot& snapshot, const FileRef& file);
 
+// The readers of scan-built data below give empty or nullopt when the copy
+// is not current for the file, as @ref extension_current, so a caller scans.
+
 dstd::Result<dstd::Vector<schemas::dft::ChunkStatisticsResult>> chunk_stats(
     const Snapshot& snapshot, const FileRef& file);
 dstd::Result<dstd::Optional<schemas::dft::MergedStatisticsResult>> scalar_stats(
     const Snapshot& snapshot, const FileRef& file);
 dstd::Result<dstd::Optional<dstd::StringViewMap<std::uint64_t>>> pid_tid_counts(
     const Snapshot& snapshot, const FileRef& file);
-/// Nullopt when the metadata extension is not ready for the file.
 dstd::Result<dstd::Optional<dstd::HashMap<std::uint64_t, store::ChunkMetadata>>>
 chunk_meta(const Snapshot& snapshot, const FileRef& file);
 
-/// The file's path catalog, sorted by path.
+/// The file's path catalog, sorted by path; empty when it is not current, as
+/// @ref extension_current.
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::PathStat>>> catalog(
     const Snapshot& snapshot, const FileRef& file);
 /// The id of the schema the file was indexed with.
@@ -117,7 +120,7 @@ dstd::Result<dstd::Optional<dstd::String>> rowset(const Snapshot& snapshot,
                                                   const FileRef& file,
                                                   dstd::StringView name);
 /// The record of the plugin file format that read the file; nullopt when the
-/// file was not read by one, or its record is not ready.
+/// file was not read by one.
 dstd::Result<dstd::Optional<store::FormatRecord>> format_record(
     const Snapshot& snapshot, const FileRef& file);
 
@@ -218,12 +221,15 @@ dstd::Result<void> for_each_agg_chunk_columns(const Snapshot& snapshot,
                                               const AggChunkColumnsFn& fn);
 dstd::Result<dstd::Optional<schemas::dft::agg::ChunkColumns>> agg_chunk_columns(
     const Snapshot& snapshot, const FileRef& file, std::uint64_t chunk);
+/// Adds the text of each dictionary id of the file to `texts`. The ids of the
+/// file's rows mean nothing in another file.
 dstd::Result<void> agg_file_texts(
     const Snapshot& snapshot, const FileRef& file,
     dstd::HashMap<std::uint32_t, dstd::String>& texts);
-/// Every dictionary entry the index holds, in key order.
-dstd::Result<void> agg_dictionary(const Snapshot& snapshot,
-                                  schemas::dft::agg::AggInternTable& table);
+/// The namespace of the index-wide aggregation record `name`, whose one row at
+/// the root scope has the key agg_meta_key().
+dftracer::utils::store::NamespaceSpec agg_meta_spec(dstd::StringView name);
+dstd::String agg_meta_key(dstd::StringView name);
 /// The index-wide aggregation record `name`.
 dstd::Result<dstd::Optional<dstd::String>> agg_meta(const Snapshot& snapshot,
                                                     dstd::StringView name);
@@ -236,12 +242,16 @@ dstd::Optional<std::uint64_t> file_hash(const Snapshot& snapshot,
 /// copy, and for a plugin extension.
 dstd::Optional<store::ExtensionState> extension_state(
     const Snapshot& snapshot, const FileRef& file, store::IndexExtension ext);
-/// The extension is ready, and at the format version this code reads. False for
-/// a plugin extension, which is current only for its params hash.
+/// The copy is ready and was built from the members @p snapshot holds for the
+/// file, by the source it recorded (mtime, size and hash). A copy that
+/// recorded none is current by the older rule, except a catalog, which is
+/// not. Every reader that trusts a copy of the file's data decides by this, so
+/// a copy of older members never prunes or describes the file. False for a
+/// plugin extension, which is current only for its params hash.
 bool extension_current(const Snapshot& snapshot, const FileRef& file,
                        store::IndexExtension ext);
 /// The type of each catalog path, in path order, without the paths whose
-/// observed values have none.
+/// observed values have none; empty when the catalog is not current.
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::ColumnType>>>
 file_column_types(const Snapshot& snapshot, const FileRef& file);
 
@@ -383,6 +393,10 @@ class Claim {
 /// one Index and stay alive until the task ends.
 coro::CoroTask<dstd::Vector<dstd::Optional<dstd::Error>>> commit_group(
     dstd::Span<FileBuild* const> builds);
+
+/// True for the error of a commit that another build of the file came before,
+/// as FileBuild::keep_older_copies(base) says.
+bool is_conflict(const dstd::Error& error);
 
 /// Waits for the build's current writer, if any, to give it up.
 coro::CoroTask<dstd::UniquePtr<Claim>> claim(FileBuild& build);

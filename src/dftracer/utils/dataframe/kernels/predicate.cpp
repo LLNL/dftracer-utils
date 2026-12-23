@@ -74,9 +74,11 @@ HWY_EXPORT(PredF64);
 
 namespace {
 
+// The types whose rows are numbers or ticks, so that a row is never NaN or
+// infinite unless it is a float. Text, bytes and nested columns hold none.
 bool is_numeric(TypeId t) {
-    return t != TypeId::String && t != TypeId::Binary && t != TypeId::List &&
-           t != TypeId::Struct;
+    return value_domain(t) == ValueDomain::Numeric || t == TypeId::Decimal128 ||
+           t == TypeId::Decimal256;
 }
 
 // mode: 0 = is_nan, 1 = is_finite, 2 = is_infinite.

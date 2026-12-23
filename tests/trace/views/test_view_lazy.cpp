@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
@@ -1726,6 +1727,166 @@ TEST_SUITE("View - batched row plans") {
             t.duql("select name, dur, ts | where dur > 100").lazy();
         CHECK_FALSE(absorbed_source(ordered)->batch_key());
         CHECK(absorbed_source(t.lazy())->batch_key());
+    }
+
+    TEST_CASE("plans with other budgets still share one scan") {
+        TestEnvironment env(10);
+        auto counter = dstd::make_shared<ScanCounter>();
+        View t = batch_viewer(env.dir(), counter);
+        const dstd::Vector<dataframe::LazyFrame> plans = {
+            t.lazy().memory_budget(std::uint64_t{32} << 20),
+            t.duql(R"(cat == "POSIX")")
+                .lazy()
+                .memory_budget(std::uint64_t{64} << 20),
+            t.lazy().auto_spill(),
+        };
+        const dataframe::DataFrame alone =
+            test_view_common::run(plans[0].collect());
+        const std::uint64_t scanned = counter->events_scanned.exchange(0);
+        const auto together = test_view_common::run(
+            dftracer::utils::dataframe::collect_all(plans));
+        CHECK(counter->events_scanned.load() == scanned);
+        REQUIRE(together.size() == plans.size());
+        CHECK(sorted_rows(together[0]) == sorted_rows(alone));
+        CHECK(sorted_rows(together[2]) == sorted_rows(alone));
+    }
+
+    TEST_CASE("a budget keeps the plans inside one plan on one scan") {
+        TestEnvironment env(10);
+        auto counter = dstd::make_shared<ScanCounter>();
+        View t = batch_viewer(env.dir(), counter);
+        const dataframe::LazyFrame plan =
+            t.duql(R"(cat == "POSIX")")
+                .lazy()
+                .concat(t.duql(R"(cat == "STDIO")").lazy());
+        const dataframe::DataFrame want = test_view_common::run(plan.collect());
+        const std::uint64_t scanned = counter->events_scanned.exchange(0);
+        const dataframe::DataFrame got = test_view_common::run(
+            plan.memory_budget(std::uint64_t{32} << 20).collect());
+        CHECK(counter->events_scanned.exchange(0) == scanned);
+        CHECK(sorted_rows(got) == sorted_rows(want));
+
+        const std::uint64_t small = std::uint64_t{32} << 20;
+        const dstd::Vector<dataframe::LazyFrame> plans = {
+            t.lazy().memory_budget(small), t.call_tree().memory_budget(small)};
+        // The first run also looks at the columns.
+        test_view_common::run(plans[0].collect());
+        counter->events_scanned.exchange(0);
+        test_view_common::run(plans[0].collect());
+        const std::uint64_t alone = counter->events_scanned.exchange(0);
+        CHECK(alone == scanned);
+        test_view_common::run(dftracer::utils::dataframe::collect_all(plans));
+        CHECK(counter->events_scanned.load() == alone);
+    }
+
+    TEST_CASE("a budget on a plan keeps the rows of its nested plans") {
+        TestEnvironment env(10);
+        View left = batch_viewer(env.dir(), dstd::make_shared<ScanCounter>());
+        test_view_common::run(left.lazy().collect());
+        const auto same = [&](const dataframe::LazyFrame& plan) {
+            const auto want = test_view_common::run(plan.collect());
+            const auto got = test_view_common::run(
+                plan.memory_budget(std::uint64_t{32} << 20).collect());
+            // The last digit of a deviation follows the order of the threads.
+            const auto exact_rows = [](const dataframe::DataFrame& f) {
+                auto rows = sorted_rows(f);
+                std::erase_if(rows, [](const auto& row) {
+                    return row.starts_with("statistic=std");
+                });
+                return rows;
+            };
+            CHECK(exact_rows(got) == exact_rows(want));
+        };
+        const dataframe::LazyFrame right =
+            left.duql("dur > 100 | select ts, name").lazy();
+        same(
+            left.lazy().join(right, {"ts"}, {"ts"}, dataframe::JoinHow::Inner));
+        same(left.lazy().select({"dur"}).describe().concat(
+            left.lazy().select({"dur"}).describe()));
+    }
+
+    TEST_CASE("a join loads a buffered right side once") {
+        TestEnvironment left_env(10), env(10);
+        auto counter = dstd::make_shared<ScanCounter>();
+        View left =
+            batch_viewer(left_env.dir(), dstd::make_shared<ScanCounter>());
+        View t = batch_viewer(env.dir(), counter);
+        test_view_common::run(left.lazy().collect());
+        test_view_common::run(t.lazy().collect());
+        for (const std::uint64_t budget :
+             {std::uint64_t{0}, std::uint64_t{32} << 20}) {
+            const dataframe::LazyFrame right = t.phase(Phase::Any).lazy();
+            counter->events_scanned.exchange(0);
+            const dataframe::LazyFrame plan =
+                left.select({"ts"}).memory_budget(budget).join(
+                    right, {"ts"}, {"ts"}, dataframe::JoinHow::Inner);
+            const std::uint64_t whole = counter->events_scanned.exchange(0);
+            CHECK(whole > 0);
+            CHECK(test_view_common::run(plan.collect()).num_rows() == 7200);
+            // The run may read the columns it needs, not load it whole again.
+            CHECK(counter->events_scanned.exchange(0) <= whole);
+        }
+    }
+
+    TEST_CASE("two first reads of a call tree at once keep one frame") {
+        TestEnvironment env(10);
+        const dataframe::LazyFrame plan =
+            batch_viewer(env.dir(), dstd::make_shared<ScanCounter>())
+                .call_tree();
+        const auto source = absorbed_source(plan);
+        const dataframe::DataFrame* seen[4] = {};
+        {
+            dstd::Vector<dstd::Thread> readers;
+            for (auto& frame : seen)
+                readers.emplace_back(
+                    [&frame, &source] { frame = source->as_frame(); });
+            for (auto& reader : readers) reader.join();
+        }
+        REQUIRE(seen[0] != nullptr);
+        for (const auto* frame : seen) CHECK(frame == source->as_frame());
+        CHECK(seen[0]->num_rows() == 7200);
+    }
+
+    TEST_CASE("an operand follows a budget that is reset") {
+        TestEnvironment env(10);
+        const dataframe::LazyFrame right =
+            batch_viewer(env.dir(), dstd::make_shared<ScanCounter>()).lazy();
+        const auto budget_of = [](const dataframe::LazyFrame& lf) {
+            return absorbed_source(lf)->scan_plan()->memory_budget;
+        };
+        const std::uint64_t small = std::uint64_t{4} << 20;
+        const auto held = dataframe::detail::reads_within(right, small);
+        CHECK(budget_of(held) == small);
+        CHECK(held.memory_budget() == 0);
+        CHECK(budget_of(dataframe::detail::reads_within(held, 0)) == 0);
+        CHECK(budget_of(dataframe::detail::reads_within(held, small * 2)) ==
+              small * 2);
+    }
+
+    TEST_CASE("plans with a budget share one catalog scan") {
+        TestEnvironment env(10);
+        auto counter = dstd::make_shared<ScanCounter>();
+        View t = batch_viewer(env.dir(), counter);
+        const auto small = t.lazy().memory_budget(std::uint64_t{32} << 20);
+        const auto large = t.lazy().memory_budget(std::uint64_t{64} << 20);
+        CHECK(absorbed_source(small)->scan_plan()->scanned_catalogs ==
+              absorbed_source(large)->scan_plan()->scanned_catalogs);
+    }
+
+    TEST_CASE("a budget reaches the scan of the source and can grow back") {
+        TestEnvironment env(10);
+        View t = batch_viewer(env.dir(), dstd::make_shared<ScanCounter>());
+        const auto budget_of = [](const dataframe::LazyFrame& lf) {
+            return absorbed_source(lf)->scan_plan()->memory_budget;
+        };
+        const std::uint64_t small = std::uint64_t{32} << 20;
+        const dataframe::LazyFrame lf = t.lazy().memory_budget(small);
+        CHECK(budget_of(lf) == small);
+        CHECK(budget_of(lf.memory_budget(small * 2)) == small * 2);
+        CHECK(budget_of(lf.memory_budget(0)) == 0);
+        CHECK(budget_of(lf.auto_spill()) == lf.auto_spill().memory_budget());
+        CHECK(budget_of(t.memory_budget(small).lazy().memory_budget(
+                  small * 2)) == small);
     }
 
     TEST_CASE("a mixed group streams its streamable plans in one scan") {

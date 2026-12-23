@@ -9,7 +9,9 @@
 
 namespace dftracer::utils::memory {
 class Pool;
-}
+class Reservation;
+enum class Status : std::uint8_t;
+}  // namespace dftracer::utils::memory
 
 namespace dftracer::utils::memory::detail {
 
@@ -59,13 +61,31 @@ void* try_allocate(std::size_t size, std::size_t align) noexcept;
 /// allocate_at() does.
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
                       void* site) noexcept;
+/// Like try_allocate_at(), and on null sets @p refusal from this
+/// allocation's own failure: OverCap when the hard cap refused it, else
+/// OverBudget.
+void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
+                      void* site, Status& refusal) noexcept;
+
+/// Registers the heap's fork handler that takes a lock, once, and allocates
+/// nothing. Prepare handlers run last registered first, so a lock whose holder
+/// allocates registers its own handler after this call.
+void install_fork_hooks() noexcept;
 
 /**
  * @brief Report that @p size bytes are not available and abort.
  *
- * The message names the hard limit variable when a hard cap is set.
+ * The message names the hard limit variable, the cap and the backed bytes
+ * when the hard cap refused the thread's last backing.
  */
 [[noreturn]] void out_of_memory(std::size_t size) noexcept;
+
+/// Charge @p bytes of anonymous memory mapped outside the heap, such as an
+/// io_uring ring, within the fallible cap. Charge the whole mapping, rounded
+/// up to the page. False charges nothing.
+bool try_charge_mapped(std::size_t bytes) noexcept;
+/// Give back what try_charge_mapped() charged.
+void uncharge_mapped(std::size_t bytes) noexcept;
 
 /// Report a byte count that overflows std::size_t and abort.
 [[noreturn]] void size_overflow() noexcept;
@@ -106,8 +126,10 @@ void* reallocate(void* p, std::size_t old_size, std::size_t new_size,
 /**
  * @brief Give idle memory back to the operating system.
  *
- * Purged memory stays mapped. Safe to call from any thread while other threads
- * allocate and free.
+ * Purged memory stays mapped. Mode::All also returns the calling thread's
+ * system backend credit; another thread's credit stays until it trims, parks
+ * or exits. Safe to call from any thread while other threads allocate and
+ * free.
  */
 void trim(Mode mode) noexcept;
 
@@ -125,6 +147,14 @@ void set_fallible_reserve_max(std::size_t bytes) noexcept;
  * without this its freed pages stay backed until it runs again or exits.
  */
 void trim_thread() noexcept;
+
+/**
+ * @brief Give the calling thread's system heap credit back to the counters.
+ *
+ * For a thread about to park: credit it keeps stays counted against the hard
+ * cap while it sleeps. Cheap when the thread holds none.
+ */
+void return_thread_credit() noexcept;
 
 /**
  * @brief malloc and free for a C library that takes allocation hooks, such as

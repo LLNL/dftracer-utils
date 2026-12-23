@@ -193,7 +193,7 @@ dstd::Result<void> UdafStates::feed(dstd::Span<const std::int64_t> gids,
     // Under the hard cap the FLAT copies of the arguments in another layout
     // are asked first.
     memory::Reservation room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         std::size_t need = 0;
         for (const Series* arg : args)
             if (arg->encoding() != Encoding::Flat)

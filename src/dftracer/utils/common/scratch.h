@@ -68,14 +68,10 @@ class ScratchSession {
 
 /// A scratch directory to build the index of `files` in, sized from their bytes
 /// times $DFTRACER_UTILS_INDEX_SIZE_FACTOR, or nullopt when no scratch mount
-/// has room. The caller publishes the store it builds there with publish_path.
+/// has room. The caller installs the store it builds there with
+/// trace::index::install_store_dir.
 dstd::Optional<ScratchSession> staged_build_scratch(
     dstd::Span<const dstd::Path> files);
-
-/// Move `src` (a directory or file built on scratch) to `dst`, replacing any
-/// existing `dst`. Renames when both live on one filesystem, else recursively
-/// copies then removes `src`. Fails with Io when the copy fails.
-dstd::Result<void> publish_path(dstd::PathView src, dstd::PathView dst);
 
 }  // namespace dftracer::utils::common
 

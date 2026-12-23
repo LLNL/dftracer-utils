@@ -15,17 +15,19 @@ Swap ``pandas`` (or ``polars``) for ``dftracer.utils`` and most code runs unchan
 Its pandas column and ours are the same code (``df[df["v"] > 0.5]``, ``groupby("k")["v"].agg(["sum", "mean"])``, ``nlargest``, ``.str.contains``).
 They are checked for the same result and timed side by side, see :doc:`../runtime/performance`.
 
-An eager float group ``sum`` or ``mean`` has the bits pandas gives.
-A lazy plan over a frame in memory of 262,144 rows or more adds a Float64 group sum or mean in fixed chunks of rows, so all threads read the rows at once.
-A shorter frame adds in row order with the bits pandas gives, as does a frame whose key range needs two group tables past the memory bound.
-Its bits are the same for any thread count, but can differ from pandas' bits.
-Most often only the last place differs.
-When large values cancel, more digits can differ, and a sum can overflow to infinity where the row order does not.
-A lazy compare filter such as ``col("v") > 0.5`` that such a sum reads next is tested in the same fold, so its chunks hold the rows before the filter.
-Its bits can then differ in the last place from a plan that collects the filter first.
-A plan the fused fold does not take, such as keys spread too wide, collects the filter first and has those bits instead.
-Under a tight memory budget the fold takes fewer chunks at once, so it runs slower but gives the same bits.
-A plan the fold does not take admits its mask, its kept rows and the group-by's ids and tables first.
+A float group ``sum`` or ``mean`` adds with plain adds in an order the frame fixes: fixed chunks of rows, or fixed lanes of rows, merged in a fixed order, so all threads read the rows at once.
+Its bits are the same on every run and for any thread count, but can differ from pandas' bits, which come from a Kahan sum in row order.
+Most often only the last digits differ, by about 1e-15 of the sum of the group's magnitudes.
+When large values of both signs cancel, more digits can differ.
+A partial sum that passes the largest double where the rows in order do not is not the result.
+The sum of a float group is within the error of plain adds (1e-12 of the sum of the group's magnitudes) of the exact sum of its cells, and infinite only where the exact sum passes the largest double or lies within that error of it, where the rounding at the edge may give ``inf``, as pandas does; the mean is finite where the mean of the cells is, and a ``Float32`` mean is taken from the sum before it is rounded to ``Float32``.
+An infinite or NaN cell gives an infinite or NaN sum.
+This holds on every route: the eager group-by, ``group_by_dynamic`` and the other windows, a lazy plan of any batch size, a stream, a filter the fold reads, a computed value, a plan that spills groups, a plugin or query fold, and a process under a hard memory limit.
+A chunk or batch whose cells could add up past the largest double is summed in two parts, the cells under a limit as they are and the others scaled by ``2**-64``; partial sums are merged with a check that moves a sum that would pass the largest double to the scaled part.
+A merge adds partial sums plainly, as the rest of the group-by does, so a cell smaller than the last digit of a partial sum that is already large can be lost, which the error above allows.
+Under a hard memory limit the two parts are asked for first, and when the limit leaves no room for them the group-by raises ``MemoryError`` instead of giving a sum it cannot check.
+An integer ``sum`` is exact, a ``mean`` of integers divides the exact integer sum by the count and rounds once, and a sum of whole numbers in a ``Float64`` column is exact.
+A lazy filter before a group-by admits its mask, its kept rows and the group-by's ids and tables first, then folds only the kept rows.
 When not even one chunk's table fits the budget, the group-by streams instead, which can spill groups to disk.
 When the memory left under the hard limit does not hold what the plan admits, the group-by streams instead.
 Its sums then add in another order, so their last bits can differ.
@@ -428,6 +430,7 @@ These forms are supported.
   Integer columns give integers, as Python does.
 - ``**`` with a constant exponent from 0 to 8 or 0.5.
 - Unary ``- +``.
+  ``-`` of an unsigned column wraps around and keeps the type, as pandas does.
 - ``< <= > >= == !=``, chains too.
 - ``and``, ``or``, ``not`` and ``x if c else y``.
   As in pandas, ``not`` and ``~`` of a signed integer are its bitwise not, so ``not 1`` is -2.
@@ -437,6 +440,8 @@ These forms are supported.
 - Arithmetic on constants, such as ``x * (2 + 3)`` or ``x + @n * 2``, folds with Python's rules, as pandas does.
   A zero divisor of two constants, such as ``1 / 0``, raises ``ZeroDivisionError``.
   An integer column ``//`` or ``%`` a constant 0 gives 0, as pandas does on ``Int64``.
+  A number ``//`` or ``%`` an integer column, such as ``7 // y``, keeps the column's integer type, and a zero divisor gives null.
+  pandas gives that type only when no divisor row is 0, and ``Float64`` with inf or NA when one is.
   A folded integer that does not fit in int64 raises, such as a ``clip`` bound.
   An ``isin`` item can go up to the uint64 limit.
   An argument of constants, such as ``@f(2 * 3)``, reaches the function as one number.
@@ -482,6 +487,13 @@ These forms are supported.
   An argument is a constant, a variable or column text; a constant phrase such as ``1 in [1]`` raises.
   Another function gets the Series, where NumPy reads a null as NaN.
 - ``x.isna()``, ``isnull()``, ``notna()`` and ``notnull()``.
+- On an integer column, ``fillna``, ``clip``, ``where`` and ``mask`` keep its type.
+  A whole float, such as ``x.fillna(2.0)``, counts as its integer.
+  When the column holds a null, pandas holds it as a nullable type.
+  Then a value the type cannot hold, such as ``x.fillna(0.5)``, ``x.clip(0, 2.5)`` or ``u.fillna(-1)`` on a ``UInt64`` column, raises the error and message of pandas.
+  pandas raises only when a row is replaced, but the engine raises before it reads a row.
+  A column with no null widens as a NumPy column does in pandas, such as ``x.clip(1.5, 2.5)`` to ``Float64``.
+  A ``clip`` bound that no value of the type passes, such as ``u.clip(-1)``, replaces nothing, as in pandas.
 
 Nulls propagate as the column operators
 propagate them (``a > 1`` is null where ``a`` is), where pandas compares NaN as
@@ -584,7 +596,10 @@ One group's values must fit in memory when the group is finalized.
 ``approx_quantile(q)`` is the bounded-memory DDSketch
 estimate.
 A reduction over no rows with no key is one row (``sum`` 0, the rest
-null).
+null), typed as the columns are, and a ``sum`` of a text column raises as it
+does over rows, in every way a plan runs. A trace scan whose pushed filter
+keeps no chunk gives the column names and no row for ``sum``, ``min``, ``max``
+and ``mean``.
 
 See also
 ---------

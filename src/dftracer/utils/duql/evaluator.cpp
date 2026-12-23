@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/calendar.h>
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/ascii.h>
@@ -9,6 +10,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/variant.h>
@@ -16,12 +18,13 @@
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/lookup.h>
 #include <dftracer/utils/duql/numbers.h>
+#include <dftracer/utils/duql/path_join.h>
 #include <dftracer/utils/duql/pattern.h>
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/term.h>
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/json_escape.h>
-#include <dftracer/utils/json/path_index.h>
+#include <dftracer/utils/json/path_walk.h>
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value_access.h>
 
@@ -1479,6 +1482,16 @@ class TermEval {
     }
 };
 
+// The join a query built for `path`, or one made now for a field built
+// without it.
+const PathJoin& joined_path(dstd::StringView path, const PathJoin* join) {
+    if (join && join->source == path) [[likely]]
+        return *join;
+    static thread_local PathJoin made;
+    fill_path_join(path, made);
+    return made;
+}
+
 // A JSON record. With `args_fallback`, a bare name absent from the record
 // resolves under "args.", where dftracer keeps domain fields; a name present
 // as null does not.
@@ -1486,16 +1499,22 @@ struct JsonRecord {
     const JsonValue& event;
     bool args_fallback;
 
-    JsonValue lookup(dstd::StringView path) const {
-        JsonValue v = event.at(path);
-        if (args_fallback && !v.exists() && !common::has_args_prefix(path))
-            v = event.at(dstd::fmt<"args.{}">(path));
+    JsonValue read(const PathJoin::Keys& k) const {
+        if (!k.valid) return JsonValue();
+        return json::detail::walk_keys(event, k.joined, k.keys);
+    }
+
+    JsonValue lookup(dstd::StringView name, const PathJoin* join) const {
+        const PathJoin& j = joined_path(name, join);
+        JsonValue v = read(j.path);
+        if (args_fallback && !v.exists() && !common::has_args_prefix(name))
+            v = read(j.args);
         return v;
     }
 
     template <class Leaf>
     Truth field(const detail::FieldNode& f, Leaf&& leaf) const {
-        const JsonValue v = lookup(f.path);
+        const JsonValue v = lookup(f.path, f.join.get());
         if (!f.any) {
             if (!v.exists() || v.is_null()) return Truth::Unknown;
             return leaf(v);
@@ -1511,7 +1530,7 @@ struct JsonRecord {
     }
 
     Value get(const TField& f) const {
-        const JsonValue v = lookup(f.base);
+        const JsonValue v = lookup(f.base, f.join.get());
         if (!v.exists()) return VMissing{};
         return of_element(v.element());
     }
@@ -1564,6 +1583,39 @@ struct MapRecord {
     }
 };
 
+}  // namespace
+
+bool unsigned_axis(dstd::StringView path) {
+    return path == "pid" || path == "tid" || path == "ts" || path == "dur";
+}
+
+Number axis_number(dstd::StringView token, double d) {
+    const dstd::Optional<json::detail::WholePart> w =
+        json::detail::whole_part(token);
+    if (!w) return d;
+    if (!w->fraction && !w->saturated) {
+        if (!w->negative) {
+            if (w->whole <= static_cast<std::uint64_t>(
+                                std::numeric_limits<std::int64_t>::max()))
+                return static_cast<std::int64_t>(w->whole);
+            return w->whole;
+        }
+        if (w->whole <= std::uint64_t{1} << 63)
+            return static_cast<std::int64_t>(0 - w->whole);
+        return d;
+    }
+    // A non-integer whose double is an integer: one step toward its digits.
+    const double magnitude = std::fabs(d);
+    if (!w->fraction || w->saturated || std::trunc(d) != d ||
+        !std::isfinite(d) || magnitude >= 18446744073709551616.0)
+        return d;
+    const double away = w->negative ? -HUGE_VAL : HUGE_VAL;
+    return std::nextafter(
+        d, static_cast<double>(w->whole) >= magnitude ? away : -away);
+}
+
+namespace {
+
 namespace od {
 
 using OnDemand = simdjson::ondemand::value;
@@ -1582,127 +1634,37 @@ void note(const OnDemandEvent& ev, simdjson::error_code code) {
 // Finds fields of an on-demand record by the same rules as JsonValue::at.
 // Every lookup starts from the rewound document, so a field can be read any
 // number of times and in any order. Member names compare decoded, as in the
-// DOM, and the first match in line order wins. simdjson compares the raw text,
-// so a line with a backslash scans and decodes each name; a line without one
-// takes the direct lookup.
+// DOM. A line without a backslash compares the names as written.
 struct Resolver {
     const OnDemandEvent& ev;
 
-    bool member(simdjson::ondemand::object& obj, dstd::StringView name,
-                OnDemand& out, bool restart) const {
-        if (!ev.escapes && name.find('\\') == dstd::StringView::npos) {
-            if (restart) (void)obj.reset();
-            const simdjson::error_code code =
-                obj.find_field_unordered(name).get(out);
-            if (code == simdjson::SUCCESS) return true;
-            note(ev, code);
-            return false;
-        }
-        if (const auto code = obj.reset().error()) {
-            note(ev, code);
-            return false;
-        }
-        for (auto field_result : obj) {
-            simdjson::ondemand::field field;
-            if (const auto code = std::move(field_result).get(field)) {
-                note(ev, code);
-                return false;
-            }
-            const auto key =
-                json::detail::read_key(field.key(), ev.text, ev.strings);
-            if (key && *key == name) {
-                out = field.value();
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool element(OnDemand& container, std::size_t index, OnDemand& out) const {
-        simdjson::ondemand::array array;
-        if (const auto code = container.get_array().get(array)) {
-            note(ev, code);
-            return false;
-        }
-        const auto code = array.at(index).get(out);
-        note(ev, code);
-        return code == simdjson::SUCCESS;
-    }
-
-    bool resolve(dstd::StringView path, OnDemand& out) const {
-        if (ev.broken) return false;
+    bool resolve(const PathJoin::Keys& k, OnDemand& out) const {
+        if (ev.broken || !k.valid) return false;
+        static thread_local dstd::Vector<json::detail::PendingMember> pending;
         ev.doc.rewind();
         OnDemand current;
         if (const auto code = ev.doc.get_value().get(current)) {
             note(ev, code);
             return false;
         }
-        const char* p = path.data();
-        const char* const pend = p + path.size();
-        while (p < pend) {
-            if (*p == '.') {
-                ++p;
-                continue;
-            }
-            if (*p == '[') {
-                ++p;
-                std::size_t index = 0;
-                std::size_t used = 0;
-                const bool any = json::detail::read_bracket_index(
-                    dstd::StringView(p, static_cast<std::size_t>(pend - p)),
-                    used, index);
-                p += used;
-                OnDemand next;
-                if (!any || first_char(current) != '[' ||
-                    !element(current, index, next))
-                    return false;
-                current = next;
-                continue;
-            }
-            const char* start = p;
-            while (p < pend && *p != '.' && *p != '[') ++p;
-            const dstd::StringView key(start,
-                                       static_cast<std::size_t>(p - start));
-            OnDemand next;
-            bool found = false;
-            const char c = first_char(current);
-            if (c == '{') {
-                simdjson::ondemand::object obj;
-                if (const auto code = current.get_object().get(obj)) {
-                    note(ev, code);
-                    return false;
-                }
-                found = member(obj, key, next, false);
-                if (!found && p < pend && *p == '.') {
-                    const char* run_end = p;
-                    while (run_end < pend && *run_end != '[') ++run_end;
-                    for (const char* end = run_end; end > p;) {
-                        const dstd::StringView cand(
-                            start, static_cast<std::size_t>(end - start));
-                        if (member(obj, cand, next, true)) {
-                            found = true;
-                            p = end;
-                            break;
-                        }
-                        if (ev.broken) return false;
-                        --end;
-                        while (end > p && *end != '.') --end;
-                    }
-                }
-            } else if (c == '[') {
-                std::size_t index = 0;
-                found = json::detail::read_digit_key(key, index) &&
-                        element(current, index, next);
-            }
-            if (!found || ev.broken) return false;
-            current = next;
-        }
-        out = current;
-        return !ev.broken;
+        const bool raw = !ev.escapes;
+        auto name = [&](simdjson::ondemand::field& field)
+            -> dstd::Optional<dstd::StringView> {
+            if (raw) return dstd::StringView(field.escaped_key());
+            return json::detail::read_key(field.key(), ev.text, ev.strings);
+        };
+        json::detail::OnDemandPathWalk walk(k.joined, k.keys, name, pending,
+                                            raw && k.quote_free);
+        const json::detail::WalkStep step = walk.descend(current, 0, out);
+        if (step == json::detail::WalkStep::Error) ev.broken = true;
+        return step == json::detail::WalkStep::Found && !ev.broken;
     }
 };
 
-OdLeaf read_leaf(const OnDemandEvent& ev, OnDemand& v) {
+// `axis_path`, when given, names the top-level field `v` is, so a number of
+// an unsigned axis reads by its digits (axis_number).
+OdLeaf read_leaf(const OnDemandEvent& ev, OnDemand& v,
+                 dstd::StringView axis_path = {}) {
     OdLeaf out;
     const dstd::StringView head = v.raw_json_token();
     const char c = head.data()[0];
@@ -1758,7 +1720,19 @@ OdLeaf read_leaf(const OnDemandEvent& ev, OnDemand& v) {
             }
         }
         if (code) ev.broken = true;
-        if (!code) out.kind = OdLeaf::Kind::Double;
+        if (code) return out;
+        out.kind = OdLeaf::Kind::Double;
+        if (axis_path.empty() || !unsigned_axis(axis_path)) return out;
+        const Number n = axis_number(token, out.d);
+        if (const auto* i = std::get_if<std::int64_t>(&n)) {
+            out.kind = OdLeaf::Kind::Int;
+            out.i = *i;
+        } else if (const auto* u = std::get_if<std::uint64_t>(&n)) {
+            out.kind = OdLeaf::Kind::UInt;
+            out.u = *u;
+        } else {
+            out.d = std::get<double>(n);
+        }
         return out;
     }
     std::int64_t as_i64;
@@ -1797,19 +1771,27 @@ struct OnDemandRecord {
     const OnDemandEvent& event;
     bool args_fallback;
 
-    bool lookup(dstd::StringView path, od::OnDemand& out) const {
+    // `direct` tells whether `out` is at `path` itself, not a value found
+    // under "args." in its place.
+    bool lookup(dstd::StringView path, const PathJoin* join, od::OnDemand& out,
+                bool& direct) const {
         const od::Resolver resolver{event};
-        if (resolver.resolve(path, out)) return true;
+        const PathJoin& j = joined_path(path, join);
+        direct = true;
+        if (resolver.resolve(j.path, out)) return true;
+        direct = false;
         if (!args_fallback || common::has_args_prefix(path)) return false;
-        return resolver.resolve(event.strings.push("args.", path), out);
+        return resolver.resolve(j.args, out);
     }
 
     template <class Leaf>
     Truth field(const detail::FieldNode& f, Leaf&& leaf) const {
         od::OnDemand v;
-        if (!lookup(f.path, v)) return Truth::Unknown;
+        bool direct = false;
+        if (!lookup(f.path, f.join.get(), v, direct)) return Truth::Unknown;
         if (!f.any) {
-            const OdLeaf l = od::read_leaf(event, v);
+            const OdLeaf l =
+                od::read_leaf(event, v, direct ? f.path : dstd::StringView());
             if (l.kind == OdLeaf::Kind::Null) return Truth::Unknown;
             return leaf(l);
         }
@@ -1836,8 +1818,10 @@ struct OnDemandRecord {
 
     Value get(const TField& f) const {
         od::OnDemand v;
-        if (!lookup(f.base, v)) return VMissing{};
-        const OdLeaf l = od::read_leaf(event, v);
+        bool direct = false;
+        if (!lookup(f.base, f.join.get(), v, direct)) return VMissing{};
+        const OdLeaf l =
+            od::read_leaf(event, v, direct ? f.base : dstd::StringView());
         switch (l.kind) {
             case OdLeaf::Kind::String:
                 return l.s;

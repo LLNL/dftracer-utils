@@ -125,6 +125,29 @@ TEST_SUITE("dftracer_validate") {
         expect_validate(binary, {dftu_utils_test::cli_arg(bad)}, 1, "1 failed");
     }
 
+    TEST_CASE("a trace with a comma before or after each record passes") {
+        auto binary = find_validate_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
+        dftu_utils_test::TestEnvironment env(1);
+        REQUIRE(env.is_valid());
+        const dstd::Path dir = dstd::Path(env.dir()) / "comma";
+        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        const dstd::String event =
+            "{\"name\":\"ok\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":1,"
+            "\"ts\":1,\"dur\":1,\"ph\":1}";
+        const dstd::String after = "[\n" + event + ",\n" + event + "\n]\n";
+        const dstd::String before = "[\n" + event + "\n," + event + "\n]\n";
+        REQUIRE(!dftu_utils_test::write_gz_trace(
+                     dstd::String((dir / "after.pfw.gz").str()), after)
+                     .empty());
+        REQUIRE(!dftu_utils_test::write_gz_trace(
+                     dstd::String((dir / "before.pfw.gz").str()), before)
+                     .empty());
+        const dstd::String out = expect_validate(
+            binary, {dftu_utils_test::cli_arg(dir)}, 0, "2 passed");
+        CHECK(contains(out, "0 failed"));
+    }
+
     TEST_CASE("a plain file named on the command line is reported") {
         auto binary = find_validate_binary();
         if (binary.empty()) return;

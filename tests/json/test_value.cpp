@@ -197,6 +197,89 @@ TEST_CASE("find of a missing key is empty and later finds still work") {
     CHECK(field(v, "a").as_int() == 1);
 }
 
+TEST_CASE(
+    "find_first takes the first member of a name, whatever its spelling") {
+    Document doc;
+    {
+        Value v = root(doc, R"({"ts":101,"ts":990})");
+        CHECK(field(v, "ts").as_int() == 101);
+        auto first = v.find_first("ts");
+        REQUIRE(first.has_value());
+        CHECK(first->as_int() == 101);
+    }
+    {
+        // An earlier escaped spelling beats a later plain one.
+        Value v = root(doc, R"({"ts":101,"ts":990})");
+        auto first = v.find_first("ts");
+        REQUIRE(first.has_value());
+        CHECK(first->as_int() == 101);
+    }
+    {
+        Value v = root(doc, R"({"ts":990,"ts":101})");
+        auto first = v.find_first("ts");
+        REQUIRE(first.has_value());
+        CHECK(first->as_int() == 990);
+    }
+    {
+        Value v = root(doc, R"({"a":1,"name":"xy"})");
+        CHECK_FALSE(v.find_first("ts"));
+        auto name = v.find_first("name");
+        REQUIRE(name.has_value());
+        CHECK(*name->as_string() == "xy");
+    }
+    {
+        // A key between the copies: the lookup after another one still
+        // starts from the first member.
+        Value v = root(doc, R"({"ts":101,"ph":"X","ts":990})");
+        CHECK(v.find_first("ph").has_value());
+        auto first = v.find_first("ts");
+        REQUIRE(first.has_value());
+        CHECK(first->as_int() == 101);
+    }
+    {
+        Value v = root(doc, R"({"ts":101,"ph":"X","ts":990})");
+        CHECK(v.find_first("ph").has_value());
+        CHECK(v.find("ts").has_value());
+        auto first = v.find_first("ts");
+        REQUIRE(first.has_value());
+        CHECK(first->as_int() == 101);
+    }
+    {
+        // The root reads again after a find_first.
+        Value v = root(doc, R"({"ph":1,"b":2})");
+        CHECK(v.find_first("ph").has_value());
+        CHECK(field(v, "b").as_int() == 2);
+        CHECK(v.find_first("b").has_value());
+    }
+}
+
+TEST_CASE("find_first on a repaired line that was read in place") {
+    // The repair copies the line to the document's own buffer; the bytes
+    // checked for a backslash are those of the copy, wherever the caller's
+    // buffer lies. Many buffers, so some lie above the copy.
+    constexpr std::size_t pad = 64;
+    const dstd::String line(
+        "{\"x\":\"a\tb\",\"t\\u0073\":1,\"ph\":\"X\",\"ts\":2}");
+    Document doc;
+    // The document grows its own buffer first, then the others come after.
+    REQUIRE(doc.parse(line).has_value());
+    dstd::Vector<dstd::String> buffers;
+    for (int i = 0; i < 256; ++i) {
+        dstd::String b(line);
+        b.resize(line.size() + pad);
+        buffers.push_back(std::move(b));
+    }
+    for (dstd::String& b : buffers) {
+        auto parsed = doc.parse_in_place(
+            dstd::StringView(b.data(), line.size()), b.size());
+        REQUIRE(parsed.has_value());
+        CHECK(parsed->find_first("ph").has_value());
+        auto ts = parsed->find_first("ts");
+        REQUIRE(ts.has_value());
+        CHECK(ts->as_int() == 1);
+    }
+}
+
 TEST_CASE("find on an empty object is empty") {
     Document doc;
     Value v = root(doc, "{}");
@@ -869,4 +952,18 @@ TEST_CASE("a repaired line leaves the next parse and the views valid") {
     CHECK(field(third, "a").as_string() == "?");
     Value fourth = root(doc, R"({"a":"plain"})");
     CHECK(field(fourth, "a").as_string() == "plain");
+}
+
+TEST_CASE("find takes the first member of a name an escape spells") {
+    Document doc;
+    // "pid" is "pid", so it is the member a parse of the record keeps.
+    Value v = root(doc, R"({"a":1,"pid":42,"pid":8000,"b":2})");
+    CHECK(field(v, "pid").as_int() == 42);
+    CHECK(field(v, "b").as_int() == 2);
+    CHECK(field(v, "a").as_int() == 1);
+    CHECK(field(v, "pid").as_int() == 42);
+    // A name no member has, with an escape in the line.
+    CHECK_FALSE(v.find("tid").has_value());
+    Value plain = root(doc, R"({"pid":7,"pid":42})");
+    CHECK(field(plain, "pid").as_int() == 7);
 }

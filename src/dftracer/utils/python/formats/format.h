@@ -4,6 +4,8 @@
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <dftracer/utils/dstd/const_string.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
@@ -19,6 +21,20 @@
 #include <cstdint>
 
 namespace dftracer::utils::python::formats {
+
+template <class F, dstd::FixedString LEAF>
+consteval dstd::ConstString<64> type_name() {
+    dstd::ConstString<64> name("dftracer.utils.formats.");
+    name.append(F::NAME);
+    name.append(".");
+    name.append(LEAF.v);
+    return name;
+}
+
+/// The Python name of a type of format F, in static storage: a type keeps the
+/// pointer for the life of the process.
+template <class F, dstd::FixedString LEAF>
+inline constexpr dstd::ConstString<64> TYPE_NAME = type_name<F, LEAF>();
 
 /// The members of a format that read a parsed value the same way.
 template <class V>

@@ -14,6 +14,7 @@
 #include <dftracer/utils/trace/index/build/index_fold_driver.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/extensions/bloom_fold.h>
+#include <dftracer/utils/trace/index/extensions/json_feeder.h>
 #include <dftracer/utils/trace/index/extensions/rowset_fold.h>
 #include <dftracer/utils/trace/index/extensions/scalable_bloom_filter.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -368,6 +369,11 @@ TEST_SUITE("BloomFold") {
 
         CoverageSet whole_file;
         whole_file.add_file(gz);
+        // A scan that knew no members for the file publishes nothing.
+        CHECK_FALSE(drive(whole_file));
+        unit.members = dftu_utils_test::require_indexed_file(
+                           dftu_utils_test::index_snapshot(index_path), gz)
+                           .stat();
         CHECK(drive(whole_file));
         {
             const auto snapshot = dftu_utils_test::index_snapshot(index_path);
@@ -578,6 +584,32 @@ TEST_SUITE("BloomCore") {
         const auto& mix = c.extra_dim_stats[2];
         CHECK(mix.zone.bounds().type() == BoundType::Mixed);
         CHECK_FALSE(mix.zone.bounds().has_bounds());
+    }
+
+    TEST_CASE("an extra dimension with a list step reads its capture") {
+        trace::index::schemas::dft::BloomCore::ChunkIndexerConfig config;
+        config.extra_dimensions = {"a.0"};
+        const dstd::String dims[] = {"a.0"};
+        trace::index::schemas::dft::BloomCore::ChunkState c;
+        trace::index::schemas::dft::BloomCore::init_chunk_state(c, config,
+                                                                dims);
+        dstd::StringIntern intern;
+        JsonFeeder feeder(intern, config, true);
+        const dstd::Vector<dstd::String> names{
+            trace::index::build::dimension_capture("a.0")};
+        simdjson::dom::parser parser;
+        const simdjson::padded_string line(dstd::StringView(
+            R"({"ph":1,"name":"r","pid":1,"tid":1,"ts":1,"args":{"a":[5]}})"));
+        simdjson::dom::element root;
+        REQUIRE(parser.parse(line).get(root) == simdjson::SUCCESS);
+        dstd::Vector<FoldEvent> events;
+        events.push_back(extract_fold_event(root, intern, false, &names));
+        JsonFeeder::AutoChunk auto_chunk;
+        ScanUnit unit;
+        unit.file_path = dstd::Path("x");
+        feeder.feed(c, auto_chunk,
+                    FoldBatch{dstd::Span<const FoldEvent>(events), unit});
+        CHECK(c.extra_dim_stats[0].zone.bounds().has_bounds());
     }
 
     TEST_CASE("merging an extra dimension joins its types") {

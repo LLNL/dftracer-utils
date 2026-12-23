@@ -24,6 +24,8 @@ from ._compiler import (
     RAW_EVENT_SHIM_POPULATE,
     RAW_EVENT_SHIM_TYPE,
     out_name,
+    row_buffers,
+    row_bytes,
 )
 from ._maps import AnyMap, CfgField, PortHandle, StoreField
 from ._monoids import Quantiles
@@ -111,10 +113,29 @@ def _emit_port_flush(pub_ports: list[tuple[str, PortHandle]]) -> list[str]:
     return out
 
 
+# Per-batch buffers come from the host's memory service, so the heap's cap and
+# the plugin's pool count them. Each free passes the size of its alloc.
+_MEM_HELPER = [
+    "static inline const dftu_svc_memory* dftu_jit_mem(const dftu_plugin_host* host) {",
+    "    return (const dftu_svc_memory*)host->get_service(host->h, DFTU_SVC_MEMORY);",
+    "}",
+    "static inline void* dftu_jit_alloc(const dftu_plugin_host* host, size_t bytes) {",
+    "    const dftu_svc_memory* m = dftu_jit_mem(host);",
+    "    return m ? m->alloc(host->h, (uint64_t)bytes, 16u) : NULL;",
+    "}",
+    "static inline void dftu_jit_free(const dftu_plugin_host* host, void* p, size_t bytes) {",
+    "    if (!p) return;",
+    "    const dftu_svc_memory* m = dftu_jit_mem(host);",
+    "    if (m) m->free(host->h, p, (uint64_t)bytes, 16u);",
+    "}",
+    "",
+]
+
 _STR_COL_HELPER = [
     "static dftu_series* dftu_jit_str_col(const dftu_plugin_host* host, const dftu_str* ids,",
     "                                     uint32_t n) {",
-    "    int32_t* off = (int32_t*)malloc(sizeof(int32_t) * (size_t)(n + 1u));",
+    "    const size_t off_bytes = sizeof(int32_t) * (size_t)(n + 1u);",
+    "    int32_t* off = (int32_t*)dftu_jit_alloc(host, off_bytes);",
     "    if (!off) return NULL;",
     "    uint32_t tot = 0;",
     "    for (uint32_t i = 0; i < n; ++i) {",
@@ -125,26 +146,33 @@ _STR_COL_HELPER = [
     "        tot += len;",
     "    }",
     "    off[n] = (int32_t)tot;",
-    "    char* buf = (char*)malloc(tot ? tot : 1u);",
-    "    if (!buf) { free(off); return NULL; }",
+    "    const size_t buf_bytes = tot ? tot : 1u;",
+    "    char* buf = (char*)dftu_jit_alloc(host, buf_bytes);",
+    "    if (!buf) { dftu_jit_free(host, off, off_bytes); return NULL; }",
     "    for (uint32_t i = 0; i < n; ++i) {",
     "        uint32_t len = 0;",
     "        const char* s = host->resolve(host->h, ids[i], &len);",
     "        if (s && len) std::memcpy(buf + off[i], s, len);",
     "    }",
     "    dftu_series* col = dftu_series_new_string(DFTU_TYPE_STRING, off, buf, (int64_t)n, NULL);",
-    "    free(buf);",
-    "    free(off);",
+    "    dftu_jit_free(host, buf, buf_bytes);",
+    "    dftu_jit_free(host, off, off_bytes);",
     "    return col;",
     "}",
     "",
 ]
 
 _BITMAP_HELPER = [
-    "static uint8_t* dftu_jit_bitmap(const uint8_t* flags, uint32_t n) {",
+    "static inline size_t dftu_jit_bitmap_bytes(uint32_t n) {",
     "    uint32_t nb = (n + 7u) / 8u;",
-    "    uint8_t* bm = (uint8_t*)calloc(nb ? nb : 1u, 1);",
+    "    return nb ? nb : 1u;",
+    "}",
+    "static uint8_t* dftu_jit_bitmap(const dftu_plugin_host* host, const uint8_t* flags,",
+    "                                uint32_t n) {",
+    "    const size_t nb = dftu_jit_bitmap_bytes(n);",
+    "    uint8_t* bm = (uint8_t*)dftu_jit_alloc(host, nb);",
     "    if (!bm) return NULL;",
+    "    std::memset(bm, 0, nb);",
     "    for (uint32_t i = 0; i < n; ++i)",
     "        if (flags[i]) bm[i >> 3] |= (uint8_t)(1u << (i & 7u));",
     "    return bm;",
@@ -187,44 +215,27 @@ def _agg_specs(decl: AnyMap) -> list[tuple[str, str, str, str, str]]:
 
 
 def _emit_buffers(attr: str, decl: AnyMap, rows: int) -> list[str]:
-    """Per-batch row buffers for one accumulator, sized to the batch."""
+    """Per-batch row buffers for one accumulator, sized to the batch, from the
+    host heap; a loop that appends rows grows them there."""
     out = [
         f"    uint32_t _cap_{attr} = (uint32_t)n * {rows}u;",
         f"    uint32_t _n_{attr} = 0;",
+        f"    dftu_agg* _a_{attr} = NULL;",
+        f"    dftu_dataframe* _df_{attr} = NULL;",
     ]
-    for idx, kt in enumerate(decl.key_types):
-        ct = key_type(kt.dft).ctype
+    for var, ctype in row_buffers(attr, decl):
         out.append(
-            f"    {ct}* _k{idx}_{attr} = ({ct}*)malloc(sizeof({ct}) * "
-            f"(size_t)(_cap_{attr} ? _cap_{attr} : 1u));"
+            f"    {ctype}* {var} = ({ctype}*)dftu_jit_alloc(host, {row_bytes(attr, ctype)});"
         )
-        out.append(f"    if (!_k{idx}_{attr}) _alloc_ok = 0;")
-    for c, m in enumerate(decl.values):
-        ct = kind_type(m.elem).ctype
-        out.append(
-            f"    {ct}* _v{c}_{attr} = ({ct}*)malloc(sizeof({ct}) * "
-            f"(size_t)(_cap_{attr} ? _cap_{attr} : 1u));"
-        )
-        out.append(f"    if (!_v{c}_{attr}) _alloc_ok = 0;")
-        if decl.is_product:
-            out.append(
-                f"    uint8_t* _o{c}_{attr} = (uint8_t*)malloc("
-                f"(size_t)(_cap_{attr} ? _cap_{attr} : 1u));"
-            )
-            out.append(f"    if (!_o{c}_{attr}) _alloc_ok = 0;")
-        if m.needs_by:
-            out.append(
-                f"    double* _b{c}_{attr} = (double*)malloc(sizeof(double) * "
-                f"(size_t)(_cap_{attr} ? _cap_{attr} : 1u));"
-            )
-            out.append(f"    if (!_b{c}_{attr}) _alloc_ok = 0;")
+        out.append(f"    if (!{var}) _alloc_ok = 0;")
     return out
 
 
-def _emit_flush(attr: str, decl: AnyMap, wire_name: str) -> list[str]:
-    """Build one batch frame from the row buffers and fold it into the
-    DFTU_SVC_AGG accumulator named ``wire_name`` (the package-qualified id;
-    ``attr`` only ever names local C buffers)."""
+def _emit_prepare(attr: str, decl: AnyMap, wire_name: str) -> list[str]:
+    """Make the DFTU_SVC_AGG accumulator named ``wire_name`` (the
+    package-qualified id; ``attr`` only ever names local C buffers) and build
+    the batch frame from the row buffers. Nothing is folded yet: a refused
+    column or frame fails the batch before any of its effects."""
     cols: list[tuple[str, list[str]]] = []
     for idx, kt in enumerate(decl.key_types):
         dtype = key_type(kt.dft).column
@@ -283,11 +294,10 @@ def _emit_flush(attr: str, decl: AnyMap, wire_name: str) -> list[str]:
     spec_rows = ", ".join("{" + ", ".join(s) + "}" for s in specs)
     out += [
         f"        const dftu_agg_col _specs[{len(specs)}] = {{{spec_rows}}};",
-        "        dftu_agg* _a = NULL;",
         f"        dftu_status _as = _agg->agg_new(ctx, host->h, {_c_str_literal(wire_name)}, "
-        f"{keys_arg}, {n_keys}u, _specs, {len(specs)}u, &_a);",
+        f"{keys_arg}, {n_keys}u, _specs, {len(specs)}u, &_a_{attr});",
         "        if (_as < 0 && _st >= 0) _st = _as;",
-        f"        if (_as >= 0 && _a && _n_{attr} > 0) {{",
+        f"        if (_alloc_ok && _as >= 0 && _a_{attr} && _n_{attr} > 0) {{",
         f"            dftu_series* _cols[{n_cols}];",
         f"            const char* _cnames[{n_cols}];",
     ]
@@ -297,25 +307,28 @@ def _emit_flush(attr: str, decl: AnyMap, wire_name: str) -> list[str]:
     for cname, col_expr in cols:
         if decl.is_product and cname.startswith("v"):
             comp = cname[1:]
-            out.append(f"            _bm_{attr} = dftu_jit_bitmap(_o{comp}_{attr}, _n_{attr});")
-        out.append(f"            _cols[{ci}] = {col_expr[0]};")
+            out.append(
+                f"            _bm_{attr} = dftu_jit_bitmap(host, _o{comp}_{attr}, _n_{attr});"
+            )
+        if decl.is_product and cname.startswith("v"):
+            out.append(f"            _cols[{ci}] = _bm_{attr} ? {col_expr[0]} : NULL;")
+        else:
+            out.append(f"            _cols[{ci}] = {col_expr[0]};")
         out.append(f"            _cnames[{ci}] = {_c_str_literal(cname)};")
         if decl.is_product and cname.startswith("v"):
-            out.append(f"            free(_bm_{attr});")
+            out.append(
+                f"            dftu_jit_free(host, _bm_{attr}, dftu_jit_bitmap_bytes(_n_{attr}));"
+            )
             out.append(f"            _bm_{attr} = NULL;")
         ci += 1
     out += [
         "            int _cok = 1;",
         f"            for (int _ci = 0; _ci < {n_cols}; ++_ci)",
         "                if (!_cols[_ci]) _cok = 0;",
-        "            if (_cok) {",
-        f"                dftu_dataframe* _df = dftu_dataframe_new(_cnames, _cols, {n_cols});",
-        "                if (_df) {",
-        "                    _as = _agg->agg_accumulate(ctx, host->h, _a, _df);",
-        "                    if (_as < 0 && _st >= 0) _st = _as;",
-        "                    dftu_dataframe_free(_df);",
-        "                }",
-        "            } else {",
+        f"            if (_cok) _df_{attr} = dftu_dataframe_new(_cnames, _cols, {n_cols});",
+        f"            if (!_df_{attr}) {{",
+        "                // A refused column or frame fails the batch.",
+        "                _alloc_ok = 0;",
         f"                for (int _ci = 0; _ci < {n_cols}; ++_ci)",
         "                    if (_cols[_ci]) dftu_series_free(_cols[_ci]);",
         "            }",
@@ -325,15 +338,21 @@ def _emit_flush(attr: str, decl: AnyMap, wire_name: str) -> list[str]:
     return out
 
 
+def _emit_fold(attr: str) -> list[str]:
+    """Fold the frame _emit_prepare built into its accumulator."""
+    return [
+        f"    if (_df_{attr}) {{",
+        f"        dftu_status _as = _agg->agg_accumulate(ctx, host->h, _a_{attr}, _df_{attr});",
+        "        if (_as < 0 && _st >= 0) _st = _as;",
+        "    }",
+    ]
+
+
 def _emit_frees(attr: str, decl: AnyMap) -> list[str]:
-    out = [f"    free(_k{idx}_{attr});" for idx in range(len(decl.key_types))]
-    for c, m in enumerate(decl.values):
-        out.append(f"    free(_v{c}_{attr});")
-        if decl.is_product:
-            out.append(f"    free(_o{c}_{attr});")
-        if m.needs_by:
-            out.append(f"    free(_b{c}_{attr});")
-    return out
+    return [f"    if (_df_{attr}) dftu_dataframe_free(_df_{attr});"] + [
+        f"    dftu_jit_free(host, {var}, {row_bytes(attr, ctype)});"
+        for var, ctype in row_buffers(attr, decl)
+    ]
 
 
 # The store codec of dftracer.utils.store in C, for int, float, str and
@@ -568,9 +587,10 @@ def _emit_store_defs(
         "    if (s->e) {",
         "        for (int i = 0; i < DFTU_ST_COUNT; ++i) {",
         "            if (s->batch[i]) {",
-        "                if (commit) {",
+        "                /* After a refused commit the later batches are freed. */",
+        "                if (commit && s->st >= 0) {",
         "                    dftu_status r = s->e->commit(s->ctx, s->h, s->batch[i]);",
-        "                    if (r < 0 && s->st >= 0) {",
+        "                    if (r < 0) {",
         "                        char msg[160];",
         '                        snprintf(msg, sizeof(msg), "store %s: the commit failed (status %d)", _ST_NAMES[i], (int)r);',
         "                        s->st = dftu_fail(s->ctx, r, msg);",
@@ -654,6 +674,7 @@ def emit_plugin(
         "#include <stdlib.h>",
         "",
     ]
+    out += _MEM_HELPER
     if fields_used or arg_keys or raw_event:
         out += COLBUF_HELPERS
     if raw_event:
@@ -898,7 +919,8 @@ def emit_plugin(
     else:
         if mask_guard is not None:
             inner += [
-                "    uint32_t* _sel = (uint32_t*)malloc(sizeof(uint32_t) * (size_t)(n > 0 ? n : 1));",
+                "    const size_t _sel_bytes = sizeof(uint32_t) * (size_t)(n > 0 ? n : 1);",
+                "    uint32_t* _sel = (uint32_t*)dftu_jit_alloc(host, _sel_bytes);",
                 "    if (!_sel) _alloc_ok = 0;",
                 "    int64_t _ns = 0;",
                 "    for (int64_t i = 0; _sel && i < n; ++i) {",
@@ -922,24 +944,30 @@ def emit_plugin(
             inner.append("_ev_exit: ;")
             inner += ["    " + ln for ln in res_frees]
         if mask_guard is not None:
-            inner.append("    free(_sel);")
-    tail: list[str] = []
-    if ports:
-        tail += _emit_port_flush(pub_ports)
+            inner.append("    dftu_jit_free(host, _sel, _sel_bytes);")
+    # A batch is one step: every fallible buffer, column and frame is made
+    # first, and only a whole batch publishes, folds and commits its store.
+    prepare: list[str] = []
     for attr, decl in maps.items():
-        tail += _emit_flush(attr, decl, map_ids[attr])
-    if can_raise and tail:
-        inner += ["    if (_st >= 0) {"] + ["    " + ln for ln in tail] + ["    }"]
-    else:
-        inner += tail
+        prepare += _emit_prepare(attr, decl, map_ids[attr])
+    effects: list[str] = []
+    if ports:
+        effects += _emit_port_flush(pub_ports)
+    for attr in maps:
+        effects += _emit_fold(attr)
+    whole = "_alloc_ok && _st >= 0" + (" && _se.st >= 0" if stores else "")
+    if prepare:
+        inner += [f"    if ({whole}) {{"] + ["    " + ln for ln in prepare] + ["    }"]
+    if effects:
+        inner += [f"    if ({whole}) {{"] + ["    " + ln for ln in effects] + ["    }"]
     out += ["    " + ln for ln in inner]
     out.append("    }")
+    out.append('    if (!_alloc_ok) _st = dftu_fail(ctx, DFTU_E_NO_MEMORY, "out of memory");')
     if stores:
         out += [
             "    _st_close(&_se, _st >= 0 && _se.st >= 0);",
             "    if (_st >= 0 && _se.st < 0) _st = _se.st;",
         ]
-    out.append('    if (!_alloc_ok) _st = dftu_fail(ctx, DFTU_E_NO_MEMORY, "out of memory");')
     for attr, decl in maps.items():
         out += _emit_frees(attr, decl)
     for field in sorted(fields_used):

@@ -281,6 +281,9 @@ Only values a writer spells one way give needles:
 - Strings of printable ASCII without ``"``, ``\`` or ``/``.
 - Integers of three or more digits written plainly.
 
+A line that holds a backslash is always kept.
+JSON may spell any byte of a key or a string as an escape, so the needle bytes need not be in such a line.
+
 A scan that returns metadata records keeps every line, since those bypass the filter.
 A scan unit whose first 1024 lines mostly pass stops checking.
 On the laghos trace this halves a selective name filter.

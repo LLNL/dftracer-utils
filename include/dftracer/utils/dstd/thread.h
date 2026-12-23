@@ -9,7 +9,9 @@
 #include <dftracer/utils/dstd/string.h>
 #include <pthread.h>
 
+#include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -59,13 +61,18 @@ class Thread {
         (void)start.release();
     }
 
-    /// Like the constructor, but a thread that cannot be created is an error.
+    /// Like the constructor, but a thread that cannot be created, or whose
+    /// start block the heap refuses, is an error.
     template <class Fn>
         requires std::is_invocable_v<std::decay_t<Fn>&>
     static Expected<Thread, Error> try_start(Fn&& fn, StringView name = {},
                                              std::size_t stack_size = 0) {
         using Body = std::decay_t<Fn>;
-        auto start = dstd::make_unique<Start<Body>>(std::forward<Fn>(fn), name);
+        void* raw = memory::detail::try_allocate(sizeof(Start<Body>),
+                                                 alignof(Start<Body>));
+        if (raw == nullptr) return Unexpected(make_error(ENOMEM));
+        UniquePtr<Start<Body>> start(
+            ::new (raw) Start<Body>(std::forward<Fn>(fn), name));
         Thread t;
         const int rc = t.create(&Start<Body>::run, start.get(), stack_size);
         if (rc != 0) return Unexpected(make_error(rc));
@@ -97,16 +104,27 @@ class Thread {
     static unsigned hardware_concurrency() noexcept;
 
    private:
+    // The name is kept cut, as the system keeps it, so a start allocates
+    // only its own block.
+    static constexpr std::size_t NAME_MAX_BYTES = 15;
+
     template <class Body>
     struct Start {
         Body body;
-        String name;
-        Start(Body&& b, StringView n) : body(std::move(b)), name(n) {}
-        Start(const Body& b, StringView n) : body(b), name(n) {}
+        char name[NAME_MAX_BYTES];
+        std::size_t name_size;
+        Start(Body&& b, StringView n) : body(std::move(b)) { keep_name(n); }
+        Start(const Body& b, StringView n) : body(b) { keep_name(n); }
+
+        void keep_name(StringView n) noexcept {
+            name_size = n.size() < NAME_MAX_BYTES ? n.size() : NAME_MAX_BYTES;
+            if (name_size != 0) std::memcpy(name, n.data(), name_size);
+        }
 
         static void run(void* raw) {
             UniquePtr<Start> self(static_cast<Start*>(raw));
-            if (!self->name.empty()) set_current_name(self->name);
+            if (self->name_size != 0)
+                set_current_name(StringView(self->name, self->name_size));
             self->body();
         }
     };

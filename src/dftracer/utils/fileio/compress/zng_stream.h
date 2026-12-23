@@ -16,6 +16,13 @@ namespace dftracer::utils::fileio::compress {
 /// tracked.
 std::int32_t open_inflate_stream(zng_stream& zs, int window_bits);
 
+/// Runs zng_inflate, zng_inflateReset or zng_inflateEnd on a stream from
+/// open_inflate_stream. Each library that calls zlib-ng itself links its own
+/// copy, whose CPU-feature init open_inflate_stream does not run.
+std::int32_t run_inflate_stream(zng_stream& zs, int flush);
+std::int32_t reset_inflate_stream(zng_stream& zs);
+void close_inflate_stream(zng_stream& zs);
+
 }  // namespace dftracer::utils::fileio::compress
 
 #endif  // DFTRACER_UTILS_FILEIO_COMPRESS_ZNG_STREAM_H

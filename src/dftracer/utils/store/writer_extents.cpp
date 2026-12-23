@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/detail/parked.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/store/writer_extents.h>
 
 #include <algorithm>
@@ -15,20 +16,29 @@ WriterExtents::WriterExtents(std::uint64_t quota_bytes,
 
 WriterExtents::~WriterExtents() { reservation_.release(); }
 
-bool WriterExtents::grow(std::uint64_t bytes) noexcept {
+memory::Status WriterExtents::grow(std::uint64_t bytes) noexcept {
     if (reservation_)
-        return memory::detail::PoolAccess::try_grow(reservation_, bytes) ==
-               memory::Status::Ok;
+        return memory::detail::PoolAccess::try_grow(reservation_, bytes);
     reservation_ = pool_->try_reserve(bytes);
-    return static_cast<bool>(reservation_);
+    return reservation_.status();
 }
 
-void WriterExtents::grow_forced(std::uint64_t bytes) noexcept {
+// A cap refusal that other requests hold is Pending from the pool. It is
+// still the cap's refusal: no wait under the lock and no charge, so the
+// commit fails and can be tried again.
+memory::Status WriterExtents::grow_forced(std::uint64_t bytes) noexcept {
+    memory::Status status = memory::Status::Ok;
     if (reservation_) {
-        memory::detail::PoolAccess::grow(reservation_, bytes);
-        return;
+        status = memory::detail::PoolAccess::grow(reservation_, bytes);
+    } else {
+        reservation_ = memory::detail::PoolAccess::reserve(*pool_, bytes);
+        status = reservation_.status();
     }
-    reservation_ = memory::detail::PoolAccess::reserve(*pool_, bytes);
+    if (status == memory::Status::Pending &&
+        memory::detail::last_reserve_cap_wait()) {
+        return memory::Status::OverCap;
+    }
+    return status;
 }
 
 void WriterExtents::charge(std::uint64_t bytes) noexcept {
@@ -38,17 +48,23 @@ void WriterExtents::charge(std::uint64_t bytes) noexcept {
 
 WriterExtents::Take WriterExtents::take(std::uint64_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (held_ + bytes <= quota_ && grow(bytes)) {
-        charge(bytes);
-        return Take::Taken;
+    if (held_ + bytes <= quota_) {
+        const memory::Status grown = grow(bytes);
+        if (grown == memory::Status::Ok) {
+            charge(bytes);
+            return Take::Taken;
+        }
+        // A release need not make room under the cap, so no retry waits.
+        if (grown == memory::Status::OverCap) return Take::OverCap;
     }
     if (held_ != 0) {
         ++busy_count_;
         return Take::Busy;
     }
-    // Nothing is held, so no write can free room: charge past the quota and ask
-    // the pool anyway so a manager under pressure sees the request.
-    grow_forced(bytes);
+    // Nothing is held, so no write can free room. Charge past the quota and ask
+    // the pool anyway, so a manager under pressure sees the request. The hard
+    // cap's refusal charges nothing.
+    if (grow_forced(bytes) == memory::Status::OverCap) return Take::OverCap;
     charge(bytes);
     ++over_quota_count_;
     return Take::TakenOverQuota;

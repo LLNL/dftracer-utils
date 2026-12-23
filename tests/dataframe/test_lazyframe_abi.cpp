@@ -281,7 +281,8 @@ TEST_SUITE("lazyframe_abi") {
         CHECK(sout.rows() == 3);
     }
 
-    TEST_CASE("dftu_lazyframe_drop_duplicates is dftu_lazyframe_unique") {
+    TEST_CASE(
+        "dftu_lazyframe_drop_duplicates of a plan with no index is unique") {
         const AbiFrame df(make_frame({1, 1, 2}, {5, 5, 9}));
         const AbiPlan lf(dftu_dataframe_lazy(df.get()));
 

@@ -681,8 +681,21 @@ coro::CoroTask<dstd::Result<void>> resolve_into(
 /// A View over `plan` with no ops above the scan, for the C ABI.
 View view_of(ScanPlan plan);
 /// `v`, whose row scan names `columns` as schema columns after its own and
-/// still returns every path. `v` must still read raw events.
-View with_named_columns(const View& v, dstd::Vector<dataframe::Field> columns);
+/// still returns every path. `v` must still read raw events. The `scalar`
+/// columns read a list or object value as null.
+View with_named_columns(const View& v, dstd::Vector<dataframe::Field> columns,
+                        dstd::Vector<dstd::String> scalar);
+/// `lf` with its event scan naming `names` as columns, null in a row that
+/// lacks one, when `lf` is over a scan that listed its columns with no
+/// catalog. The ops above the scan read the same columns as before, and a
+/// name takes the type a catalog gives it. dstd::nullopt for any other plan,
+/// for an op that reads whole rows, or for a name the scan gives no column.
+/// With `held_only`, each missing catalog is built first and only the names
+/// the catalogs list are named, as an indexed scan does; dstd::nullopt when
+/// that names none.
+dstd::Optional<dataframe::LazyFrame> name_scan_columns(
+    const dataframe::LazyFrame& lf, dstd::Span<const dstd::String> names,
+    bool held_only = false);
 /// The leaves of `v`'s catalogs as they stand; unlike View::schema_tree it
 /// builds none.
 dstd::Result<dstd::Vector<SchemaLeaf>> catalog_leaves(const View& v);
@@ -855,6 +868,9 @@ class View : public dataframe::LazyOps<View> {
     /// Add the counts of every scan this View, and each View derived from it,
     /// runs to `counter`, which must outlive those scans.
     View count_scans(dstd::SharedPtr<ScanCounter> counter) const;
+    /// This View over a new scan source of events, so its schema reads the
+    /// index as it is now rather than as an earlier schema read found it.
+    View rescanned() const;
 
     /// The error that stops the files' record schema from resolving, such as
     /// files of two record schemas; columns(), column_info() and
@@ -1096,7 +1112,8 @@ class View : public dataframe::LazyOps<View> {
     View failed(dstd::Error error) const;
     friend View detail::view_of(detail::ScanPlan plan);
     friend View detail::with_named_columns(
-        const View& v, dstd::Vector<dataframe::Field> columns);
+        const View& v, dstd::Vector<dataframe::Field> columns,
+        dstd::Vector<dstd::String> scalar);
     friend dstd::Result<dstd::Vector<SchemaLeaf>> detail::catalog_leaves(
         const View& v);
     friend detail::ScanPlan detail::scan_plan_of(const View& v);

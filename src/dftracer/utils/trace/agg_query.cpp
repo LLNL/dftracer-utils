@@ -324,6 +324,7 @@ class Task {
     dstd::HashMap<std::uint32_t, dstd::String> texts_;
     dstd::Vector<Reread> rereads_;
     views::detail::FoldEventBuffer buffer_;
+    views::detail::DecodeHints hints_;
     json::RecordParser parser_;
     dstd::SharedPtr<dstd::String> buf_ = dstd::make_shared<dstd::String>();
 };
@@ -1015,9 +1016,9 @@ void Task::parse_lines_of(dstd::String& pending, std::uint32_t chunk,
                         rec.json))
                     return;
                 FoldEvent& ev = buffer_.append();
-                views::detail::build_fold_event_into(ev, rec.ev, rec.args_dom,
-                                                     rec.has_args,
-                                                     r_.rules.read, true);
+                views::detail::build_fold_event_into(
+                    ev, rec.ev, rec.args_dom, rec.has_args, r_.rules.read, true,
+                    nullptr, nullptr, &hints_);
             },
             &stats.dropped_lines);
         stats.max_batch_events =

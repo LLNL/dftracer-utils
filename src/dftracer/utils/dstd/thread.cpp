@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/thread_probe.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -141,15 +142,20 @@ int Thread::create(void (*run)(void*), void* arg,
 }
 
 Error Thread::make_error(int rc) {
-    return Error::from_format<"cannot create a thread: {}">(Condition::Internal,
-                                                            std::strerror(rc));
+    // A constant text: a formatted one allocates, and that would replace the
+    // heap's reason for the refusal.
+    if (rc == ENOMEM)
+        return Error::from_format<"cannot create a thread: out of memory">(
+            Condition::OutOfMemory);
+    return Error::from_format<"cannot create a thread: {}">(
+        Condition::Internal, internal::errno_text(rc));
 }
 
 void Thread::launch(void (*run)(void*), void* arg, std::size_t stack_size) {
     const int rc = create(run, arg, stack_size);
     if (rc != 0) {
-        std::fprintf(stderr, "dftracer-utils: cannot create a thread: %s\n",
-                     std::strerror(rc));
+        std::fprintf(stderr,
+                     "dftracer-utils: cannot create a thread: error %d\n", rc);
         std::abort();
     }
 }

@@ -8,8 +8,10 @@
 #include <dftracer/utils/arrow/stream.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/memory_budget.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -179,6 +181,31 @@ PyObject* lazy_str(PyObject* self, PyObject* arg) {
     return run_lazy_op([&] { return (b->lf.*Op)(s); });
 }
 
+// A method that takes a subset of the column names, or None for no subset.
+template <auto Op>
+PyObject* lazy_subset(PyObject* self, PyObject* args, PyObject* kwds) {
+    using Subset = dftracer::utils::python::frame::SubsetArgs;
+    return lazy_args<Subset>(
+        self, args, kwds,
+        [](LazyFrame& lf, Subset& a) { return (lf.*Op)(std::move(a.subset)); },
+        strings_from_str_or_seq);
+}
+
+// A method that takes nothing and answers a question about the plan.
+template <auto Is>
+PyObject* lazy_flag(PyObject* self, PyObject*) {
+    LazyFrameObject* b = as_native<LazyFrameObject>(self);
+    if (!b) return nullptr;
+    return guard([&] { return PyBool_FromLong((b->lf.*Is)()); });
+}
+
+// The table row of a method that takes keyword arguments.
+PyMethodDef kw_method(const char* name, PyCFunctionWithKeywords fn,
+                      const char* doc) {
+    return {name, DFTRACER_UTILS_PYCFUNCTION(fn), METH_VARARGS | METH_KEYWORDS,
+            doc};
+}
+
 // filter(ast) -> LazyFrame. `ast` is the expr.py post-order Expr AST; the
 // engine rebuilds a dataframe::Expr referencing columns by position.
 PyObject* LazyFrame_filter(PyObject* self, PyObject* ast) {
@@ -238,7 +265,7 @@ PyObject* LazyFrame_filter_mask(PyObject* self, PyObject* mask) {
     if (!b) return nullptr;
     const dataframe::Series* m =
         dftracer::utils::python::frame::unwrap_vec_column(mask);
-    if (!m) {
+    if (!m || (m->length() != 0 && m->type() != dataframe::TypeId::Bool)) {
         PyErr_SetString(PyExc_TypeError,
                         "filter_mask() expects a Series boolean mask");
         return nullptr;
@@ -271,6 +298,20 @@ PyObject* LazyFrame_index_names(PyObject* self, PyObject*) {
     if (!b) return nullptr;
     return guard(
         [&]() -> PyObject* { return str_list_from(b->lf.index_names()); });
+}
+
+// _index_unless_waiting() -> Sequence[str] | None: index_names() (the empty
+// tuple, which allocates nothing, for no index), or None when the plan holds
+// columns that its data names (its index is not known yet).
+PyObject* LazyFrame_index_unless_waiting(PyObject* self, PyObject*) {
+    LazyFrameObject* b = as_native<LazyFrameObject>(self);
+    if (!b) return nullptr;
+    return guard([&]() -> PyObject* {
+        if (b->lf.holds_packed_columns()) Py_RETURN_NONE;
+        const auto names = b->lf.index_names();
+        if (names.empty()) return PyTuple_New(0);
+        return str_list_from(names);
+    });
 }
 
 PyObject* LazyFrame_sort_by_multi(PyObject* self, PyObject* args,
@@ -553,12 +594,18 @@ PyObject* LazyFrame_concat(PyObject* self, PyObject* args) {
     });
 }
 
-PyObject* LazyFrame_unique(PyObject* self, PyObject* args, PyObject* kwds) {
+// _drop_duplicates(subset=None) -> LazyFrame | None: drop_duplicates(), or
+// None when the plan holds columns that its data names (the rows it keeps
+// are then known only to the eager op on the frame it collects to).
+PyObject* LazyFrame__drop_duplicates(PyObject* self, PyObject* args,
+                                     PyObject* kwds) {
     LazyFrameObject* b = as_native<LazyFrameObject>(self);
     if (!b) return nullptr;
     dftracer::utils::python::frame::SubsetArgs a;
     if (!a.parse(args, kwds, strings_from_str_or_seq)) return nullptr;
-    return run_lazy_op([&] { return b->lf.unique(std::move(a.subset)); });
+    if (b->lf.holds_packed_columns()) Py_RETURN_NONE;
+    return run_lazy_op(
+        [&] { return b->lf.drop_duplicates(std::move(a.subset)); });
 }
 
 PyObject* LazyFrame_sample(PyObject* self, PyObject* args, PyObject* kwds) {
@@ -625,6 +672,17 @@ PyObject* LazyFrame_pivot(PyObject* self, PyObject* args, PyObject* kwds) {
     return run_lazy_op([&] { return b->lf.pivot(index, on, values, agg); });
 }
 
+// _reads_within(outer) -> this plan with the reads of its source kept to the
+// budget of `outer`, the plan it goes into.
+PyObject* LazyFrame__reads_within(PyObject* self, PyObject* outer) {
+    LazyFrameObject* b = as_native<LazyFrameObject>(self);
+    LazyFrameObject* o = as_native<LazyFrameObject>(outer);
+    if (!b || !o) return nullptr;
+    return run_lazy_op([&] {
+        return dataframe::detail::reads_within(b->lf, o->lf.memory_budget());
+    });
+}
+
 PyObject* LazyFrame_memory_budget(PyObject* self, PyObject* bytes) {
     LazyFrameObject* b = as_native<LazyFrameObject>(self);
     if (!b) return nullptr;
@@ -632,6 +690,147 @@ PyObject* LazyFrame_memory_budget(PyObject* self, PyObject* bytes) {
     if (v == static_cast<unsigned long long>(-1) && PyErr_Occurred())
         return nullptr;
     return run_lazy_op([&] { return b->lf.memory_budget(v); });
+}
+
+namespace {
+
+/// The Python function that builds the plan of a deferred op. Its last
+/// owner may be an engine thread, so it takes the GIL to let go, and after the
+/// exit hook closed the gate it leaves the function to the process exit.
+struct PyBuilder {
+    explicit PyBuilder(PyObject* f) : fn(f) { Py_INCREF(f); }
+    PyBuilder(const PyBuilder&) = delete;
+    PyBuilder& operator=(const PyBuilder&) = delete;
+    ~PyBuilder() {
+        python::runtime::with_gil([this] { Py_DECREF(fn); });
+    }
+    PyObject* fn;
+};
+
+/// Calls `fn` on the engine thread with the argument `make_arg` builds and
+/// returns what `take_result` reads from its result. The thread is counted by
+/// the exit gate, so the exit hook waits for the call and the interpreter does
+/// not finalize under it; once the gate is closed `fn` is not called and the
+/// op ends as cancelled. `take_result` gives none, with a Python error set,
+/// for a result of the wrong type. `what` names the function in the errors.
+template <class T, class MakeArg, class TakeResult>
+dftracer::utils::dstd::Result<T> call_python(PyBuilder& b, const char* what,
+                                             MakeArg make_arg,
+                                             TakeResult take_result) {
+    if (!python::runtime::enter_python())
+        return dftracer::utils::dstd::Error(
+            dftracer::utils::dstd::Condition::Cancelled,
+            dftracer::utils::dstd::fmt<"{} was not run: the interpreter is "
+                                       "exiting">(what));
+    // `fn` can wait for work of this pool on a thread this worker cannot see,
+    // such as a Python thread pool that runs a plan.
+    dftracer::utils::coro::BlockingRegion block;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject* arg = make_arg();
+    PyObject* got = arg != nullptr ? PyObject_CallOneArg(b.fn, arg) : nullptr;
+    Py_XDECREF(arg);
+    dftracer::utils::dstd::Optional<T> made;
+    if (got != nullptr) {
+        made = take_result(got);
+        Py_DECREF(got);
+    }
+    dftracer::utils::dstd::Optional<dftracer::utils::dstd::Error> failed;
+    if (!made) {
+        if (PyErr_Occurred() == nullptr)
+            PyErr_SetString(PyExc_TypeError, "the function gave a wrong type");
+        failed = dftracer::utils::python::core::take_py_exception(
+            dftracer::utils::dstd::fmt<"{} raised an error">(what));
+    }
+    PyGILState_Release(gil);
+    python::runtime::leave_python();
+    if (failed) return *failed;
+    return std::move(*made);
+}
+
+/// Calls the builder with `plan` and returns the plan it gives back.
+dftracer::utils::dstd::Result<LazyFrame> call_builder(PyBuilder& b,
+                                                      LazyFrame plan) {
+    return call_python<LazyFrame>(
+        b, "the plan builder", [&] { return make_lazyframe(std::move(plan)); },
+        [](PyObject* got) -> dftracer::utils::dstd::Optional<LazyFrame> {
+            if (const LazyFrameObject* o = as_native<LazyFrameObject>(got))
+                return o->lf;
+            PyErr_SetString(PyExc_TypeError,
+                            "a plan builder must return a LazyFrame");
+            return dftracer::utils::dstd::nullopt;
+        });
+}
+
+/// Calls the step with `frame` and returns the frame it gives back.
+dftracer::utils::dstd::Result<dataframe::DataFrame> call_step(
+    PyBuilder& b, dataframe::DataFrame frame) {
+    return call_python<dataframe::DataFrame>(
+        b, "the plan step",
+        [&] { return python::frame::wrap_dataframe(std::move(frame)); },
+        [](PyObject* got)
+            -> dftracer::utils::dstd::Optional<dataframe::DataFrame> {
+            dataframe::DataFrame out;
+            if (python::frame::unwrap_dataframe(got, out)) return out;
+            PyErr_Clear();
+            PyErr_SetString(PyExc_TypeError,
+                            "a plan step must return a DataFrame");
+            return dftracer::utils::dstd::nullopt;
+        });
+}
+
+/// The body of _defer and _defer_frame: reads (label, fn, names=None) and
+/// returns the plan that `make(plan, label, held, names)` builds. A TypeError
+/// with `not_callable` when `fn` cannot be called.
+template <class Make>
+PyObject* defer_with(PyObject* self, PyObject* args, const char* not_callable,
+                     Make make) {
+    LazyFrameObject* b = as_native<LazyFrameObject>(self);
+    if (!b) return nullptr;
+    const char* label = nullptr;
+    PyObject* fn = nullptr;
+    PyObject* names_arg = Py_None;
+    if (!PyArg_ParseTuple(args, "sO|O", &label, &fn, &names_arg))
+        return nullptr;
+    if (!PyCallable_Check(fn)) {
+        PyErr_SetString(PyExc_TypeError, not_callable);
+        return nullptr;
+    }
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> names;
+    if (names_arg != Py_None && !parse_str_list(names_arg, "names", names))
+        return nullptr;
+    return run_lazy_op([&] {
+        return make(b->lf, label,
+                    dftracer::utils::dstd::make_shared<PyBuilder>(fn),
+                    std::move(names));
+    });
+}
+
+}  // namespace
+
+PyObject* LazyFrame_defer(PyObject* self, PyObject* args) {
+    return defer_with(
+        self, args, "_defer: build must be callable",
+        [](const LazyFrame& lf, const char* label, auto held, auto names) {
+            return dataframe::defer(
+                lf, label,
+                [held](LazyFrame plan) {
+                    return call_builder(*held, std::move(plan));
+                },
+                std::move(names));
+        });
+}
+
+PyObject* LazyFrame_defer_frame(PyObject* self, PyObject* args) {
+    return defer_with(
+        self, args, "_defer_frame: step must be callable",
+        [](const LazyFrame& lf, const char* label, auto held, auto names) {
+            return dataframe::defer_frame(
+                lf, label,
+                [held](dataframe::DataFrame frame) {
+                    return call_step(*held, std::move(frame));
+                },
+                std::move(names));
+        });
 }
 
 PyObject* LazyFrame_schema(PyObject* self, PyObject*) {
@@ -789,10 +988,6 @@ PyObject* LazyFrame_collect_async(PyObject* self, PyObject* args,
         std::move(rt), collect_owned(b->lf, batch_size), "lazyframe-collect",
         [](dftracer::utils::dstd::Result<dataframe::DataFrame>& result)
             -> PyObject* {
-            if (!result) {
-                dftracer::utils::python::core::set_py_error(result.error());
-                return nullptr;
-            }
             return dftracer::utils::python::frame::wrap_dataframe(
                 std::move(*result));
         });
@@ -837,10 +1032,7 @@ PyObject* LazyFrame_stream(PyObject* self, PyObject* args, PyObject* kwds) {
     auto rt = std::move(run.rt);
     auto state = dftracer::utils::dstd::make_shared<
         python::trace::StreamingState<dataframe::DataFrame>>(
-        dftracer::utils::common::compute_memory_budget(
-            b->lf.memory_budget() == dftracer::utils::memory::NO_SPILL_BUDGET
-                ? 0
-                : b->lf.memory_budget()));
+        dftracer::utils::common::compute_memory_budget(b->lf.memory_budget()));
     auto* it = reinterpret_cast<python::trace::ArrowStreamingIteratorObject*>(
         python::trace::ArrowStreamingIteratorType.tp_new(
             &python::trace::ArrowStreamingIteratorType, nullptr, nullptr));
@@ -1007,10 +1199,9 @@ PyMethodDef LazyFrame_methods[] = {
     {"drop_nans", lazy_noarg<&LazyFrame::drop_nans>, METH_NOARGS,
      "drop_nans() -> LazyFrame with rows holding a NaN in a float column "
      "removed."},
-    {"fill_nan", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_fill_nan),
-     METH_VARARGS | METH_KEYWORDS,
-     "fill_nan(value) -> LazyFrame with the NaN of every float column "
-     "replaced (null for None)."},
+    kw_method("fill_nan", LazyFrame_fill_nan,
+              "fill_nan(value) -> LazyFrame with the NaN of every float column "
+              "replaced (null for None)."),
     {"with_row_index", lazy_str<&LazyFrame::with_row_index>, METH_O,
      "with_row_index(name) -> LazyFrame with a prepended Int64 index column."},
     {"null_count", lazy_noarg<&LazyFrame::null_count>, METH_NOARGS,
@@ -1018,59 +1209,62 @@ PyMethodDef LazyFrame_methods[] = {
     {"reduce", LazyFrame_reduce, METH_O,
      "reduce(agg) -> LazyFrame: the aggregate named `agg` over every eligible "
      "column, a streaming one-group group-by."},
-    {"_group_transform", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_group_transform),
-     METH_VARARGS | METH_KEYWORDS,
-     "_group_transform(keys, kind, n=0, method='average', ascending=True) -> "
-     "LazyFrame: the group-wise transform `kind` (cumsum, cummax, cummin, "
-     "cumcount, shift, diff, pct_change, rank, ngroup, head, tail, nth) over "
-     "the groups of `keys`, one value per input row in input order."},
+    kw_method(
+        "_group_transform", LazyFrame_group_transform,
+        "_group_transform(keys, kind, n=0, method='average', ascending=True) "
+        "-> "
+        "LazyFrame: the group-wise transform `kind` (cumsum, cummax, cummin, "
+        "cumcount, shift, diff, pct_change, rank, ngroup, head, tail, nth) "
+        "over "
+        "the groups of `keys`, one value per input row in input order."),
     {"_reduce_specs", LazyFrame_reduce_specs, METH_VARARGS,
      "_reduce_specs(agg, keys=None) -> list[tuple]: the spec tuples "
      "that broadcast `agg` over every eligible non-key column, for group_by."},
     {"explode", lazy_str<&LazyFrame::explode>, METH_O,
      "explode(column) -> LazyFrame with the List column expanded per element."},
-    {"unnest", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_unnest),
-     METH_VARARGS | METH_KEYWORDS,
-     "unnest(column, keep_empty=False) -> LazyFrame expanding a List column "
-     "one row per element; an empty/null list drops the row unless "
-     "keep_empty, and a List<Struct> flattens into one column per field."},
+    kw_method(
+        "unnest", LazyFrame_unnest,
+        "unnest(column, keep_empty=False) -> LazyFrame expanding a List column "
+        "one row per element; an empty/null list drops the row unless "
+        "keep_empty, and a List<Struct> flattens into one column per field."),
     {"compare_agg", LazyFrame_compare_agg, METH_VARARGS,
      "compare_agg(variant, n_key) -> LazyFrame: DataFrame.compare_agg over "
      "the two collected plans."},
-    {"window", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_window),
-     METH_VARARGS | METH_KEYWORDS,
-     "window(partition_by, order_by, specs) -> LazyFrame: SQL window "
-     "functions over the collected plan; specs are normalized 12-tuples."},
-    {"_column_op", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_column_op),
-     METH_VARARGS | METH_KEYWORDS,
-     "_column_op(column, op, column2=None, a=0, b=0, text=None) -> the "
-     "registered column op over `column` as a plan step (a breaker)."},
-    {"gap_fill", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_gap_fill),
-     METH_VARARGS | METH_KEYWORDS,
-     "gap_fill(partition_by, time, bucket, values, mode, start=None, "
-     "end=None) -> LazyFrame: a regular time grid over the collected plan."},
-    {"asof", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_asof),
-     METH_VARARGS | METH_KEYWORDS,
-     "asof(other, on, by, direction, tolerance) -> LazyFrame: temporal "
-     "nearest-match join; under a memory budget both plans are sorted and "
-     "merged without being collected."},
-    {"interval", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_interval),
-     METH_VARARGS | METH_KEYWORDS,
-     "interval(other, point, lo, hi, by, outer) -> LazyFrame: point-in-range "
-     "join; under a memory budget both plans are sorted and merged without "
-     "being collected."},
+    kw_method(
+        "window", LazyFrame_window,
+        "window(partition_by, order_by, specs) -> LazyFrame: SQL window "
+        "functions over the collected plan; specs are normalized 12-tuples."),
+    kw_method(
+        "_column_op", LazyFrame_column_op,
+        "_column_op(column, op, column2=None, a=0, b=0, text=None) -> the "
+        "registered column op over `column` as a plan step (a breaker)."),
+    kw_method(
+        "gap_fill", LazyFrame_gap_fill,
+        "gap_fill(partition_by, time, bucket, values, mode, start=None, "
+        "end=None) -> LazyFrame: a regular time grid over the collected plan."),
+    kw_method(
+        "asof", LazyFrame_asof,
+        "asof(other, on, by, direction, tolerance) -> LazyFrame: temporal "
+        "nearest-match join; under a memory budget both plans are sorted and "
+        "merged without being collected."),
+    kw_method(
+        "interval", LazyFrame_interval,
+        "interval(other, point, lo, hi, by, outer) -> LazyFrame: "
+        "point-in-range "
+        "join; under a memory budget both plans are sorted and merged without "
+        "being collected."),
     {"unpivot", LazyFrame_unpivot, METH_VARARGS,
      "unpivot(id_vars, value_vars) -> LazyFrame reshaped wide to long."},
     {"melt", LazyFrame_unpivot, METH_VARARGS, "melt(...) -> alias of unpivot."},
-    {"topk", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_topk),
-     METH_VARARGS | METH_KEYWORDS,
-     "topk(name, k, largest=True) -> LazyFrame of the k extreme rows."},
+    kw_method(
+        "topk", LazyFrame_topk,
+        "topk(name, k, largest=True) -> LazyFrame of the k extreme rows."),
     {"group_by", LazyFrame_group_by, METH_VARARGS,
      "group_by(key, aggs) -> LazyFrame grouped by key with string-spec aggs."},
-    {"sort_by", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_sort_by),
-     METH_VARARGS | METH_KEYWORDS,
-     "sort_by(name, descending=False, nulls_last=True) -> LazyFrame sorted "
-     "by one column."},
+    kw_method(
+        "sort_by", LazyFrame_sort_by,
+        "sort_by(name, descending=False, nulls_last=True) -> LazyFrame sorted "
+        "by one column."),
     {"take", LazyFrame_take, METH_O,
      "take(indices) -> LazyFrame keeping the rows at indices (any order, "
      "repeats allowed)."},
@@ -1082,6 +1276,10 @@ PyMethodDef LazyFrame_methods[] = {
     {"index_names", LazyFrame_index_names, METH_NOARGS,
      "index_names() -> list[str]\n\nThe row index columns of the plan's "
      "result; [] for none."},
+    {"_index_unless_waiting", LazyFrame_index_unless_waiting, METH_NOARGS,
+     "_index_unless_waiting() -> Sequence[str] | None\n\nindex_names() "
+     "(the empty tuple for none), or None when some columns of the plan are "
+     "named by the data it reads."},
     {"with_index", lazy_names<&LazyFrame::with_index>, METH_O,
      "with_index(names) -> LazyFrame\n\nThe plan with the row index `names` "
      "([] drops it)."},
@@ -1089,44 +1287,53 @@ PyMethodDef LazyFrame_methods[] = {
      "share() -> LazyFrame\n\nA new LazyFrame over the same plan."},
     {"reverse", lazy_noarg<&LazyFrame::reverse>, METH_NOARGS,
      "reverse() -> LazyFrame with rows in reverse order."},
-    {"sort_by_multi", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_sort_by_multi),
-     METH_VARARGS | METH_KEYWORDS,
-     "sort_by_multi(names, descending=False) -> LazyFrame stably sorted "
-     "lexicographically by several key columns."},
-    {"join", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_join),
-     METH_VARARGS | METH_KEYWORDS,
-     "join(other, on=None, how='inner', left_on=None, right_on=None, "
-     "suffix='_right') -> LazyFrame hash-joined with another LazyFrame; "
-     "how=inner|left|right|outer|full|semi|anti|cross."},
+    kw_method(
+        "sort_by_multi", LazyFrame_sort_by_multi,
+        "sort_by_multi(names, descending=False) -> LazyFrame stably sorted "
+        "lexicographically by several key columns."),
+    kw_method(
+        "join", LazyFrame_join,
+        "join(other, on=None, how='inner', left_on=None, right_on=None, "
+        "suffix='_right') -> LazyFrame hash-joined with another LazyFrame; "
+        "how=inner|left|right|outer|full|semi|anti|cross."),
     {"concat", LazyFrame_concat, METH_VARARGS,
      "concat(*others) -> LazyFrame with every row of this plan followed by "
      "every row of each other plan in turn; schemas must match."},
-    {"unique", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_unique),
-     METH_VARARGS | METH_KEYWORDS,
-     "unique(subset=None) -> LazyFrame with duplicate rows removed (keep "
-     "first), keyed on every column or on the subset names."},
-    {"drop_duplicates", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_unique),
-     METH_VARARGS | METH_KEYWORDS,
-     "drop_duplicates(subset=None) -> alias of unique."},
-    {"sample", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_sample),
-     METH_VARARGS | METH_KEYWORDS,
-     "sample(n, seed=0) -> LazyFrame deterministic n-row sample."},
-    {"head_by", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_head_by),
-     METH_VARARGS | METH_KEYWORDS,
-     "head_by(keys, n) -> LazyFrame of the first n rows of each key, in "
-     "input order."},
+    kw_method(
+        "unique", lazy_subset<&LazyFrame::unique>,
+        "unique(subset=None) -> LazyFrame with duplicate rows removed (keep "
+        "first), keyed on every column or on the subset names."),
+    kw_method(
+        "drop_duplicates", lazy_subset<&LazyFrame::drop_duplicates>,
+        "drop_duplicates(subset=None) -> unique(subset); with no subset, the "
+        "rows are compared on every column that is not an index column."),
+    kw_method("_drop_duplicates", LazyFrame__drop_duplicates,
+              "_drop_duplicates(subset=None) -> LazyFrame | "
+              "None\n\ndrop_duplicates(), "
+              "or None when some columns of the plan are named by the data it "
+              "reads."),
+    {"_to_front", lazy_names<&LazyFrame::to_front>, METH_O,
+     "_to_front(names) -> LazyFrame\n\nThe plan with the columns `names` "
+     "first, in that order, and every other column after them in its order, "
+     "the columns a scan returns beyond its schema among them."},
+    kw_method("sample", LazyFrame_sample,
+              "sample(n, seed=0) -> LazyFrame deterministic n-row sample."),
+    kw_method(
+        "head_by", LazyFrame_head_by,
+        "head_by(keys, n) -> LazyFrame of the first n rows of each key, in "
+        "input order."),
     {"is_duplicated", lazy_noarg<&LazyFrame::is_duplicated>, METH_NOARGS,
      "is_duplicated() -> LazyFrame Bool column, true where the row repeats."},
     {"is_unique", lazy_noarg<&LazyFrame::is_unique>, METH_NOARGS,
      "is_unique() -> LazyFrame Bool column, true where the row is unique."},
-    {"group_by_dynamic", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_group_by_dynamic),
-     METH_VARARGS | METH_KEYWORDS,
-     "group_by_dynamic(time_col, every, period=None, aggs=[], origin=0, "
-     "origin_min=False) -> LazyFrame of time-window aggregates."},
-    {"pivot", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_pivot),
-     METH_VARARGS | METH_KEYWORDS,
-     "pivot(index, on, values, agg='first') -> LazyFrame reshaped long to "
-     "wide."},
+    kw_method(
+        "group_by_dynamic", LazyFrame_group_by_dynamic,
+        "group_by_dynamic(time_col, every, period=None, aggs=[], origin=0, "
+        "origin_min=False) -> LazyFrame of time-window aggregates."),
+    kw_method(
+        "pivot", LazyFrame_pivot,
+        "pivot(index, on, values, agg='first') -> LazyFrame reshaped long to "
+        "wide."),
     {"to_dummies", lazy_str<&LazyFrame::to_dummies>, METH_O,
      "to_dummies(column) -> LazyFrame one-hot encoding of the column."},
     {"describe", lazy_noarg<&LazyFrame::describe>, METH_NOARGS,
@@ -1134,6 +1341,9 @@ PyMethodDef LazyFrame_methods[] = {
     {"memory_budget", LazyFrame_memory_budget, METH_O,
      "memory_budget(bytes) -> LazyFrame with the out-of-core spill budget "
      "set."},
+    {"_reads_within", LazyFrame__reads_within, METH_O,
+     "_reads_within(outer) -> LazyFrame whose source reads keep to the budget "
+     "of `outer`."},
     {"auto_spill", lazy_noarg<&LazyFrame::auto_spill>, METH_NOARGS,
      "auto_spill() -> LazyFrame with the spill budget at ~1/3 of memory."},
     {"output_schema", LazyFrame_output_schema, METH_NOARGS,
@@ -1141,28 +1351,48 @@ PyMethodDef LazyFrame_methods[] = {
      "running; the unit (0 s, 1 ms, 2 us, 3 ns) and the zone are those of "
      "a Timestamp, Time or Duration column. A type the "
      "plan cannot know statically is 0 (unknown)."},
-    {"stream", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_stream),
-     METH_VARARGS | METH_KEYWORDS,
-     "stream(batch_size=0, runtime=None) -> iterator of DataFrame chunks."},
+    kw_method(
+        "stream", LazyFrame_stream,
+        "stream(batch_size=0, runtime=None) -> iterator of DataFrame chunks."),
     {"schema", LazyFrame_schema, METH_NOARGS,
      "schema() -> list[str] of output column names, or [] if data-dependent."},
-    {"explain", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_explain),
-     METH_VARARGS | METH_KEYWORDS,
-     "explain(analyze=False, batch_size=0, runtime=None) -> str of the "
-     "optimized plan; analyze=True runs it and adds rows, time, votes and "
-     "plugin counters."},
-    {"collect", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_collect),
-     METH_VARARGS | METH_KEYWORDS,
-     "collect(batch_size=65536) -> DataFrame, running the pipeline."},
-    {"_sink_plugin", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_sink_plugin),
-     METH_VARARGS | METH_KEYWORDS,
-     "_sink_plugin(name, options=None, batch_size=0, runtime=None) -> (rows, "
-     "batches), writing the pipeline's rows to the sink the plugin "
-     "registered as name."},
-    {"collect_async", DFTRACER_UTILS_PYCFUNCTION(LazyFrame_collect_async),
-     METH_VARARGS | METH_KEYWORDS,
-     "collect_async(batch_size=0) -> TaskHandle[DataFrame], running the "
-     "pipeline on the Runtime and returning at once."},
+    {"has_undeclared_columns", lazy_flag<&LazyFrame::has_undeclared_columns>,
+     METH_NOARGS,
+     "has_undeclared_columns() -> bool: whether the plan can return columns "
+     "its schema does not list."},
+    {"_defer", LazyFrame_defer, METH_VARARGS,
+     "_defer(label, build, names=None) -> a plan that runs `build(plan)` on "
+     "the frame its input collects to, when it runs, and goes on from the plan "
+     "it returns; `names` are its output columns when they are known before."},
+    {"_defer_frame", LazyFrame_defer_frame, METH_VARARGS,
+     "_defer_frame(label, step, names=None) -> a plan that runs "
+     "`step(frame)` on the frame its input collects to, when it runs, and goes "
+     "on from the frame it returns; `names` are its output columns when they "
+     "are known before, and `step` gives exactly those."},
+    {"holds_packed_columns", lazy_flag<&LazyFrame::holds_packed_columns>,
+     METH_NOARGS,
+     "holds_packed_columns() -> bool: whether some columns of the plan are "
+     "named by the data it reads."},
+    {"holds_untyped_columns", lazy_flag<&LazyFrame::holds_untyped_columns>,
+     METH_NOARGS,
+     "holds_untyped_columns() -> bool: whether the plan lists a column whose "
+     "type only the data it reads settles."},
+    kw_method(
+        "explain", LazyFrame_explain,
+        "explain(analyze=False, batch_size=0, runtime=None) -> str of the "
+        "optimized plan; analyze=True runs it and adds rows, time, votes and "
+        "plugin counters."),
+    kw_method("collect", LazyFrame_collect,
+              "collect(batch_size=65536) -> DataFrame, running the pipeline."),
+    kw_method("_sink_plugin", LazyFrame_sink_plugin,
+              "_sink_plugin(name, options=None, batch_size=0, runtime=None) -> "
+              "(rows, "
+              "batches), writing the pipeline's rows to the sink the plugin "
+              "registered as name."),
+    kw_method(
+        "collect_async", LazyFrame_collect_async,
+        "collect_async(batch_size=0) -> TaskHandle[DataFrame], running the "
+        "pipeline on the Runtime and returning at once."),
     {nullptr, nullptr, 0, nullptr}};
 
 PyObject* collect_all_py(PyObject*, PyObject* args, PyObject* kwds) {
@@ -1204,10 +1434,10 @@ PyObject* collect_all_py(PyObject*, PyObject* args, PyObject* kwds) {
 }
 
 PyMethodDef lazyframe_module_methods[] = {
-    {"collect_all", DFTRACER_UTILS_PYCFUNCTION(collect_all_py),
-     METH_VARARGS | METH_KEYWORDS,
-     "collect_all(plans) -> list of DataFrames, one per plan in order; plans "
-     "over the same trace base share one scan."},
+    kw_method("collect_all", collect_all_py,
+              "collect_all(plans) -> list of DataFrames, one per plan in "
+              "order; plans "
+              "over the same trace base share one scan."),
     {nullptr, nullptr, 0, nullptr}};
 
 }  // namespace

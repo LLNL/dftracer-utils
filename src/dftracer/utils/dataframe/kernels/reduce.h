@@ -26,6 +26,10 @@ std::int64_t count(const Series& v);
 /// error of sum() for a type with no sum.
 dstd::Result<double> mean(const Series& v);
 
+/// The sum of the non-null cells of a Float32 column added in doubles, each
+/// cell read in place: no column is built, whatever the layout. `v` is Float32.
+double float32_wide_sum(const Series& v);
+
 /// Product of the non-null values, in the column's wide domain (like sum).
 dftu_scalar product(const Series& v);
 

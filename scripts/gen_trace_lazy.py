@@ -51,7 +51,10 @@ def generate() -> str:
     for node in body:
         if not isinstance(node, ast.FunctionDef) or not want(node.name):
             continue
-        decos = [ast.unparse(d) for d in node.decorator_list]
+        # The delegated call on the viewer's plan carries the step's own wrapper.
+        decos = [
+            d for d in map(ast.unparse, node.decorator_list) if not d.startswith("_after_input(")
+        ]
         a = node.args
         parts = []
         for p in a.posonlyargs + a.args:

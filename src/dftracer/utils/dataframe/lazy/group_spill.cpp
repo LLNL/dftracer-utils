@@ -67,7 +67,7 @@ bool keeps_values(dstd::Span<const AggSpec> specs) {
 
 // A budget no larger than the hard cap, so a batch is cut to fit under it.
 std::uint64_t within_hard_cap(std::uint64_t budget) {
-    const std::uint64_t cap = memory::config().hard_cap;
+    const std::uint64_t cap = memory::explicit_hard_cap();
     if (cap == 0) return budget;
     return has_cap(budget) ? std::min(budget, cap) : cap;
 }
@@ -122,14 +122,15 @@ class GroupByCursor : public Cursor {
     GroupByCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                   dstd::Vector<dstd::String> keys, dstd::Vector<GroupAgg> aggs,
                   std::uint64_t budget, dstd::Vector<AggDynSpec> dyn = {},
-                  dstd::String dyn_prefix = {})
+                  dstd::String dyn_prefix = {}, TypedInput typed = {})
         : in_(std::move(in)),
           sch_(std::move(sch)),
           keys_(std::move(keys)),
           aggs_(std::move(aggs)),
           budget_(within_hard_cap(budget)),
           dyn_specs_(std::move(dyn)),
-          dyn_prefix_(std::move(dyn_prefix)) {}
+          dyn_prefix_(std::move(dyn_prefix)),
+          typed_(std::move(typed)) {}
 
     dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
         return out_names_;
@@ -189,12 +190,34 @@ class GroupByCursor : public Cursor {
     // copy to_morsel may make of it, asked before either is made. The
     // governor's hold on the state is let go first, as the room covers it.
     bool admit_finalize(memory::Reservation& room, const AggState& state) {
-        if (memory::config().hard_cap == 0) return true;
+        if (memory::explicit_hard_cap() == 0) return true;
         gov_.spilled(0);
         const std::size_t need = dstd::bits::mul_sat<std::size_t>(
             FINALIZE_COPIES, agg_approx_bytes(state));
         room = memory::detail::current_pool().try_reserve(need);
         return static_cast<bool>(room);
+    }
+
+    // A morsel of no row with the typed columns at `at`, or false when the plan
+    // gives one of them no type.
+    bool empty_input(dstd::Span<const int> at, Morsel& out) {
+        if (!typed_) return false;
+        const dstd::Vector<Field> fields = typed_();
+        out.rows = 0;
+        out.columns.resize(sch_.size());
+        for (int i : at) {
+            const dstd::String& name = sch_[static_cast<std::size_t>(i)];
+            const auto f =
+                std::find_if(fields.begin(), fields.end(),
+                             [&](const Field& g) { return g.name == name; });
+            if (f == fields.end() || f->type.id == TypeId::Unknown)
+                return false;
+            auto column =
+                null_column_of(*f, 0, "group_by", "the input has no rows");
+            if (!column) return false;
+            out.columns[static_cast<std::size_t>(i)] = std::move(*column);
+        }
+        return true;
     }
 
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
@@ -248,15 +271,12 @@ class GroupByCursor : public Cursor {
             for (int i : at) out.push_back(&m.columns[i]);
             return out;
         };
-        auto accumulate = [&](AggState& st, const Morsel& m,
-                              std::int64_t row_base) -> dstd::Result<void> {
-            agg_set_row_base(st, row_base);
-            const dstd::Vector<const Series*> keys = pick(m, key_idx);
-            const dstd::Vector<const Series*> values = pick(m, value_idx);
-            if (dyn_specs_.empty()) return agg_accumulate(st, keys, values);
+        std::atomic<bool> any_morsel{false};
+        // The dyn inputs of a morsel; `rest` holds the fields read out of its
+        // rest column and must outlive them.
+        auto dyn_inputs = [&](const Morsel& m, DataFrame& rest) {
             dstd::Vector<AggDynInput> dyn;
-            const DataFrame rest =
-                rest_dyn ? rest_fields(m.columns.back(), &names_) : DataFrame{};
+            if (rest_dyn) rest = rest_fields(m.columns.back());
             dyn.reserve(sch_dyn.size() + rest.columns.size());
             for (const auto& [ci, name] : sch_dyn)
                 dyn.push_back({name, &m.columns[static_cast<std::size_t>(ci)]});
@@ -265,8 +285,25 @@ class GroupByCursor : public Cursor {
                     dyn.push_back({dstd::String{rest.names[i].view().substr(
                                        dyn_prefix_.size())},
                                    &rest.columns[i]});
-            return agg_accumulate(st, keys, values, dyn);
+            return dyn;
         };
+        bool dyn_sums = false;
+        for (const AggDynSpec& d : dyn_specs_)
+            if (d.op == AggOp::Sum || d.op == AggOp::Mean) dyn_sums = true;
+        auto accumulate = [&](AggState& st, const Morsel& m,
+                              std::int64_t row_base) -> dstd::Result<void> {
+            any_morsel.store(true, std::memory_order_relaxed);
+            agg_set_row_base(st, row_base);
+            const dstd::Vector<const Series*> keys = pick(m, key_idx);
+            const dstd::Vector<const Series*> values = pick(m, value_idx);
+            if (dyn_specs_.empty())
+                return agg_accumulate(st, keys, values, 0, m.rows);
+            DataFrame rest;
+            const dstd::Vector<AggDynInput> dyn = dyn_inputs(m, rest);
+            return agg_accumulate(st, keys, values, dyn, 0, m.rows);
+        };
+        const dstd::Vector<std::int32_t> sum_cols =
+            agg_float_sum_columns(specs_);
         // Rows per slice: what keeps a slice's state within an eighth of the
         // spill threshold, from the state bytes per row seen so far; few rows
         // until the first batch has shown it.
@@ -278,6 +315,53 @@ class GroupByCursor : public Cursor {
         const std::uint64_t threshold = budget_ / share::SPILL_STATE;
         std::uint64_t state_bytes = 0;
         std::uint64_t batch_bytes = 0;
+        // The most a fresh partial grows to when it folds `m`.
+        auto fold_need = [&](const AggState& st, const Morsel& m) {
+            std::size_t dyn_names = sch_dyn.size();
+            std::size_t name_bytes = 0;
+            for (const auto& [ci, name] : sch_dyn) name_bytes += name.size();
+            // A rest column's fields are read as flat columns, with the
+            // gather index of each field when the rest is not FLAT.
+            std::size_t rest_bytes = 0;
+            if (rest_dyn && !m.columns.empty()) {
+                const Series& rest = m.columns.back();
+                const std::int64_t fields = rest.num_children();
+                dyn_names += static_cast<std::size_t>(fields);
+                for (std::int64_t f = 0; f < fields; ++f)
+                    name_bytes += rest.field_name(f).size();
+                if (rest.encoding() != Encoding::Flat)
+                    rest_bytes =
+                        dstd::bits::add_sat(spill::flat_bytes(rest),
+                                            spill::child_index_bytes(rest));
+            }
+            return dstd::bits::add_sat(
+                spill::fold_bytes(st, m.rows, pick(m, key_idx),
+                                  pick(m, value_idx), dyn_names, name_bytes),
+                rest_bytes);
+        };
+        // A morsel whose float sums can pass the largest double in one fold.
+        auto fold_wide = [&](AggState& st, const Morsel& m,
+                             std::int64_t row_base) -> dstd::Result<void> {
+            memory::Reservation room;
+            if (memory::explicit_hard_cap() != 0) {
+                const std::size_t need =
+                    dstd::bits::mul_sat(fold_need(st, m), std::size_t{2});
+                room = memory::detail::current_pool().try_reserve(need);
+                if (!room)
+                    return dstd::Unexpected(dstd::Error::from_format<
+                                            "group by: no memory to sum floats "
+                                            "in two parts ({} bytes)">(
+                        dstd::Condition::OutOfMemory, need));
+            }
+            any_morsel.store(true, std::memory_order_relaxed);
+            agg_set_row_base(st, row_base);
+            const dstd::Vector<const Series*> keys = pick(m, key_idx);
+            const dstd::Vector<const Series*> values = pick(m, value_idx);
+            DataFrame rest;
+            dstd::Vector<AggDynInput> dyn;
+            if (!dyn_specs_.empty()) dyn = dyn_inputs(m, rest);
+            return agg_fold_wide(st, keys, values, dyn, m.rows);
+        };
         auto accumulating = accumulate_batches(
             sliced, max_rows, budget_, state,
             [&] { return agg_new(specs_, dyn_specs_); }, accumulate,
@@ -319,33 +403,36 @@ class GroupByCursor : public Cursor {
                 gov_.spilled(0);
                 return true;
             },
-            [&](const AggState& st, const Morsel& m) {
-                std::size_t dyn_names = sch_dyn.size();
-                std::size_t name_bytes = 0;
-                for (const auto& [ci, name] : sch_dyn)
-                    name_bytes += name.size();
-                // A rest column's fields are read as flat columns, with the
-                // gather index of each field when the rest is not FLAT.
-                std::size_t rest_bytes = 0;
-                if (rest_dyn && !m.columns.empty()) {
-                    const Series& rest = m.columns.back();
-                    const std::int64_t fields = rest.num_children();
-                    dyn_names += static_cast<std::size_t>(fields);
-                    for (std::int64_t f = 0; f < fields; ++f)
-                        name_bytes += rest.field_name(f).size();
-                    if (rest.encoding() != Encoding::Flat)
-                        rest_bytes =
-                            dstd::bits::add_sat(spill::flat_bytes(rest),
-                                                spill::child_index_bytes(rest));
-                }
-                return dstd::bits::add_sat(
-                    spill::fold_bytes(st, m.rows, pick(m, key_idx),
-                                      pick(m, value_idx), dyn_names,
-                                      name_bytes),
-                    rest_bytes);
-            });
+            fold_need,
+            [&](const Morsel& m) {
+                double growth = 0.0;
+                for (const std::int32_t c : sum_cols)
+                    growth = std::max(
+                        growth,
+                        agg_float_sum_growth(
+                            m.columns[static_cast<std::size_t>(
+                                value_idx[static_cast<std::size_t>(c)])],
+                            m.rows));
+                if (!dyn_sums) return growth;
+                DataFrame rest;
+                const dstd::Vector<AggDynInput> dyn = dyn_inputs(m, rest);
+                return std::max(growth, agg_dyn_sum_growth(dyn, m.rows));
+            },
+            fold_wide);
         auto accumulated = co_await std::move(accumulating);
         if (!accumulated) co_return accumulated;
+        if (keys_.empty() && !spilled_ &&
+            !any_morsel.load(std::memory_order_relaxed)) {
+            // No row came: the one group binds to the types the plan gives its
+            // columns, as the eager group-by binds to the frame's.
+            Morsel none;
+            if (dyn_specs_.empty() && empty_input(value_idx, none)) {
+                auto bound = accumulate(*state, none, 0);
+                if (!bound) co_return bound;
+            } else {
+                agg_open_global_group(*state);
+            }
+        }
 
         // With no room for the output under the hard cap, the state goes to
         // disk and the parts finalize one at a time.
@@ -404,11 +491,13 @@ class GroupByCursor : public Cursor {
                                    dstd::Vector<dstd::File>& out,
                                    dstd::Vector<std::uint64_t>& bytes,
                                    int salt) const {
+        // A merge keeps its error in the state, and no piece of it has it.
+        if (auto merged = agg_check(state); !merged) return merged;
         // Each piece and its blob are made with no way to fail, so under a
         // hard cap their room is asked first: for all pieces at once, at most
         // twice the state, or, with other states still held, for one piece
         // at a time.
-        const bool capped = memory::config().hard_cap != 0;
+        const bool capped = memory::explicit_hard_cap() != 0;
         const std::size_t state_bytes = agg_approx_bytes(state);
         const std::size_t groups = agg_group_count(state);
         const std::size_t fixed = agg_group_bytes(state.specs);
@@ -497,7 +586,7 @@ class GroupByCursor : public Cursor {
         // Returns whether to keep reading; `failed` holds an error that ended
         // the read.
         dstd::Optional<dstd::Error> failed;
-        const bool capped = memory::config().hard_cap != 0;
+        const bool capped = memory::explicit_hard_cap() != 0;
         // A UDAF without DFTU_AGG_PARALLEL_SAFE runs on one thread at a time,
         // bind and deserialize included, so its blobs are read in turn. Under
         // the hard cap they are read in turn too: each worker that loads one
@@ -844,13 +933,13 @@ class GroupByCursor : public Cursor {
     }
 
     dstd::UniquePtr<Cursor> in_;
-    mutable NameCache names_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::String> keys_;
     dstd::Vector<GroupAgg> aggs_;
     std::uint64_t budget_;
     dstd::Vector<AggDynSpec> dyn_specs_;
     dstd::String dyn_prefix_;
+    TypedInput typed_;
     dstd::Vector<AggSpec> specs_;
     dstd::Optional<dstd::Vector<dstd::String>> out_names_;
     bool built_ = false;
@@ -894,7 +983,7 @@ class GroupByDynamicCursor : public Cursor {
           budget_(within_hard_cap(budget)),
           state_(agg_new(specs_)),
           keeps_values_(keeps_values(specs_)),
-          window_bytes_(has_cap(budget) || memory::config().hard_cap != 0
+          window_bytes_(has_cap(budget) || memory::explicit_hard_cap() != 0
                             ? AGG_GROWTH_COPIES * (agg_group_bytes(specs_) +
                                                    WINDOW_INDEX_BYTES) +
                                   state_->n_msk * MergeSketch::MAX_BINS *
@@ -923,7 +1012,7 @@ class GroupByDynamicCursor : public Cursor {
                 // The open windows, or a typed result with no rows. Under a
                 // hard cap the output and its sorted copy are admitted first.
                 memory::Reservation out_room;
-                if (memory::config().hard_cap != 0) {
+                if (memory::explicit_hard_cap() != 0) {
                     const std::size_t need = dstd::bits::mul_sat<std::size_t>(
                         FINALIZE_COPIES, agg_approx_bytes(*state_));
                     out_room = memory::detail::current_pool().try_reserve(need);
@@ -954,7 +1043,7 @@ class GroupByDynamicCursor : public Cursor {
         const std::int64_t* t = tc.data<std::int64_t>();
         // Under a hard cap the window starts and rows of the batch, at most
         // windows_per_row() a row, are admitted before they are listed.
-        const bool capped = memory::config().hard_cap != 0;
+        const bool capped = memory::explicit_hard_cap() != 0;
         memory::Reservation list_room;
         if (capped) {
             const std::size_t need = dstd::bits::mul_sat<std::size_t>(
@@ -1044,7 +1133,10 @@ class GroupByDynamicCursor : public Cursor {
         for (const Series& g : gathered) values.push_back(&g);
         agg_set_row_base(*state_, rows_seen_);
         rows_seen_ += static_cast<std::int64_t>(rowsv.size());
-        return agg_accumulate(*state_, keyc, values);
+        const Series* const key = &keyc;
+        return agg_accumulate_exact(
+            *state_, dstd::Span<const Series* const>(&key, 1), values,
+            dstd::Span<const AggDynInput>{}, keyc.length());
     }
 
     // Hands on the windows no later row can reach and keeps the others.
@@ -1054,7 +1146,7 @@ class GroupByDynamicCursor : public Cursor {
         // ones and the closed rows taken and sorted are admitted first, at
         // most three copies of the state.
         memory::Reservation room;
-        if (memory::config().hard_cap != 0) {
+        if (memory::explicit_hard_cap() != 0) {
             const std::size_t need = 3 * agg_approx_bytes(*state_);
             room = memory::detail::current_pool().try_reserve(need);
             if (!room) return windows_out_of_memory(need);
@@ -1137,10 +1229,10 @@ CursorResult make_group_by(dstd::UniquePtr<Cursor> in,
                            dstd::Vector<dstd::String> keys,
                            dstd::Vector<GroupAgg> aggs, std::uint64_t budget,
                            dstd::Vector<AggDynSpec> dyn,
-                           dstd::String dyn_prefix) {
+                           dstd::String dyn_prefix, TypedInput typed) {
     return dstd::make_unique<GroupByCursor>(
         std::move(in), std::move(sch), std::move(keys), std::move(aggs), budget,
-        std::move(dyn), std::move(dyn_prefix));
+        std::move(dyn), std::move(dyn_prefix), std::move(typed));
 }
 
 CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
@@ -1168,7 +1260,7 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
         const auto it = std::find(used.begin(), used.end(), key);
         if (it != used.end())
             return static_cast<std::int32_t>(it - used.begin());
-        auto at = require_col(sch, name, "group_by");
+        auto at = require_col(sch, name, "group_by_dynamic");
         if (!at) {
             if (!resolve_error) resolve_error = at.error();
             return 0;

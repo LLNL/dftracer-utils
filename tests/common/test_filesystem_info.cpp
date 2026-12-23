@@ -84,24 +84,14 @@ TEST_CASE("ScratchSession release keeps the directory") {
     dstd::fs::remove_all(dir).discard();
 }
 
-TEST_CASE("publish_path moves a built directory to its destination") {
-    common::ScratchSession s;
-    REQUIRE(s.valid());
-    const dstd::Path src = s.dir() / "build";
-    REQUIRE(dstd::fs::create_directories(src).has_value());
-    {
-        dftu_utils_test::FileOut(src / "marker.txt") << "hello";
-    }
-
-    const dstd::Path dst = s.dir() / "published";
-    CHECK(common::publish_path(src, dst).has_value());
-
-    CHECK_FALSE(dstd::fs::exists(src).value());
-    CHECK(dstd::fs::exists(dst / "marker.txt").value());
-}
-
 TEST_CASE("should_stage honors the never override") {
     setenv("DFTRACER_UTILS_INDEX_STAGE", "never", 1);
     CHECK_FALSE(common::should_stage("/tmp/anywhere"));
+    unsetenv("DFTRACER_UTILS_INDEX_STAGE");
+}
+
+TEST_CASE("should_stage always stages, also on the scratch mount") {
+    setenv("DFTRACER_UTILS_INDEX_STAGE", "always", 1);
+    CHECK(common::should_stage("/tmp/anywhere"));
     unsetenv("DFTRACER_UTILS_INDEX_STAGE");
 }

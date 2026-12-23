@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
+#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -20,6 +21,8 @@
 #include <testing_utilities.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -426,6 +429,27 @@ dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> one_event_chunks(
     return chunks;
 }
 
+// The warnings `fn` logs.
+template <typename F>
+dstd::String capture_warnings(F&& fn) {
+    ::unsetenv("DFTRACER_UTILS_LOG_LEVEL");
+    ::unsetenv("DFTRACER_UTILS_LOG_FILE");
+    char* buf = nullptr;
+    std::size_t size = 0;
+    std::FILE* fp = ::open_memstream(&buf, &size);
+    REQUIRE(fp != nullptr);
+    common::logger::init({.level = common::logger::Level::Warn,
+                          .color = common::logger::ColorMode::Never,
+                          .sink = fp});
+    fn();
+    std::fflush(fp);
+    dstd::String out(buf, size);
+    common::logger::init({});
+    std::fclose(fp);
+    std::free(buf);
+    return out;
+}
+
 }  // namespace
 
 TEST_CASE("a column extension gets one typed column per path and chunk") {
@@ -515,6 +539,52 @@ TEST_CASE("a path with two types in a chunk stores nothing for the chunk") {
     CHECK_FALSE(data.file.has_value());
     REQUIRE(log.seen.size() == 1);
     CHECK(log.seen[0].rows == 1);
+}
+
+TEST_CASE("a loose pid, tid, ts or dur stores nothing for the chunk") {
+    using trace::LooseAxis;
+    const struct {
+        dstd::StringView path;
+        LooseAxis axis;
+    } cases[] = {{"pid", LooseAxis::Pid},
+                 {"tid", LooseAxis::Tid},
+                 {"ts", LooseAxis::Ts},
+                 {"dur", LooseAxis::Dur}};
+    for (const auto& c : cases) {
+        CAPTURE(c.path);
+        dftu_utils_test::TestEnvironment env;
+        REQUIRE(env.is_valid());
+        dftracer::utils::dstd::StringIntern intern;
+        ColumnLog log;
+        log.wanted = {dstd::String(c.path)};
+        // The event read 77.5 as 0, which a scan still matches by > 77. A
+        // loose dur reads as no dur.
+        FoldEvent loose = make_event(intern, "read", 1, dstd::nullopt);
+        loose.has_dur = c.axis != LooseAxis::Dur;
+        loose.dur = loose.has_dur ? 4 : 0;
+        if (c.axis == LooseAxis::Pid) loose.pid = 0;
+        if (c.axis == LooseAxis::Tid) loose.tid = 0;
+        if (c.axis == LooseAxis::Ts) loose.ts = 0;
+        trace::mark_loose(loose.loose, c.axis);
+        FoldEvent plain = make_event(intern, "read", 3, dstd::nullopt);
+        plain.has_dur = true;
+        plain.dur = 4;
+        dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> chunks(2);
+        chunks[0].resize(1);
+        chunks[0][0].push_back(plain);
+        chunks[0][0].push_back(std::move(loose));
+        chunks[1].resize(1);
+        chunks[1][0].push_back(std::move(plain));
+        PluginData data;
+        const dstd::String warned = capture_warnings(
+            [&] { data = build_columns_in(env, log, chunks, intern); });
+        REQUIRE(data.granules.size() == 1);
+        CHECK(data.granules[0].first == 1);
+        CHECK_FALSE(data.file.has_value());
+        CAPTURE(warned);
+        CHECK(warned.find("is not an unsigned integer") != dstd::String::npos);
+        CHECK(warned.find("more than one type") == dstd::String::npos);
+    }
 }
 
 TEST_CASE("a failing step_column stores nothing for the chunk") {

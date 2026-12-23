@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
@@ -367,14 +368,18 @@ inline W add_wrapping(W a, W b) {
     }
 }
 
-// Whether `x` takes the place of the running `best`: smaller (or larger)
-// than it, or `best` is a NaN, so a NaN never wins over a number, as
-// Series.min and max skip NaN.
+// Folds `x` into the running min (or max) `best`. A float folds as Series.min
+// and max do (fold_min, fold_max), so the bits do not depend on the row order.
 template <class T>
-bool beats(T x, T best, bool smaller) {
-    if constexpr (std::is_floating_point_v<T>)
-        if (std::isnan(best)) return true;
-    return smaller ? x < best : x > best;
+void fold_into(T& best, T x, bool smaller) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (smaller)
+            dftracer::utils::dataframe::fold_min(best, x);
+        else
+            dftracer::utils::dataframe::fold_max(best, x);
+    } else if (smaller ? x < best : x > best) {
+        best = x;
+    }
 }
 
 // One group's running aggregate: sum/count and the first-seen min and max.
@@ -396,8 +401,8 @@ struct GroupAgg {
         if (cnts[g] == 0) {
             mins[g] = maxs[g] = x;
         } else {
-            if (beats(x, mins[g], true)) mins[g] = x;
-            if (beats(x, maxs[g], false)) maxs[g] = x;
+            fold_into(mins[g], x, true);
+            fold_into(maxs[g], x, false);
         }
         sums[g] = add_wrapping<W>(sums[g], static_cast<W>(x));
         cnts[g]++;
@@ -465,10 +470,8 @@ bool fold_rows_blocks(const dftu_series& v,
                         a.mins[g] = b.mins[g];
                         a.maxs[g] = b.maxs[g];
                     } else {
-                        if (beats(b.mins[g], a.mins[g], true))
-                            a.mins[g] = b.mins[g];
-                        if (beats(b.maxs[g], a.maxs[g], false))
-                            a.maxs[g] = b.maxs[g];
+                        fold_into(a.mins[g], b.mins[g], true);
+                        fold_into(a.maxs[g], b.maxs[g], false);
                     }
                     a.sums[g] = add_wrapping<W>(a.sums[g], b.sums[g]);
                     a.cnts[g] += b.cnts[g];
@@ -513,10 +516,17 @@ void aggregate(const dftu_series& v,
     if (op_mask & DFTU_REDUCE_COUNT) emit(flat_from<std::int64_t>(cnts));
     if (op_mask & DFTU_REDUCE_MEAN) {
         dftracer::utils::dstd::Vector<double> means(g_count, 0.0);
-        for (std::size_t g = 0; g < g_count; ++g)
-            means[g] = cnts[g] ? static_cast<double>(sums[g]) /
-                                     static_cast<double>(cnts[g])
-                               : 0.0;
+        for (std::size_t g = 0; g < g_count; ++g) {
+            if (cnts[g] == 0) continue;
+            // An integer sum divides as it is, so the mean is rounded once.
+            if constexpr (std::is_integral_v<W>)
+                means[g] = dftracer::utils::dataframe::rounded_mean(
+                    static_cast<dftracer::utils::dstd::int128_t>(sums[g]),
+                    static_cast<std::uint64_t>(cnts[g]));
+            else
+                means[g] =
+                    static_cast<double>(sums[g]) / static_cast<double>(cnts[g]);
+        }
         emit(flat_from<double>(means));
     }
 }

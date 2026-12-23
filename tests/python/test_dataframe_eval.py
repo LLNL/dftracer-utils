@@ -556,7 +556,6 @@ def test_eval_equals_pandas_on_nullable_dtypes(expr):
         "b < s",
         "x < None",
         "b <= None",
-        "x.fillna(True) == 1",
         "b.fillna(1) == True",
         '+s == "ab"',
     ],

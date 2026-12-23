@@ -414,7 +414,10 @@ class GroupBy(GroupTransforms[DataFrame]):
         negative = n < 0 and kind != "nth"
         from_end = (kind == "tail") != negative if kind != "nth" else n < 0
         place = -n - 1 if kind == "nth" and n < 0 else abs(n)
-        side = _ext.DataFrame.with_row_index(_ext.DataFrame.select(frame, *self._keys), pos)
+        # A key that is an index level stays a column, which with_row_index
+        # would drop with the index.
+        keys = _ext.DataFrame.with_index(_ext.DataFrame.select(frame, *self._keys), [])
+        side = _ext.DataFrame.with_row_index(keys, pos)
         if from_end:
             side = _ext.DataFrame.reverse(side)
         counts = self._col(
@@ -472,8 +475,9 @@ class GroupBy(GroupTransforms[DataFrame]):
         if not floats:
             return out
         ints = [n for n in out._names() if self._col(out, n).dtype.is_integer]
+        labels = out.index_names()
         for name in ints:
-            if name in self._keys or name not in self._batch:
+            if name in self._keys or name in labels or name not in self._batch:
                 continue
             # A column with nulls is pandas' nullable Int64, which a shift
             # keeps; a plain integer column becomes float64.

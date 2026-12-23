@@ -301,8 +301,8 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
             is_integral_or_bool(b->type()) && !float_result && has_negative(*b))
             return negative_power_error();
         Series out = kernel(*a, [&] {
-            return op == ExtraOp::FloorDiv ? dataframe::floordiv(*a, *b)
-                   : op == ExtraOp::Mod    ? dataframe::mod(*a, *b)
+            return op == ExtraOp::FloorDiv ? dataframe::floordiv_or_zero(*a, *b)
+                   : op == ExtraOp::Mod    ? dataframe::mod_or_zero(*a, *b)
                                            : dataframe::pow(*a, *b);
         });
         return make_arith_series(named_like(std::move(out), *a, *b), a->type(),
@@ -318,9 +318,10 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
             return negative_power_error();
         Series out = kernel(*a, [&] {
             return op == ExtraOp::FloorDiv
-                       ? dataframe::floordiv_scalar(*a, v, rev)
-                   : op == ExtraOp::Mod ? dataframe::mod_scalar(*a, v, rev)
-                                        : dataframe::pow_scalar(*a, v, rev);
+                       ? dataframe::floordiv_or_zero_scalar(*a, v, rev)
+                   : op == ExtraOp::Mod
+                       ? dataframe::mod_or_zero_scalar(*a, v, rev)
+                       : dataframe::pow_scalar(*a, v, rev);
         });
         return make_arith_series(named_like(std::move(out), *a), a->type(),
                                  out_type);

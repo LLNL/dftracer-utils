@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/coro/async_generator.h>
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -13,6 +14,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -23,7 +25,6 @@
 #include <dftracer/utils/trace/views/batch_bridge.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
-#include <dftracer/utils/trace/views/stream_rows.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
 #include <dftracer/utils/trace/views/view_agg_partials.h>
 #include <dftracer/utils/trace/views/view_aggregate.h>
@@ -495,8 +496,9 @@ dstd::Result<dataframe::DataFrame> finalize_engine_frame(
             needs_resolver ||
             (key_is_resolved(plan.group_by[j].kind) && !key_transformed[j]);
     if (needs_resolver) {
-        const dftracer::utils::trace::index::plan::GroupResolver* resolver =
-            ensure_resolver(plan);
+        const dstd::SharedPtr<
+            const dftracer::utils::trace::index::plan::GroupResolver>
+            resolver = ensure_resolver(plan);
         for (std::size_t j = 0; j < ng; ++j) {
             if (!key_is_resolved(plan.group_by[j].kind) || key_transformed[j])
                 continue;
@@ -900,18 +902,21 @@ static void append_transform_columns(
 namespace {
 
 // Rows of `inner` with the group-key transform columns appended to each morsel
-// as it streams. Row-local, so the result equals transforming the whole frame.
+// as it streams. Row-local and row-keeping, so each morsel keeps the row ids
+// and the order the inner scan gives, and the result equals transforming the
+// whole frame.
 class TransformSource final : public dataframe::Source {
    public:
     TransformSource(
-        dataframe::LazyFrame inner, dstd::Vector<AggInputSpec::Transform> tfs,
+        dstd::SharedPtr<const dataframe::Source> inner,
+        dstd::Vector<AggInputSpec::Transform> tfs,
         dstd::SharedPtr<
             const dftracer::utils::trace::index::plan::GroupResolver>
             resolver)
         : inner_(std::move(inner)),
           tfs_(std::move(tfs)),
           resolver_(std::move(resolver)) {
-        schema_ = inner_.output_schema();
+        schema_ = inner_->schema();
         for (const AggInputSpec::Transform& t : tfs_)
             schema_.fields.push_back(dataframe::Field{
                 dstd::String(t.out_col),
@@ -923,39 +928,121 @@ class TransformSource final : public dataframe::Source {
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
-        return detail::scan_rows<Rows>(*this, req);
+        dataframe::ScanRequest inner_req;
+        inner_req.memory_budget = req.memory_budget;
+        inner_req.counters = req.counters;
+        inner_req.ordered = req.ordered;
+        auto scanned = inner_->scan(inner_req);
+        if (!scanned) return scanned.error();
+        dataframe::ScanResult r;
+        r.cursor = dstd::make_unique<Rows>(*this, std::move(scanned->cursor),
+                                           req.projection);
+        r.filters.assign(req.filters.size(), dataframe::Pushed::No);
+        return r;
     }
 
    private:
-    class Rows final : public detail::StreamedRows<Rows> {
+    class Rows final : public dataframe::Cursor {
        public:
-        Rows(const TransformSource& src, dstd::Vector<dstd::String> projection)
-            : StreamedRows(src.inner_.stream(), std::move(projection)),
+        Rows(const TransformSource& src, dstd::UniquePtr<dataframe::Cursor> in,
+             dstd::Vector<dstd::String> projection)
+            : in_(std::move(in)),
+              inner_schema_(src.inner_->schema()),
               tfs_(src.tfs_),
-              resolver_(src.resolver_) {}
+              resolver_(src.resolver_),
+              projection_(std::move(projection)) {}
 
-        dstd::Result<dataframe::DataFrame> transform(dataframe::DataFrame f,
-                                                     coro::CancelView) {
+        coro::CoroTask<dataframe::MorselResult> next(
+            std::int64_t max_rows) override {
+            auto next_task = in_->next(max_rows);
+            auto pulled = co_await std::move(next_task);
+            if (!pulled || !*pulled) co_return pulled;
+            dataframe::Morsel& m = **pulled;
+            if (auto named = name_columns(m); !named) co_return named.error();
+            dataframe::DataFrame f;
+            f.names = names_;
+            f.columns = std::move(m.columns);
             append_transform_columns(f, tfs_, resolver_.get());
-            return f;
+            if (!projection_.empty()) {
+                auto selected = f.select(projection_);
+                if (!selected) co_return selected.error();
+                f = std::move(*selected);
+            }
+            dataframe::Morsel out;
+            out.rows = m.rows;
+            out.columns = std::move(f.columns);
+            out.batch_index = m.batch_index;
+            out.numbered = m.numbered;
+            if (m.ordering == dataframe::Ordering::Sequence)
+                out.ordering = dataframe::Ordering::Sequence;
+            dataframe::MorselDyn& d = out.dyn_state();
+            d.name_ids.clear();
+            for (const auto& n : f.names)
+                d.name_ids.push_back(intern_->get_or_insert(n));
+            d.intern = intern_;
+            co_return dstd::Optional<dataframe::Morsel>(std::move(out));
         }
 
-        void ids_of(const dataframe::DataFrame& f,
-                    dftracer::utils::dstd::StringIntern& intern,
-                    dstd::Vector<std::uint32_t>& ids) {
-            ids.clear();
-            for (const auto& n : f.names)
-                ids.push_back(intern.get_or_insert(n));
+        std::uint64_t resident_bytes() const override {
+            return in_->resident_bytes();
+        }
+        coro::CoroTask<std::uint64_t> reclaim(std::uint64_t want) override {
+            return in_->reclaim(want);
         }
 
        private:
+        // Names the columns of `m` into names_, reusing the last names when
+        // its ids repeat, and checks that each transform finds its source.
+        dstd::Result<void> name_columns(const dataframe::Morsel& m) {
+            const auto& ids = m.name_ids();
+            const void* intern = m.dyn ? m.dyn->intern.get() : nullptr;
+            if (named_once_ && ids == last_ids_ && intern == last_intern_)
+                return {};
+            names_.clear();
+            if (ids.empty()) {
+                for (const dataframe::Field& fd : inner_schema_.fields)
+                    names_.emplace_back(dstd::StringView(fd.name));
+            } else {
+                for (std::uint32_t id : ids)
+                    names_.emplace_back(m.dyn->intern->resolve(id));
+            }
+            if (names_.size() != m.columns.size())
+                return common::make_error<
+                    "agg engine: a scan morsel holds {} columns but names {}">(
+                    common::ErrorCode::Internal, m.columns.size(),
+                    names_.size());
+            for (const AggInputSpec::Transform& t : tfs_)
+                if (std::none_of(names_.begin(), names_.end(),
+                                 [&](const dstd::SharedString& n) {
+                                     return dstd::StringView(n) ==
+                                            dstd::StringView(t.src_col);
+                                 }))
+                    return common::make_error<
+                        "agg engine: the scan gave no column '{}' for a group "
+                        "key">(common::ErrorCode::Internal,
+                               dstd::StringView(t.src_col));
+            last_ids_ = ids;
+            last_intern_ = intern;
+            named_once_ = true;
+            return {};
+        }
+
+        dstd::UniquePtr<dataframe::Cursor> in_;
+        dataframe::Schema inner_schema_;
         dstd::Vector<AggInputSpec::Transform> tfs_;
         dstd::SharedPtr<
             const dftracer::utils::trace::index::plan::GroupResolver>
             resolver_;
+        dstd::Vector<dstd::String> projection_;
+        dstd::SharedPtr<dftracer::utils::dstd::StringIntern> intern_ =
+            dstd::make_shared<dftracer::utils::dstd::StringIntern>();
+        dstd::Vector<dstd::SharedString> names_;
+        dstd::Vector<std::uint32_t> last_ids_;
+        const void* last_intern_ = nullptr;
+        bool named_once_ = false;
     };
 
-    dataframe::LazyFrame inner_;
+    dstd::SharedPtr<const dataframe::Source> inner_;
     dstd::Vector<AggInputSpec::Transform> tfs_;
     // Shared, so the plan can run after the ViewPlan that built it is gone.
     dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
@@ -969,10 +1056,14 @@ dstd::Result<dataframe::DataFrame> build_agg_input_frame(
     dstd::Span<const FoldEvent> events,
     const dftracer::utils::dstd::StringIntern& intern, const AggInputSpec& spec,
     const dftracer::utils::trace::index::plan::GroupResolver* resolver) {
-    dataframe::DataFrame f =
-        events_to_frame(events, intern,
-                        ColumnSpec{spec.select, spec.base_time_scale,
-                                   spec.emit_dyn, spec.by_path, nullptr});
+    dataframe::DataFrame f = events_to_frame(events, intern,
+                                             ColumnSpec{spec.select,
+                                                        spec.base_time_scale,
+                                                        spec.emit_dyn,
+                                                        spec.by_path,
+                                                        nullptr,
+                                                        {},
+                                                        {}});
     const std::int64_t n = f.num_rows();
 
     append_transform_columns(f, spec.transforms, resolver);
@@ -1102,21 +1193,17 @@ coro::CoroTask<dstd::Result<EnginePrep>> prepare_engine_group(
     next->time_scale = spec.base_time_scale;
 
     dstd::SharedPtr<const ViewPlan> raw(std::move(next));
-    dataframe::LazyFrame lf =
-        dataframe::LazyFrame::scan(
-            ViewSource::engine_scan(raw, plan.auto_numeric_metrics))
-            .memory_budget(plan.memory_budget);
+    dstd::SharedPtr<const dataframe::Source> source =
+        ViewSource::engine_scan(raw, plan.auto_numeric_metrics);
 
     // Group-key transforms: the engine has no dirname/basename/bucket string
     // expr, so each streamed morsel gets its transformed key columns in C++.
-    if (!spec.transforms.empty()) {
-        if (spec.transform_wants_resolver) ensure_resolver(plan);
-        lf = dataframe::LazyFrame::scan(
-                 dstd::make_shared<TransformSource>(
-                     std::move(lf), spec.transforms,
-                     spec.transform_wants_resolver ? plan.resolver : nullptr))
-                 .memory_budget(plan.memory_budget);
-    }
+    if (!spec.transforms.empty())
+        source = dstd::make_shared<TransformSource>(
+            std::move(source), spec.transforms,
+            spec.transform_wants_resolver ? ensure_resolver(plan) : nullptr);
+    dataframe::LazyFrame lf = dataframe::LazyFrame::scan(std::move(source))
+                                  .memory_budget(plan.memory_budget);
 
     for (const AggInputSpec::Computed& c : spec.computed)
         lf = lf.with_column(dstd::String(c.name), c.expr);

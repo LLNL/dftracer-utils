@@ -331,7 +331,7 @@
       "displayName": "Run TSAN Tests",
       "configurePreset": "tsan",
       "environment": {
-        "TSAN_OPTIONS": "suppressions=${sourceDir}/tests/tsan/tsan.supp",
+        "TSAN_OPTIONS": "die_after_fork=0 suppressions=${sourceDir}/tests/tsan/tsan.supp",
         "DFTRACER_UTILS_ELASTIC": "0"
       },
       "execution": {

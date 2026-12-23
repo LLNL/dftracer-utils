@@ -426,6 +426,7 @@ class PluginFold : public trace::views::detail::Fold {
     // event.
     dstd::Optional<Query> query_;
     ValueMap qmap_;
+    dstd::String qkeys_;
 
     // dftu_svc_duql::duql_compile/duql_matches: queries a plugin compiles
     // itself, independent of plan_duql above.

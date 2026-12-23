@@ -179,16 +179,27 @@ NULL_COLUMNS = {
     "string": lambda: Series([None, None, None]),
     "float64": lambda: Series([None, None, None]).astype("float64"),
 }
+VALUED_COLUMNS = {
+    "string": lambda: Series(["a", None, None]),
+    "float64": lambda: Series([1.5, None, None]),
+}
 
 
 @pytest.mark.parametrize("name", REDUCE)
 @pytest.mark.parametrize("kind", sorted(NULL_COLUMNS))
 @pytest.mark.parametrize("lazy", [False, True])
-def test_bit_reductions_in_group_by_refuse_an_all_null_unsupported_column(name, kind, lazy):
+def test_bit_reductions_in_group_by_take_an_all_null_column_as_no_value(name, kind, lazy):
+    # A column with no value cannot clash with an integer type, so each group
+    # is null; one value of the type still refuses.
     df = DataFrame({"k": Series([1, 1, 2]), "x": NULL_COLUMNS[kind]()})
     frame = df.lazy() if lazy else df
+    plan = frame.group_by("k").agg(a=getattr(col("x"), name)())
+    out = (plan.collect() if lazy else plan).sort("k")
+    assert out["a"].to_list() == [None, None]
+    assert out["a"].dtype == DType.INT64
+    bad = DataFrame({"k": Series([1, 1, 2]), "x": VALUED_COLUMNS[kind]()})
     with pytest.raises(Exception, match="integer or a bool"):
-        plan = frame.group_by("k").agg(a=getattr(col("x"), name)())
+        plan = (bad.lazy() if lazy else bad).group_by("k").agg(a=getattr(col("x"), name)())
         if lazy:
             plan.collect()
 

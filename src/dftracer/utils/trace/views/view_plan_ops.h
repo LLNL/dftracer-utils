@@ -46,10 +46,26 @@ coro::CoroTask<ScanPlan> from_directory(dstd::Path dir,
 dstd::Result<dstd::Vector<TraceConfig>> config(const ScanPlan& plan);
 dstd::Result<dstd::Vector<dstd::String>> columns(const ScanPlan& plan);
 dstd::Result<dstd::Vector<ColumnInfo>> schema(const ScanPlan& plan);
+/// The files @ref ensure_catalog scans.
+enum class CatalogFiles {
+    /// Every file with no current catalog, also one with no index yet.
+    All,
+    /// Only a file whose index holds no current catalog: a file with no index
+    /// gets one, catalog included, from its first query's build.
+    Indexed,
+};
 /// Writes the path catalog of each file of `plan` that has no current one,
-/// by one unfiltered scan of those files only. A catalog that cannot be
-/// written (locked index) stays absent.
-dstd::Result<void> ensure_catalog(const ScanPlan& plan);
+/// by one unfiltered scan of those files only. A catalog the index cannot
+/// take (read-only or locked) stays on the plan for the members the scan
+/// read, so the plan's schema calls do not scan them again. A cancelled scan
+/// keeps nothing and gives a Cancelled error.
+dstd::Result<void> ensure_catalog(const ScanPlan& plan,
+                                  CatalogFiles files = CatalogFiles::All);
+/// Puts the catalogs a schema scan read into the plan's cache. One replaces
+/// the cached entry of its file, unless that entry is for the members the
+/// index holds now and the new one is not.
+dstd::Result<void> keep_scanned_catalogs(const ScanPlan& plan,
+                                         detail::ScannedCatalogs kept);
 /// The leaves of the catalog, built first where missing.
 dstd::Result<dstd::Vector<SchemaLeaf>> schema_tree(const ScanPlan& plan);
 /// The leaves of the catalogs as they stand; scans nothing.
@@ -87,7 +103,8 @@ ScanPlan count_scans(const ScanPlan& plan,
 ScanPlan auto_spill(const ScanPlan& plan);
 ScanPlan select(const ScanPlan& plan, dstd::Vector<dstd::String> cols);
 ScanPlan name_columns(const ScanPlan& plan,
-                      dstd::Vector<dataframe::Field> columns);
+                      dstd::Vector<dataframe::Field> columns,
+                      dstd::Vector<dstd::String> scalar);
 ScanPlan limit(const ScanPlan& plan, std::uint64_t n);
 ScanPlan offset(const ScanPlan& plan, std::uint64_t n);
 ScanPlan sort_by(const ScanPlan& plan, dstd::String column,

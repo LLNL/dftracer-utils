@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_LAZY_CURSORS_H
 
 #include <dftracer/utils/dataframe/lazy/frame_op.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
@@ -25,12 +26,20 @@ CursorResult make_sort_merge(dstd::UniquePtr<Cursor> in,
                              std::uint64_t budget,
                              dstd::Vector<bool> nulls_last = {});
 
+/// The typed columns of a cursor's input, as the plan below it types them. It
+/// is called only when its group-by reads no row, so a plan that reads rows
+/// does not pay for it.
+using TypedInput = dstd::Function<dstd::Vector<Field>()>;
+
+/// `typed` is empty or gives the typed columns of `sch`, by name. A group-by
+/// with no key that reads no row binds its aggregates to them, so it gives what
+/// a frame of no row gives; a column that has no type there leaves it unbound.
 CursorResult make_group_by(dstd::UniquePtr<Cursor> in,
                            dstd::Vector<dstd::String> sch,
                            dstd::Vector<dstd::String> keys,
                            dstd::Vector<GroupAgg> aggs, std::uint64_t budget,
                            dstd::Vector<AggDynSpec> dyn = {},
-                           dstd::String dyn_prefix = {});
+                           dstd::String dyn_prefix = {}, TypedInput typed = {});
 
 /// How many collects of a plan that ends in a group by or a group by dynamic
 /// entered the streaming path since the process started, whether or not the

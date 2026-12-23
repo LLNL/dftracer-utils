@@ -215,16 +215,18 @@ Memory and kernels
        available memory (the cgroup limit when there is one). A value that is
        not a byte size is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_HARD_LIMIT``
-     - ``0``
+     - 90% of the process limit
      - Bytes of heap the process may hold from the operating system, in bytes
        or with a unit. An allocation that would pass it ends the process with
-       a message that names the variable and the size asked for. ``0`` sets
-       no cap. A bad value is an error that names the variable.
+       a message that names the variable and the size asked for. Unset or
+       ``0`` uses 90% of the cgroup limit, or of the memory of the machine
+       when there is none. A bad value is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_LIMIT_HEADROOM``
      - 5% of the limit, at least 256 MB
-     - How far below the process memory limit the memory counted against it
-       may grow before holders are asked to give bytes back. In a cgroup that
-       is the memory of every process in the group, not only this one. Bytes
+     - How far below the limit the memory counted against it may grow before
+       holders are asked to give bytes back. The limit is that of the cgroup,
+       else the memory that is free when it is first read. In a cgroup the
+       memory of every process in the group counts, not only this one. Bytes
        or a unit. A bad value is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_SPILL_HEADROOM``
      - 2% of the budget, at least 32 MB
@@ -346,6 +348,22 @@ Index storage and indexing
        Leave it off for tools that query the same index again and again,
        since only the page cache keeps the bytes between runs.
        A value that is not an integer makes the store open fail.
+   * - ``DFTRACER_UTILS_STORE_SINGLE_WRITER``
+     - ``0``
+     - ``1`` lets a store on a file system without advisory locks publish.
+       Its changes are then ordered only inside this process, so set it only
+       when one process writes the store.
+       ``0`` makes such a publish fail with ``Unsupported``.
+       The stores of this process that name one folder, also through a
+       symlink, share one lock.
+       An adopt and the replace of a store folder fail with ``Unsupported``
+       also with ``1``.
+       A lock that works on one host only, such as Lustre ``localflock`` or
+       NFS ``local_lock=flock``, does not fail, so this setting cannot help
+       there: writers on several hosts need ``flock`` that holds across the
+       cluster.
+       A full lock table (``ENOLCK``) is tried again a few times and then
+       fails with ``Timeout``, which a later try can pass.
    * - ``DFTRACER_UTILS_SCHEMA_PATH``
      - unset
      - Record schema spec files or directories, ``:``-separated, registered

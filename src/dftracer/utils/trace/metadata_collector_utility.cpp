@@ -190,8 +190,9 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
                 dftracer::utils::trace::index::release_root(input.index_path);
                 const dstd::Path store =
                     dftracer::utils::trace::index::store_of(input.index_path);
-                auto removed = dstd::fs::remove_all(store);
-                if (!removed) co_return removed.error();
+                auto removed =
+                    dftracer::utils::trace::index::remove_store_dir(store);
+                if (!removed.has_value()) co_return removed.error();
                 common::forget_input(store);
             }
             if (rebuild)
@@ -247,7 +248,7 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
                 if (!*line_opt) co_return line_opt->error();
                 const auto& line = **line_opt;
                 dstd::StringView trimmed;
-                if (json::trim_and_validate(line.content, trimmed) &&
+                if (json::trim_and_validate_with_comma(line.content, trimmed) &&
                     trimmed.size() > 8) {
                     hasher.reset();
                     hasher.update(trimmed);

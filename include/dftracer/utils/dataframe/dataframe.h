@@ -119,11 +119,10 @@ struct GroupAgg {
                                                     ///< between two ranks
     QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula
                                                     ///< between two ranks
-    SumOrder sum_order = SumOrder::Row;  ///< Sum, Mean: how a float sum adds
 };
 
-class LazyFrame;                         // dataframe/lazyframe.h
-class GroupBy;                           // below
+class LazyFrame;                                    // dataframe/lazyframe.h
+class GroupBy;                                      // below
 
 /// A named ordered set of columns (the RecordBatch / DataChunk analogue). The
 /// eager methods return a new DataFrame (move-only); projection ops share the
@@ -207,6 +206,11 @@ struct DataFrame {
     coro::AsyncGenerator<DataFrame> stream(std::int64_t batch_size = 0) const;
 
     DataFrame take(dstd::Span<const std::int64_t> indices) const;
+    /// The rows where the Bool `mask` is true. `mask` must have one flag for
+    /// each row of this frame: a caller that takes a mask from its user checks
+    /// the length first and names the error. A mask of another length ends the
+    /// process in a build with DFTRACER_UTILS_DEBUG; in a release build it
+    /// gives a frame with no columns.
     DataFrame filter(const Series& mask) const;
     DataFrame slice(std::int64_t offset, std::int64_t len) const;
     DataFrame head(std::int64_t n) const;
@@ -263,7 +267,11 @@ struct DataFrame {
     /// on `subset` (empty = all); the errors of `dataframe::unique`.
     dstd::Result<DataFrame> unique(
         dstd::Span<const dstd::String> subset = {}) const;
-    /// Alias of unique().
+    /// Distinct rows, keeping the first occurrence and its index, keyed on
+    /// `subset`, or with an empty `subset` on every column that is not an
+    /// index column (all of them when the frame has no index or only index
+    /// columns), as @ref LazyFrame::drop_duplicates does. unique() keys on
+    /// every column, the index columns included.
     dstd::Result<DataFrame> drop_duplicates(
         dstd::Span<const dstd::String> subset = {}) const;
     /// A deterministic n-row sample (mix64(index + seed) bottom-n).

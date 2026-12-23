@@ -7,9 +7,10 @@ namespace {
 inline bool is_json_ws(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
+}  // namespace
 
-bool json_trim_impl(dstd::StringView line, dstd::StringView& trimmed,
-                    bool trim_trailing_comma) {
+bool trim_and_validate_with_comma(dstd::StringView line,
+                                  dstd::StringView& trimmed) {
     const char* start = line.data();
     const char* end = start + line.size() - 1;
 
@@ -20,9 +21,13 @@ bool json_trim_impl(dstd::StringView line, dstd::StringView& trimmed,
         end--;
     }
 
-    // Trailing commas appear in the JSON array format.
-    if (trim_trailing_comma && end >= start && *end == ',') {
+    // The JSON array format puts a comma after a record or before it.
+    if (end >= start && *end == ',') {
         end--;
+    }
+    if (start <= end && *start == ',') {
+        start++;
+        while (start <= end && is_json_ws(*start)) start++;
     }
 
     const std::size_t trimmed_size =
@@ -38,15 +43,5 @@ bool json_trim_impl(dstd::StringView line, dstd::StringView& trimmed,
     }
 
     return true;
-}
-}  // namespace
-
-bool trim_and_validate(dstd::StringView line, dstd::StringView& trimmed) {
-    return json_trim_impl(line, trimmed, false);
-}
-
-bool trim_and_validate_with_comma(dstd::StringView line,
-                                  dstd::StringView& trimmed) {
-    return json_trim_impl(line, trimmed, true);
 }
 }  // namespace dftracer::utils::json

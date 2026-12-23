@@ -14,7 +14,6 @@ struct SystemHeader {
     /// Bytes from the start of the C library block to the user pointer.
     std::uint32_t offset;
     std::uint16_t pool_id;
-    std::uint16_t reserved;
 };
 static_assert(sizeof(SystemHeader) == 16);
 
@@ -35,6 +34,20 @@ void system_deallocate(void* p, std::size_t size) noexcept;
 /// process when the memory is not available.
 void* system_reallocate(void* p, std::size_t old_size, std::size_t new_size,
                         std::size_t align);
+
+/// A small block is charged from its thread's credit: bytes already in both
+/// counters, drawn a chunk at a time within the cap. A thread holds at most
+/// two chunks.
+inline constexpr std::size_t SYSTEM_CREDIT_CHUNK = std::size_t{64} << 10;
+
+/// Give the calling thread's unused credit back to the counters. Another
+/// thread's credit stays where it is.
+void system_return_credit() noexcept;
+/// The credit no block uses yet, of every thread and of the calling one.
+/// For stats and tests: no check reads them, and the sum is exact only while
+/// no other thread allocates or frees.
+std::size_t system_credit_total() noexcept;
+std::size_t system_thread_credit() noexcept;
 
 [[noreturn]] void abort_with(std::string_view message) noexcept;
 

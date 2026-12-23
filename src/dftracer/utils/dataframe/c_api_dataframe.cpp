@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -265,9 +266,22 @@ dftu_dataframe* dftu_dataframe_take(const dftu_dataframe* df,
 }
 dftu_dataframe* dftu_dataframe_filter(const dftu_dataframe* df,
                                       const dftu_series* mask) {
-    if (!df) return nullptr;
-    return wrap(
-        with_borrowed(mask, [&](const Series& m) { return df->df.filter(m); }));
+    if (!df || !mask) return nullptr;
+    return with_borrowed(mask, [&](const Series& m) -> dftu_dataframe* {
+        if (m.type() != dftracer::utils::dataframe::TypeId::Bool) {
+            DFTRACER_UTILS_LOG_ERROR(
+                "dftu_dataframe_filter: the mask must be a Bool Series, not {}",
+                dftracer::utils::dataframe::type_name(m.type()));
+            return nullptr;
+        }
+        if (m.length() != df->df.num_rows()) {
+            DFTRACER_UTILS_LOG_ERROR(
+                "dftu_dataframe_filter: the mask has {} flags for {} rows",
+                m.length(), df->df.num_rows());
+            return nullptr;
+        }
+        return wrap(df->df.filter(m));
+    });
 }
 dftu_dataframe* dftu_dataframe_slice(const dftu_dataframe* df,
                                      std::int64_t offset, std::int64_t len) {

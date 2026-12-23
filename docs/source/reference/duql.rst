@@ -112,6 +112,30 @@ and a bare name with no ``.`` or ``[`` resolves at the top level first, then
 under ``args``. An arg key whose name contains dots (such as ``cqe.raw_ns``) is
 one flat member, not a nested object. It resolves by that flat name, bare
 or prefixed with ``args``.
+A path holds one value per record: when a nested value and a dotted key spell
+the same path, as ``{"a.b":1,"a":{"b":2}}`` does for ``a.b``, every filter,
+select, derive, group and aggregate reads the nested value.
+A nested list or object at that path also wins, so the dotted key gives no value.
+A list step is a number with no leading zero that fits in 64 bits: ``a.00`` and
+``a.18446744073709551616`` name members and never an item of a list ``a``.
+A member with an empty name is a step of its own, so ``.a`` reads ``a`` inside
+the member ``""``, then the member named ``.a``.
+DUQL reads such a path only as a key quoted in backticks.
+A top-level member with an empty name gives no column, as no read can name it.
+A path that holds a list or object in some records and a value in others
+reads the values: a list or object there reads null, and ``a.b[0]`` reads
+into a list.
+When one object repeats a member name, the first member is the value.
+Every later member of that name is skipped with all it holds, so
+``{"pid":1,"pid":2}`` reads ``pid`` as 1 in every filter, select, group, index
+and schema.
+In a dftracer event, a top-level value ``a.b`` and the arg ``args.a.b`` share
+one column.
+A leading ``where`` reads the record itself, so it can test both.
+Any other stage that reads both in one query fails and names the two fields:
+``select``, ``derive``, ``sort``, a ``group`` key or aggregate and a ``where``
+after another stage.
+So do ``select`` and ``group_by`` on a View that name both.
 
 Wildcard paths
 ~~~~~~~~~~~~~~
@@ -823,7 +847,9 @@ Group and agg
 Aggregates
 ~~~~~~~~~~
 
-Every aggregate skips null inputs. Over a group with no non-null input,
+Every aggregate skips null inputs. Every aggregate except a plugin one
+also skips a list or object value, so a field that holds only lists counts
+0 and its ``max`` is null. Over a group with no non-null input,
 ``count(e)`` is 0 and the other value aggregates are null.
 
 .. list-table::

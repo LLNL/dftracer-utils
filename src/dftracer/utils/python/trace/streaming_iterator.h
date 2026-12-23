@@ -5,6 +5,7 @@
 #include <Python.h>
 #include <dftracer/utils/arrow/batch.h>
 #include <dftracer/utils/common/config.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/function.h>
@@ -40,6 +41,8 @@ class StreamingState {
         : memory_budget_bytes_(memory_budget_bytes) {}
 
     bool push(ItemT item, std::size_t item_bytes) {
+        // Before the lock, so a worker takes no lock while it hands off.
+        dftracer::utils::coro::BlockingRegion block;
         std::unique_lock<std::mutex> lock(mtx_);
         cv_producer_.wait(lock, [this] {
             return bytes_in_queue_.load(std::memory_order_acquire) <
@@ -80,6 +83,7 @@ class StreamingState {
     }
 
     dstd::Optional<ItemT> pull() {
+        dftracer::utils::coro::BlockingRegion block;
         std::unique_lock<std::mutex> lock(mtx_);
         cv_consumer_.wait(lock, [this] {
             return !queue_.empty() ||

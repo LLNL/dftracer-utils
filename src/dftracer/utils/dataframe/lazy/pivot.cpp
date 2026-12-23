@@ -165,7 +165,7 @@ class PivotCursor : public Cursor {
     // it is made. With no cap an empty reservation, and `need` is not run.
     template <class Need>
     static dstd::Result<memory::Reservation> admit(Need need) {
-        if (memory::config().hard_cap == 0) return memory::Reservation{};
+        if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
         const std::size_t bytes = need();
         memory::Reservation room =
             memory::detail::current_pool().try_reserve(bytes);

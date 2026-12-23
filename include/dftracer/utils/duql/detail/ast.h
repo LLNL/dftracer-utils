@@ -24,6 +24,9 @@ struct CompiledPattern;
 /// The evaluated form of an expression; defined inside the library.
 struct Term;
 
+/// The joined keys of a field path; defined inside the library.
+struct PathJoin;
+
 namespace detail {
 
 /// A field reference (e.g., "cat", "args.level"), or `any(path)`: the leaf
@@ -31,6 +34,9 @@ namespace detail {
 struct FieldNode {
     dstd::String path;  ///< Dotted path into JSON.
     bool any = false;
+    /// The keys of `path`, joined when a @ref Query is built; null or for
+    /// another path, a read joins them itself.
+    dstd::SharedPtr<const PathJoin> join = nullptr;
 };
 
 /// The field that `text` names: `any(<path>)` or a plain path.

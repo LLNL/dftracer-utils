@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_AGG_DETAIL_H
 #define DFTRACER_UTILS_DATAFRAME_AGG_DETAIL_H
 
+#include <dftracer/utils/common/export.h>  // DFTRACER_UTILS_ALWAYS_INLINE
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/field_stat.h>
@@ -50,6 +51,36 @@ inline constexpr char AGG_SET_SEP = '\x1e';
 // deserialized partial knows it with no field of its own.
 inline bool set_typed(const AggSpec& sp) { return sp.param != 0.0; }
 
+/// The form of the value texts that the ops reading a value column as text
+/// (SetUnion, Distinct, Sample, ApproxTopK, ArgMax, ArgMin, ListSorted, TopK,
+/// BottomK) keep of it. Parts of two forms meet as one column of both would:
+/// an integer and a float as floats, text with any other scalar as JSON text,
+/// and a negative integer with one past INT64_MAX as floats.
+enum class RawForm : std::uint8_t {
+    None,     ///< no such op reads the column
+    Unknown,  ///< no value seen yet
+    Int,      ///< integers in [0, INT64_MAX]
+    Bool,
+    Float,
+    Text,
+    Json,
+    Other,   ///< a type no other form meets
+    IntNeg,  ///< integers, one of them negative
+    IntBig,  ///< integers, one of them past INT64_MAX
+};
+
+/// Whether `f` is one of the integer forms.
+inline bool raw_int(RawForm f) {
+    return f == RawForm::Int || f == RawForm::IntNeg || f == RawForm::IntBig;
+}
+
+/// The sign flags of a bitwise slot's integer parts (@ref AggState::bw_sign).
+enum : std::uint8_t {
+    BW_NEG = 1,    ///< a signed value below 0
+    BW_BIG = 2,    ///< an unsigned value past INT64_MAX
+    BW_MIXED = 4,  ///< signed and unsigned parts met
+};
+
 FieldStatDomain col_domain(TypeId t);
 
 /// Whether value column `col` of type `t` is a Decimal that every spec reading
@@ -70,6 +101,8 @@ inline bool agg_decimal_as_f64(dstd::Span<const AggSpec> specs,
 }
 std::uint64_t read_bits(const Series& c, std::int64_t i, FieldStatDomain d);
 bool is_bytes_key_type(TypeId t);
+/// Whether a value column of type `t` is text (the field's `field_is_str`).
+bool is_text_field_type(TypeId t);
 
 /// Reorder the groups of `st` so group i becomes old group perm[i].
 void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm);
@@ -109,6 +142,18 @@ std::size_t agg_udaf_group_bytes(dstd::Span<const AggSpec> specs);
 /// The bytes a group's growing sketches of `specs` take when their stores hold
 /// all their bins: 0 for specs that keep no growing sketch.
 std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs);
+
+/// How many group-bys began a fold in the fixed lanes since the process
+/// began. For tests.
+std::uint64_t agg_lane_starts();
+
+/// How many group-bys the packed driver folded since the process began. For
+/// tests.
+std::uint64_t agg_packed_runs();
+
+/// The pages the last packed fold could hold at once: its packers times its
+/// partitions. For tests.
+std::size_t agg_packed_pages();
 
 /// The copies of agg_group_bytes a group may hold while the state grows: its
 /// arrays keep up to twice the groups they hold, and they grow one at a time,
@@ -258,6 +303,60 @@ inline bool apos_better(ArgDir dir, std::uint8_t dom, std::uint64_t cand,
             return dir == ArgDir::Max ? a > b : a < b;
         }
     }
+}
+
+/// Three-way compare of integer bits `v` (domain 1 signed, 2 unsigned) with
+/// the number `d`, exact at any size.
+inline int apos_cmp_int(std::uint8_t dom, std::uint64_t v, double d) {
+    const double t = std::trunc(d);
+    if (dom == 1) {
+        if (d >= 9223372036854775808.0) return -1;
+        if (d < -9223372036854775808.0) return 1;
+        const auto i = std::bit_cast<std::int64_t>(v);
+        const auto ti = static_cast<std::int64_t>(t);
+        if (i != ti) return i < ti ? -1 : 1;
+    } else {
+        if (d >= 18446744073709551616.0) return -1;
+        if (d < 0.0) return 1;
+        const auto tu = static_cast<std::uint64_t>(t);
+        if (v != tu) return v < tu ? -1 : 1;
+    }
+    return t < d ? -1 : (t > d ? 1 : 0);
+}
+
+/// Whether ArgMax/ArgMin candidate `by` at row `row` beats the winner `cur`
+/// at row `cur_row`. A NaN loses to a number and a tie goes to the smaller
+/// row, so the winner does not depend on the order rows or partials arrive.
+inline bool arg_beats(ArgDir dir, double by, std::int64_t row, double cur,
+                      std::int64_t cur_row) {
+    if (by == cur || (std::isnan(by) && std::isnan(cur))) return row < cur_row;
+    if (std::isnan(by)) return false;
+    if (std::isnan(cur)) return true;
+    return dir == ArgDir::Max ? by > cur : by < cur;
+}
+
+/// @ref apos_better for a candidate of domain `cdom` against a winner of
+/// domain `dom`: two domains compare by value, and a tie keeps the winner.
+inline bool apos_beats(ArgDir dir, std::uint8_t cdom, std::uint64_t cand,
+                       std::uint8_t dom, std::uint64_t cur) {
+    if (cdom == dom) return apos_better(dir, dom, cand, cur);
+    int c = 0;
+    if (cdom == 3 || dom == 3) {
+        const std::uint64_t f = cdom == 3 ? cand : cur;
+        if (std::isnan(std::bit_cast<double>(f))) return dom == 3;
+        c = cdom == 3 ? -apos_cmp_int(dom, cur, std::bit_cast<double>(cand))
+                      : apos_cmp_int(cdom, cand, std::bit_cast<double>(cur));
+    } else {
+        // One signed and one unsigned: a negative is below every unsigned.
+        const auto sv = std::bit_cast<std::int64_t>(cdom == 1 ? cand : cur);
+        const std::uint64_t uv = cdom == 1 ? cur : cand;
+        const int su = sv < 0 ? -1
+                              : (static_cast<std::uint64_t>(sv) < uv
+                                     ? -1
+                                     : (static_cast<std::uint64_t>(sv) > uv));
+        c = cdom == 1 ? su : -su;
+    }
+    return dir == ArgDir::Max ? c > 0 : c < 0;
 }
 
 /// A bounded ordered-list slot's readout order: ascending `by` (Sorted,
@@ -554,8 +653,28 @@ class AggState : public dstd::HeapObject {
     dstd::Vector<std::uint32_t>
         light_off;  // field -> word offset in a group row
     std::size_t light_stride = 0;
+    // Field -> 1 once a value has the top bit of its integer domain (a
+    // negative Int64, a UInt64 past 2^63) that its light cells keep no word
+    // to show (see light_hides_top). light_stat shows it in the missing word.
+    dstd::Vector<char> light_top;
+    // Whether field f keeps a value but no light word that shows its top bit:
+    // the min of a signed field, the max of an unsigned one.
+    bool light_hides_top(std::size_t f) const {
+        const std::uint8_t m = light_mask[f];
+        if ((m & (LIGHT_SUM | LIGHT_MIN | LIGHT_MAX)) == 0) return false;
+        switch (field_domain[f]) {
+            case FieldStatDomain::I64:
+                return (m & LIGHT_MIN) == 0;
+            case FieldStatDomain::U64:
+                return (m & LIGHT_MAX) == 0;
+            case FieldStatDomain::F64:
+                return false;
+        }
+        return false;
+    }
     // The cell layout from the specs; the state must hold no group yet.
     void init_light() {
+        light_top.assign(nf, 0);
         light_mask.assign(nf, 0);
         for (std::size_t i = 0; i < specs.size(); ++i) {
             const int f = spec_field[i];
@@ -596,24 +715,6 @@ class AggState : public dstd::HeapObject {
         }
         light.clear();
     }
-    // The Kahan compensation of each float field a sum or mean reads, as
-    // pandas groupby keeps one: cell light_comp_slot[f] of a group's
-    // light_comp_n cells. It lives only while rows fold; FieldStat and the
-    // serialized state hold the sum alone.
-    static constexpr std::uint32_t NO_COMP = UINT32_MAX;
-    dstd::Vector<double> light_comp;
-    dstd::Vector<std::uint32_t> light_comp_slot;  // field -> cell or NO_COMP
-    std::size_t light_comp_n = 0;
-    // The compensated fields of a fresh light state, from their domains.
-    void init_light_comp(dstd::Span<const FieldStatDomain> domains) {
-        light_comp.clear();
-        light_comp_slot.assign(nf, NO_COMP);
-        light_comp_n = 0;
-        for (std::size_t f = 0; f < nf && f < domains.size(); ++f)
-            if (domains[f] == FieldStatDomain::F64 &&
-                (light_mask[f] & LIGHT_SUM) != 0)
-                light_comp_slot[f] = static_cast<std::uint32_t>(light_comp_n++);
-    }
     // Net wraps of an integer light sum by `light` index (FieldStat::ecarry),
     // present only once that sum wraps.
     dstd::HashMap<std::size_t, std::int64_t> light_carry;
@@ -625,6 +726,16 @@ class AggState : public dstd::HeapObject {
     dstd::Vector<std::int64_t> group_first_row;
     // Row index of row 0 of the batch being accumulated (agg_set_row_base).
     std::int64_t row_base = 0;
+    // Set once a batch starts before the one folded before it.
+    bool rows_back = false;
+    // What the cells of a float sum or mean can hold at most, as a chunk
+    // driver counts it (agg_accumulate_exact); a state that was merged or read
+    // back can hold any.
+    double float_bound = 0.0;
+    // The value columns of the float sums (agg_float_sum_columns), taken at the
+    // first fold so that a fold of one row does not list them again.
+    dstd::Vector<std::int32_t> float_cols;
+    bool float_cols_known = false;
     // When set, the original row of batch row i is row_ids[i] (a batch that
     // is a gather of rows, agg_set_row_ids); row_base is then not used.
     const std::int64_t* row_ids = nullptr;
@@ -638,7 +749,9 @@ class AggState : public dstd::HeapObject {
     // global row index seen for the group, so parallel-chunk merge order does
     // not matter. `fl_*_idx == -1` means no non-null value yet.
     bool has_fl = false;
-    dstd::Vector<char> field_is_str;        // field -> value column is String
+    dstd::Vector<char> field_is_str;  // field -> value column is String
+    // Per field, 1 when its text is JSON text (a column of text and numbers).
+    dstd::Vector<std::uint8_t> field_json;
     dstd::Vector<std::uint64_t> fl_first;   // fixed-width raw bits
     dstd::Vector<std::uint64_t> fl_last;
     dstd::Vector<dstd::String> fl_first_s;  // string values
@@ -659,10 +772,9 @@ class AggState : public dstd::HeapObject {
     // extreme `by` seen, and every spec bound to that slot keeps its own repr
     // of its own `value_col` at that same row. Sharing the slot is what makes N
     // specs naming one `by` column report one whole winning row. A tie on `by`
-    // is broken on the repr of the lowest-indexed spec bound to the slot and
-    // then adopted for the whole row, so the result is order-independent under
-    // parallel merge. `arg_by_col`/`arg_val_col` are raw indices into the
-    // `values` array passed to accumulate.
+    // goes to the smaller row id (`arg_row`), so partials merge in any order.
+    // `arg_by_col`/`arg_val_col` are raw indices into the `values` array passed
+    // to accumulate.
     bool has_arg = false;
     std::size_t n_arg = 0;                  // (by_col, direction) slots
     std::size_t n_arg_repr = 0;             // ArgMax/ArgMin specs
@@ -674,6 +786,7 @@ class AggState : public dstd::HeapObject {
     dstd::Vector<std::int32_t> arg_val_col;          // repr -> value_col
     dstd::Vector<double> arg_by;                     // groups * n_arg
     dstd::Vector<char> arg_has;                      // groups * n_arg
+    dstd::Vector<std::int64_t> arg_row;              // groups * n_arg
     dstd::Vector<dstd::String> arg_repr;             // groups * n_arg_repr
 
     // ArgMaxPos/ArgMinPos: a slot per spec. Per group and slot, `apos_dom` is 0
@@ -704,6 +817,7 @@ class AggState : public dstd::HeapObject {
     dstd::Vector<std::int32_t> bw_col;   // slot -> value_col
     dstd::Vector<AggOp> bw_op;           // slot -> operation
     dstd::Vector<TypeId> bw_type;        // slot -> column type, once seen
+    dstd::Vector<std::uint8_t> bw_sign;  // slot -> BW_* flags
     dstd::Vector<std::uint64_t> bw_acc;  // groups * n_bw
     dstd::Vector<std::uint8_t> bw_seen;  // groups * n_bw
 
@@ -794,7 +908,8 @@ class AggState : public dstd::HeapObject {
     dstd::Vector<DataType> set_elem_type;
     // Sorted once at finalize; a hash set takes the inserts.
     using StringSet = dstd::HashSet<dstd::String>;
-    dstd::Vector<StringSet> sets;  // groups * n_set
+    dstd::Vector<StringSet> sets;    // groups * n_set
+    dstd::Vector<RawForm> raw_form;  // value column -> form of its texts
 
     // Occupancy: one slot per distinct (ts col, dur col, occ_cell) triple (all
     // occupancy ops on the same inputs share one delta-map, mirroring the
@@ -1116,15 +1231,20 @@ class AggState : public dstd::HeapObject {
 
     /// Merge `o` into `id`'s light cell in group `g`, combining moments as
     /// FieldStat::merge does. `o`'s domain must be the one the name keeps.
-    void dyn_light_merge(std::int64_t g, std::uint32_t id, const FieldStat& o) {
-        if (o.n == 0) return;
+    /// False, with the cell unchanged, when the float sum passes the largest
+    /// double: a light cell has no room for the scaled part, so the caller
+    /// settles to full cells and merges there.
+    bool dyn_light_merge(std::int64_t g, std::uint32_t id, const FieldStat& o) {
+        if (o.n == 0) return true;
         std::uint64_t* cell = dyn_light_cell(g, id);
         FieldStat dst =
             light_words_stat(cell, 1, dyn_light_mask, DYN_LIGHT_PRESENT_BIT,
                              dyn_domain[static_cast<std::size_t>(id)]);
         dst.ecarry = dyn_light_carry_of(g, id);
         dst.merge(o);
+        if (dst.wide) return false;
         dyn_light_store(g, id, cell, dst);
+        return true;
     }
 
     /// Whether this state's light form can hold every cell `other` brings. A
@@ -1196,7 +1316,7 @@ class AggState : public dstd::HeapObject {
         }
         if (dyn_domain[static_cast<std::size_t>(id)] == FieldStatDomain::F64) {
             if ((mask & LIGHT_SUM) != 0)
-                cell[pos++] = std::bit_cast<std::uint64_t>(f.sum);
+                cell[pos++] = std::bit_cast<std::uint64_t>(f.total());
             if ((mask & LIGHT_MIN) != 0)
                 cell[pos++] = std::bit_cast<std::uint64_t>(f.min);
             if ((mask & LIGHT_MAX) != 0)
@@ -1254,6 +1374,16 @@ class AggState : public dstd::HeapObject {
         field_time_unit.assign(nf, TimeUnit::Micro);
         field_timezone.assign(nf, dstd::String());
         field_is_str.assign(nf, 0);
+        field_json.assign(nf, 0);
+        raw_form.clear();
+        for (const AggSpec& sp : specs) {
+            if (!agg_uses_raw_value(sp.op) || sp.op == AggOp::SketchQuantile ||
+                sp.value_col < 0)
+                continue;
+            const auto vc = static_cast<std::size_t>(sp.value_col);
+            if (vc >= raw_form.size()) raw_form.resize(vc + 1, RawForm::None);
+            raw_form[vc] = RawForm::Unknown;
+        }
         has_fl = false;
         for (const AggSpec& sp : specs)
             if (sp.op == AggOp::First || sp.op == AggOp::Last) has_fl = true;
@@ -1321,6 +1451,7 @@ class AggState : public dstd::HeapObject {
         bw_col.clear();
         bw_op.clear();
         bw_type.clear();
+        bw_sign.clear();
         n_bw = 0;
         for (std::size_t s = 0; s < specs.size(); ++s) {
             const AggSpec& sp = specs[s];
@@ -1329,6 +1460,7 @@ class AggState : public dstd::HeapObject {
             bw_col.push_back(sp.value_col);
             bw_op.push_back(sp.op);
             bw_type.push_back(TypeId::Unknown);
+            bw_sign.push_back(0);
         }
         has_bw = n_bw > 0;
 
@@ -1575,17 +1707,15 @@ class AggState : public dstd::HeapObject {
                 ikey_cols[k].reserve(h);
         }
         key_buckets.reserve(h);
-        if (light_on) {
+        if (light_on)
             light.reserve(h * light_stride);
-            light_comp.reserve(h * light_comp_n);
-        } else {
+        else
             fstats.reserve(h * nf);
-        }
         // Every array a group grows, so a table sized up front does not
         // double while it fills. A large slot, such as a sketch, is reserved
         // ahead only under a hard cap, where the table was admitted first: a
         // probe can foresee many more groups than come.
-        const bool all = memory::config().hard_cap != 0;
+        const bool all = memory::explicit_hard_cap() != 0;
         if (has_fl) {
             reserve_ahead(fl_first, h * nf, all);
             reserve_ahead(fl_last, h * nf, all);
@@ -1598,6 +1728,7 @@ class AggState : public dstd::HeapObject {
         if (has_arg) {
             reserve_ahead(arg_by, h * n_arg, all);
             reserve_ahead(arg_has, h * n_arg, all);
+            reserve_ahead(arg_row, h * n_arg, all);
             reserve_ahead(arg_repr, h * n_arg_repr, all);
         }
         if (has_apos) {
@@ -1632,13 +1763,10 @@ class AggState : public dstd::HeapObject {
     }
     void grow_group() {
         counts.push_back(0);
-        if (light_on) {
+        if (light_on)
             light.resize(light.size() + light_stride);
-            if (light_comp_n != 0)
-                light_comp.resize(light_comp.size() + light_comp_n, 0.0);
-        } else {
+        else
             fstats.resize(fstats.size() + nf);
-        }
         if (has_fl) {
             fl_first.resize(fl_first.size() + nf, 0);
             fl_last.resize(fl_last.size() + nf, 0);
@@ -1651,6 +1779,7 @@ class AggState : public dstd::HeapObject {
         if (has_arg) {
             arg_by.resize(arg_by.size() + n_arg, 0.0);
             arg_has.resize(arg_has.size() + n_arg, 0);
+            arg_row.resize(arg_row.size() + n_arg, 0);
             arg_repr.resize(arg_repr.size() + n_arg_repr);
         }
         if (has_apos) {
@@ -1687,25 +1816,57 @@ class AggState : public dstd::HeapObject {
         }
     }
     // The field stat of slot i (group * nf + field) from its light cells.
-    FieldStat light_stat(std::size_t i) const {
-        const std::size_t fld = i % nf;
+    DFTRACER_UTILS_ALWAYS_INLINE FieldStat light_stat(std::size_t i) const {
+        return light_stat_at(i / nf, i % nf);
+    }
+    // The same for field `fld` of group `g`, where a loop has both.
+    DFTRACER_UTILS_ALWAYS_INLINE FieldStat
+    light_stat_at(std::size_t g, std::size_t fld) const {
         FieldStat f = light_words_stat(
-            light.data() + (i / nf) * light_stride, light_off[fld],
-            light_mask[fld], static_cast<std::uint8_t>(fld), field_domain[fld]);
+            light.data() + g * light_stride, light_off[fld], light_mask[fld],
+            static_cast<std::uint8_t>(fld), field_domain[fld]);
         if (!light_carry.empty())
-            if (const auto it = light_carry.find(i); it != light_carry.end())
+            if (const auto it = light_carry.find(g * nf + fld);
+                it != light_carry.end())
                 f.ecarry = it->second;
-        if (light_comp_n != 0 && light_comp_slot[fld] != NO_COMP)
-            f.comp = light_comp[(i / nf) * light_comp_n + light_comp_slot[fld]];
+        if (f.n != 0 && fld < light_top.size() && light_top[fld] != 0) {
+            // A stand-in in the word the cells do not keep, which no
+            // reducer of the field reads.
+            if (field_domain[fld] == FieldStatDomain::I64) {
+                f.emin = -1;
+                f.min = -1.0;
+            } else {
+                f.emax = std::numeric_limits<std::int64_t>::min();
+                f.max = 9223372036854775808.0;
+            }
+        }
         return f;
+    }
+
+    /// How many values group `g` holds of field `fld` in the light form.
+    std::uint64_t light_count(std::size_t g, std::size_t fld) const {
+        const std::uint64_t* row = light.data() + g * light_stride;
+        return (light_mask[fld] & LIGHT_N) != 0 ? row[light_off[fld]]
+                                                : (row[0] >> fld) & 1;
+    }
+
+    /// The word of light `cell` (LIGHT_SUM, LIGHT_MIN or LIGHT_MAX) of field
+    /// `fld` in group `g`, which is 0 where the group holds no value. The
+    /// field must keep that cell.
+    std::uint64_t light_word(std::size_t g, std::size_t fld,
+                             std::uint8_t cell) const {
+        const std::uint8_t mask = light_mask[fld];
+        std::size_t pos = light_off[fld] + ((mask & LIGHT_N) != 0 ? 1 : 0);
+        if (cell != LIGHT_SUM && (mask & LIGHT_SUM) != 0) ++pos;
+        if (cell == LIGHT_MAX && (mask & LIGHT_MIN) != 0) ++pos;
+        return light[g * light_stride + pos];
     }
 
     // The stat a light row's cell holds. `bit` is the presence bit, the field's
     // index or the id word's bit for a dyn cell.
-    static FieldStat light_words_stat(const std::uint64_t* row,
-                                      std::uint32_t off, std::uint8_t mask,
-                                      std::uint8_t bit,
-                                      FieldStatDomain domain) {
+    DFTRACER_UTILS_ALWAYS_INLINE static FieldStat light_words_stat(
+        const std::uint64_t* row, std::uint32_t off, std::uint8_t mask,
+        std::uint8_t bit, FieldStatDomain domain) {
         const std::uint64_t* c = row + off;
         FieldStat f;
         std::size_t pos = 0;
@@ -1755,12 +1916,13 @@ class AggState : public dstd::HeapObject {
     // wraps), for a caller that merges groups in parallel and applies them
     // once the threads have joined.
     using LightCarries = dstd::Vector<dstd::Pair<std::size_t, std::int64_t>>;
-    // Writes `f`, a merge of slot i's stat, back into its light cells: the
-    // inverse of light_words_stat. The slot's domain does not change.
-    void light_store(std::size_t i, const FieldStat& f,
+    // Writes `f`, a merge of field `fld` of group `g`, back into its light
+    // cells: the inverse of light_words_stat. The slot's domain does not
+    // change.
+    void light_store(std::size_t g, std::size_t fld, const FieldStat& f,
                      std::int64_t carry_before, LightCarries* carries) {
-        const std::size_t fld = i % nf;
-        std::uint64_t* row = light.data() + (i / nf) * light_stride;
+        const std::size_t i = g * nf + fld;
+        std::uint64_t* row = light.data() + g * light_stride;
         const std::uint8_t mask = light_mask[fld];
         std::uint64_t* c = row + light_off[fld];
         if (fld < 64) row[0] |= std::uint64_t{1} << fld;
@@ -1769,7 +1931,7 @@ class AggState : public dstd::HeapObject {
         const bool exact = f.domain != FieldStatDomain::F64;
         if (mask & LIGHT_SUM)
             c[pos++] = exact ? std::bit_cast<std::uint64_t>(f.esum)
-                             : std::bit_cast<std::uint64_t>(f.sum);
+                             : std::bit_cast<std::uint64_t>(f.total());
         if (mask & LIGHT_MIN)
             c[pos++] = exact ? std::bit_cast<std::uint64_t>(f.emin)
                              : std::bit_cast<std::uint64_t>(f.min);
@@ -1781,8 +1943,6 @@ class AggState : public dstd::HeapObject {
             c[pos++] = std::bit_cast<std::uint64_t>(f.cmean);
             c[pos++] = std::bit_cast<std::uint64_t>(f.cm2);
         }
-        if (light_comp_n != 0 && light_comp_slot[fld] != NO_COMP)
-            light_comp[(i / nf) * light_comp_n + light_comp_slot[fld]] = f.comp;
         if (f.ecarry != carry_before) {
             if (carries)
                 carries->emplace_back(i, f.ecarry);
@@ -1799,22 +1959,22 @@ class AggState : public dstd::HeapObject {
                field_domain == other.field_domain;
     }
     // The field stat of slot i, wherever it is kept.
-    FieldStat field_stat(std::size_t i) const {
+    DFTRACER_UTILS_ALWAYS_INLINE FieldStat field_stat(std::size_t i) const {
         return light_on ? light_stat(i) : fstats[i];
     }
     void settle_light() {
         if (!light_on) return;
         dstd::Vector<FieldStat> settled_stats(ngroups() * nf);
-        for (std::size_t i = 0; i < settled_stats.size(); ++i)
-            settled_stats[i] = light_stat(i);
+        const auto groups = static_cast<std::size_t>(ngroups());
+        for (std::size_t g = 0; g < groups; ++g)
+            for (std::size_t fld = 0; fld < nf; ++fld)
+                settled_stats[g * nf + fld] = light_stat_at(g, fld);
         fstats = std::move(settled_stats);
         light_on = false;
+        light_top.clear();
         light_carry.clear();
         light.clear();
         dstd::shrink_to_fit(light);
-        light_comp.clear();
-        dstd::shrink_to_fit(light_comp);
-        light_comp_n = 0;
     }
 
     // Shared lookup for both live rows (get_int/get_str read a Series cell) and
@@ -1981,14 +2141,75 @@ class AggState : public dstd::HeapObject {
         }
     }
 
+    // Whether the light cells of field `fld` merge word to word: a float whose
+    // cells keep no moments, as the specs of most group-bys leave them.
+    bool light_merges_words(std::size_t fld) const {
+        return field_domain[fld] == FieldStatDomain::F64 &&
+               (light_mask[fld] & LIGHT_MOM) == 0;
+    }
+    // Merges the cells of field `fld` in the light row `from` into group
+    // `g`, to the words FieldStat::merge and light_store leave: a count adds, a
+    // sum adds, a minimum and a maximum skip a NaN. A sum of two finite cells
+    // that passes the largest double is inf, as total() reads it, unless
+    // `may_settle`: then nothing is changed and the result is false, so the
+    // caller keeps the two-part sum that only a field stat holds.
+    bool light_merge_words(std::size_t g, std::size_t fld,
+                           const std::uint64_t* from, bool may_settle) {
+        const std::uint8_t mask = light_mask[fld];
+        const std::uint32_t off = light_off[fld];
+        const bool counted = (mask & LIGHT_N) != 0;
+        const std::uint64_t incoming =
+            counted ? from[off] : (from[0] >> fld) & 1;
+        if (incoming == 0) return true;
+        std::uint64_t* row = light.data() + g * light_stride;
+        const std::uint64_t held = counted ? row[off] : (row[0] >> fld) & 1;
+        std::uint64_t* c = row + off;
+        const std::uint64_t* o = from + off;
+        if (held == 0) {
+            if (fld < 64) row[0] |= std::uint64_t{1} << fld;
+            for (std::size_t w = 0, words = light_words(mask); w < words; ++w)
+                c[w] = o[w];
+            return true;
+        }
+        const std::size_t sum_at = counted ? 1 : 0;
+        double sum = 0.0;
+        if (mask & LIGHT_SUM) {
+            const double a = std::bit_cast<double>(c[sum_at]);
+            const double b = std::bit_cast<double>(o[sum_at]);
+            sum = a + b;
+            if (may_settle && !std::isfinite(sum) && std::isfinite(a) &&
+                std::isfinite(b))
+                return false;
+        }
+        std::size_t pos = 0;
+        if (counted) {
+            c[0] += o[0];
+            pos = 1;
+        }
+        if (mask & LIGHT_SUM) c[pos++] = std::bit_cast<std::uint64_t>(sum);
+        if (mask & LIGHT_MIN) {
+            double m = std::bit_cast<double>(c[pos]);
+            fold_min(m, std::bit_cast<double>(o[pos]));
+            c[pos++] = std::bit_cast<std::uint64_t>(m);
+        }
+        if (mask & LIGHT_MAX) {
+            double m = std::bit_cast<double>(c[pos]);
+            fold_max(m, std::bit_cast<double>(o[pos]));
+            c[pos] = std::bit_cast<std::uint64_t>(m);
+        }
+        return true;
+    }
+
     // Merge group `j` of `other` into this state's group `g` (already located).
     // Shared by agg_merge (1:1 keys) and agg_regroup (projected keys); assumes
     // this state adopted `other`'s spec/field layout.
     /// `dyn_map` maps other's dyn ids to this state's. Null when the two
-    /// states share one name table.
+    /// states share one name table. `may_settle` lets a merge of light cells
+    /// that would pass the largest double leave the light form (so no other
+    /// thread may use the state), where a float sum is kept in two parts.
     void merge_group(std::int64_t g, const AggState& other, std::int64_t j,
                      const dstd::Vector<std::uint32_t>* dyn_map = nullptr,
-                     LightCarries* carries = nullptr) {
+                     LightCarries* carries = nullptr, bool may_settle = false) {
         const std::int64_t rows_before = counts[static_cast<std::size_t>(g)];
         if (has_apos && rows_before > 0 &&
             static_cast<std::size_t>(j) < other.group_first_row.size() &&
@@ -2009,30 +2230,51 @@ class AggState : public dstd::HeapObject {
         }
         const std::size_t db = static_cast<std::size_t>(g) * nf;
         const std::size_t sb = static_cast<std::size_t>(j) * nf;
+        std::size_t fi = 0;
         if (light_on) {
             // `other` matches this layout (light_matches): a cell is merged as
             // a field stat and written back, never held expanded.
-            for (std::size_t fj = 0; fj < nf; ++fj) {
-                const FieldStat o = other.light_stat(sb + fj);
+            for (; fi < nf; ++fi) {
+                if (light_merges_words(fi)) {
+                    if (light_merge_words(
+                            static_cast<std::size_t>(g), fi,
+                            other.light.data() + static_cast<std::size_t>(j) *
+                                                     other.light_stride,
+                            may_settle))
+                        continue;
+                    settle_light();
+                    break;
+                }
+                const FieldStat o =
+                    other.light_stat_at(static_cast<std::size_t>(j), fi);
                 if (o.n == 0) continue;
-                FieldStat f = light_stat(db + fj);
+                FieldStat f = light_stat_at(static_cast<std::size_t>(g), fi);
                 if (carries)
                     for (auto it = carries->rbegin(); it != carries->rend();
                          ++it)
-                        if (it->first == db + fj) {
+                        if (it->first == db + fi) {
                             f.ecarry = it->second;
                             break;
                         }
                 const std::int64_t carry_before = f.ecarry;
                 f.merge(o);
-                light_store(db + fj, f, carry_before, carries);
+                if (may_settle && f.wide) {
+                    settle_light();
+                    fstats[db + fi] = f;
+                    ++fi;
+                    break;
+                }
+                light_store(static_cast<std::size_t>(g), fi, f, carry_before,
+                            carries);
             }
-        } else {
-            for (std::size_t fj = 0; fj < nf; ++fj) {
+        }
+        if (!light_on) {
+            for (; fi < nf; ++fi) {
                 FieldStat unpacked;
-                fstats[db + fj].merge(
-                    other.light_on ? (unpacked = other.light_stat(sb + fj))
-                                   : other.fstats[sb + fj]);
+                fstats[db + fi].merge(
+                    other.light_on ? (unpacked = other.light_stat_at(
+                                          static_cast<std::size_t>(j), fi))
+                                   : other.fstats[sb + fi]);
             }
         }
         if (has_fl) {
@@ -2067,14 +2309,14 @@ class AggState : public dstd::HeapObject {
             for (std::size_t slot = 0; slot < n_arg; ++slot) {
                 if (!other.arg_has[sa + slot]) continue;
                 const dstd::Vector<int>& reprs = arg_slot_reprs[slot];
-                const bool adopt =
-                    !arg_has[da + slot] ||
-                    (arg_dir[slot] == ArgDir::Max
-                         ? other.arg_by[sa + slot] > arg_by[da + slot]
-                         : other.arg_by[sa + slot] < arg_by[da + slot]);
-                if (!adopt) continue;
+                if (arg_has[da + slot] &&
+                    !arg_beats(arg_dir[slot], other.arg_by[sa + slot],
+                               other.arg_row[sa + slot], arg_by[da + slot],
+                               arg_row[da + slot]))
+                    continue;
                 arg_by[da + slot] = other.arg_by[sa + slot];
                 arg_has[da + slot] = 1;
+                arg_row[da + slot] = other.arg_row[sa + slot];
                 for (int ri : reprs)
                     arg_repr[dr + static_cast<std::size_t>(ri)] =
                         other.arg_repr[sr + static_cast<std::size_t>(ri)];
@@ -2086,11 +2328,10 @@ class AggState : public dstd::HeapObject {
             for (std::size_t slot = 0; slot < n_apos; ++slot) {
                 const std::uint8_t dom = other.apos_dom[sa + slot];
                 if (dom == 0) continue;
-                const bool adopt = apos_dom[da + slot] == 0 ||
-                                   (apos_dom[da + slot] == dom &&
-                                    apos_better(apos_dir[slot], dom,
-                                                other.apos_bits[sa + slot],
-                                                apos_bits[da + slot]));
+                const bool adopt =
+                    apos_dom[da + slot] == 0 ||
+                    apos_beats(apos_dir[slot], dom, other.apos_bits[sa + slot],
+                               apos_dom[da + slot], apos_bits[da + slot]);
                 if (!adopt) continue;
                 apos_dom[da + slot] = dom;
                 apos_bits[da + slot] = other.apos_bits[sa + slot];
@@ -2189,19 +2430,12 @@ class AggState : public dstd::HeapObject {
             auto other_id = [&](std::uint32_t id) {
                 return dyn_map ? (*dyn_map)[static_cast<std::size_t>(id)] : id;
             };
-            if (dyn_light_on) {
-                other.dyn_each_cell(j,
-                                    [&](std::uint32_t id, const FieldStat& f) {
-                                        dyn_light_merge(g, other_id(id), f);
-                                    });
-            } else {
-                dstd::Vector<DynCell>& cells =
-                    dyn_fs[static_cast<std::size_t>(g)];
-                other.dyn_each_cell(
-                    j, [&](std::uint32_t id, const FieldStat& f) {
-                        dyn_cell_of(cells, other_id(id)).merge(f);
-                    });
-            }
+            other.dyn_each_cell(j, [&](std::uint32_t id, const FieldStat& f) {
+                if (dyn_light_on && dyn_light_merge(g, other_id(id), f)) return;
+                dyn_settle();
+                dyn_cell_of(dyn_fs[static_cast<std::size_t>(g)], other_id(id))
+                    .merge(f);
+            });
             if (dyn_has_sketch) {
                 dstd::Vector<DynSketchCell>& sk =
                     dyn_sketch[static_cast<std::size_t>(g)];
@@ -2212,17 +2446,48 @@ class AggState : public dstd::HeapObject {
         }
     }
 
+    // Take the forms the values of `other` gave its fields and slots.
+    void adopt_forms(const AggState& other) {
+        field_domain = other.field_domain;
+        field_type = other.field_type;
+        field_time_unit = other.field_time_unit;
+        field_timezone = other.field_timezone;
+        field_is_str = other.field_is_str;
+        field_json = other.field_json;
+        raw_form = other.raw_form;
+        bw_type = other.bw_type;
+        bw_sign = other.bw_sign;
+        set_elem_type = other.set_elem_type;
+    }
+
+    // Take the key forms of `other`, with no group yet.
+    void adopt_keys(const AggState& other) {
+        nkeys = other.nkeys;
+        key_is_bytes = other.key_is_bytes;
+        key_domain = other.key_domain;
+        key_type = other.key_type;
+        key_json = other.key_json;
+        key_time_unit = other.key_time_unit;
+        key_timezone = other.key_timezone;
+        key_byte_width = other.key_byte_width;
+        key_decimal_precision = other.key_decimal_precision;
+        key_decimal_scale = other.key_decimal_scale;
+        clear_keys();
+    }
+
+    void clear_keys() {
+        ikey_cols.assign(nkeys, {});
+        skey_cols.assign(nkeys, {});
+        nkey_cols.assign(nkeys, {});
+    }
+
     // Adopt `other`'s spec/field/layout metadata into an empty (uninited) state
     // without copying any group data. Shared by agg_merge and agg_regroup.
     void adopt_layout(const AggState& other) {
         specs = other.specs;
         spec_field = other.spec_field;
         field_vc = other.field_vc;
-        field_domain = other.field_domain;
-        field_type = other.field_type;
-        field_time_unit = other.field_time_unit;
-        field_timezone = other.field_timezone;
-        field_is_str = other.field_is_str;
+        adopt_forms(other);
         nf = other.nf;
         has_fl = other.has_fl;
         has_sketch = other.has_sketch;
@@ -2247,7 +2512,6 @@ class AggState : public dstd::HeapObject {
         spec_bw = other.spec_bw;
         bw_col = other.bw_col;
         bw_op = other.bw_op;
-        bw_type = other.bw_type;
         has_bitor = other.has_bitor;
         n_bitor = other.n_bitor;
         spec_bitor = other.spec_bitor;
@@ -2290,7 +2554,6 @@ class AggState : public dstd::HeapObject {
         n_set = other.n_set;
         spec_set = other.spec_set;
         set_val_col = other.set_val_col;
-        set_elem_type = other.set_elem_type;
         has_occ = other.has_occ;
         n_occ = other.n_occ;
         spec_occ = other.spec_occ;

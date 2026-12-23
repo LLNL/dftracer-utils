@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/dir.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -21,6 +22,30 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::store::detail;
 
 namespace {
+
+/// The calls of the store id API, by path. A path that does not open
+/// reads as no store.
+dstd::File dir_of(dstd::PathView path) {
+    auto opened = dstd::File::open(path, dstd::OpenOptions{});
+    return opened ? std::move(*opened) : dstd::File{};
+}
+
+StoreIdRead read_id(dstd::PathView path) {
+    const dstd::File dir = dir_of(path);
+    if (!dir.is_open()) return StoreIdRead{};
+    return read_store_id(dir);
+}
+
+std::uint64_t ensure_id(dstd::PathView path) {
+    const dstd::File dir = dir_of(path);
+    if (!dir.is_open()) return 0;
+    return ensure_store_id(dir);
+}
+
+std::uint64_t existing_id(dstd::PathView path) {
+    const StoreIdRead read = read_id(path);
+    return read.state == IdFile::Found ? read.id : 0;
+}
 
 dstd::Vector<dstd::String> names_in(const dstd::Path& dir) {
     dstd::Vector<dstd::String> names;
@@ -44,7 +69,7 @@ void check_one_store(const dstd::Path& dir, std::uint64_t id) {
         }
     }
     CHECK(marks == 1);
-    const StoreIdRead read = read_store_id(dir);
+    const StoreIdRead read = read_id(dir);
     CHECK(read.state == IdFile::Found);
     CHECK(read.id == id);
 }
@@ -59,7 +84,7 @@ dstd::Vector<std::uint64_t> race_in_threads(const dstd::Path& dir) {
         threads.emplace_back([&, t] {
             while (!go.load(std::memory_order_acquire)) {
             }
-            ids[static_cast<std::size_t>(t)] = ensure_store_id(dir);
+            ids[static_cast<std::size_t>(t)] = ensure_id(dir);
         });
     }
     go.store(true, std::memory_order_release);
@@ -89,7 +114,7 @@ TEST_CASE("processes and threads that make one store at once agree") {
             REQUIRE(children[c] >= 0);
             if (children[c] == 0) {
                 ::alarm(60);
-                const std::uint64_t id = ensure_store_id(dir.path());
+                const std::uint64_t id = ensure_id(dir.path());
                 const dstd::Path out =
                     dir.file(dstd::String("child") + dstd::to_string(c));
                 if (id == 0 || !dstd::fs::write_file(dstd::PathView(out),
@@ -129,10 +154,10 @@ TEST_CASE("a store.id that is not an id is replaced by a whole file") {
     REQUIRE(dstd::fs::write_file(dstd::PathView(dir.file("store.id")),
                                  "not an id at all")
                 .has_value());
-    const std::uint64_t id = ensure_store_id(dir.path());
+    const std::uint64_t id = ensure_id(dir.path());
     REQUIRE(id != 0);
     check_one_store(dir.path(), id);
-    CHECK(ensure_store_id(dir.path()) == id);
+    CHECK(ensure_id(dir.path()) == id);
 }
 
 TEST_CASE("a short store.id of a dead creator is waited for, then replaced") {
@@ -141,7 +166,7 @@ TEST_CASE("a short store.id of a dead creator is waited for, then replaced") {
                 .has_value());
     // The file is young, so the first call waits for its creator and gives up
     // when no creator finishes it.
-    const std::uint64_t id = ensure_store_id(dir.path());
+    const std::uint64_t id = ensure_id(dir.path());
     REQUIRE(id != 0);
     check_one_store(dir.path(), id);
 }
@@ -152,7 +177,7 @@ TEST_CASE("a store.id that is not the start of an id is invalid at once") {
         REQUIRE(dstd::fs::write_file(dstd::PathView(dir.file("store.id")), junk)
                     .has_value());
         const std::uint64_t started = dstd::steady_now_ns();
-        const StoreIdRead read = read_store_id(dir.path());
+        const StoreIdRead read = read_id(dir.path());
         const std::uint64_t waited = dstd::steady_now_ns() - started;
         CHECK(read.state == IdFile::Invalid);
         CHECK(waited < 500'000'000ULL);
@@ -169,7 +194,7 @@ TEST_CASE("a reader waits for a creator that is writing store.id") {
                              "00000000000000ab")
             .discard();
     });
-    const StoreIdRead read = read_store_id(dir.path());
+    const StoreIdRead read = read_id(dir.path());
     creator.join();
     CHECK(read.state == IdFile::Found);
     CHECK(read.id == 0xab);
@@ -178,10 +203,10 @@ TEST_CASE("a reader waits for a creator that is writing store.id") {
 TEST_CASE("a missing directory and a reader of an older store make no id") {
     dftu_utils_test::ScopedTestDir dir("store_id_none");
     const dstd::Path nowhere = dir.path() / "absent";
-    CHECK(ensure_store_id(nowhere) == 0);
-    CHECK(existing_store_id(dir.path()) == 0);
+    CHECK(ensure_id(nowhere) == 0);
+    CHECK(existing_id(dir.path()) == 0);
     CHECK(names_in(dir.path()).empty());
-    const std::uint64_t made = ensure_store_id(dir.path());
+    const std::uint64_t made = ensure_id(dir.path());
     CHECK(made != 0);
-    CHECK(existing_store_id(dir.path()) == made);
+    CHECK(existing_id(dir.path()) == made);
 }

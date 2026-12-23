@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
 
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -21,7 +22,8 @@ namespace dftu_utils_test {
 template <typename R>
 typename std::remove_cvref_t<R>::value_type ok(R&& result) {
     if (!result.has_value()) {
-        FAIL(result.error().format().c_str());
+        // As a string: doctest prints a const char* as a number.
+        FAIL(std::string(result.error().format().c_str()));
     }
     if constexpr (!std::is_void_v<
                       typename std::remove_cvref_t<R>::value_type>) {

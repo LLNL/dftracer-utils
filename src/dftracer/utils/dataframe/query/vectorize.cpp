@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
@@ -174,6 +175,7 @@ class Vectorizer {
         consumed = f.steps.size();
         const bool element = f.root == duql::FieldRoot::Element;
         dstd::String key = element ? "." : "";
+        dstd::String raw = key;
         dstd::Optional<std::size_t> best;
         if (element)
             if ((best = column(key))) consumed = 0;
@@ -181,14 +183,30 @@ class Vectorizer {
             const auto& s = f.steps[i];
             if (s.index) {
                 if (key.empty()) return dstd::nullopt;
-                key += dstd::fmt<"[{}]">(*s.index);
+                common::append_column_index(key, *s.index);
+                raw += dstd::fmt<"[{}]">(*s.index);
             } else {
-                if (i > 0) key += '.';
-                key += s.key;
+                if (i > 0) {
+                    key += '.';
+                    raw += '.';
+                }
+                common::append_column_key(key, s.key);
+                raw += s.key;
             }
-            auto c = column(key);
+            // A list element frame holds raw member names only.
+            auto c = element && raw != key ? dstd::Optional<std::size_t>{}
+                                           : column(key);
             if (!c && !element && args_fallback_)
                 c = column(dstd::fmt<"args.{}">(key));
+            // A plain frame names a column by its raw name, such as size[B].
+            // A raw name with a backslash may spell another key's column name
+            // (the escape text of a NUL against a NUL key), so only a list
+            // element frame, which holds raw member names, tries it.
+            const bool try_raw =
+                raw != key && (element || raw.find('\\') == dstd::String::npos);
+            if (!c && try_raw) c = column(raw);
+            if (!c && try_raw && !element && args_fallback_)
+                c = column(dstd::fmt<"args.{}">(raw));
             if (c) {
                 best = c;
                 consumed = i + 1;
@@ -1100,8 +1118,15 @@ dstd::Result<dataframe::Series> quantify(
             owned.push_back(std::move(field));
         }
     dstd::Vector<dstd::String> read;
-    for_each_term_field(*q.cond,
-                        [&](const duql::TField& f) { read.push_back(f.base); });
+    // A plain frame column can be named by its raw name, as field_column
+    // finds it.
+    for_each_term_field(*q.cond, [&](const duql::TField& f) {
+        read.push_back(f.base);
+        if (f.base.find('\\') == dstd::String::npos) return;
+        dstd::String raw = common::decode_column_key(f.base, false);
+        if (raw.find('\\') == dstd::String::npos)
+            read.push_back(std::move(raw));
+    });
     auto reads = [&](const VectorColumn& c) {
         if (c.quant || c.lookup || c.call) return true;
         for (const auto& b : read)

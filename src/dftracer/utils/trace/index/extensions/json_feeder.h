@@ -29,6 +29,8 @@ class JsonFeeder {
         BloomCore::ChunkDimensionStats stats;
         dstd::HashSet<std::uint32_t> values;
         bool overflow = false;
+        /// The last event that counted the key, so an event counts once.
+        std::uint64_t stamp = 0;
     };
     using AutoChunk = dstd::HashMap<std::uint32_t, AutoField>;
 

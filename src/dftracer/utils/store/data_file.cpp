@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -26,6 +27,7 @@
 #include <dftracer/utils/store/scope_directory.h>
 #include <dftracer/utils/store/scope_filter.h>
 #include <dftracer/utils/store/varint.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -446,61 +448,182 @@ dstd::String data_file_name(dstd::StringView host, std::uint32_t pid,
     return out;
 }
 
-dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::PathView from,
-                                                         dstd::PathView to) {
-    const auto io_error = [](dstd::StringView what, dstd::StringView path,
-                             dstd::StringView cause) {
-        return dstd::Unexpected<dstd::Error>(
-            dstd::Error::from_format<"{}{}: {}">(dstd::Condition::Io, what,
-                                                 path, cause));
-    };
-    const auto made = dstd::fs::create_directories(to);
-    if (!made.has_value()) {
-        return io_error("store: cannot create the directory ", to.str(),
-                        made.error().message());
-    }
+namespace {
 
+#if DFTRACER_UTILS_TEST_PROBES
+/// True when the countdown `left` reaches this call, from 1.
+bool counted_down(std::atomic<std::uint32_t>& left) {
+    std::uint32_t now = left.load();
+    while (now != 0 && !left.compare_exchange_weak(now, now - 1)) {
+    }
+    return now == 1;
+}
+#endif
+
+/// Moves the file `name` of `from` to the same name in `to`, never over an
+/// entry there: a rename that does not replace, else a hard link and an
+/// unlink of the source, else Unsupported.
+dstd::Expected<void, dstd::Error> move_data_file(const dstd::Dir& from,
+                                                 const dstd::Dir& to,
+                                                 dstd::StringView name) {
+    const auto there = [&] {
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error(dstd::Condition::Io, dstd::fmt<"{} is there">(name)));
+    };
+    int support = 0;
+#if DFTRACER_UTILS_TEST_PROBES
+    support = g_data_move_support.load();
+#endif
+    auto renamed =
+        support == 0
+            ? from.rename_no_replace(name, to, name)
+            : dstd::Expected<bool, dstd::Error>(dstd::Unexpected<dstd::Error>(
+                  dstd::Error(dstd::Condition::Unsupported, "simulated")));
+    if (renamed.has_value()) {
+        if (!*renamed) return there();
+        return {};
+    }
+    if (!renamed.error().is(dstd::Condition::Unsupported)) {
+        return dstd::Unexpected<dstd::Error>(renamed.error());
+    }
+    // A hard link refuses any entry at the name, a dangling symlink too.
+    auto linked =
+        support < 2
+            ? from.link(name, to, name)
+            : dstd::Expected<bool, dstd::Error>(dstd::Unexpected<dstd::Error>(
+                  dstd::Error(dstd::Condition::Unsupported, "simulated")));
+    if (!linked.has_value()) {
+        return dstd::Unexpected<dstd::Error>(linked.error());
+    }
+    if (!*linked) return there();
+    if (auto unlinked = from.unlink(name); !unlinked) {
+        // The file keeps its old name too; the new one goes again.
+        to.unlink(name).discard();
+        return dstd::Unexpected<dstd::Error>(unlinked.error());
+    }
+    return {};
+}
+
+}  // namespace
+
+dstd::Expected<dstd::Vector<dstd::String>, dstd::Error> list_data_files(
+    const dstd::Dir& dir, dstd::PathView shown) {
+    const auto list_error = [&](dstd::StringView cause) {
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error::from_format<"store: cannot list the directory {}: {}">(
+                dstd::Condition::Io, shown.str(), cause));
+    };
     dstd::Vector<dstd::String> names;
-    const auto dir = dstd::Dir::open(from);
-    if (!dir) {
-        return io_error("store: cannot list the directory ", from.str(),
-                        dir.error().message());
-    }
-    auto listing = dir->entries();
-    if (!listing) {
-        return io_error("store: cannot list the directory ", from.str(),
-                        listing.error().message());
-    }
+    auto listing = dir.entries();
+    if (!listing) return list_error(listing.error().message());
     for (const dstd::DirEntry& entry : *listing) {
         dstd::fs::FileKind kind = entry.kind;
         if (kind == dstd::fs::FileKind::Symlink ||
             kind == dstd::fs::FileKind::Unknown) {
-            const auto found = dir->stat(entry.name);
+            const auto found = dir.stat(entry.name);
             if (!found) continue;
             kind = found->kind;
         }
         if (kind != dstd::fs::FileKind::File) continue;
         const dstd::StringView name = entry.name;
         if (name.size() <= DATA_FILE_SUFFIX.size()) continue;
-        if (!name.ends_with(DATA_FILE_SUFFIX)) {
-            continue;
-        }
+        if (!name.ends_with(DATA_FILE_SUFFIX)) continue;
         names.emplace_back(name);
     }
     if (listing->error() != 0) {
-        return io_error("store: cannot list the directory ", from.str(),
-                        std::strerror(listing->error()));
+        const auto what =
+            dstd::fmt<"store: cannot list the directory {}">(shown.str());
+        return dstd::Unexpected<dstd::Error>(dstd::Error::from_format<"{}">(
+            dstd::Condition::Io,
+            dstd::internal::errno_error(listing->error(), what).message()));
     }
     std::sort(names.begin(), names.end());
+    return names;
+}
+
+dstd::Expected<void, dstd::Error> refuse_shared_names(
+    dstd::PathView from_shown, const dstd::Dir& to, dstd::PathView to_shown,
+    dstd::Span<const dstd::String> names) {
+    // The check does not follow a symlink, so a dangling one counts.
+    for (const dstd::String& name : names) {
+        const auto there = to.lstat(name);
+        if (!there.has_value() &&
+            !there.error().is(dstd::Condition::NotFound)) {
+            return dstd::Unexpected<dstd::Error>(
+                dstd::Error::from_format<"store: cannot check {}: {}">(
+                    dstd::Condition::Io, (to_shown / name).str(),
+                    there.error().message()));
+        }
+        if (there.has_value()) {
+            return dstd::Unexpected<dstd::Error>(
+                dstd::Error::from_format<"store: {} and {} both have the data "
+                                         "file {}; nothing moved">(
+                    dstd::Condition::InvalidArgument, from_shown.str(),
+                    to_shown.str(), name));
+        }
+    }
+    return {};
+}
+
+dstd::Expected<std::size_t, dstd::Error> move_data_files(
+    const dstd::Dir& from, dstd::PathView from_shown, const dstd::Dir& to,
+    dstd::PathView to_shown, dstd::Span<const dstd::String> names,
+    dstd::Vector<dstd::String>* moved) {
+    const auto io_error = [](dstd::StringView what, dstd::StringView path,
+                             dstd::StringView cause) {
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error::from_format<"{}{}: {}">(dstd::Condition::Io, what,
+                                                 path, cause));
+    };
+    // A name in both roots is refused before any move.
+    if (auto shared = refuse_shared_names(from_shown, to, to_shown, names);
+        !shared) {
+        return dstd::Unexpected<dstd::Error>(shared.error());
+    }
+#if DFTRACER_UTILS_TEST_PROBES
+    if (auto* probe = g_data_move_probe.load()) probe();
+#endif
 
     for (const dstd::String& name : names) {
-        const dstd::Path src = from / name;
-        const auto moved = dstd::fs::rename(src, to / name);
-        if (!moved)
-            return io_error("store: cannot move ", src.str(),
-                            moved.error().message());
+#if DFTRACER_UTILS_TEST_PROBES
+        if (counted_down(g_fail_data_move)) {
+            return io_error("store: cannot move ", (from_shown / name).str(),
+                            "test failure");
+        }
+#endif
+        const auto renamed = move_data_file(from, to, name);
+        if (!renamed) {
+            return io_error("store: cannot move ", (from_shown / name).str(),
+                            renamed.error().message());
+        }
+        if (moved != nullptr) moved->push_back(name);
     }
     return names.size();
+}
+
+dstd::Expected<void, dstd::Error> return_data_files(
+    const dstd::Dir& from, dstd::PathView from_shown, const dstd::Dir& to,
+    dstd::PathView to_shown, dstd::Span<const dstd::String> names) {
+    dstd::String stayed;
+    for (std::size_t i = names.size(); i > 0; --i) {
+        const dstd::String& name = names[i - 1];
+        dstd::Expected<void, dstd::Error> back{};
+#if DFTRACER_UTILS_TEST_PROBES
+        if (counted_down(g_fail_undo_move)) {
+            back = dstd::Unexpected<dstd::Error>(
+                dstd::Error(dstd::Condition::Io, "test failure"));
+        }
+#endif
+        if (back) back = move_data_file(to, from, name);
+        if (!back) {
+            if (!stayed.empty()) stayed.append("; ");
+            stayed.append(dstd::fmt<"{}: {}">(name, back.error().message()));
+        }
+    }
+    if (stayed.empty()) return {};
+    return dstd::Unexpected<dstd::Error>(
+        dstd::Error::from_format<"store: data files of {} stayed in {}: {}">(
+            dstd::Condition::Io, from_shown.str(), to_shown.str(), stayed));
 }
 
 namespace {
@@ -510,8 +633,17 @@ constexpr std::size_t SUMMARY_ENTRY_HEADER_BYTES = 12;
 
 dstd::Path summary_path(dstd::PathView dir) { return dir / SUMMARY_FILE_NAME; }
 
-void append_summary(dstd::PathView data_path, std::uint64_t needed_bytes,
-                    std::uint64_t sequence, const RecordItems& footer) {
+/// The file `name` of the open directory `dir`, opened to read.
+dstd::Expected<dstd::File, dstd::Error> open_in(const dstd::Dir& dir,
+                                                dstd::StringView name) {
+    auto fd = dir.open_file(name, O_RDONLY);
+    if (!fd) return dstd::Unexpected<dstd::Error>(fd.error());
+    return dstd::File::from_native_handle(fd->release());
+}
+
+void append_summary(const dstd::File& dir, dstd::PathView data_path,
+                    std::uint64_t needed_bytes, std::uint64_t sequence,
+                    const RecordItems& footer) {
     const dstd::StringView name = data_path.filename();
     dstd::Vector<std::uint8_t> payload;
     dstd::append_u32_le(payload, static_cast<std::uint32_t>(name.size()));
@@ -527,9 +659,23 @@ void append_summary(dstd::PathView data_path, std::uint64_t needed_bytes,
     dstd::append_u32_le(entry, static_cast<std::uint32_t>(payload.size()));
     dstd::append_u32_le(entry, crc32(0, payload.data(), payload.size()));
     entry.insert(entry.end(), payload.begin(), payload.end());
-    const dstd::Path path = summary_path(data_path.parent());
-    auto file = dstd::File::open(path, {.access = dstd::Access::Append,
-                                        .creation = dstd::Creation::IfNeeded});
+    // In the directory the data file was made in: a removed one takes no
+    // new name, and another one at its path never gets this entry. macOS
+    // can fail concurrent creates of one name by openat with ENOENT, so a
+    // directory that still has links gets more tries.
+    constexpr int SUMMARY_OPEN_TRIES = 16;
+    dstd::Expected<dstd::File, dstd::Error> file = dstd::File::open_at(
+        dir, SUMMARY_FILE_NAME,
+        {.access = dstd::Access::Append, .creation = dstd::Creation::IfNeeded});
+    for (int tries = 1; !file && tries < SUMMARY_OPEN_TRIES &&
+                        file.error().is(dstd::Condition::NotFound);
+         ++tries) {
+        const auto links = dir.link_count();
+        if (!links.has_value() || *links == 0) break;
+        file = dstd::File::open_at(dir, SUMMARY_FILE_NAME,
+                                   {.access = dstd::Access::Append,
+                                    .creation = dstd::Creation::IfNeeded});
+    }
     if (!file) return;
     // One write, so writers that close at once append whole entries.
     file->append(
@@ -540,10 +686,10 @@ void append_summary(dstd::PathView data_path, std::uint64_t needed_bytes,
 }  // namespace
 
 dstd::Expected<dstd::Vector<SummaryEntry>, dstd::Error> read_summary(
-    dstd::PathView dir) {
+    dstd::PathView dir, const dstd::Dir* base) {
     dstd::Vector<SummaryEntry> entries;
-    const dstd::Path path = summary_path(dir);
-    auto file = dstd::File::open(path, {});
+    auto file = base == nullptr ? dstd::File::open(summary_path(dir), {})
+                                : open_in(*base, SUMMARY_FILE_NAME);
     if (!file) {
         if (file.error().is(dstd::Condition::NotFound)) return entries;
         return io_error();
@@ -595,19 +741,28 @@ dstd::Expected<dstd::Vector<SummaryEntry>, dstd::Error> read_summary(
 
 dstd::Expected<DataFileWriter, dstd::Error> DataFileWriter::create(
     dstd::Path path, std::uint32_t extent_size, dstd::StringView host,
-    dstd::StringView label) {
+    dstd::StringView label, const dstd::File* dir) {
     if (extent_size < FILE_HEADER_BYTES ||
         extent_size % FILE_HEADER_BYTES != 0) {
         return invalid_error();
     }
     if (host.size() > 255 || label.size() > 255) return invalid_error();
 
-    auto file = dstd::File::open(path, {.access = dstd::Access::Write,
-                                        .creation = dstd::Creation::OnlyIfNew});
+    auto held = dir != nullptr
+                    ? dstd::File::open_at(*dir, ".", dstd::OpenOptions{})
+                    : dstd::File::open(path.view().parent().empty()
+                                           ? dstd::PathView(".")
+                                           : path.view().parent(),
+                                       dstd::OpenOptions{});
+    if (!held) return io_error();
+    auto file = dstd::File::open_at(
+        *held, path.view().filename(),
+        {.access = dstd::Access::Write, .creation = dstd::Creation::OnlyIfNew});
     if (!file) return io_error();
 
     DataFileWriter writer;
     writer.fd_ = std::move(*file);
+    writer.dir_ = std::move(*held);
     writer.path_ = std::move(path);
     writer.extent_size_ = extent_size;
     writer.host_.assign(host.data(), host.size());
@@ -623,6 +778,7 @@ dstd::Expected<DataFileWriter, dstd::Error> DataFileWriter::create(
 
 DataFileWriter::DataFileWriter(DataFileWriter&& other) noexcept
     : fd_(std::move(other.fd_)),
+      dir_(std::move(other.dir_)),
       path_(std::move(other.path_)),
       extent_size_(other.extent_size_),
       next_offset_(other.next_offset_.load(std::memory_order_relaxed)),
@@ -646,6 +802,7 @@ DataFileWriter::DataFileWriter(DataFileWriter&& other) noexcept
 DataFileWriter& DataFileWriter::operator=(DataFileWriter&& other) noexcept {
     if (this == &other) return *this;
     fd_ = std::move(other.fd_);
+    dir_ = std::move(other.dir_);
     path_ = std::move(other.path_);
     extent_size_ = other.extent_size_;
     next_offset_.store(other.next_offset_.load(std::memory_order_relaxed),
@@ -1173,13 +1330,27 @@ dstd::Expected<void, dstd::Error> DataFileWriter::write_record(
     return {};
 }
 
-dstd::Expected<void, dstd::Error> DataFileWriter::commit() {
+dstd::Expected<void, dstd::Error> DataFileWriter::commit(
+    std::uint64_t unsynced) {
     if (latched()) return dstd::Unexpected<dstd::Error>(latched_result());
     if (closed_.load(std::memory_order_acquire)) return invalid_error();
     const bool checkpoint = (last_sequence_ + 1) % CHECKPOINT_INTERVAL == 0;
-    auto record = checkpoint ? write_record(RecordKind::Commit,
-                                            items_with_pending_extents())
-                             : write_record(RecordKind::Commit, pending_items_);
+    dstd::Expected<void, dstd::Error> record;
+    if (checkpoint) {
+        RecordItems items = items_with_pending_extents();
+        // A reader trusts a synced commit without reading its record.
+        const std::uint64_t synced_through =
+            unsynced < last_sequence_ ? last_sequence_ - unsynced : 0;
+        for (RecordItem& item : items) {
+            auto* summary = dstd::get_if<CommitRefItem>(&item);
+            if (summary != nullptr && summary->sequence > synced_through) {
+                summary->synced = 0;
+            }
+        }
+        record = write_record(RecordKind::Commit, items);
+    } else {
+        record = write_record(RecordKind::Commit, pending_items_);
+    }
     if (!record) return record;
     for (const RecordItem& item : pending_items_) {
         if (const auto* extent = std::get_if<ExtentRefItem>(&item)) {
@@ -1196,6 +1367,22 @@ dstd::Expected<void, dstd::Error> DataFileWriter::commit() {
 dstd::Expected<void, dstd::Error> DataFileWriter::close() {
     if (latched()) return dstd::Unexpected<dstd::Error>(latched_result());
     if (closed_.load(std::memory_order_acquire)) return {};
+    auto blocks = close_blocks();
+    if (!blocks) return blocks;
+    auto footer = close_footer();
+    if (!footer) {
+        fd_.close().discard();
+        dir_.close().discard();
+        closed_.store(true, std::memory_order_release);
+        return footer;
+    }
+    close_release();
+    return {};
+}
+
+dstd::Expected<void, dstd::Error> DataFileWriter::close_blocks() {
+    if (latched()) return dstd::Unexpected<dstd::Error>(latched_result());
+    if (closed_.load(std::memory_order_acquire)) return invalid_error();
     const RecordItems items = items_with_pending_extents();
     // The range is taken only if no write took the end of the file meanwhile.
     dstd::Vector<std::uint8_t> blocks;
@@ -1232,12 +1419,24 @@ dstd::Expected<void, dstd::Error> DataFileWriter::close() {
     }
     // The items block holds every other item again, and only a full open reads
     // it.
-    RecordItems footer;
+    ClosePlan plan;
     for (const RecordItem& item : items) {
-        if (std::holds_alternative<NamespaceItem>(item)) footer.push_back(item);
+        if (std::holds_alternative<NamespaceItem>(item)) {
+            plan.footer.push_back(item);
+        }
     }
-    footer.push_back(dstd::make_shared<FileTail>(std::move(*tail)));
-    auto record = write_record(RecordKind::Footer, footer);
+    plan.footer.push_back(dstd::make_shared<FileTail>(std::move(*tail)));
+    plan.end = base + blocks.size();
+    close_plan_ = std::move(plan);
+    return {};
+}
+
+dstd::Expected<void, dstd::Error> DataFileWriter::close_footer() {
+    if (latched()) return dstd::Unexpected<dstd::Error>(latched_result());
+    if (closed_.load(std::memory_order_acquire) || !close_plan_) {
+        return invalid_error();
+    }
+    auto record = write_record(RecordKind::Footer, close_plan_->footer);
     if (!record) return record;
 
     const std::uint64_t trailer_offset =
@@ -1259,12 +1458,24 @@ dstd::Expected<void, dstd::Error> DataFileWriter::close() {
     // No sync after the footer: a footer lost to a crash leaves a file that
     // reads as not closed, whose commits are checked whole.
     auto header = write_header();
-    fd_.close().discard();
-    closed_.store(true, std::memory_order_release);
     if (!header) return header;
     // A failed append only leaves the file for readers to open as before.
-    append_summary(path_, base + blocks.size(), last_sequence_, footer);
+    append_summary(dir_, path_, close_plan_->end, last_sequence_,
+                   close_plan_->footer);
     return {};
+}
+
+void DataFileWriter::close_release() {
+    if (closed_.exchange(true, std::memory_order_acq_rel)) return;
+    fd_.close().discard();
+    dir_.close().discard();
+    close_plan_.reset();
+}
+
+dstd::Expected<void, dstd::Error> DataFileWriter::abandon() {
+    if (closed_.exchange(true, std::memory_order_acq_rel)) return {};
+    dir_.close().discard();
+    return fd_.close();
 }
 
 dstd::Expected<void, dstd::Error> DataFileWriter::sync_data() {
@@ -1277,8 +1488,9 @@ dstd::Expected<void, dstd::Error> DataFileWriter::sync_data() {
 }
 
 dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
-    dstd::Path path, FooterItems footer) {
-    auto opened = dstd::File::open(path, {});
+    dstd::Path path, FooterItems footer, const dstd::Dir* base) {
+    auto opened = base == nullptr ? dstd::File::open(path, {})
+                                  : open_in(*base, path.view().filename());
     if (!opened) return io_error();
     auto size = opened->size();
     if (!size) return io_error();
@@ -1294,7 +1506,7 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
     reader.opened_.store(true, std::memory_order_relaxed);
     const dstd::File& file = reader.file_;
     reader.file_size_ = file_size;
-    if (*direct) {
+    if (*direct && base == nullptr) {
         reader.path_ = std::move(path);
         reader.direct_ = dstd::make_unique<DirectReads>();
     }
@@ -1568,6 +1780,7 @@ DataFileReader::DataFileReader(DataFileReader&& other) noexcept
       records_read_(other.records_read_),
       index_(std::move(other.index_)),
       path_(std::move(other.path_)),
+      base_(std::move(other.base_)),
       open_mutex_(std::move(other.open_mutex_)),
       direct_(std::move(other.direct_)) {}
 
@@ -1580,6 +1793,7 @@ DataFileReader& DataFileReader::operator=(DataFileReader&& other) noexcept {
     records_read_ = other.records_read_;
     index_ = std::move(other.index_);
     path_ = std::move(other.path_);
+    base_ = std::move(other.base_);
     open_mutex_ = std::move(other.open_mutex_);
     direct_ = std::move(other.direct_);
     return *this;
@@ -1594,7 +1808,8 @@ dstd::Expected<const dstd::File*, dstd::Error> DataFileReader::descriptor()
     }
     std::lock_guard<std::mutex> locked(*open_mutex_);
     if (opened_.load(std::memory_order_acquire)) return &file_;
-    auto opened = dstd::File::open(path_, {});
+    auto opened = base_ ? open_in(*base_, path_.view().filename())
+                        : dstd::File::open(path_, {});
     if (!opened) return io_error();
     auto size = opened->size();
     if (!size) return io_error();
@@ -1606,7 +1821,8 @@ dstd::Expected<const dstd::File*, dstd::Error> DataFileReader::descriptor()
 }
 
 dstd::Expected<DataFileReader, dstd::Error> DataFileReader::from_summary(
-    dstd::Path path, const SummaryEntry& entry) {
+    dstd::Path path, const SummaryEntry& entry,
+    dstd::SharedPtr<const dstd::Dir> base) {
     DataFileReader reader;
     reader.file_size_ = entry.needed_bytes;
     reader.path_ = std::move(path);
@@ -1614,7 +1830,8 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::from_summary(
     auto direct = direct_reads_wanted();
     if (!direct.has_value())
         return dstd::Unexpected<dstd::Error>(direct.error());
-    if (*direct) reader.direct_ = dstd::make_unique<DirectReads>();
+    if (*direct && !base) reader.direct_ = dstd::make_unique<DirectReads>();
+    reader.base_ = std::move(base);
     auto applied =
         reader.apply_footer(entry.footer, entry.sequence, entry.needed_bytes);
     if (!applied.has_value())

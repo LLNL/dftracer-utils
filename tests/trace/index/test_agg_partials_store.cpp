@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -16,6 +17,8 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/store/store.h>
+#include <dftracer/utils/trace/index/build/aggregation_run.h>
+#include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
@@ -23,7 +26,6 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_fold.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
@@ -33,6 +35,7 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/index/build_batch_helpers.h>
 #include <trace/index/trace_index_helpers.h>
 #include <unistd.h>
 
@@ -125,9 +128,26 @@ trace::index::FileRef file_of(const trace::index::Snapshot& snapshot,
     return std::move(*file);
 }
 
-dstd::Result<Stored> try_read_partials(
-    const trace::index::Snapshot& snapshot, const trace::index::FileRef& file,
-    const schemas::dft::agg::AggInternTable& dictionary) {
+// The text of each dictionary id of one file. An id it lacks gives no text.
+class FileTexts {
+   public:
+    FileTexts(const trace::index::Snapshot& snapshot,
+              const trace::index::FileRef& file) {
+        dftu_utils_test::ok(trace::index::agg_file_texts(snapshot, file, ids_));
+    }
+
+    dstd::String operator()(std::uint32_t id) const {
+        const auto at = ids_.find(id);
+        return at == ids_.end() ? dstd::String() : at->second;
+    }
+
+   private:
+    dstd::HashMap<std::uint32_t, dstd::String> ids_;
+};
+
+dstd::Result<Stored> try_read_partials(const trace::index::Snapshot& snapshot,
+                                       const trace::index::FileRef& file) {
+    const FileTexts text(snapshot, file);
     Stored out;
     auto walked = trace::index::for_each_agg_partial(
         snapshot, file,
@@ -139,8 +159,7 @@ dstd::Result<Stored> try_read_partials(
             auto p = schemas::dft::agg::AggPartial::deserialize(
                 dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));
             REQUIRE(p.has_value());
-            const Key key{dstd::String(dictionary.intern.resolve(cat)),
-                          dstd::String(dictionary.intern.resolve(name))};
+            const Key key{text(cat), text(name)};
             out.merged.try_emplace(key).first->second.merge(*p);
             return true;
         });
@@ -149,9 +168,8 @@ dstd::Result<Stored> try_read_partials(
 }
 
 Stored read_partials(const trace::index::Snapshot& snapshot,
-                     const trace::index::FileRef& file,
-                     const schemas::dft::agg::AggInternTable& dictionary) {
-    return dftu_utils_test::ok(try_read_partials(snapshot, file, dictionary));
+                     const trace::index::FileRef& file) {
+    return dftu_utils_test::ok(try_read_partials(snapshot, file));
 }
 
 // A sketch answers near the rank, within its relative accuracy.
@@ -191,11 +209,7 @@ dstd::Map<dstd::String, dstd::String> agg_rows(dstd::PathView file,
         trace::internal::determine_index_path(file, index_dir);
     const auto snapshot = open_index(index_path);
     const auto stored_file = file_of(snapshot, file);
-    auto dictionary = schemas::dft::agg::make_intern_table();
-    dftu_utils_test::ok(trace::index::agg_dictionary(snapshot, *dictionary));
-    const auto text = [&](std::uint32_t id) {
-        return dstd::String(dictionary->intern.resolve(id));
-    };
+    const FileTexts text(snapshot, stored_file);
     dstd::Map<dstd::String, dstd::String> rows;
     dftu_utils_test::ok(trace::index::for_each_agg_partial(
         snapshot, stored_file,
@@ -284,11 +298,8 @@ dstd::Vector<std::size_t> partial_counts(dstd::PathView index_path,
                                          bool require_positive) {
     dstd::Vector<std::size_t> counts;
     const auto snapshot = open_index(index_path);
-    auto dictionary = schemas::dft::agg::make_intern_table();
-    dftu_utils_test::ok(trace::index::agg_dictionary(snapshot, *dictionary));
     for (const auto& f : files) {
-        counts.push_back(
-            read_partials(snapshot, file_of(snapshot, f), *dictionary).count);
+        counts.push_back(read_partials(snapshot, file_of(snapshot, f)).count);
         if (require_positive) REQUIRE(counts.back() > 0);
     }
     return counts;
@@ -316,11 +327,9 @@ struct BuiltFiles {
 void expect_partial_counts(const trace::index::Snapshot& snapshot,
                            dstd::Span<const dstd::Path> files,
                            dstd::Span<const std::size_t> want) {
-    auto dictionary = schemas::dft::agg::make_intern_table();
-    dftu_utils_test::ok(trace::index::agg_dictionary(snapshot, *dictionary));
     for (std::size_t i = 0; i < files.size(); ++i)
-        CHECK(read_partials(snapshot, file_of(snapshot, files[i]), *dictionary)
-                  .count == want[i]);
+        CHECK(read_partials(snapshot, file_of(snapshot, files[i])).count ==
+              want[i]);
 }
 
 // Stores `value` under the raw `key` in the `ext` namespace of `file`, as the
@@ -351,6 +360,95 @@ void put_raw_record(dstd::PathView index_path, dstd::PathView file_path,
     REQUIRE(default_runtime().submit(store->flush()).get().has_value());
 }
 
+schemas::dft::agg::AggregationConfig interval_config(std::uint64_t us) {
+    schemas::dft::agg::AggregationConfig config;
+    config.time_interval_us = us;
+    config.compute_percentiles = true;
+    return config;
+}
+
+void build_with(dstd::PathView file, dstd::PathView index_dir,
+                const schemas::dft::agg::AggregationConfig& config) {
+    auto with = options(index_dir);
+    with.aggregation = config;
+    dftu_utils_test::ok(
+        dftu_utils_test::ok(
+            Indexer::open({dstd::String(file.str())}, std::move(with)))
+            .build());
+}
+
+struct Tiers {
+    bool bloom = true;
+    bool aggregation = true;
+};
+
+/// One batch build of `file`, which takes no lock on the index.
+void build_batch_of(dstd::PathView file, dstd::PathView index_dir,
+                    Tiers tiers = {}) {
+    const dstd::Path files[] = {dstd::Path(file)};
+    const auto result = build_batch_helpers::run_batch_build(
+        2, "agg-batch", files, index_dir,
+        [&](trace::index::build::IndexBuildBatchConfig& config) {
+            config.checkpoint_size = CHECKPOINT_SIZE;
+            config.build_bloom = tiers.bloom;
+            if (tiers.aggregation)
+                config.agg_fold_factory =
+                    dftu_utils_test::ok(
+                        trace::index::build::start_aggregation(
+                            trace::internal::determine_index_path(file,
+                                                                  index_dir),
+                            interval_config(INTERVAL_US)))
+                        .factory;
+        });
+    REQUIRE(result.results.size() == 1);
+    CHECK_MESSAGE(result.failed == 0, result.results[0].error_message);
+}
+
+void append_bytes_of(dstd::PathView file, dstd::PathView tail) {
+    const auto added = dftu_utils_test::ok(dstd::fs::read_file(tail));
+    REQUIRE(dstd::fs::append_file(file, added));
+}
+
+std::size_t span_count_of(dstd::PathView file, dstd::PathView index_dir) {
+    const auto snapshot =
+        open_index(trace::internal::determine_index_path(file, index_dir));
+    return dftu_utils_test::ok(
+               trace::index::spans(snapshot, file_of(snapshot, file)))
+        .size();
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// Puts `next` in the place of `file` and indexes it once, while a build of the
+/// old `file` is parsed and not yet written.
+struct SecondBuild {
+    static inline dstd::Path file;
+    static inline dstd::Path next;
+    static inline dstd::Path index_dir;
+    static inline std::atomic<int> fired{0};
+
+    static void probe() {
+        if (fired.fetch_add(1) != 0) return;
+        // The build blocks on its runtime, so it runs off the workers.
+        dstd::Thread([] {
+            REQUIRE(dstd::fs::rename(next, file).has_value());
+            build_batch_of(file, index_dir);
+        }).join();
+    }
+
+    static void run(dstd::PathView at, dstd::PathView other, dstd::PathView dir,
+                    Tiers first) {
+        file = dstd::Path(at);
+        next = dstd::Path(other);
+        index_dir = dstd::Path(dir);
+        fired = 0;
+        trace::index::build::g_before_write_probe.store(&probe);
+        build_batch_of(file, index_dir, first);
+        trace::index::build::g_before_write_probe.store(nullptr);
+        CHECK(fired >= 2);
+    }
+};
+#endif
+
 }  // namespace
 
 TEST_SUITE("AggPartialsStore") {
@@ -368,9 +466,6 @@ TEST_SUITE("AggPartialsStore") {
         const auto index_path =
             trace::internal::determine_index_path(files[0], index_dir.str());
         const auto snapshot = open_index(index_path);
-        auto dictionary = schemas::dft::agg::make_intern_table();
-        dftu_utils_test::ok(
-            trace::index::agg_dictionary(snapshot, *dictionary));
 
         dstd::Map<Key, schemas::dft::agg::AggPartial> all;
         std::size_t stored = 0;
@@ -382,7 +477,7 @@ TEST_SUITE("AggPartialsStore") {
                                      .size();
             REQUIRE(members > 1);
 
-            const auto file = read_partials(snapshot, stored_file, *dictionary);
+            const auto file = read_partials(snapshot, stored_file);
             CHECK(file.count > 0);
             CHECK(file.chunks.size() <= members);
             CHECK(file.count <= members * file.merged.size());
@@ -445,9 +540,7 @@ TEST_SUITE("AggPartialsStore") {
             trace::internal::determine_index_path(gz, index_dir.str());
         const auto snapshot = open_index(index_path);
         const auto file = file_of(snapshot, gz);
-        auto dictionary = schemas::dft::agg::make_intern_table();
-        dftu_utils_test::ok(
-            trace::index::agg_dictionary(snapshot, *dictionary));
+        const FileTexts hash_of(snapshot, file);
         dstd::Map<dstd::String, std::uint64_t> got;
         dstd::Map<dstd::String, std::uint64_t> got_dur;
         dstd::Set<std::uint32_t> chunks;
@@ -461,7 +554,7 @@ TEST_SUITE("AggPartialsStore") {
                 const dstd::String name =
                     file_id == trace::index::store::layout::agg_kind::NO_FILE
                         ? dstd::String()
-                        : dstd::String(dictionary->intern.resolve(file_id));
+                        : hash_of(file_id);
                 auto p = schemas::dft::agg::AggPartial::deserialize(
                     dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));
                 REQUIRE(p.has_value());
@@ -578,12 +671,8 @@ TEST_SUITE("AggPartialsStore") {
         }
         {
             const auto snapshot = open_index(index_path);
-            auto dictionary = schemas::dft::agg::make_intern_table();
-            dftu_utils_test::ok(
-                trace::index::agg_dictionary(snapshot, *dictionary));
             for (const auto& f : files)
-                CHECK(read_partials(snapshot, file_of(snapshot, f), *dictionary)
-                          .count == 0);
+                CHECK(read_partials(snapshot, file_of(snapshot, f)).count == 0);
         }
 
         build_seconds(files, index_dir);
@@ -622,11 +711,7 @@ TEST_SUITE("AggPartialsStore") {
             const auto snapshot = open_index(index_path);
             CHECK_FALSE(dftu_utils_test::ok(
                 schemas::dft::agg::tier::read_config(snapshot)));
-            auto dictionary = schemas::dft::agg::make_intern_table();
-            dftu_utils_test::ok(
-                trace::index::agg_dictionary(snapshot, *dictionary));
-            CHECK_FALSE(try_read_partials(snapshot, file_of(snapshot, files[0]),
-                                          *dictionary)
+            CHECK_FALSE(try_read_partials(snapshot, file_of(snapshot, files[0]))
                             .has_value());
         }
 
@@ -732,15 +817,107 @@ TEST_SUITE("AggPartialsStore") {
         const auto stored = file_of(snapshot, file);
         const auto span_count =
             dftu_utils_test::ok(trace::index::spans(snapshot, stored)).size();
-        auto dictionary = schemas::dft::agg::make_intern_table();
-        dftu_utils_test::ok(
-            trace::index::agg_dictionary(snapshot, *dictionary));
-        const auto partials = read_partials(snapshot, stored, *dictionary);
+        const auto partials = read_partials(snapshot, stored);
         REQUIRE(!partials.chunks.empty());
         CHECK(*partials.chunks.rbegin() < span_count);
         check_rows(agg_rows(file, index_dir.str()),
                    agg_rows(file, fresh.str()));
     }
+
+    TEST_CASE("a grown file with no current rows is built whole") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Path file = write_trace(env.dir(), 0, durations);
+        const dstd::Path tail = write_trace(env.dir(), 1, durations);
+        const auto index_dir = index_dir_of(env);
+        const auto config = interval_config(INTERVAL_US);
+        SUBCASE("another interval") {
+            build_with(file, index_dir, interval_config(5 * INTERVAL_US));
+        }
+        SUBCASE("no aggregation") {
+            build_batch_of(file, index_dir, {true, false});
+        }
+        SUBCASE("cleared aggregation") {
+            build_with(file, index_dir, config);
+            auto index = dftu_utils_test::ok(trace::index::Index::open(
+                trace::internal::determine_index_path(file, index_dir)));
+            const dstd::String logical = fileio::get_logical_path(file);
+            const dstd::StringView names[] = {logical};
+            dftu_utils_test::ok(
+                schemas::dft::agg::tier::clear_files(index, names));
+        }
+        append_bytes_of(file, tail);
+        build_with(file, index_dir, config);
+        const dstd::Path fresh = env.dir() / "fresh";
+        build_with(file, fresh, config);
+        check_rows(agg_rows(file, index_dir), agg_rows(file, fresh));
+    }
+
+    TEST_CASE("a grown file with no pruning tier gets one of every chunk") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Path file = write_trace(env.dir(), 0, durations);
+        const dstd::Path tail = write_trace(env.dir(), 1, durations);
+        const auto index_dir = index_dir_of(env);
+        build_batch_of(file, index_dir, {false, true});
+        append_bytes_of(file, tail);
+        build_batch_of(file, index_dir);
+        const auto snapshot =
+            open_index(trace::internal::determine_index_path(file, index_dir));
+        const auto stats = dftu_utils_test::ok(
+            trace::index::chunk_stats(snapshot, file_of(snapshot, file)));
+        CHECK(stats.size() == span_count_of(file, index_dir));
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("two builds of one new file leave the rows of the last one") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Path file = write_trace(env.dir(), 0, durations);
+        const dstd::Path next = write_trace(env.dir(), 1, durations, 300);
+        const auto index_dir = index_dir_of(env);
+        const dstd::Path alone = env.dir() / "alone";
+        build_batch_of(file, alone, {false, true});
+        const auto want = agg_rows(file, alone);
+        const std::size_t spans = span_count_of(file, alone);
+
+        SecondBuild::run(file, next, index_dir, {false, true});
+        check_rows(agg_rows(file, index_dir), want);
+        CHECK(span_count_of(file, index_dir) == spans);
+        const auto snapshot =
+            open_index(trace::internal::determine_index_path(file, index_dir));
+        // The chunks it describes are gone.
+        CHECK_FALSE(trace::index::extension_state(
+                        snapshot, file_of(snapshot, file),
+                        trace::index::store::IndexExtension::Stats)
+                        .has_value());
+    }
+
+    TEST_CASE("two builds of one grown file leave the rows of a fresh build") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Path file = write_trace(env.dir(), 0, durations);
+        const dstd::Path one = write_trace(env.dir(), 1, durations);
+        const dstd::Path two = write_trace(env.dir(), 2, durations, 300);
+        const auto index_dir = index_dir_of(env);
+        build_batch_of(file, index_dir);
+        const dstd::Path next = env.dir() / "next.pfw.gz";
+        REQUIRE(dstd::fs::copy_file(file, next, dstd::fs::CopyMode::Overwrite)
+                    .has_value());
+        SUBCASE("the second build sees more members") {
+            append_bytes_of(next, one);
+        }
+        SUBCASE("the second build sees other members") {}
+        append_bytes_of(next, two);
+        append_bytes_of(file, one);
+
+        SecondBuild::run(file, next, index_dir, {});
+        const dstd::Path fresh = env.dir() / "fresh";
+        build_batch_of(file, fresh);
+        check_rows(agg_rows(file, index_dir), agg_rows(file, fresh));
+        CHECK(span_count_of(file, index_dir) == span_count_of(file, fresh));
+    }
+#endif
 
     // A build killed after it staged rows of a changed file leaves each file
     // with its old rows or its new rows whole, and the next build ends well.
@@ -812,10 +989,7 @@ TEST_SUITE("AggPartialsStore") {
             target.build("unused.pfw.gz", trace::index::SourceStat{1, 1, 1}));
         dstd::StringIntern intern;
         schemas::dft::agg::AggregationFold fold(
-            intern,
-            schemas::dft::agg::intern_for_index(
-                index_path.str(), dftu_utils_test::ok(target.generation())),
-            schemas::dft::agg::standard_aggregation_config());
-        dftu_utils_test::ok(fold.write(build));
+            intern, schemas::dft::agg::standard_aggregation_config());
+        fold.write(build);
     }
 }

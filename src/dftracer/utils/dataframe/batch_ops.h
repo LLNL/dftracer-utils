@@ -189,17 +189,6 @@ dstd::Result<DataFrame> group_by(const DataFrame& b, dstd::StringView key,
 dstd::Result<DataFrame> group_by(const DataFrame& b,
                                  dstd::Span<const dstd::String> keys,
                                  dstd::Span<const GroupAgg> aggs);
-/// group_by over the rows where column `x` compares true to `rhs`, in one
-/// pass (@ref group_agg_where). Nullopt when the frame does not fit; an
-/// OutOfMemory error when no memory is left for the fold.
-dstd::Result<dstd::Optional<DataFrame>> group_by_where(
-    const DataFrame& b, dstd::Span<const dstd::String> keys,
-    dstd::Span<const GroupAgg> aggs, std::int32_t x, CmpOp op, Scalar rhs);
-/// group_by over the rows where `keep` is true, read in place. Nullopt when
-/// the frame does not fit; the caller then filters and groups.
-dstd::Result<dstd::Optional<DataFrame>> group_by_kept(
-    const DataFrame& b, dstd::Span<const dstd::String> keys,
-    dstd::Span<const GroupAgg> aggs, const Series& keep);
 
 /// Int32 column (length num_rows): the part in [0, n_parts) each row lands in
 /// under a stable hash of the `keys` columns (rows with equal keys share a
@@ -261,7 +250,7 @@ dstd::Result<DataFrame> drop_nans(const DataFrame& b);
 dstd::Result<DataFrame> fill_nan(const DataFrame& b, dftu_scalar value);
 
 /// Distinct ROWS (keep first), hashing all columns as the composite key, or
-/// only the `subset` columns (empty = all). `drop_duplicates` is an alias.
+/// only the `subset` columns (empty = all).
 /// A NotFound error for a subset name the frame lacks, an InvalidArgument
 /// error for a column type with no per-row value to key on.
 dstd::Result<DataFrame> unique(const DataFrame& b,

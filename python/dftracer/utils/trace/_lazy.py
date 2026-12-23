@@ -19,7 +19,11 @@ from .. import dftracer_utils_ext as _ext
 from .._agg import (
     AggTuple,
 )
-from .._dataframe import DataFrame, JoinHow, WindowSpec
+from .._dataframe import (
+    DataFrame,
+    JoinHow,
+    WindowSpec,
+)
 from .._expr import (
     Agg,
     Expr,
@@ -74,20 +78,6 @@ class LazyOps(_ext.TraceViewer):
         over the index column or ``on``, each aggregate call one streaming
         ``group_by_dynamic`` over the time-sorted plan."""
         return self.lazy().resample(rule, on, unit)
-
-    @property
-    def dtypes(self) -> list[DType]:
-        """The dtypes of :attr:`schema`, in column order."""
-        return self.lazy().dtypes
-
-    @property
-    def width(self) -> int:
-        """The number of output columns (see :attr:`columns`)."""
-        return self.lazy().width
-
-    def collect_schema(self) -> dict[str, DType]:
-        """:attr:`schema` (polars ``collect_schema``)."""
-        return self.lazy().collect_schema()
 
     def clone(self) -> LazyFrame:
         """This plan itself (plans are immutable)."""
@@ -270,7 +260,8 @@ class LazyOps(_ext.TraceViewer):
 
     def filter_mask(self, mask: Series) -> LazyFrame:
         """Keep rows where the precomputed Bool ``mask`` is true, aligned by
-        position to this frame's rows."""
+        position to this frame's rows. A mask with rows that is not Bool raises
+        ``TypeError`` here; one of another length raises when the plan runs."""
         return self.lazy().filter_mask(mask)
 
     def reverse(self) -> LazyFrame:
@@ -339,8 +330,17 @@ class LazyOps(_ext.TraceViewer):
 
     def unique(self, subset: str | Sequence[str] | None = None) -> LazyFrame:
         """Distinct rows, first occurrence, in original order, keyed on every
-        column or on ``subset`` (``drop_duplicates`` is the pandas name)."""
+        column (the index columns included) or on ``subset``. The pandas
+        :meth:`drop_duplicates` leaves the index columns out of the key."""
         return self.lazy().unique(subset)
+
+    def drop_duplicates(self, subset: str | Sequence[str] | None = None) -> LazyFrame:
+        """The pandas ``drop_duplicates``: distinct rows keyed on ``subset`` or,
+        with none, on every column that is not an index column (the columns a
+        scan returns beyond its schema included), keeping the first
+        occurrence and the index with its row. :meth:`unique` keys on every
+        column, the index columns included."""
+        return self.lazy().drop_duplicates(subset)
 
     def sample(self, n: int, seed: int = 0) -> LazyFrame:
         """A deterministic ``n``-row sample."""

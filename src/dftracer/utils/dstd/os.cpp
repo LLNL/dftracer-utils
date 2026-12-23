@@ -29,6 +29,14 @@ std::uint64_t mtime_nanoseconds(const struct stat& info) noexcept {
            static_cast<std::uint64_t>(time.tv_nsec);
 }
 
+// strerror_r returns the text in glibc and a status in POSIX.
+[[maybe_unused]] StringView error_text(StringView text, StringView) {
+    return text;
+}
+[[maybe_unused]] StringView error_text(int status, StringView buffer) {
+    return status == 0 ? buffer : StringView("unknown error");
+}
+
 }  // namespace
 
 fs::FileStat make_file_stat(const struct stat& info) noexcept {
@@ -49,8 +57,12 @@ Condition condition_from_errno(int error) noexcept {
     }
     if (error == ENOSPC || error == EDQUOT) return Condition::NoSpace;
     if (error == ENOMEM) return Condition::OutOfMemory;
-    if (error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS)
-        return Condition::Unsupported;
+    if (error == ENOTSUP || error == ENOSYS) return Condition::Unsupported;
+#if ENOTSUP != EOPNOTSUPP
+    if (error == EOPNOTSUPP) return Condition::Unsupported;
+#endif
+    // The lock table is full for now; a later try can work.
+    if (error == ENOLCK) return Condition::Timeout;
     return Condition::Io;
 }
 
@@ -59,9 +71,16 @@ String make_message(StringView first, StringView second, StringView text) {
     return fmt<"{} -> {}: {}">(first, second, text);
 }
 
+String errno_text(int error) {
+    char buffer[256] = {};
+    // The call fills the buffer, so its result comes before the view of it.
+    const auto result = ::strerror_r(error, buffer, sizeof(buffer));
+    return String(error_text(result, buffer));
+}
+
 Error errno_error(int error, StringView first, StringView second) {
     return Error(condition_from_errno(error),
-                 make_message(first, second, std::strerror(error)));
+                 make_message(first, second, errno_text(error)));
 }
 
 Error unlink_failed(File file, StringView path, int error) {

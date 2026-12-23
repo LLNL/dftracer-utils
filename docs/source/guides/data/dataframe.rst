@@ -234,7 +234,7 @@ Drop or fill nulls, deduplicate, or change the frame's shape.
 
          clean = df.drop_nulls()                     # also drop_nans()
          filled = df.fill_null(0)                    # also fill_nan(0)
-         distinct = df.unique()                      # drop_duplicates() is an alias
+         distinct = df.unique()                      # drop_duplicates() skips the index columns
          dup_mask = df.is_duplicated()                # also is_unique(); a Series
          long = df.unpivot(id_vars=["cat"], value_vars=["p50", "p99"])  # melt() is an alias
          rows = df.explode("args")                    # a List column, one row per element
