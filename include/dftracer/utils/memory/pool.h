@@ -33,7 +33,8 @@ enum class PoolKind : std::uint8_t {
 
 enum class Status : std::uint8_t {
     Ok,
-    /// Holders were asked for bytes that are not free yet.
+    /// Holders were asked for bytes that are not free yet, or other
+    /// reservations and blocks hold the cap room. A release can end it.
     Pending,
     OverBudget,
     OverCap,
@@ -207,7 +208,8 @@ class Pool {
 
     std::atomic<std::ptrdiff_t> live_{0};
     std::atomic<std::ptrdiff_t> blocks_{0};
-    std::atomic<std::ptrdiff_t> reserved_{0};
+    // Bit 63 is a non-root pool's lock; the bits below are its reserved total.
+    std::atomic<std::size_t> reserved_{0};
     std::atomic<std::ptrdiff_t> charged_{0};
     std::atomic<std::ptrdiff_t> peak_{0};
     std::atomic<std::ptrdiff_t> exported_{0};

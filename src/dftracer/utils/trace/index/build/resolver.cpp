@@ -72,11 +72,11 @@ struct ResolveGroupOutput {
     dstd::Path index_path;
 };
 
-// The file's copy of `ext` was built, and with `params_hash`.
+// The file's copy of `ext` is current for it, and built with `params_hash`.
 bool ready_with_params(const Snapshot& snapshot, const FileRef& file,
                        IndexExtension ext, std::uint64_t params_hash) {
-    const auto state = trace::index::extension_state(snapshot, file, ext);
-    return state && state->ready && state->params_hash == params_hash;
+    return snapshot.extension(file, ext, params_hash) ==
+           trace::index::Freshness::Current;
 }
 
 // Whether the file's rows are in the tier, built with `params_hash`.
@@ -444,6 +444,26 @@ dstd::Result<ResolveGroupOutput> resolve_group_sync(ResolveGroupInput input) {
 }
 
 }  // namespace
+
+dstd::Result<bool> can_append(const Snapshot& snapshot, const FileRef& file,
+                              const ChunkTiers& tiers) {
+    if (!trace::index::extension_current(snapshot, file,
+                                         IndexExtension::Members))
+        return false;
+    const auto decoded = schema_current(snapshot, file, tiers.schema->id);
+    if (!decoded.has_value() || !*decoded) return decoded;
+    if (tiers.aggregation && !agg_current(snapshot, file, *tiers.aggregation))
+        return false;
+    if (!tiers.bloom_config) return true;
+    const auto stale =
+        stale_tier(snapshot, file, tiers.bloom_config, tiers.schema);
+    if (!stale) return stale.error();
+    return std::none_of(
+        std::begin(trace::index::store::ALL_EXTENSIONS),
+        std::end(trace::index::store::ALL_EXTENSIONS), [&](IndexExtension ext) {
+            return ext != IndexExtension::Catalog && stale->has(ext);
+        });
+}
 
 dstd::Vector<runtime::fs::FoundFile> scanned_entries(
     const ResolverResult& result) {

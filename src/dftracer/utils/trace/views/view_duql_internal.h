@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_VIEWS_VIEW_DUQL_INTERNAL_H
 #define DFTRACER_UTILS_TRACE_VIEWS_VIEW_DUQL_INTERNAL_H
 
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -105,16 +106,10 @@ inline const duql::TField* whole_field(const duql::TermRef& t) {
 // without a negative index.
 const duql::TField* array_field(const duql::Term& t);
 
-// `a[0].b` as the dotted path `a.0.b` the index catalog records.
+// `a[0].b` as the dotted path `a.0.b` the index catalog records, with
+// the escapes of a quoted key read back.
 inline dstd::String dotted(dstd::StringView path) {
-    dstd::String out;
-    for (const char c : path) {
-        if (c == '[')
-            out += '.';
-        else if (c != ']')
-            out += c;
-    }
-    return out;
+    return common::decode_column_key(path, true);
 }
 
 dstd::String number_text(double v);
@@ -126,10 +121,12 @@ dstd::String pivot_name(const duql::TConst& c);
 // The fields a pipeline reads from records, and those it reads as arrays.
 // `closed`: a later stage sets the output columns (group, agg, select, pivot,
 // distinct keys) and no earlier stage compares whole rows, so the scan need
-// read only `fields`.
+// read only `fields`. `scalars`: the fields only group aggregates that skip a
+// list or object value read, each whole.
 struct Reads {
     dstd::Vector<dstd::String> fields;
     dstd::Vector<dstd::String> arrays;
+    dstd::Vector<dstd::String> scalars;
     bool closed = false;
 };
 
@@ -388,6 +385,9 @@ class Applier {
     dstd::Optional<duql::PipelineBucket> bucket_;
     dstd::Vector<dstd::String> fields_;
     dstd::Vector<dstd::String> arrays_;
+    dstd::Vector<dstd::String> scalars_;
+    // Named scan columns that read a list or object value as null.
+    dstd::Vector<dstd::String> scalar_reads_;
     bool closed_ = false;
     dstd::Vector<dstd::String> extras_;
     dstd::Optional<dstd::HashMap<dstd::String, dataframe::TypeId>> index_types_;
@@ -414,8 +414,14 @@ class Applier {
     dstd::Optional<dataframe::query::VectorColumn> scan_column(
         dstd::StringView base);
 
-    // Whether the index lists field `f`, or a path under it.
-    bool indexed(dstd::StringView f);
+    // Whether the index lists field `f`, or a path under it; with `args`
+    // false, only at the root and not as its args twin.
+    bool indexed(dstd::StringView f, bool args = true);
+
+    // The type of bare field `f` the root also holds, read root value first:
+    // the root type, or Unknown when its args twin has another, so the data
+    // decides.
+    dataframe::TypeId root_first_type(dstd::StringView f);
 
     void leave_scan(dstd::StringView stage);
 
@@ -423,7 +429,8 @@ class Applier {
     // reads beyond the columns become columns of the scan without narrowing
     // it, as a full index would declare them. Only for plain paths, on a view
     // that still reads raw events.
-    bool name_paths(dstd::Span<const dstd::String> read);
+    bool name_paths(dstd::Span<const dstd::String> read,
+                    dstd::Vector<dstd::String> scalar);
 
     dstd::Vector<dstd::String> names() const;
 
@@ -661,9 +668,16 @@ class Applier {
     Status window_framed(WindowPasses& p, WinSpec s,
                          const duql::PipelineWinCall& c);
     // The input column of call number `i`: the condition's 1 or null for a
-    // count_if, else the column of `arg`, computed when it is not one.
+    // count_if, else the column of `arg`, computed when it is not one. With
+    // `skip_nested`, a list or struct column reads as nulls, since an
+    // aggregate skips a list or object value.
     dstd::Result<dstd::String> call_input(bool count_if, duql::TermRef arg,
-                                          dstd::StringView text, std::size_t i);
+                                          dstd::StringView text, std::size_t i,
+                                          bool skip_nested = false);
+    // The column `out`: `in`, or nulls in a batch where `in` holds lists or
+    // objects. A column of unknown type learns its type from each batch.
+    void skip_nested_rows(dstd::StringView in, dstd::String out,
+                          dstd::StringView text);
     // An argmax or argmin over its frame, which also reads the `by` column.
     Status window_arg(WindowPasses& p, const duql::PipelineWinCall& c,
                       std::size_t i, dstd::StringView in);

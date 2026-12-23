@@ -147,6 +147,10 @@ std::uint64_t cache_max_bytes() {
         DEFAULT_CACHE_MAX_BYTES);
 }
 
+/// Tries of CacheStore::open to replace a retained handle whose root is gone,
+/// before it gives up.
+constexpr int STALE_REOPENS = 4;
+
 bool CacheStore::exists(dstd::PathView path) {
     const auto found = dstd::fs::exists(store_dir(path));
     return found.has_value() && *found;
@@ -159,33 +163,58 @@ dstd::SharedPtr<CacheStore> CacheStore::open(dstd::PathView path, Mode mode) {
     } else if (!exists(path)) {
         return nullptr;
     }
+    // The map lock is never held across a close or an open: both can block
+    // the worker, and a cache open queued behind it on a one-worker pool
+    // would then wait on the map lock with the only run slot.
+    CacheRoots& all = cache_roots();
     dstd::Optional<store::Store> store;
-    {
-        CacheRoots& all = cache_roots();
-        std::lock_guard<std::mutex> lock(all.mutex);
-        auto held = all.roots.find(path.str());
-        // A folder removed since this process wrote it gets a new writer,
-        // so later writes do not land in a data file that is gone.
-        if (held != all.roots.end() && !exists(path)) {
-            const auto closed = wait(held->second.close());
+    // A retained handle whose root was removed or replaced since this process
+    // wrote it is let go, so later writes do not land in a data file that is
+    // gone. A handle that another opener put in is checked the same way.
+    for (int attempt = 0; attempt < STALE_REOPENS && !store; ++attempt) {
+        dstd::Optional<store::Store> held;
+        {
+            std::lock_guard<std::mutex> lock(all.mutex);
+            auto found = all.roots.find(path.str());
+            if (found != all.roots.end()) held = found->second;
+        }
+        if (!held) {
+            auto opened = store::Store::open(store_dir(path));
+            if (!opened) return nullptr;
+            std::lock_guard<std::mutex> lock(all.mutex);
+            // Another opener may have put its handle in first. Keep that one,
+            // so each folder keeps one writer per process, once it is
+            // checked.
+            held =
+                all.roots.emplace(dstd::String(path.str()), std::move(*opened))
+                    .first->second;
+        }
+        // The physical root and the marker decide, outside the map lock.
+        if (held->is_current()) {
+            store = std::move(held);
+            break;
+        }
+        dstd::Optional<store::Store> stale;
+        {
+            std::lock_guard<std::mutex> lock(all.mutex);
+            auto found = all.roots.find(path.str());
+            if (found != all.roots.end() &&
+                found->second.generation() == held->generation()) {
+                stale.emplace(std::move(found->second));
+                all.roots.erase(found);
+            }
+        }
+        held.reset();
+        if (stale) {
+            const auto closed = wait(stale->close());
             if (!closed) {
                 const dstd::String text = closed.error().format();
                 DFTRACER_UTILS_LOG_WARN("cache store: close the removed {}: {}",
                                         path.str(), text);
             }
-            all.roots.erase(held);
-            held = all.roots.end();
         }
-        if (held == all.roots.end()) {
-            const dstd::Path dir = store_dir(path);
-            auto opened = store::Store::open(dir);
-            if (!opened) return nullptr;
-            held =
-                all.roots.emplace(dstd::String(path.str()), std::move(*opened))
-                    .first;
-        }
-        store = held->second;
     }
+    if (!store) return nullptr;
     auto data = store->ns(data_spec());
     auto usage = store->ns(usage_spec());
     if (!data || !usage) return nullptr;
@@ -306,6 +335,9 @@ dstd::Result<void> CacheStore::touch(std::uint64_t sig) {
 }
 
 dstd::Result<void> CacheStore::evict(std::uint64_t keep) {
+    // Best effort: the choice reads the snapshot outside the fence, so an
+    // entry put or touched after the read can still go. Its next read is a
+    // miss, never wrong data.
     auto listed = usage();
     if (!listed) return listed.error();
     dstd::Vector<Usage> entries = std::move(*listed);

@@ -217,7 +217,9 @@ Expr expr_cast(TypeId type, const Expr& a);
 // NaN, a value that does not parse) is a null cell, never an error or a
 // wrapped value. Numbers compare exactly across integer and double columns.
 
-/// Literals of the other scalar types. A null literal has type `type`.
+/// Literals of the other scalar types. A null literal has type `type`; with
+/// TypeId::Unknown it takes the full type of the other arm of a select or the
+/// type of a cast around it, and is refused anywhere else.
 Expr expr_lit_str(dstd::StringView value);
 Expr expr_lit_bool(bool value);
 Expr expr_lit_null(TypeId type);

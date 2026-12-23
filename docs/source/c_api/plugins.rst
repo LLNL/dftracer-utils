@@ -237,7 +237,7 @@ A snapshot of the same process sees the
 batch once its bytes reach a published extent.
 A reader in another process
 sees it after the host flushes its writer at the end of the fold, or earlier
-once the batch's extent fills.
+once the batch's extent fills or when the batch starts the copy of its scope.
 A snapshot can be up to a second old, so read a
 value back in a later fold, not in the call that wrote it.
 

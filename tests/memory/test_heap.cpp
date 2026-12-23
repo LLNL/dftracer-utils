@@ -14,12 +14,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <random>
 #include <set>
 #include <thread>
@@ -144,24 +146,30 @@ TEST_CASE("counters scenario" * doctest::skip()) {
         CHECK(seen[i].live - seen[0].live == l);
         CHECK(seen[i].reserved - seen[0].reserved == r);
     };
-    const std::size_t span = detail::HEAP_SPAN_SIZE;
+    const std::size_t page = HEAP_PAGE_SIZE;
     const std::size_t big = huge_bytes(HUGE_RUN);
     const std::size_t run = 2 * MIB;
-    const std::size_t mapped = run + HEAP_PAGE_SIZE;
-    const std::size_t heap = HEAP_PAGE_SIZE;
-    const std::size_t small = 224 + 2 * HEAP_PAGE_SIZE;
+    const std::size_t mapped = run + page;
+    // Reserved counts backed pages: the heap page, a span header and the
+    // class page, then the two pages of the medium block.
+    const std::size_t first = 3 * page;
+    const std::size_t small = 224 + 2 * page;
+    const std::size_t held = first + 2 * page + mapped;
+    // Four runs of 16 pages reuse the two freed medium pages, and the last
+    // needs a second span header.
+    const std::size_t runs = (4 * 16 - 2 + 1) * page;
     // Every growth here stays within the retention goal, so none purges.
-    expect(1, 112, heap + span);
-    expect(2, 224, heap + span);
-    expect(3, small, heap + span);
-    expect(4, small + run, heap + span + mapped);
-    expect(5, small + run + HUGE_RUN, heap + span + mapped + big);
-    expect(6, small + run, heap + span + mapped);
-    expect(7, 224 + run, heap + span + mapped);
-    expect(8, 224, heap + span + mapped);
-    expect(9, 0, heap + span + mapped);
-    expect(10, 4 * MIB, heap + 2 * span + mapped);
-    expect(11, 0, heap + 2 * span + mapped);
+    expect(1, 112, first);
+    expect(2, 224, first);
+    expect(3, small, first + 2 * page);
+    expect(4, small + run, held);
+    expect(5, small + run + HUGE_RUN, held + big);
+    expect(6, small + run, held);
+    expect(7, 224 + run, held);
+    expect(8, 224, held);
+    expect(9, 0, held);
+    expect(10, 4 * MIB, held + runs);
+    expect(11, 0, held + runs);
 }
 
 TEST_CASE("the class table has four classes per power of two") {
@@ -869,6 +877,212 @@ TEST_CASE("cold run cap scenario" * doctest::skip()) {
     void* q = page_allocate(RUN, 16);
     CHECK(q == p);
     page_deallocate(q, RUN);
+}
+
+TEST_CASE("a new thread frees under a full hard cap without an abort") {
+    CHECK(fresh_process::run("full cap thread scenario").ok());
+}
+
+TEST_CASE("full cap thread scenario" * doctest::skip()) {
+    fresh_process::announce();
+    constexpr std::size_t BIG = 4 * MIB;
+    void* p = page_allocate(64, 16);
+    void* big = page_allocate(BIG, 16);
+    touch(big, BIG);
+    Config c;
+    c.hard_cap = reserved();
+    configure(c);
+    const std::size_t before = reserved();
+    // The thread's first act is a free while the cap leaves no room for its
+    // heap page: the blocks go back with no page backed for them, and the
+    // big one is unmapped.
+    std::thread([p, big] {
+        page_deallocate(p, 64);
+        page_deallocate(big, BIG);
+    }).join();
+    CHECK(reserved() + BIG <= before);
+    CHECK(page_try_allocate(HEAP_SPAN_SIZE, 16) == nullptr);
+    configure(Config{});
+}
+
+TEST_CASE("small blocks on many threads fit a cap far below a span a thread") {
+    CHECK(fresh_process::run("small blocks cap scenario").ok());
+}
+
+TEST_CASE("small blocks cap scenario" * doctest::skip()) {
+    fresh_process::announce();
+    // A thread backs only the pages it hands out: its heap page, a span header
+    // and a page a class. The cap leaves room for that, far below a span each.
+    constexpr std::size_t SIZES[] = {16, 112, 320};
+    const std::size_t threads =
+        std::max<std::size_t>(32, std::thread::hardware_concurrency());
+    const std::size_t per_thread = (2 + std::size(SIZES)) * HEAP_PAGE_SIZE;
+    Config c;
+    c.hard_cap = reserved() + threads * per_thread + 16 * HEAP_PAGE_SIZE;
+    REQUIRE(c.hard_cap < threads * HEAP_SPAN_SIZE);
+    configure(c);
+    std::vector<void*> blocks(threads * std::size(SIZES));
+    std::vector<std::thread> workers;
+    // Every thread holds its heap until all have allocated: an exited
+    // thread's heap would serve the next one.
+    std::latch done(static_cast<std::ptrdiff_t>(threads));
+    for (std::size_t t = 0; t < threads; ++t) {
+        workers.emplace_back([&blocks, &SIZES, &done, t] {
+            for (std::size_t i = 0; i < std::size(SIZES); ++i) {
+                void* p = page_allocate(SIZES[i], 16);
+                std::memset(p, 1, SIZES[i]);
+                blocks[t * std::size(SIZES) + i] = p;
+            }
+            done.arrive_and_wait();
+        });
+    }
+    for (std::thread& t : workers) t.join();
+    CHECK(reserved() <= c.hard_cap);
+    // Data past the room is still refused, not admitted past the cap.
+    CHECK(page_try_allocate(c.hard_cap, 16) == nullptr);
+    for (std::size_t i = 0; i < blocks.size(); ++i)
+        page_deallocate(blocks[i], SIZES[i % std::size(SIZES)]);
+    configure(Config{});
+}
+
+TEST_CASE("data that fills the cap first leaves room for every thread's heap") {
+    CHECK(fresh_process::run("data first scenario").ok());
+}
+
+TEST_CASE("data first scenario" * doctest::skip()) {
+    fresh_process::announce();
+    // Fallible data takes all it may while one thread runs. A thread a
+    // processor then starts and allocates small blocks, which no reservation
+    // admits: the room the data left must hold their pages.
+    constexpr std::size_t SIZES[] = {16, 112, 320};
+    const std::size_t threads = std::thread::hardware_concurrency();
+    // Twice the pages of every thread, so data has as much again to take.
+    const std::size_t pages = threads * (2 + std::size(SIZES)) * HEAP_PAGE_SIZE;
+    Config c;
+    c.hard_cap = reserved() + std::max(24 * MIB, 2 * pages);
+    configure(c);
+    std::vector<void*> data;
+    for (void* p = page_try_allocate(HEAP_PAGE_SIZE, 16); p != nullptr;
+         p = page_try_allocate(HEAP_PAGE_SIZE, 16)) {
+        data.push_back(p);
+    }
+    std::vector<void*> blocks(threads * std::size(SIZES));
+    std::vector<std::thread> workers;
+    std::latch done(static_cast<std::ptrdiff_t>(threads));
+    for (std::size_t t = 0; t < threads; ++t) {
+        workers.emplace_back([&blocks, &SIZES, &done, t] {
+            for (std::size_t i = 0; i < std::size(SIZES); ++i) {
+                void* p = page_allocate(SIZES[i], 16);
+                std::memset(p, 1, SIZES[i]);
+                blocks[t * std::size(SIZES) + i] = p;
+            }
+            done.arrive_and_wait();
+        });
+    }
+    for (std::thread& t : workers) t.join();
+    CHECK(reserved() <= c.hard_cap);
+    for (std::size_t i = 0; i < blocks.size(); ++i)
+        page_deallocate(blocks[i], SIZES[i % std::size(SIZES)]);
+    for (void* p : data) page_deallocate(p, HEAP_PAGE_SIZE);
+    configure(Config{});
+}
+
+TEST_CASE("a lowered hard cap still refuses fallible data") {
+    CHECK(fresh_process::run("lowered cap scenario").ok());
+}
+
+TEST_CASE("lowered cap scenario" * doctest::skip()) {
+    fresh_process::announce();
+    void* hold = page_allocate(64, 16);
+    for (const std::size_t cap : {64 * MIB, 4 * MIB, 2 * MIB, 1 * MIB}) {
+        CAPTURE(cap);
+        Config c;
+        c.hard_cap = cap;
+        configure(c);
+        // Zero under a cap leaves no fallible room, not an unlimited one.
+        std::vector<void*> data;
+        for (int i = 0; i < 10; ++i) {
+            void* p = page_try_allocate(MIB, 16);
+            if (p == nullptr) break;
+            data.push_back(p);
+        }
+        CHECK((data.empty() || reserved() <= fallible_cap()));
+        if (cap <= 4 * MIB) CHECK(data.size() < 4);
+        for (void* p : data) page_deallocate(p, MIB);
+        page_trim(Mode::All);
+    }
+    configure(Config{});
+    page_deallocate(hold, 64);
+}
+
+TEST_CASE("freed small pages serve another class and a medium run at the cap") {
+    CHECK(fresh_process::run("freed pages reuse scenario").ok());
+}
+
+TEST_CASE("freed pages reuse scenario" * doctest::skip()) {
+    fresh_process::announce();
+    // Two blocks a page, so freeing the last third empties whole pages.
+    constexpr std::size_t BLOCK = 32 * KIB;
+    // The room for fatal allocations grows with the processors: a fixed one
+    // keeps the data below the same on every machine.
+    set_fallible_reserve_max(2 * MIB);
+    Config c;
+    c.hard_cap = reserved() + 16 * MIB;
+    configure(c);
+    std::vector<void*> blocks;
+    for (void* p = page_try_allocate(BLOCK, 16); p != nullptr;
+         p = page_try_allocate(BLOCK, 16)) {
+        blocks.push_back(p);
+    }
+    REQUIRE(blocks.size() > 30);
+    // No room is left past the blocks: only freed pages can serve below.
+    c.hard_cap = reserved();
+    configure(c);
+    const std::size_t keep = blocks.size() * 2 / 3;
+    for (std::size_t i = keep; i < blocks.size(); ++i)
+        page_deallocate(blocks[i], BLOCK);
+    blocks.resize(keep);
+    void* other = page_allocate(16 * KIB, 16);
+    std::memset(other, 3, 16 * KIB);
+    void* run = page_allocate(HEAP_PAGE_SIZE, 16);
+    std::memset(run, 4, HEAP_PAGE_SIZE);
+    void* wide = page_allocate(2 * HEAP_PAGE_SIZE, 16);
+    std::memset(wide, 5, 2 * HEAP_PAGE_SIZE);
+    CHECK(reserved() <= c.hard_cap);
+    page_deallocate(wide, 2 * HEAP_PAGE_SIZE);
+    page_deallocate(run, HEAP_PAGE_SIZE);
+    page_deallocate(other, 16 * KIB);
+    for (void* p : blocks) page_deallocate(p, BLOCK);
+    configure(Config{});
+}
+
+TEST_CASE("reserved bytes are the backed pages after a purge and a reuse") {
+    ::setenv(constants::DECAY_MS_ENV, "86400000", 1);
+    fresh_process::Result result = fresh_process::run("backed pages scenario");
+    ::setenv(constants::DECAY_MS_ENV, "1000", 1);
+    CHECK(result.ok());
+}
+
+TEST_CASE("backed pages scenario" * doctest::skip()) {
+    fresh_process::announce();
+    constexpr std::size_t RUN = 4 * HEAP_PAGE_SIZE;
+    std::thread([] {
+        const std::size_t base = reserved();
+        // The heap page, a span header and one page for the class.
+        void* hold = page_allocate(100, 16);
+        CHECK(reserved() - base == 3 * HEAP_PAGE_SIZE);
+        void* run = page_allocate(RUN, 16);
+        CHECK(reserved() - base == 3 * HEAP_PAGE_SIZE + RUN);
+        page_deallocate(run, RUN);
+        CHECK(reserved() - base == 3 * HEAP_PAGE_SIZE + RUN);
+        page_trim_thread();
+        CHECK(reserved() - base == 3 * HEAP_PAGE_SIZE);
+        void* again = page_allocate(RUN, 16);
+        CHECK(again == run);
+        CHECK(reserved() - base == 3 * HEAP_PAGE_SIZE + RUN);
+        page_deallocate(again, RUN);
+        page_deallocate(hold, 100);
+    }).join();
 }
 
 TEST_CASE("freed small pages past their cap leave warm large runs cached") {

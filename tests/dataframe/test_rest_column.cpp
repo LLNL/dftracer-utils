@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/node_registry.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -298,6 +299,12 @@ void check_same(const DataFrame& got, const DataFrame& want) {
 
 using Op = LazyFrame (*)(const LazyFrame&);
 
+dstd::Optional<LazyFrame> refuse_other(const LazyFrame&) {
+    return dstd::nullopt;
+}
+
+dstd::Optional<LazyFrame> keep_other(const LazyFrame& other) { return other; }
+
 LazyFrame lookup_side() {
     DataFrame side =
         test_types::frame({"a", "w"}, ints({1, 5, 6}), ints({7, 8, 9}));
@@ -378,15 +385,111 @@ TEST_SUITE("rest column") {
     }
 
     TEST_CASE("a derived column keeps its position for later ops") {
-        DataFrame out =
-            run(rest_scan()
-                    .with_column("c", col(0) * dataframe::lit(std::int64_t{2}))
-                    .filter(col(2) > std::int64_t{6}));
-        CHECK(dstd::to_strings(out.names) == Names{"a", "b", "c", "x", "y"});
+        const auto plan = [](const LazyFrame& l) {
+            return l.with_column("c", col(0) * dataframe::lit(std::int64_t{2}))
+                .filter(col(2) > std::int64_t{6});
+        };
+        DataFrame out = run(plan(rest_scan()));
+        // The undeclared columns stand where the scan gives them, as declared
+        // ones would.
+        CHECK(dstd::to_strings(out.names) == Names{"a", "b", "x", "y", "c"});
+        CHECK(dstd::to_strings(run(plan(declared_scan())).names) ==
+              dstd::to_strings(out.names));
         CHECK(column(out, "c") ==
               dstd::Vector<dstd::String>{"8", "10", "18", "12", "8", "12"});
         CHECK(column(out, "x")[0] == "null");
         CHECK(column(out, "y")[2] == "1001");
+    }
+
+    TEST_CASE("a select of a column the plan does not name fails") {
+        const auto got =
+            dftracer::utils::default_runtime()
+                .submit(rest_scan().sort_by("a").select({"x"}).collect())
+                .get();
+        CHECK_FALSE(got.has_value());
+    }
+
+    TEST_CASE("a plan moves onto a source that declares more columns") {
+        const LazyFrame over_rest =
+            rest_scan()
+                .with_column("c", col(0) * dataframe::lit(std::int64_t{2}))
+                .sort_by("b")
+                .filter(col(2) > std::int64_t{6});
+        const auto wider = dataframe::detail::rebase_wider(
+            over_rest, dstd::make_shared<PartsSource>(parts(), true, false),
+            refuse_other, keep_other);
+        REQUIRE(wider.has_value());
+        CHECK(wider->schema() == Names{"a", "b", "x", "y", "c"});
+        check_same(run(*wider), run(over_rest));
+        // drop_nulls reads every column, so the plan does not move.
+        CHECK_FALSE(dataframe::detail::rebase_wider(
+                        rest_scan().drop_nulls(),
+                        dstd::make_shared<PartsSource>(parts(), true, false),
+                        refuse_other, keep_other)
+                        .has_value());
+    }
+
+    TEST_CASE(
+        "a join moves and its right plan takes the widening it is given") {
+        const LazyFrame joined =
+            rest_scan().join(lookup_side(), {"a"}, dataframe::JoinHow::Left);
+        const auto widen_right = [](const LazyFrame& other) {
+            return dstd::Optional<LazyFrame>(other.with_column(
+                "x", col(1) * dataframe::lit(std::int64_t{1})));
+        };
+        const auto wider = dataframe::detail::rebase_wider(
+            joined, dstd::make_shared<PartsSource>(parts(), true, false),
+            refuse_other, widen_right);
+        REQUIRE(wider.has_value());
+        const Names names = wider->schema();
+        // The left side now names x too, so the right one takes the suffix.
+        CHECK(std::count(names.begin(), names.end(), "x") == 1);
+        CHECK(std::count(names.begin(), names.end(), "x_right") == 1);
+        // The same move with a right plan that stays as it is refuses a new
+        // left column that the right plan names.
+        const LazyFrame right_x = lookup_side().with_column(
+            "x", col(1) * dataframe::lit(std::int64_t{1}));
+        CHECK_FALSE(
+            dataframe::detail::rebase_wider(
+                rest_scan().join(right_x, {"a"}, dataframe::JoinHow::Left),
+                dstd::make_shared<PartsSource>(parts(), true, false),
+                refuse_other, keep_other)
+                .has_value());
+        // A right plan that cannot take the widening stops the move.
+        CHECK_FALSE(dataframe::detail::rebase_wider(
+                        joined,
+                        dstd::make_shared<PartsSource>(parts(), true, false),
+                        refuse_other, refuse_other)
+                        .has_value());
+    }
+
+    TEST_CASE("a concat moves when its other plan moves to the same columns") {
+        const LazyFrame both = rest_scan().concat(rest_scan());
+        const auto widen = [](const LazyFrame& other) {
+            return dataframe::detail::rebase_wider(
+                other, dstd::make_shared<PartsSource>(parts(), true, false),
+                refuse_other, keep_other);
+        };
+        const auto wider = dataframe::detail::rebase_wider(
+            both, dstd::make_shared<PartsSource>(parts(), true, false), widen,
+            keep_other);
+        REQUIRE(wider.has_value());
+        CHECK(wider->schema() == Names{"a", "b", "x", "y"});
+        check_same(run(*wider), run(both));
+        // An other plan that stays narrower would misalign the columns.
+        CHECK_FALSE(dataframe::detail::rebase_wider(
+                        both,
+                        dstd::make_shared<PartsSource>(parts(), true, false),
+                        [](const LazyFrame& other) {
+                            return dstd::Optional<LazyFrame>(other);
+                        },
+                        keep_other)
+                        .has_value());
+        CHECK_FALSE(dataframe::detail::rebase_wider(
+                        both,
+                        dstd::make_shared<PartsSource>(parts(), true, false),
+                        refuse_other, keep_other)
+                        .has_value());
     }
 
     TEST_CASE("explode keeps the undeclared columns") {
@@ -561,5 +664,103 @@ TEST_SUITE("rest column") {
         CHECK(dstd::to_strings(out.names) == Names{"a", "b"});
         CHECK(column(out, "a") == dstd::Vector<dstd::String>{"1", "2", "3"});
         CHECK(lf.sort_by("a").schema() == Names{"a", "b"});
+    }
+
+    TEST_CASE("to_front puts the named columns first and keeps the others") {
+        const DataFrame whole = run(rest_scan());
+        for (const auto& [front, want] : dstd::Vector<dstd::Pair<Names, Names>>{
+                 {{"b"}, {"b", "a", "x", "y"}},
+                 {{"b", "a"}, {"b", "a", "x", "y"}},
+                 {{"a"}, {"a", "b", "x", "y"}},
+                 {{"nope", "b"}, {"b", "a", "x", "y"}}}) {
+            CAPTURE(front);
+            const DataFrame out = run(rest_scan().to_front(front));
+            CHECK(dstd::to_strings(out.names) == want);
+            check_same(out, whole);
+            for (const dstd::String& name : want)
+                CHECK(column(out, name) == column(whole, name));
+        }
+    }
+
+    TEST_CASE("to_front moves a column of a plan that declares them all") {
+        const DataFrame out = run(declared_scan().to_front({"y", "a"}));
+        CHECK(dstd::to_strings(out.names) == Names{"y", "a", "b", "x"});
+        CHECK(column(out, "y") == column(run(declared_scan()), "y"));
+    }
+
+    TEST_CASE("to_front keeps the rows and the columns after other ops") {
+        const dstd::Vector<dstd::Pair<const char*, Op>> ops = {
+            {"head", [](const LazyFrame& l) { return l.head(5); }},
+            {"filter",
+             [](const LazyFrame& l) {
+                 return l.filter(col(0) > std::int64_t{2});
+             }},
+            {"slice", [](const LazyFrame& l) { return l.slice(2, 4); }},
+            {"sort", [](const LazyFrame& l) { return l.sort_by("a"); }},
+        };
+        for (const auto& [name, op] : ops) {
+            CAPTURE(name);
+            const DataFrame out = run(op(rest_scan()).to_front({"b"}));
+            CHECK(dstd::to_strings(out.names).front() == "b");
+            check_same(out, run(op(rest_scan())));
+            CHECK(column(out, "b") == column(run(op(rest_scan())), "b"));
+            check_same(out, run(op(declared_scan()).to_front({"b"})));
+        }
+    }
+
+    TEST_CASE("to_front gives the same frame whatever the batch size") {
+        const DataFrame whole = run(rest_scan().to_front({"b"}));
+        for (const std::int64_t batch : {std::int64_t{1}, std::int64_t{2}}) {
+            CAPTURE(batch);
+            DataFrame out = dftu_utils_test::ok(
+                dftracer::utils::default_runtime()
+                    .submit(rest_scan().to_front({"b"}).collect(batch))
+                    .get());
+            for (Series& c : out.columns) c = c.materialize();
+            CHECK(dstd::to_strings(out.names) == dstd::to_strings(whole.names));
+            check_same(out, whole);
+        }
+    }
+
+    TEST_CASE(
+        "drop_duplicates compares the undeclared columns, not the index") {
+        const auto source = [](dstd::Vector<Part> morsels) {
+            return LazyFrame::scan(dstd::make_shared<PartsSource>(
+                std::move(morsels), false, false));
+        };
+        // a is the index; b and the undeclared x are compared. m1 repeats the
+        // rows (b,x) = (7,5) and (8,6) of m0; m2 has no x, so its row is new.
+        const auto morsels = [] {
+            return dstd::Vector<Part>{
+                {{{"a", {1, 2, 3, 4}},
+                  {"b", {7, 7, 8, 8}},
+                  {"x", {5, 5, 6, 9}}}},
+                {{{"a", {5, 6}}, {"b", {7, 8}}, {"x", {5, 6}}}},
+                {{{"a", {7}}, {"b", {7}}}}};
+        };
+        const LazyFrame indexed =
+            dftu_utils_test::ok(source(morsels()).with_index({"a"}));
+        const DataFrame out = run(indexed.drop_duplicates());
+        CHECK(column(out, "a") ==
+              dstd::Vector<dstd::String>{"1", "3", "4", "7"});
+        CHECK(column(out, "b") ==
+              dstd::Vector<dstd::String>{"7", "8", "8", "7"});
+        CHECK(column(out, "x") ==
+              dstd::Vector<dstd::String>{"5", "6", "9", "null"});
+        CHECK(indexed.drop_duplicates().index_names() == Names{"a"});
+        // The plan that declares every column keeps the same rows.
+        const LazyFrame declared =
+            dftu_utils_test::ok(LazyFrame::scan(dstd::make_shared<PartsSource>(
+                                                    morsels(), true, false))
+                                    .with_index({"a"}));
+        const DataFrame same = run(declared.drop_duplicates());
+        for (const char* name : {"a", "b", "x"})
+            CHECK(column(same, name) == column(out, name));
+        // With no index every column is compared, as unique() does.
+        CHECK(run(source(morsels()).drop_duplicates()).num_rows() == 7);
+        check_same(run(source(morsels()).drop_duplicates()),
+                   run(source(morsels()).unique()));
+        // A subset keys on the subset.
+        CHECK(run(indexed.drop_duplicates({"b"})).num_rows() == 2);
     }
 }

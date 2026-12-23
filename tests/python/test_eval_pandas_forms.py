@@ -840,6 +840,115 @@ def test_an_int64_column_by_a_column_zero_is_zero_as_pandas(expr):
     assert _values(got) == want
 
 
+PAIRS = [
+    ("int64", "int64"),
+    ("int32", "int64"),
+    ("int8", "int16"),
+    ("uint32", "int64"),
+    ("uint8", "uint16"),
+    ("uint64", "uint64"),
+    ("int64", "uint64"),
+    ("uint64", "int32"),
+]
+
+
+@_PANDAS_3
+@pytest.mark.parametrize(("left", "right"), PAIRS)
+@pytest.mark.parametrize(
+    "expr", ["x // y", "x % y", "x // (y * 1)", "(x * 1) % y", "x % (y + 0)", "(x + 0) // (y - 0)"]
+)
+def test_an_integer_pair_by_a_zero_row_is_zero_as_pandas(left, right, expr):
+    signed = not left.startswith("u") and not right.startswith("u")
+    x = [7, -7, 7, -7, 5, 0] if signed else [7, 9, 7, 9, 5, 0]
+    y = [0, 0, -2, 2, 0, 3] if signed else [0, 0, 2, 3, 0, 3]
+    ours = DataFrame.from_dict({"x": np.array(x, dtype=left), "y": np.array(y, dtype=right)})
+    theirs = pd.DataFrame(
+        {
+            "x": pd.array(x, dtype=left.capitalize().replace("Ui", "UI")),
+            "y": pd.array(y, dtype=right.capitalize().replace("Ui", "UI")),
+        }
+    )
+    want = theirs.eval(expr, engine="python")
+    got = ours.eval(expr)
+    assert _values(got) == [None if v is pd.NA else v for v in want.tolist()]
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+@_PANDAS_3
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "(x // y) // 0",
+        "(x // y) % 0",
+        "(x % y) // 0",
+        "(x + y) % 0",
+        "(x * y) // 0",
+        "-(x // y) // 0",
+        "(x // y) // (y * 0)",
+        "x // (y * 0)",
+        "(x * 1) // 0",
+        "(y * 1) % 0",
+    ],
+)
+def test_a_signed_and_uint64_result_is_float_by_a_zero_as_pandas(expr):
+    # numpy turns an Int64 and a UInt64 into Float64, where a zero divisor
+    # gives inf and NA, not the integer 0.
+    x, y = [5, -5], [2, 3]
+    ours = DataFrame.from_dict({"x": np.array(x, dtype="int64"), "y": np.array(y, dtype="uint64")})
+    theirs = pd.DataFrame({"x": pd.array(x, dtype="Int64"), "y": pd.array(y, dtype="UInt64")})
+    want = theirs.eval(expr, engine="python")
+    got = ours.eval(expr)
+    assert _values(got) == [None if v is pd.NA else v for v in want.tolist()]
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+def test_a_chain_of_floor_divisions_by_subexpressions_stays_small():
+    frame = DataFrame.from_dict({"x": [5, 6, 7], "y": [1, 1, 0]})
+    assert _values(frame.eval("x" + " // (y * 1)" * 40)) == [5, 6, 0]
+
+
+@pytest.mark.parametrize("expr", ["x.str // y", "y // x.str", "x.str % y"])
+def test_the_str_accessor_on_text_in_arithmetic_raises_as_pandas(expr):
+    data = {"x": ["a", "b"], "y": [1, 0]}
+    with pytest.raises(TypeError, match="unsupported operand"):
+        pd.DataFrame(data).eval(expr)
+    with pytest.raises(TypeError, match="unsupported operand type"):
+        DataFrame.from_dict(data).eval(expr)
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int32", "int64", "uint8", "uint64"])
+@pytest.mark.parametrize("expr", ["5 // y", "5 % y", "0 // y", "7 // (y * 1)", "3 % (y + 0)"])
+def test_an_integer_constant_by_an_integer_column_keeps_its_type(dtype, expr):
+    # pandas picks Float64 when a divisor row is 0, and so does the eval, with
+    # a null there; with no 0 divisor the integer type stays.
+    pd_dtype = dtype.capitalize().replace("Ui", "UI")
+    for y in ([4, 2, 3, 1, 1], [0, 2, 3, 0, 1]):
+        ours = DataFrame.from_dict({"y": np.array(y, dtype=dtype)})
+        theirs = pd.DataFrame({"y": pd.array(y, dtype=pd_dtype)})
+        want = theirs.eval(expr, engine="python")
+        got = ours.eval(expr)
+        values = [None if v is pd.NA or d == 0 else v for v, d in zip(want.tolist(), y)]
+        assert _values(got) == values
+        if 0 not in y:
+            assert got.dtype.name.lower() == str(want.dtype).lower()
+        if 0 in y:
+            assert got.dtype == DType.FLOAT64
+        else:
+            kept = theirs.eval(expr.replace("y", "(y + 9)")).dtype.name.lower()
+            assert got.dtype.name.lower() == kept
+
+
+@pytest.mark.parametrize("expr", ["x.str // y", "x // y.str", "x.str % y"])
+def test_the_str_accessor_on_an_integer_raises_as_pandas(expr):
+    data = {"x": [1, 2], "y": [1, 0]}
+    with pytest.raises(AttributeError, match="only use .str accessor with string values"):
+        pd.DataFrame(data).eval(expr)
+    with pytest.raises(
+        AttributeError, match="only use .str accessor with string values, not integer"
+    ):
+        DataFrame.from_dict(data).eval(expr)
+
+
 def test_a_chain_of_floor_divisions_stays_small():
     frame = DataFrame.from_dict({"x": [5, 6, 7], "y": [1, 1, 1]})
     assert _values(frame.eval("x" + " // y" * 40)) == [5, 6, 7]
@@ -896,9 +1005,7 @@ def test_not_of_a_bool_in_a_call_argument_is_refused(expr):
         ours.eval(expr, local_dict={"h": int, "t": True})
 
 
-@pytest.mark.parametrize(
-    "expr", ["y = -2**64", "x + -(2**64)", "x.isin([2**64])", "x.clip(0, 2**64)"]
-)
+@pytest.mark.parametrize("expr", ["y = -2**64", "x + -(2**64)", "x.isin([2**64])"])
 def test_a_constant_past_int64_is_refused(expr):
     with pytest.raises(DFTUtilsTranspileError, match="out of the integer range"):
         DataFrame.from_dict({"x": [1, 2]}).eval(expr)
@@ -2058,3 +2165,429 @@ def test_each_line_runs_its_own_in_of_an_iterator():
         got = ours.eval("a = b and 15 in @g\nc = b and 15 in @g", local_dict={"g": iter([15, 16])})
         assert got["a"].to_list() == [True, False]
         assert got["c"].to_list() == [False, False]  # the first line read 15, as in pandas
+
+
+def _na_or_nan(values):
+    """Each value, with a null as "NA" and a NaN as "NaN", which pandas keeps
+    apart."""
+    out = []
+    for v in values:
+        if v is None or v is pd.NA:
+            out.append("NA")
+        elif isinstance(v, float) and math.isnan(v):
+            out.append("NaN")
+        else:
+            out.append(v)
+    return out
+
+
+@_PANDAS_3
+@pytest.mark.parametrize(
+    ("expr", "x", "y"),
+    [
+        ("0 // y", ("int64", [0, 5]), ("int64", [0, 2])),
+        ("0 // y", ("int64", [0, 5]), ("uint64", [0, 2])),
+        ("0 // y", ("int64", [0, 5]), ("int8", [0, 2])),
+        ("x // y", ("int64", [0, 5]), ("uint64", [0, 0])),
+        ("x / y", ("int64", [0, 5]), ("uint64", [0, 0])),
+        ("x / y", ("int64", [0, 5]), ("int64", [0, 0])),
+        ("(x // y) // 0", ("int64", [0, 5]), ("uint64", [1, 1])),
+        ("0 // (x // y)", ("int64", [0, 5]), ("uint64", [1, 1])),
+        ("(x / y) - (x / y)", ("int64", [0, 5]), ("int64", [0, 0])),
+    ],
+)
+def test_a_nan_from_integer_columns_is_na_as_pandas(expr, x, y):
+    # pandas keeps a float result of its nullable integers masked, so a NaN
+    # there reads as NA.
+    ours = DataFrame.from_dict({"x": np.array(x[1], dtype=x[0]), "y": np.array(y[1], dtype=y[0])})
+    theirs = pd.DataFrame(
+        {
+            "x": pd.array(x[1], dtype=x[0].capitalize().replace("Ui", "UI")),
+            "y": pd.array(y[1], dtype=y[0].capitalize().replace("Ui", "UI")),
+        }
+    )
+    want = theirs.eval(expr, engine="python")
+    got = ours.eval(expr)
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.fillna(0) % 0",
+        "x.fillna(0) // 0",
+        "x % y.fillna(0)",
+        "x // y.fillna(0)",
+        "x.abs() // y",
+        "x.abs().abs() % y",
+        "x.clip(0) // y",
+        "x.clip(lower=0) % y",
+        "x.clip(0, 3) // y",
+        "x.where(x > 0) % y",
+        "x.where(x > 0) // 0",
+        "x.where(x > 0, 0) // y",
+        "x.mask(x > 0) % y",
+        "x.mask(x > 0, 1) // y",
+        "x.round() // y",
+        "x.fillna(y) // 0",
+        "u.fillna(0) // 0",
+        "(x.fillna(0) + 1) % 0",
+        "abs(x.fillna(0)) // 0",
+        "x.fillna(1.0) // y",
+        "x.clip(1.0) // y",
+        "x.where(x > 0, 2.0) // y",
+        "x.mask(x > 0, 2.0) % y",
+    ],
+)
+def test_a_method_keeps_the_integer_type_as_pandas(expr):
+    # pandas keeps a nullable integer through these methods, a whole float
+    # fill included, so a zero divisor gives 0 and not NA.
+    theirs = pd.DataFrame(
+        {
+            "x": pd.array([5, None, -7, 0], dtype="Int64"),
+            "y": pd.array([2, 3, 0, 4], dtype="Int64"),
+            "u": pd.array([5, None, 7, 0], dtype="UInt64"),
+        }
+    )
+    want = theirs.eval(expr, engine="python")
+    got = DataFrame.from_pandas(theirs).eval(expr)
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+@pytest.mark.parametrize(
+    "expr",
+    ["-u", "(-u) // 0", "(-u) % 0", "--u", "-u + 1", "-u // 2", "-(u + 1)", "-b", "-b // 3", "-f"],
+)
+def test_a_negated_unsigned_column_wraps_as_pandas(expr):
+    theirs = pd.DataFrame(
+        {
+            "u": pd.array([5, None, 7, 0], dtype="UInt64"),
+            "b": pd.array([5, None, 7, 0], dtype="UInt8"),
+            "f": pd.array([0.0, None, 1.5, -2.0], dtype="Float64"),
+        }
+    )
+    want = theirs.eval(expr, engine="python")
+    got = DataFrame.from_pandas(theirs).eval(expr)
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+def _int_frame():
+    return pd.DataFrame(
+        {
+            "x": pd.array([5, None, -7, 0], dtype="Int64"),
+            "u": pd.array([5, None, 7, 0], dtype="UInt64"),
+            "i": pd.array([5, None, -7, 0], dtype="Int32"),
+            "b": pd.array([5, None, 7, 0], dtype="UInt8"),
+            "s": pd.array([5, None, -7, 0], dtype="Int8"),
+        }
+    )
+
+
+@_PANDAS_3
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.fillna(0.5)",
+        "i.fillna(0.5)",
+        "x.fillna(True)",
+        "x.fillna(False)",
+        "x.fillna(True) == 1",
+        "x.fillna(2**63)",
+        "x.fillna(1e30)",
+        "x.fillna(-2**63 - 1)",
+        "u.fillna(-1)",
+        "u.fillna(-1.0)",
+        "u.fillna(2**64)",
+        "u.fillna(1e30)",
+        "i.fillna(2**40)",
+        "i.fillna(-2**40)",
+        "i.fillna(1e10)",
+        "i.fillna(2**70)",
+        "b.fillna(300)",
+        "b.fillna(-1)",
+        "x.clip(0, 2.5)",
+        "x.clip(0.5, 3)",
+        "x.clip(1.5, 0.5)",
+        "x.clip(-1.5)",
+        "x.clip(True)",
+        "x.clip(1e30)",
+        "x.clip(2**63)",
+        "u.clip(2**64)",
+        "u.clip(upper=-1)",
+        "u.clip(-1, 2.5)",
+        "x.where(x > 0, 0.5)",
+        "x.where(x > 0, True)",
+        "x.where(x > 0, 2**63)",
+        "x.mask(x > 0, 0.5)",
+        "u.where(u > 0, -1)",
+        "u.where(u > 0, -1.0)",
+        "u.where(u > 0, 2**64)",
+        "u.mask(u > 0, -1)",
+        "i.where(i > 0, 2**40)",
+        "b.where(b > 0, 300)",
+        "b.mask(b > 0, 256)",
+        # Where the text of the error changes from Python 3.13 on.
+        "i.fillna(2**60)",
+        "i.fillna(2**60 - 1)",
+        "i.fillna(-(2**60))",
+        "i.fillna(1 - 2**60)",
+        "s.fillna(2**31)",
+        "s.fillna(2**31 - 1)",
+        "s.fillna(-(2**31) - 1)",
+        "s.fillna(-(2**31))",
+    ],
+)
+def test_a_fill_an_integer_column_cannot_hold_raises_as_pandas(expr):
+    # Each column holds a null, so pandas holds it as a nullable type. Each one
+    # replaces a row here; pandas raises only then, the engine on any such
+    # column it can replace a row of.
+    theirs = _int_frame()
+    with pytest.raises(Exception) as want:
+        theirs.eval(expr, engine="python")
+    with pytest.raises(type(want.value)) as got:
+        DataFrame.from_pandas(theirs).eval(expr)
+    assert str(got.value) == str(want.value)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "u.clip(-1)",
+        "u.clip(-1.5)",
+        "u.clip(-2**70)",
+        "x.clip(-2**70)",
+        "i.clip(0, 2**40)",
+        "i.clip(0, 2**70)",
+        "b.clip(0, 300)",
+        "b.clip(-1)",
+        "x.clip(0, 2**64)",
+        "x.clip(-0.0)",
+        "u.clip(2**63)",
+        "u.where(u > 5, 2**63)",
+        "u.fillna(2**63)",
+        "x.fillna(-2**63)",
+        "x.fillna(-0.0)",
+        "x.where(x > 0, 2.0)",
+    ],
+)
+def test_a_fill_an_integer_column_holds_keeps_its_type_as_pandas(expr):
+    theirs = _int_frame()
+    want = theirs.eval(expr, engine="python")
+    got = DataFrame.from_pandas(theirs).eval(expr)
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.fillna(1.5)",
+        "x.fillna(300)",
+        "x.where(x > 0, 1.5)",
+        "x.where(x > 0, 300)",
+        "x.mask(x > 0, 1.5)",
+        "x.clip(0, 2.5)",
+        "x.clip(1.5, 2.5)",
+        "x.clip(lower=300)",
+        "x.clip(upper=-200)",
+        "u.fillna(-1)",
+    ],
+)
+@pytest.mark.parametrize("dtype", [np.int8, np.int64])
+def test_a_fill_on_a_numpy_integer_column_widens_as_pandas(expr, dtype):
+    # A column with no null is a numpy integer column to pandas, which widens
+    # to hold the value instead of raising.
+    theirs = pd.DataFrame(
+        {"x": np.array([-3, 0, 5, 2], dtype=dtype), "u": np.array([3, 0, 5, 2], np.uint64)}
+    )
+    want = theirs.eval(expr)
+    got = DataFrame.from_pandas(theirs).eval(expr).to_numpy()
+    assert got.dtype == want.dtype
+    assert got.tolist() == want.tolist()
+
+
+def _signed_unsigned(null):
+    tail = [None] if null else []
+    return pd.DataFrame(
+        {
+            "s": pd.array([3, 2**63 + 5, 1, *tail], dtype="UInt64"),
+            "a": pd.array([-1, 4, 2, *tail], dtype="Int64"),
+            "x": pd.array([3, -4, 0, *tail], dtype="Int8"),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "s.clip(-5, 3)",
+        "s.clip(-5)",
+        "s.clip(-5.5, 3.0)",
+        "s.clip(upper=2**64)",
+        "x.clip(-200, 300)",
+        "x.clip(-129, 127)",
+        "x.clip(-128)",
+    ],
+)
+@pytest.mark.parametrize("frame", ["numpy", "nullable", "null"])
+def test_a_clip_bound_no_value_passes_keeps_the_type_as_pandas(expr, frame):
+    theirs = _signed_unsigned(frame == "null")
+    if frame == "numpy":
+        theirs = theirs.astype({"s": np.uint64, "a": np.int64, "x": np.int8})
+    want = theirs.eval(expr, engine="python")
+    got = DataFrame.from_pandas(theirs).eval(expr)
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+@pytest.mark.parametrize(
+    "expr", ["a.where(a > 3, s)", "a.mask(a < 3, s)", "s.mask(s > 3, a)", "s.where(s > 2, a)"]
+)
+@pytest.mark.parametrize("null", [False, True])
+def test_a_fill_from_a_column_of_the_other_sign_keeps_the_owner_type_as_pandas(expr, null):
+    theirs = _signed_unsigned(null)
+    want = theirs.eval(expr, engine="python")
+    got = DataFrame.from_pandas(theirs).eval(expr)
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+@_PANDAS_3
+@pytest.mark.parametrize("expr", ["a.where(a < 3, s)", "s.where(s > 3, a)", "s.mask(s < 4, a)"])
+@pytest.mark.parametrize("null", [False, True])
+def test_a_fill_from_a_column_the_owner_cannot_hold_raises_as_pandas(expr, null):
+    # pandas raises only when a replaced row does not fit; so does the engine.
+    theirs = _signed_unsigned(null)
+    with pytest.raises(Exception) as want:
+        theirs.eval(expr, engine="python")
+    with pytest.raises(type(want.value)) as got:
+        DataFrame.from_pandas(theirs).eval(expr)
+    assert str(got.value) == str(want.value)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.clip(-7.5)",
+        "x.clip(upper=5.5)",
+        "x.clip(-7.5, 5.5)",
+        "u.clip(-1.5, 7.5)",
+        "b.clip(upper=7.5)",
+        "i.clip(-7.5, 2**40)",
+        "x.where(x.isna() | (x > -10), 0.5)",
+        "x.where(x.isna() | (x > -10), True)",
+        "x.where(x.isna() | (x > -10), 2**63)",
+        "x.mask(x.notna() & (x > 10), 0.5)",
+        "u.where(u.isna() | (u >= 0), -1)",
+        "b.mask(b.notna() & (b > 10), 300)",
+    ],
+)
+def test_a_fill_that_replaces_no_row_keeps_the_type_as_pandas(expr):
+    # pandas raises for a value the type cannot hold only when it replaces a
+    # row; with none replaced it keeps the column and its type.
+    theirs = _int_frame()
+    want = theirs.eval(expr, engine="python")
+    got = DataFrame.from_pandas(theirs).eval(expr)
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+def test_a_clip_below_every_value_keeps_a_nullable_column_as_pandas():
+    theirs = pd.DataFrame({"x": pd.array([2, None, 3], dtype="Int64")})
+    want = theirs.eval("x.clip(1.5)", engine="python")
+    got = DataFrame.from_pandas(theirs).eval("x.clip(1.5)")
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower() == "int64"
+
+
+def _as_pandas(theirs, expr):
+    """Our eval of ``expr`` against pandas': the same values and type, or the
+    same error and message."""
+    try:
+        want = theirs.eval(expr, engine="python")
+    except Exception as e:
+        with pytest.raises(type(e)) as got:
+            DataFrame.from_pandas(theirs).eval(expr)
+        assert str(got.value) == str(e)
+        return
+    got = DataFrame.from_pandas(theirs).eval(expr)
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
+    assert got.dtype.name.lower() == str(want.dtype).lower()
+
+
+@_PANDAS_3
+@pytest.mark.parametrize("other", [[1000, 5, 7], [5, 6, 1000]])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.where(x > 1, o)",
+        "x.mask(x < 2, o)",
+        "x.where(x > 0, o)",
+        "x.where(x < 2, o)",
+        "x.mask(x > 2, o)",
+    ],
+)
+def test_a_where_from_a_wider_column_keeps_a_nullable_type_as_pandas(expr, other):
+    # pandas keeps Int8 and raises only when a value it writes does not fit.
+    theirs = pd.DataFrame(
+        {"x": pd.array([1, None, 3], dtype="Int8"), "o": pd.array(other, dtype="Int64")}
+    )
+    _as_pandas(theirs, expr)
+
+
+@_PANDAS_3
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "u.clip(upper=9223372036854775812)",
+        "u.clip(lower=9223372036854775812)",
+        "u.where(u > 3, 9223372036854775812)",
+        "u.mask(u > 3, 9223372036854775812)",
+        "u.where(u > 0, -1)",
+        "u.mask(u < 0, -1)",
+        "u.where(u > 3, -1)",
+        "u.clip(upper=-1)",
+        "u.clip(-5, 3)",
+    ],
+)
+@pytest.mark.parametrize("values", [[1, 2**63 + 5], [3, 10, 2**64 - 1]])
+def test_a_numpy_uint64_column_takes_a_large_or_negative_value_as_pandas(expr, values):
+    # A value past int64 stays UInt64; a negative one widens to floats only
+    # when it replaces a row.
+    _as_pandas(pd.DataFrame({"u": np.array(values, dtype=np.uint64)}), expr)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.clip(upper=7.5).fillna(1.5)",
+        "x.clip(upper=7.5).fillna(1)",
+        "x.clip(upper=2.5).fillna(1)",
+        "x.fillna(1).clip(upper=7.5)",
+        "x.clip(lower=-1.5).fillna(2)",
+        "x.clip(upper=7.5).clip(lower=0.5).fillna(1.5)",
+        "x.clip(upper=7.5).fillna(1).where(x > 0, 0.5)",
+        "x.where(x > 0, 2).clip(upper=9.5).fillna(0.5)",
+        "x.mask(x > 5, 7).fillna(2).clip(-0.5, 4)",
+    ],
+)
+def test_a_chain_of_fills_on_a_nullable_column_keeps_its_type_as_pandas(expr):
+    # A clip that keeps every value keeps the Int8 type, so the next fill of
+    # a value Int8 cannot hold raises.
+    _as_pandas(pd.DataFrame({"x": pd.array([1, None, 3], dtype="Int8")}), expr)
+
+
+@pytest.mark.parametrize(
+    "expr", ["x.where(x > 5, 1.5)", "x.clip(upper=2.5)", "x.clip(-5.5, 9.5)", "x.mask(x < 0, 300)"]
+)
+def test_a_numpy_int_column_widens_only_when_a_row_is_replaced_as_pandas(expr):
+    _as_pandas(pd.DataFrame({"x": np.array([1, 2, 6], dtype=np.int8)}), expr)
+
+
+def test_the_eval_docstring_states_when_a_fill_raises():
+    doc = DataFrame.eval.__doc__ or ""
+    assert "before a row is read" not in doc
+    assert "when it replaces a row" in doc

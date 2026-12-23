@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/file.h>
@@ -118,13 +119,49 @@ dstd::String data_file_name(dstd::StringView host, std::uint32_t pid,
 /// files are recognized by name alone.
 inline constexpr dstd::StringView DATA_FILE_SUFFIX = ".dfs";
 
-/// Moves every data file of the store directory `from` into `to`, which is
-/// created when it is missing, and returns how many moved. Each move is a
-/// rename, so both directories must share a filesystem. On an Io error the
-/// files already moved stay moved and `from` keeps the rest, so a later call
-/// continues.
-dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::PathView from,
-                                                         dstd::PathView to);
+/// The names of the data files of the open store directory `dir`, shown as
+/// `shown` in errors, sorted.
+dstd::Expected<dstd::Vector<dstd::String>, dstd::Error> list_data_files(
+    const dstd::Dir& dir, dstd::PathView shown);
+
+/// InvalidArgument when the open directory `to` has an entry of any kind
+/// at one of the data file names `names`, a dangling symlink too.
+dstd::Expected<void, dstd::Error> refuse_shared_names(
+    dstd::PathView from_shown, const dstd::Dir& to, dstd::PathView to_shown,
+    dstd::Span<const dstd::String> names);
+
+/// Moves the data files `names` of the open directory `from` into the open
+/// directory `to`, by name in each, and returns how many moved. An entry of
+/// any kind at one of the names in `to`, a dangling symlink too, refuses the
+/// call before any move. A move never replaces an entry: it is a rename that
+/// does not replace, else a hard link and an unlink, else it fails. On an
+/// error the files already moved stay moved and `moved`, when set, has
+/// their names, so the caller can move them back.
+dstd::Expected<std::size_t, dstd::Error> move_data_files(
+    const dstd::Dir& from, dstd::PathView from_shown, const dstd::Dir& to,
+    dstd::PathView to_shown, dstd::Span<const dstd::String> names,
+    dstd::Vector<dstd::String>* moved = nullptr);
+
+/// Moves the data files `names` of `to` back into `from` the same way.
+/// Every name is tried; the error names each one that stayed.
+dstd::Expected<void, dstd::Error> return_data_files(
+    const dstd::Dir& from, dstd::PathView from_shown, const dstd::Dir& to,
+    dstd::PathView to_shown, dstd::Span<const dstd::String> names);
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// The rename of move_data_files() that this counts down to fails, from 1.
+/// 0 turns it off. For tests.
+inline std::atomic<std::uint32_t> g_fail_data_move{0};
+/// The rename of return_data_files() that this counts down to fails, from 1.
+/// 0 turns it off. For tests.
+inline std::atomic<std::uint32_t> g_fail_undo_move{0};
+/// Runs in move_data_files() after its check for names that `to` has and
+/// before its first move, or nothing with nullptr. For tests.
+inline std::atomic<void (*)()> g_data_move_probe{nullptr};
+/// 1 makes a data file move find no rename that does not replace, 2 also no
+/// hard link. 0 turns it off. For tests.
+inline std::atomic<int> g_data_move_support{0};
+#endif
 
 /// The file of a store directory that lists the footer of every closed data
 /// file, so a snapshot learns a file's directory without opening it. A writer
@@ -142,15 +179,19 @@ struct SummaryEntry {
 
 /// Every entry of the summary of `dir`, in the order written, up to the first
 /// that does not verify. Empty when the directory has no summary. Io when it
-/// cannot be read.
+/// cannot be read. With `base`, the open directory `dir`, the summary is read
+/// by its name in `base`.
 dstd::Expected<dstd::Vector<SummaryEntry>, dstd::Error> read_summary(
-    dstd::PathView dir);
+    dstd::PathView dir, const dstd::Dir* base = nullptr);
 
 class DataFileWriter {
    public:
+    /// Makes the new file `path`. With `dir`, the open directory that
+    /// `path` names, the file is made in `dir` itself, and so is the summary
+    /// entry of its close, whatever `path` names then.
     static dstd::Expected<DataFileWriter, dstd::Error> create(
         dstd::Path path, std::uint32_t extent_size, dstd::StringView host,
-        dstd::StringView label);
+        dstd::StringView label, const dstd::File* dir = nullptr);
 
     DataFileWriter(const DataFileWriter&) = delete;
     DataFileWriter& operator=(const DataFileWriter&) = delete;
@@ -185,8 +226,25 @@ class DataFileWriter {
     /// The file this writer appends to, closed once the writer closes.
     const dstd::File& file() const noexcept { return fd_; }
     void add(RecordItem item);
-    dstd::Expected<void, dstd::Error> commit();
+    /// Writes the record of the items added so far. `unsynced` counts the
+    /// records before it that no finished sync covers: a checkpoint lists
+    /// their commits as not synced, since a crash can lose such a record.
+    dstd::Expected<void, dstd::Error> commit(std::uint64_t unsynced = 0);
+    /// close_blocks(), close_footer(), then close_release().
     dstd::Expected<void, dstd::Error> close();
+    /// The first step of close(): writes the footer blocks of every item
+    /// recorded so far and syncs the data, so the extents and the last record
+    /// are on disk. Readers see no change.
+    dstd::Expected<void, dstd::Error> close_blocks();
+    /// The step of close() that readers see: the footer record, the trailer
+    /// and the header that names the footer, after close_blocks(). Then the
+    /// file is appended to the summary of its directory.
+    dstd::Expected<void, dstd::Error> close_footer();
+    /// The last step of close(): closes the descriptor, after close_footer().
+    void close_release();
+    /// Closes the file with no footer, so it reads as its last record left
+    /// it. Later close() calls do nothing.
+    dstd::Expected<void, dstd::Error> abandon();
 
    private:
     friend struct DataFileWriterTestHook;
@@ -216,6 +274,8 @@ class DataFileWriter {
     dstd::Error latched_result() const;
 
     dstd::File fd_;
+    /// The directory the file was made in, for the summary entry.
+    dstd::File dir_;
     dstd::Path path_;
     std::uint32_t extent_size_ = 0;
     std::atomic<std::uint64_t> next_offset_{FILE_HEADER_BYTES};
@@ -239,6 +299,12 @@ class DataFileWriter {
     /// under `error_mutex_`.
     std::atomic<bool> closed_{false};
     std::atomic<bool> latched_{false};
+    /// What close_blocks() wrote, for close_footer() and close_release().
+    struct ClosePlan {
+        RecordItems footer;
+        std::uint64_t end = 0;
+    };
+    dstd::Optional<ClosePlan> close_plan_;
     dstd::Error latched_error_;
     mutable std::mutex error_mutex_;
 };
@@ -253,14 +319,20 @@ class DataFileReader {
     /// FooterItems::Directory a closed file is read through one read of its
     /// end: the index holds its header fields, namespaces and tail, and its
     /// `scopes`, `copies`, `drops` and commit summaries stay empty.
+    /// With `base`, the open directory that holds the file, it opens by its
+    /// name in `base`, so the reader never reads another file at `path`, and
+    /// it reads through the page cache.
     static dstd::Expected<DataFileReader, dstd::Error> open(
-        dstd::Path path, FooterItems footer = FooterItems::All);
+        dstd::Path path, FooterItems footer = FooterItems::All,
+        const dstd::Dir* base = nullptr);
     /// The reader of the closed file at `path` as its summary entry lists it,
     /// with nothing read. The file opens on the first read, which fails with
     /// Parse when the file is shorter than the entry's needed bytes. Parse when
     /// the entry holds no tail or one this reader cannot use.
+    /// With `base` the file opens by its name in `base`, as with open().
     static dstd::Expected<DataFileReader, dstd::Error> from_summary(
-        dstd::Path path, const SummaryEntry& entry);
+        dstd::Path path, const SummaryEntry& entry,
+        dstd::SharedPtr<const dstd::Dir> base = nullptr);
 
     DataFileReader(const DataFileReader&) = delete;
     DataFileReader& operator=(const DataFileReader&) = delete;
@@ -358,6 +430,8 @@ class DataFileReader {
     std::size_t records_read_ = 0;
     FileIndex index_;
     dstd::Path path_;
+    /// The directory a reader from a summary opens its file in, when set.
+    dstd::SharedPtr<const dstd::Dir> base_;
     dstd::UniquePtr<std::mutex> open_mutex_;
     /// Null unless DFTRACER_UTILS_STORE_DIRECT_READS asked for direct reads.
     struct DirectReads;

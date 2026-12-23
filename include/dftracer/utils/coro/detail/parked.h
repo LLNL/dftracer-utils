@@ -24,9 +24,9 @@ namespace dftracer::utils::coro::detail {
 
 /// Wakes one parked waiter with a cancelled status. Called with a registry
 /// shard lock held, possibly concurrently with the awaitable's own wake path,
-/// so it must wake the waiter exactly once. It must only try-lock the
-/// awaitable's lock and return if busy (shutdown calls again), and not call
-/// park()/unpark().
+/// so it must wake the waiter exactly once, and not call park()/unpark(). It
+/// must only try-lock the awaitable's lock and return if busy (shutdown calls
+/// again), unless no holder of that lock ever calls park()/unpark().
 using ParkCancelFn = void (*)(void* waiter) noexcept;
 
 /// The task that is suspending now, so a registry can tell later that it was

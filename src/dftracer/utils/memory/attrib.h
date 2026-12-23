@@ -112,10 +112,19 @@ inline AttribCache& attrib_fast() {
         return *cache;
     return attrib_local();
 }
+/// The calling thread's cache for the active backend; a cold thread that
+/// cannot attach one ends the process, and the message names @p request, also
+/// a request of zero. The forms with no request name the cache's own page.
+AttribCache& attrib_local(std::size_t request);
 AttribCache& page_attrib();
+AttribCache& page_attrib(std::size_t request);
 AttribCache& system_attrib();
-/// After fork() in the child: caches of threads that did not survive.
-void system_attrib_after_fork() noexcept;
+AttribCache& system_attrib(std::size_t request);
+/// attrib_local() for a fallible request: a thread with no heap or cache yet
+/// attaches one within the fallible cap, and gets null when it is refused.
+AttribCache* try_attrib_local() noexcept;
+AttribCache* page_try_attrib() noexcept;
+AttribCache* system_try_attrib() noexcept;
 
 /// Add @p bytes and @p blocks to the counters of pool @p id at once, for a
 /// block too big for an entry.

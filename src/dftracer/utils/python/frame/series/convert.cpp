@@ -1226,6 +1226,15 @@ dftracer::utils::dstd::Optional<std::int64_t> utc_offset(PyObject* v,
         Py_DECREF(off);
         return dftracer::utils::dstd::nullopt;
     }
+    // A subclass may override utcoffset() to return anything.
+    if (!PyDelta_Check(off)) {
+        PyErr_Format(PyExc_TypeError,
+                     "utcoffset() must return a timedelta or None, not %s",
+                     Py_TYPE(off)->tp_name);
+        Py_DECREF(off);
+        error = true;
+        return dftracer::utils::dstd::nullopt;
+    }
     const std::int64_t us =
         (static_cast<std::int64_t>(PyDateTime_DELTA_GET_DAYS(off)) * 86400 +
          PyDateTime_DELTA_GET_SECONDS(off)) *
@@ -1379,21 +1388,59 @@ bool decimal_parts(PyObject* v, DecimalParts& out) {
     }
     PyObject* tuple = PyObject_CallMethod(v, "as_tuple", nullptr);
     if (!tuple) return false;
-    PyObject* sign = PyTuple_GetItem(tuple, 0);
-    PyObject* digits = PyTuple_GetItem(tuple, 1);
-    PyObject* exponent = PyTuple_GetItem(tuple, 2);
-    bool ok = sign && digits && exponent;
-    if (ok && !PyLong_Check(exponent)) {
+    // A subclass may override as_tuple() to return anything.
+    if (!PyTuple_Check(tuple) || PyTuple_GET_SIZE(tuple) != 3) {
+        PyErr_Format(PyExc_TypeError,
+                     "as_tuple() must return a (sign, digits, exponent) "
+                     "tuple, not %s",
+                     Py_TYPE(tuple)->tp_name);
+        Py_DECREF(tuple);
+        return false;
+    }
+    PyObject* sign = PyTuple_GET_ITEM(tuple, 0);
+    PyObject* digits = PyTuple_GET_ITEM(tuple, 1);
+    PyObject* exponent = PyTuple_GET_ITEM(tuple, 2);
+    bool ok = true;
+    if (!PyLong_Check(exponent)) {
         PyErr_SetString(PyExc_ValueError,
                         "NaN and infinite decimals are not supported");
         ok = false;
     }
+    int overflow = 0;
+    const long sign_value = ok && PyLong_Check(sign)
+                                ? PyLong_AsLongAndOverflow(sign, &overflow)
+                                : -1;
+    if (ok && (overflow != 0 || (sign_value != 0 && sign_value != 1) ||
+               !PyTuple_Check(digits))) {
+        PyErr_Clear();
+        PyErr_SetString(PyExc_TypeError,
+                        "as_tuple() must give a sign of 0 or 1 and a tuple "
+                        "of digits");
+        ok = false;
+    }
+    for (Py_ssize_t k = 0; ok && k < PyTuple_GET_SIZE(digits); ++k) {
+        PyObject* d = PyTuple_GET_ITEM(digits, k);
+        const long digit = PyLong_Check(d) ? PyLong_AsLong(d) : -1;
+        if (digit < 0 || digit > 9) {
+            PyErr_Clear();
+            PyErr_SetString(PyExc_TypeError,
+                            "as_tuple() digits must be ints 0 to 9");
+            ok = false;
+        } else {
+            out.digits.push_back(static_cast<int>(digit));
+        }
+    }
     if (ok) {
-        out.negative = PyLong_AsLong(sign) != 0;
-        out.exponent = PyLong_AsLong(exponent);
-        for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(digits); ++k)
-            out.digits.push_back(
-                static_cast<int>(PyLong_AsLong(PyTuple_GET_ITEM(digits, k))));
+        out.negative = sign_value == 1;
+        out.exponent = PyLong_AsLongAndOverflow(exponent, &overflow);
+        // Past 38 either way the value is too wide or its scale too large.
+        if (overflow != 0 || out.exponent < -MAX_DECIMAL_DIGITS ||
+            out.exponent > MAX_DECIMAL_DIGITS) {
+            PyErr_SetString(PyExc_ValueError,
+                            "decimal values wider than 38 digits or with a "
+                            "scale above 38 are not supported");
+            ok = false;
+        }
     }
     Py_DECREF(tuple);
     return ok && !PyErr_Occurred();
@@ -1418,8 +1465,8 @@ PyObject* build_decimals(PyObject** items, Py_ssize_t n, Bits& bits) {
     for (Py_ssize_t i = 0; i < n; ++i) {
         if (items[i] == Py_None) continue;
         const DecimalParts& p = parts[static_cast<std::size_t>(i)];
-        int digits = static_cast<int>(p.digits.size()) +
-                     static_cast<int>(p.exponent + scale);
+        const long digits =
+            static_cast<long>(p.digits.size()) + p.exponent + scale;
         if (digits > MAX_DECIMAL_DIGITS)
             return bad_value(
                 "decimal values wider than 38 digits are not supported");
@@ -1428,7 +1475,7 @@ PyObject* build_decimals(PyObject** items, Py_ssize_t n, Bits& bits) {
         for (long k = 0; k < p.exponent + scale; ++k) v *= 10;
         if (p.negative) v = static_cast<U128>(0) - v;
         std::memcpy(bytes.data() + static_cast<std::size_t>(i) * 16, &v, 16);
-        precision = std::max(precision, digits);
+        precision = std::max(precision, static_cast<int>(digits));
     }
     Series col = Series::flat(TypeId::Decimal128, bytes.data(), n, bits.data());
     if (!col.valid()) return fail("cannot build a decimal column");

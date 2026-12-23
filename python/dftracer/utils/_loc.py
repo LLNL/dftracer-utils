@@ -658,11 +658,14 @@ def assign_rows(df: DataFrame, rows: Rows, columns: list[str], value: object) ->
     if per_column is not None:
         _check_per_column(columns, per_column, n, mask)
         before = _ext.DataFrame.share(df)
+        marks = getattr(df, "_marks", None)
         try:
             for name, series in zip(columns, per_column):
                 assign_rows(df, rows, [name], series)
         except BaseException:
             rebind(df, before)
+            if marks is not None:
+                df._marks = marks
             raise
         return
     if mask is not None:
@@ -686,15 +689,24 @@ def assign_rows(df: DataFrame, rows: Rows, columns: list[str], value: object) ->
                     new = new.astype(existing.dtype)
                 new = existing.mask(mask.fill_null(False), new)
         native = _ext.DataFrame.with_column(native, name, new)
-    rebind(df, native)
+    rebind(df, native, columns)
 
 
-def rebind(df: DataFrame, new: _ext.DataFrame) -> None:
+def rebind(df: DataFrame, new: _ext.DataFrame, written: Sequence[str] = ()) -> None:
     """Point the handle ``df`` at the frame ``new``. The frame changed, so the
-    table header a read gave it no longer describes it."""
+    table header a read gave it no longer describes it; the kinds pandas held
+    the columns with, which the header and the marks hold, stay as marks, those
+    of the columns ``written`` for a number."""
+    from ._dataframe import _pandas_marks, _written_marks
+
+    marks = _pandas_marks(df)
     _ext.DataFrame._replace(df, new)
     if hasattr(df, "_table_header"):
         del df._table_header
+    if marks:
+        df._marks = _written_marks(marks, df, written)
+    elif hasattr(df, "_marks"):
+        del df._marks
 
 
 class ILoc:
@@ -705,12 +717,21 @@ class ILoc:
     def __init__(self, df: DataFrame) -> None:
         self._df = df
 
-    def __getitem__(self, key: object) -> object:
+    def _read(self, key: object) -> tuple[DataFrame, list[str], object, bool, bool]:
         df = self._df
         rk, ck = _split(key)
         rows, one_row = rows_by_position(len(df), rk)
         cols, one_col = columns_by_position(df.columns, ck)
-        out = _apply_rows(df, rows)
+        return _apply_rows(df, rows), cols, ck, one_row, one_col
+
+    def frame(self, key: object) -> DataFrame:
+        """The rows and columns of ``key`` as a frame, whatever their number:
+        what a plan, which is always a frame, gives for the key."""
+        out, cols, ck, _, _ = self._read(key)
+        return out.select(*cols, *out.index_names()) if ck is not None else out
+
+    def __getitem__(self, key: object) -> object:
+        out, cols, ck, one_row, one_col = self._read(key)
         if one_row and one_col:
             return out[cols[0]].item(0)
         if one_row:
@@ -751,13 +772,23 @@ class Loc:
         rk, ck = _split(key, labels.depth, df.columns)
         return rows_by_label(labels, rk), ck, labels
 
-    def __getitem__(self, key: object) -> object:
+    def _read(self, key: object) -> tuple[DataFrame, list[str], object, object, Rows, bool]:
         df = self._df
         labels = Labels(df)
         rk, ck = _split(key, labels.depth, df.columns)
         rows = rows_by_label(labels, rk)
         cols, one_col = columns_by_name(df.columns, ck)
         out = drop_index_levels(_apply_rows(df, rows), labels.names, rows.drop)
+        return out, cols, ck, rk, rows, one_col
+
+    def frame(self, key: object) -> DataFrame:
+        """The rows and columns of ``key`` as a frame, whatever their number:
+        what a plan, which is always a frame, gives for the key."""
+        out, cols, ck, _, _, _ = self._read(key)
+        return out.select(*cols, *out.index_names()) if ck is not None else out
+
+    def __getitem__(self, key: object) -> object:
+        out, cols, ck, rk, rows, one_col = self._read(key)
         # A label that one row holds reads as pandas does: a value for a
         # column, a Series over the columns for the row. A repeated label
         # gives its rows.
@@ -1157,40 +1188,82 @@ def lazy_rows_by_position(key: object) -> Rows:
     raise TypeError(f"iloc: cannot select rows with {type(key).__name__}")
 
 
-class LazyILoc:
+def _eager_read(frame: DataFrame, name: str, key: object) -> DataFrame:
+    """``frame.loc[key]`` or ``frame.iloc[key]`` as a frame: the rows and
+    columns the eager access reads for the key, as it is given, and its errors."""
+    return (Loc(frame) if name == "loc" else ILoc(frame)).frame(key)
+
+
+def _eager_write(frame: DataFrame, name: str, key: object, value: object) -> DataFrame:
+    """``frame.loc[key] = value`` or ``frame.iloc[key] = value``, and the frame."""
+    getattr(frame, name)[key] = value
+    return frame
+
+
+_holds_packed = _ext.LazyFrame.holds_packed_columns
+
+
+class _LazyAccessor:
+    """``iloc`` or ``loc`` of a plan. A plan that holds columns its data names
+    has no column names to read yet, so an access to it is a plan step: it
+    makes the eager access on the frame the plan collects to, once it runs,
+    from the key and value as they were when the step was added (see
+    :func:`~dftracer.utils._owned.owned`)."""
+
     __slots__ = ("_lf",)
+    _NAME = ""
 
     def __init__(self, lf: LazyFrame) -> None:
         self._lf = lf
 
+    def _get_later(self, key: object) -> LazyFrame:
+        return self._lf._later_frame(self._NAME, _eager_read, (self._NAME, key))
+
+    def _set_later(self, key: object, value: object) -> None:
+        step = self._lf._later_frame(self._NAME, _eager_write, (self._NAME, key, value))
+        _ext.LazyFrame._replace(self._lf, step)
+
+
+class LazyILoc(_LazyAccessor):
+    __slots__ = ()
+    _NAME = "iloc"
+
     def __getitem__(self, key: object) -> LazyFrame:
+        lf = self._lf
+        if _holds_packed(lf):
+            return self._get_later(key)
         rk, ck = _split(key)
-        out = _lazy_rows(self._lf, lazy_rows_by_position(rk))
+        out = _lazy_rows(lf, lazy_rows_by_position(rk))
         if ck is None:
             return out
-        cols, _ = columns_by_position(self._lf.columns, ck)
+        cols, _ = columns_by_position(lf.columns, ck)
         return out.select(*cols)
 
     def __setitem__(self, key: object, value: object) -> None:
-        rk, ck = _split(key)
-        cols, _ = columns_by_position(self._lf.columns, ck)
-        lazy_assign_rows(self._lf, lazy_rows_by_position(rk), cols, value)
-
-
-class LazyLoc:
-    __slots__ = ("_lf",)
-
-    def __init__(self, lf: LazyFrame) -> None:
-        self._lf = lf
-
-    def _rows(self, key: object) -> tuple[Rows, object]:
         lf = self._lf
-        rk, ck = _split(key, len(lf._index_names()), lf.columns)
+        if _holds_packed(lf):
+            self._set_later(key, value)
+            return
+        rk, ck = _split(key)
+        cols, _ = columns_by_position(lf.columns, ck)
+        lazy_assign_rows(lf, lazy_rows_by_position(rk), cols, value)
+
+
+class LazyLoc(_LazyAccessor):
+    __slots__ = ()
+    _NAME = "loc"
+
+    def _rows(self, key: object, index: Sequence[str]) -> tuple[Rows, object]:
+        lf = self._lf
+        rk, ck = _split(key, len(index) or 1, lf.columns)
         return lazy_rows_by_label(lf, rk), ck
 
     def __getitem__(self, key: object) -> LazyFrame:
         lf = self._lf
-        rows, ck = self._rows(key)
+        index = lf._index_unless_waiting()
+        if index is None:
+            return self._get_later(key)
+        rows, ck = self._rows(key, index)
         cols, _ = columns_by_name(lf.columns, ck)
         # With no index column the labels are row positions: a hidden row
         # index feeds the mask and is projected away again.
@@ -1200,9 +1273,14 @@ class LazyLoc:
         return out.select(*cols) if (ck is not None or needs_row) else out
 
     def __setitem__(self, key: object, value: object) -> None:
-        rows, ck = self._rows(key)
-        cols, _ = columns_by_name(self._lf.columns, ck, new_ok=True)
-        lazy_assign_rows(self._lf, rows, cols, value)
+        lf = self._lf
+        index = lf._index_unless_waiting()
+        if index is None:
+            self._set_later(key, value)
+            return
+        rows, ck = self._rows(key, index)
+        cols, _ = columns_by_name(lf.columns, ck, new_ok=True)
+        lazy_assign_rows(lf, rows, cols, value)
 
 
 # ---- resample -----------------------------------------------------------------

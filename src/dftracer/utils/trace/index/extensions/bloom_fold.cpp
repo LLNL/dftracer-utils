@@ -43,14 +43,6 @@ std::uint64_t bloom_bytes(std::size_t values, double false_positive_rate) {
 
 }  // namespace
 
-namespace {
-
-dstd::String capture_path(dstd::StringView dim) {
-    return dstd::fmt<"args.{}">(dim);
-}
-
-}  // namespace
-
 BloomFold::BloomFold(
     dftracer::utils::dstd::StringIntern& intern,
     trace::index::schemas::dft::BloomCore::ChunkIndexerConfig config)
@@ -347,7 +339,13 @@ dstd::Result<void> BloomFold::write_file(trace::index::FileBuild& build,
     }
     fs.auto_chunks.clear();
     auto merged = catalog(fs);
-    if (continue_snapshot_ != nullptr) {
+    // The new members alone would miss the paths only the old ones hold: an
+    // append with no current catalog writes none, and drops the old one.
+    const bool cataloged = continue_snapshot_ == nullptr ||
+                           trace::index::extension_current(
+                               *continue_snapshot_, *continue_file_,
+                               trace::index::store::IndexExtension::Catalog);
+    if (continue_snapshot_ != nullptr && cataloged) {
         const auto stored =
             trace::index::catalog(*continue_snapshot_, *continue_file_);
         if (!stored) return stored.error();
@@ -366,7 +364,9 @@ dstd::Result<void> BloomFold::write_file(trace::index::FileBuild& build,
                 trace::index::store::join(stat.type, known->second.type);
         }
     }
-    BV::finish_file(build, *sp.acc, config_, dims, merged);
+    BV::finish_file(build, *sp.acc, config_, dims,
+                    cataloged ? &merged : nullptr);
+    if (!cataloged) build.clear(trace::index::store::IndexExtension::Catalog);
     return {};
 }
 
@@ -427,6 +427,10 @@ coro::CoroTask<void> BloomFold::write_run() {
     if (staged) {
         ++sp.runs;
         sp.run_bytes = 0;
+#if DFTRACER_UTILS_TEST_PROBES
+        if (auto* probe = g_bloom_run_staged_probe.load())
+            probe(files_.begin()->first);
+#endif
     }
 }
 
@@ -491,8 +495,8 @@ void BloomFold::spill(FileState& fs, std::uint64_t upto) {
 dstd::Vector<dstd::String> BloomFold::extra_captures() const {
     dstd::Vector<dstd::String> out;
     for (const dstd::String& dim : config_.extra_dimensions)
-        if (captures_nested() && trace::views::detail::is_nested_path(dim))
-            out.push_back(capture_path(dim));
+        if (captures_nested() && build::is_nested_dimension(dim))
+            out.push_back(build::dimension_capture(dim));
     return out;
 }
 
@@ -510,6 +514,7 @@ BloomFold::Lane BloomFold::open(const trace::views::detail::FoldBatch& batch) {
     }
     FileState& fs = *last_state_;
     if (fs.index_path.empty()) fs.index_path = batch.unit.index_path;
+    fs.members.read(batch.unit.members);
 
     const std::uint64_t cp = batch.unit.checkpoint_idx;
     auto it = fs.chunks.find(cp);
@@ -547,6 +552,7 @@ dstd::Result<void> BloomFold::merge(trace::views::detail::Fold& slice) {
         flush_shapes(ofs);
         FileState& fs = files_[file];
         if (fs.index_path.empty()) fs.index_path = ofs.index_path;
+        fs.members.merge(ofs.members);
         for (auto& [cp, ochunk] : ofs.chunks) {
             auto it = fs.chunks.find(cp);
             if (it == fs.chunks.end()) {
@@ -596,19 +602,28 @@ coro::CoroTask<dstd::Result<bool>> BloomFold::finalize(
                               trace::index::store::IndexExtension::Stats);
         if (!pending) continue;
         const dstd::String& logical = *pending;
+        // Stamped with the members the scan read: none known, or other
+        // members in the index now, writes nothing.
+        const auto members = fs.members.stat();
+        if (!members) continue;
 
         // A locked or read-only index persists nothing rather than failing the
         // query.
-        auto build = open_rebuild(fs.index_path, logical);
+        auto build = rebuild_from(fs.index_path, logical, *members);
+        if (build && !*build) continue;
+#if DFTRACER_UTILS_TEST_PROBES
+        if (auto* probe = g_bloom_checked_probe.load(); probe && build)
+            probe(file);
+#endif
         dstd::String failure;
         if (build) {
-            const auto written = write_file(*build, file, fs);
+            const auto written = write_file(**build, file, fs);
             if (!written) failure = dstd::String(written.error().message());
         } else {
             failure = dstd::String(build.error().message());
         }
         if (failure.empty()) {
-            auto committed = co_await build->commit();
+            auto committed = co_await (*build)->commit();
             if (!committed) failure = dstd::String(committed.error().message());
         }
         if (!failure.empty()) {

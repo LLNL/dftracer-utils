@@ -126,6 +126,25 @@ void repair_line(char* data, std::size_t size);
 /// BIGINT_ERROR).
 bool is_integer_number(dstd::StringView token);
 
+/// The magnitude of a JSON number cut at its decimal point, read from the
+/// digits: `whole` is the integer part, UINT64_MAX when `saturated` (2^64 or
+/// more), and `fraction` tells whether a nonzero fraction follows it.
+struct WholePart {
+    std::uint64_t whole = 0;
+    bool negative = false;
+    bool fraction = false;
+    bool saturated = false;
+};
+
+/// The @ref WholePart of JSON number `token`; empty when it is no number.
+dstd::Optional<WholePart> whole_part(dstd::StringView token);
+
+/// The unsigned integer the JSON number `token` spells, decided from its
+/// digits and not from a double: 77 for 7.7e1 or 77.0, 0 for -0.0. Empty for
+/// a value with a fraction, below zero or of 2^64 or more, and for a token
+/// that is no JSON number, such as a string or a literal.
+dstd::Optional<std::uint64_t> exact_unsigned(dstd::StringView token);
+
 /// `token`, the text up to the next structural byte, without the whitespace
 /// that follows the value. Needs no scan, unlike @ref value_extent.
 inline dstd::StringView trim_token(dstd::StringView token) {

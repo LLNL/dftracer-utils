@@ -182,7 +182,8 @@ out = subprocess.check_output(
     ["ctest", "--test-dir", build_dir, "--show-only=json-v1"])
 data = json.loads(out)
 
-PART_FLAGS = ("--order-by=", "--first=", "--last=")
+PART_FLAGS = ("--order-by=", "--first=", "--last=", "--subcase=",
+              "--subcase-exclude=")
 selected = []
 known = set()                    # every test ctest knows about, before filtering
 for t in data.get("tests", []):
@@ -446,7 +447,8 @@ run_cpp_one() {
   # while those threads run.
   local -a leak_errors=(--errors-for-leak-kinds=definite,indirect)
   case "$name" in
-  store/test_store_fork | runtime/test_process_runtime | \
+  store/test_store_fork | coro/test_process_timers | \
+    runtime/test_process_runtime | \
     runtime/scheduler/test_runtime_elasticity | runtime/test_io_op)
     leak_errors=(--errors-for-leak-kinds=none)
     ;;

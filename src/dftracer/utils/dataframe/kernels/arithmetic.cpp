@@ -683,18 +683,6 @@ dftu_series* binop(const dftu_series* a, const dftu_series* b, BinOp op) {
 
 }  // namespace
 
-Series add(const Series& a, const Series& b) {
-    return Series{dftu_series_add(a.handle(), b.handle())};
-}
-Series sub(const Series& a, const Series& b) {
-    return Series{dftu_series_sub(a.handle(), b.handle())};
-}
-Series mul(const Series& a, const Series& b) {
-    return Series{dftu_series_mul(a.handle(), b.handle())};
-}
-Series div(const Series& a, const Series& b) {
-    return Series{dftu_series_div(a.handle(), b.handle())};
-}
 dftu_series* add_columns(const dftu_series* a, const dftu_series* b) {
     return binop(a, b, BinOp::Add);
 }

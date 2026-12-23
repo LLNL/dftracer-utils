@@ -15,6 +15,8 @@
 #include <dftracer/utils/trace/views/event_source.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
+#include <dftracer/utils/trace/views/row_id_pack.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
 #include <dftracer/utils/trace/views/view_aggregate.h>
 #include <dftracer/utils/trace/views/view_plan.h>
@@ -45,6 +47,8 @@ class EngineAggFold : public UnitlessFold {
           apply_query_(apply_query && plan.query.has_value()),
           resolver_(spec_.transform_wants_resolver ? ensure_resolver(plan)
                                                    : nullptr),
+          numbered_(any_op(dftracer::utils::dataframe::agg_picks_a_row)),
+          ordered_(any_op(dftracer::utils::dataframe::agg_needs_row_order)),
           state_(dftracer::utils::dataframe::agg_new(lowered_.specs,
                                                      spec_.dyn_specs)) {}
 
@@ -71,6 +75,15 @@ class EngineAggFold : public UnitlessFold {
         return false;
     }
 
+    // A computed column reads its inputs as a row scan would, a root key
+    // of a pfw record included.
+    dstd::Vector<dstd::String> extra_captures() const override {
+        dstd::Vector<dstd::String> inputs;
+        for (const ComputedColumn& c : plan_->computed)
+            inputs.insert(inputs.end(), c.inputs.begin(), c.inputs.end());
+        return row_fold_extra_captures(inputs);
+    }
+
     dstd::UniquePtr<Fold> slice() const override {
         return dstd::make_unique<EngineAggFold>(*plan_, *intern_, spec_,
                                                 apply_query_);
@@ -86,11 +99,15 @@ class EngineAggFold : public UnitlessFold {
                     ev.phase != phase_target_)
                     return false;
                 return !apply_query_ ||
-                       pod_matches(*plan_->query, ev, *intern_, qmap_);
+                       pod_matches(*plan_->query, ev, *intern_, qmap_, qkeys_);
             });
         if (keep.empty()) return {};
-        auto f = build_agg_input_frame(keep, *intern_, spec_, resolver_);
+        auto f = build_agg_input_frame(keep, *intern_, spec_, resolver_.get());
         if (!f) return f.error();
+        if (numbered_) {
+            auto started = start_rows(batch.unit.seq, keep.size());
+            if (!started) return started.error();
+        }
         return dftracer::utils::dataframe::agg_accumulate_chunk(
             *state_, *f, spec_.group_key_names, lowered_.value_names,
             spec_.emit_dyn ? spec_.dyn_prefix : dstd::String());
@@ -98,23 +115,90 @@ class EngineAggFold : public UnitlessFold {
 
     dstd::Result<void> merge(Fold& other) override {
         auto& o = static_cast<EngineAggFold&>(other);
-        dftracer::utils::dataframe::agg_merge(*state_, *o.state_);
+        if (!ordered_) {
+            dftracer::utils::dataframe::agg_merge(*state_, *o.state_);
+            return {};
+        }
+        o.close_part();
+        for (auto& part : o.parts_) parts_.push_back(std::move(part));
+        o.parts_.clear();
         return {};
     }
 
     coro::CoroTask<dstd::Result<bool>> finalize(const CoverageSet&) override {
+        settle();
         co_return true;
     }
 
     /// The merged partial; the caller finalizes, serializes, or merges it.
-    dftracer::utils::dataframe::AggState& state() { return *state_; }
+    dftracer::utils::dataframe::AggState& state() {
+        settle();
+        return *state_;
+    }
 
     /// Hands the state over; the fold takes no more events afterwards.
     dftracer::utils::dataframe::AggStatePtr take_state() {
+        settle();
         return std::move(state_);
     }
 
    private:
+    // A run of units, in scan order, that one state holds.
+    struct Part {
+        std::size_t first_seq;
+        dftracer::utils::dataframe::AggStatePtr state;
+    };
+    static constexpr std::size_t NO_UNIT = static_cast<std::size_t>(-1);
+
+    bool any_op(bool (*pred)(dftracer::utils::dataframe::AggOp)) const {
+        return std::any_of(lowered_.specs.begin(), lowered_.specs.end(),
+                           [&](const auto& s) { return pred(s.op); }) ||
+               std::any_of(spec_.dyn_specs.begin(), spec_.dyn_specs.end(),
+                           [&](const auto& s) { return pred(s.op); });
+    }
+
+    // Numbers the next `rows` rows of unit `seq` after the rows of the units
+    // before it. When the ops need row order, a unit that does not follow the
+    // held run starts a new part.
+    dstd::Result<void> start_rows(std::size_t seq, std::size_t rows) {
+        if (seq != unit_seq_) {
+            if (ordered_ && unit_seq_ != NO_UNIT && seq != unit_seq_ + 1) {
+                close_part();
+                state_ = dftracer::utils::dataframe::agg_new(lowered_.specs,
+                                                             spec_.dyn_specs);
+            }
+            if (ordered_ && part_seq_ == NO_UNIT) part_seq_ = seq;
+            unit_seq_ = seq;
+            unit_rows_ = 0;
+        }
+        auto base = pack_row_id(seq, unit_rows_, rows);
+        if (!base) return base.error();
+        dftracer::utils::dataframe::agg_set_row_base(*state_, *base);
+        unit_rows_ += rows;
+        return {};
+    }
+
+    void close_part() {
+        if (part_seq_ == NO_UNIT) return;
+        parts_.push_back(Part{part_seq_, std::move(state_)});
+        part_seq_ = NO_UNIT;
+        unit_seq_ = NO_UNIT;
+    }
+
+    // Merges the parts in scan order into one state.
+    void settle() {
+        if (parts_.empty()) return;
+        close_part();
+        std::sort(parts_.begin(), parts_.end(),
+                  [](const Part& a, const Part& b) {
+                      return a.first_seq < b.first_seq;
+                  });
+        state_ = std::move(parts_.front().state);
+        for (std::size_t i = 1; i < parts_.size(); ++i)
+            dftracer::utils::dataframe::agg_merge(*state_, *parts_[i].state);
+        parts_.clear();
+    }
+
     static bool arg_free_field(dstd::StringView f) {
         return f.empty() || f == "ts" || f == "dur" || f == "te" ||
                f == "cat" || f == "name" || f == "pid" || f == "tid" ||
@@ -128,10 +212,17 @@ class EngineAggFold : public UnitlessFold {
     RecordPhase phase_target_;
     bool keep_metadata_;
     bool apply_query_ = false;
-    const dftracer::utils::trace::index::plan::GroupResolver* resolver_ =
-        nullptr;
+    dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
+        resolver_;
+    bool numbered_ = false;
+    bool ordered_ = false;
     dftracer::utils::dataframe::AggStatePtr state_;
+    std::size_t part_seq_ = NO_UNIT;
+    std::size_t unit_seq_ = NO_UNIT;
+    std::size_t unit_rows_ = 0;
+    dstd::Vector<Part> parts_;
     duql::ValueMap qmap_;
+    dstd::String qkeys_;
 };
 
 }  // namespace dftracer::utils::trace::views::detail

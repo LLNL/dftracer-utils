@@ -416,6 +416,26 @@ inline dstd::Vector<std::uint64_t> drop_generations(dstd::PathView path) {
         path, [](const auto& index) -> const auto& { return index.drops; });
 }
 
+/// Sets the default runtime to `threads` workers for one scope.
+class ScopedDefaultRuntime {
+   public:
+    explicit ScopedDefaultRuntime(std::size_t threads)
+        : previous_(dftracer::utils::default_runtime().threads()) {
+        dftracer::utils::configure_default_runtime(
+            {.threads = threads, .eager = true});
+    }
+
+    ~ScopedDefaultRuntime() {
+        dftracer::utils::configure_default_runtime({.threads = previous_});
+    }
+
+    ScopedDefaultRuntime(const ScopedDefaultRuntime&) = delete;
+    ScopedDefaultRuntime& operator=(const ScopedDefaultRuntime&) = delete;
+
+   private:
+    std::size_t previous_;
+};
+
 }  // namespace dftracer::utils::store::test_support
 
 #endif  // DFTRACER_UTILS_TESTS_STORE_TEST_SUPPORT_H

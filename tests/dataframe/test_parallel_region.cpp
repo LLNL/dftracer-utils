@@ -14,6 +14,19 @@
 
 using namespace dftracer::utils;
 
+// First in the file, so no case before it made the process runtime.
+TEST_CASE("the pool's thread count is read without making the runtime") {
+    REQUIRE(peek_default_runtime() == nullptr);
+    dataframe::install_runtime_parallel_backend();
+    const std::size_t before = dataframe::parallel_threads();
+    CHECK(peek_default_runtime() == nullptr);
+    // The runtime made later has the count read before it, its cap and not
+    // the workers an elastic pool has started so far.
+    CHECK(default_runtime().threads() == before);
+    CHECK(dataframe::parallel_threads() == before);
+    dataframe::set_parallel_backend(nullptr, nullptr);
+}
+
 TEST_CASE("a dataframe fork-join inside a runtime fork-join runs serial") {
     dataframe::install_runtime_parallel_backend();
     std::atomic<int> inner_calls{0};

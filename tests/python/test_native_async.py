@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -347,6 +348,79 @@ class TestDoneCallback:
         handle.get()
         handle.add_done_callback(lambda h: 1 / 0)
         assert handle.get().num_rows == 10
+
+
+class _Holder:
+    """A plain object that a test hangs a handle and its callback on."""
+
+
+def _pending_cycle(called):
+    """A running native task whose handle and done callback hold each other
+    through ``holder``; the caller keeps nothing but a weak reference to
+    ``holder``."""
+    holder = _Holder()
+
+    def on_done(handle):
+        holder.finished = handle.done()
+        called.set()
+
+    holder.on_done = on_done
+    holder.handle = _slow_lazy().collect_async()
+    holder.handle.add_done_callback(on_done)
+    return weakref.ref(holder)
+
+
+def _wait_freed(ref, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while ref() is not None and time.monotonic() < deadline:
+        gc.collect()
+        time.sleep(0.01)
+    return ref() is None
+
+
+@lazy_only
+class TestHandleCycles:
+    """A done callback and the handle it is queued on may hold each other. The
+    running task owns both until it ends, so a collection while it runs leaves
+    them alone; once it ends they are plain garbage."""
+
+    def test_collection_while_pending_keeps_the_handle_and_the_callback(self):
+        called = threading.Event()
+        # A collection of a large process can take longer than the task.
+        gc.collect()
+        gc.freeze()
+        try:
+            ref = _pending_cycle(called)
+            gc.collect()
+            gc.collect()
+        finally:
+            gc.unfreeze()
+        holder = ref()
+        assert holder is not None
+        assert not holder.handle.done()
+        assert not called.is_set()
+        holder.handle.cancel()
+        del holder
+        assert called.wait(30)
+        assert _wait_freed(ref)
+
+    def test_cycle_through_the_callback_is_freed_once_the_task_ends(self):
+        called = threading.Event()
+        ref = _pending_cycle(called)
+        ref().handle.cancel()
+        assert called.wait(30)
+        assert ref() is None or ref().finished
+        assert _wait_freed(ref)
+
+    def test_every_one_of_many_cycles_is_freed(self):
+        refs = []
+        for _ in range(20):
+            called = threading.Event()
+            ref = _pending_cycle(called)
+            ref().handle.cancel()
+            assert called.wait(30)
+            refs.append(ref)
+        assert all(_wait_freed(ref) for ref in refs)
 
 
 @lazy_only

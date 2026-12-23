@@ -148,10 +148,15 @@ def test_where_and_mask_with_other():
     same_numbers(
         d.eval("a.where(a > 5, 0)"), pdf.eval("a.where(a > 5, 0)", engine="python").to_numpy()
     )
+    # A NaN compares False in mask's condition, so mask keeps that row.
+    same_numbers(
+        d.eval("a.mask(a > 5, 0)"),
+        pdf.eval("a.mask(a > 5, 0)", engine="python").to_numpy(),
+    )
     # A null condition takes `other` in mask, as pandas on the nullable Float64 a null reads.
     nullable = pdf.astype({"a": "Float64"})
     same_numbers(
-        d.eval("a.mask(a > 5, 0)"),
+        DataFrame.from_pandas(nullable).eval("a.mask(a > 5, 0)"),
         nullable.eval("a.mask(a > 5, 0)", engine="python").to_numpy(
             dtype="float64", na_value=np.nan
         ),

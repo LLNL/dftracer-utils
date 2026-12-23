@@ -49,8 +49,7 @@ TEST_SUITE("FoldShapes") {
         const Pinned lines[] = {
             {R"j({"k":1,"k":2,"s":"x"})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"k\"=i1 "
-             "\"k\"=i2 "
-             "\"s\"=s\"x\"} top{} sp{} lv{k:2 k:2 s:5} unc=0 bp=1"},
+             "\"s\"=s\"x\"} top{} sp{} lv{k:2 s:5} unc=0 bp=1"},
             {R"j({"o":{"a":{"b":1,"c":[1,2]},"z":"q"},"e":[],"n":null})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"o.a.b\"=i1 "
@@ -91,11 +90,10 @@ TEST_SUITE("FoldShapes") {
              "args{\"io.off\"=d1.5 "
              "\"io.len.0\"=i1 \"io.len.1.k\"=s\"v\" \"cqe.raw_ns\"=i7 "
              "\"size\"=i4096 \"tags.0.name\"=s\"a\" \"tags.1.name\"=s\"b\" "
-             "\"l[1]\"=i2 \"a.b.c\"=i5} top{\"type\"=i3 \"id\"=i5} sp{}"},
+             "\"l.1\"=i2 \"a.b.c\"=i5} top{\"type\"=i3 \"id\"=i5} sp{}"},
             {CAPTURE_LINES[2],
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- "
-             "args{\"a\"=i2 "
-             "\"size\"=i3} top{\"type\"=s\"t\"} sp{}"},
+             "args{\"a\"=i1} top{\"type\"=s\"t\"} sp{}"},
             {CAPTURE_LINES[3],
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"hosts.0\"=s\"h0\" \"hosts.1\"=s\"h1\" \"k.q\"=i2} top{} "

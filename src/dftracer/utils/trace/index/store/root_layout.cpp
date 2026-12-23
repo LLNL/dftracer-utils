@@ -92,6 +92,11 @@ dstd::Optional<dstd::Path> nested_root_of(dstd::PathView path_view) {
                    rest.size() > SHARDS_DIR.size() &&
                    rest[SHARDS_DIR.size()] == '/') {
             name = kind + SHARDS_DIR.size() + 1;
+            if (path.substr(name).starts_with(SHARD_RUN_PREFIX)) {
+                const std::size_t shard = path.find('/', name);
+                if (shard == dstd::StringView::npos) continue;
+                name = shard + 1;
+            }
         } else {
             continue;
         }

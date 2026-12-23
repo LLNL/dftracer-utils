@@ -54,9 +54,6 @@ CASES: Dict[str, Case] = {
     "computed_value": lambda c: (c("a") * 2).max() - c("a").min(),
 }
 
-# The streaming group-by aggregates columns by name.
-EAGER_ONLY = frozenset({"computed_value"})
-
 
 def _ours() -> DataFrame:
     return DataFrame(DATA)
@@ -90,7 +87,7 @@ def test_eager_matches_polars(name: str) -> None:
     _same(got, want, ["k"])
 
 
-@pytest.mark.parametrize("name", [n for n in CASES if n not in EAGER_ONLY])
+@pytest.mark.parametrize("name", list(CASES))
 def test_lazy_matches_polars(name: str) -> None:
     make = CASES[name]
     got = _ours().lazy().group_by("k").agg(make(col).alias("r")).collect()
@@ -233,7 +230,9 @@ def test_negation_of_a_duration_aggregate(lazy: bool) -> None:
     _same(got, want, ["k"])
 
 
-def test_lazy_refusal_names_the_output() -> None:
+def test_lazy_computed_value_matches_eager() -> None:
     expr = ((col("a") * 2).max() - 1).alias("r")
-    with pytest.raises(ValueError, match="'r' has a computed value"):
-        _ours().lazy().group_by("k").agg(expr)
+    got = _ours().lazy().group_by("k").agg(expr).collect()
+    want = _ours().group_by("k").agg(expr)
+    assert got.columns == want.columns == ["k", "r"]
+    assert got.sort_by("k").to_dict() == want.sort_by("k").to_dict()

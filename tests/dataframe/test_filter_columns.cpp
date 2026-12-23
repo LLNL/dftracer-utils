@@ -101,17 +101,112 @@ TEST_CASE("the lazy filter equals the eager filter of the same mask") {
     CHECK(column_of(lazy, "a") == dstd::Vector<std::int64_t>{5, 9});
 }
 
-TEST_CASE("a mask longer than the frame gives no view past its rows") {
-    constexpr std::int64_t N = std::int64_t{1} << 16;
-    dstd::Vector<std::int64_t> values(static_cast<std::size_t>(N));
+namespace {
+
+// A mask is true or false for each row: another length is an error, never a
+// read past the rows of the frame or of the mask.
+DataFrame ramp_frame(std::int64_t rows) {
+    dstd::Vector<std::int64_t> values(static_cast<std::size_t>(rows));
     for (std::size_t i = 0; i < values.size(); ++i)
         values[i] = static_cast<std::int64_t>(i);
     DataFrame d;
     d.names = dstd::make_shared_strings({"a"});
-    d.columns.push_back(Series::flat_i64(values.data(), N));
-    dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>(N / 8 + 1), 0xFF);
-    const Series mask = Series::flat(TypeId::Bool, bits.data(), N + 1);
-    // The gather refuses a position past the rows: the column is invalid.
-    const DataFrame out = d.filter(mask);
-    for (const Series& c : out.columns) CHECK_FALSE(c.valid());
+    d.columns.push_back(Series::flat_i64(values.data(), rows));
+    return d;
+}
+
+Series ones_mask(std::int64_t rows) {
+    dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>(rows / 8 + 1),
+                                    0xFF);
+    return Series::flat(TypeId::Bool, bits.data(), rows);
+}
+
+}  // namespace
+
+// DataFrame::filter takes a mask of one flag for each row; a caller that gets a
+// mask from a user checks the length first (the C ABI and Python do).
+TEST_CASE("a mask of one flag for each row keeps the rows it marks") {
+    constexpr std::int64_t N = std::int64_t{1} << 16;
+    const DataFrame d = ramp_frame(N);
+    CHECK(d.filter(ones_mask(N)).num_rows() == N);
+    CHECK(d.head(0).filter(ones_mask(0)).num_rows() == 0);
+}
+
+TEST_CASE("a lazy mask of another length than the frame fails the collect") {
+    const DataFrame d = ramp_frame(100);
+    for (const std::int64_t length : {std::int64_t{101}, std::int64_t{99}}) {
+        CAPTURE(length);
+        const auto got =
+            dftracer::utils::default_runtime()
+                .submit(d.lazy().filter_mask(ones_mask(length)).collect())
+                .get();
+        REQUIRE_FALSE(got.has_value());
+        const dstd::String message(got.error().message());
+        CHECK(message.find("Boolean index has wrong length") !=
+              dstd::String::npos);
+    }
+    CHECK(run(d.lazy().filter_mask(ones_mask(100)).collect()).num_rows() ==
+          100);
+}
+
+// A head, slice or tail above a mask step ends its read early, but the mask
+// still has to match the rows: the plan reads the rest of the input to see it.
+TEST_CASE(
+    "a lazy mask longer than the frame fails under a head, slice or tail") {
+    const DataFrame d = ramp_frame(100);
+    const auto fails = [](const LazyFrame& lf, std::int64_t batch) {
+        const auto got =
+            dftracer::utils::default_runtime().submit(lf.collect(batch)).get();
+        return !got.has_value() &&
+               dstd::String(got.error().message())
+                       .find("Boolean index has wrong length") !=
+                   dstd::String::npos;
+    };
+    for (const std::int64_t batch : {std::int64_t{0}, std::int64_t{1},
+                                     std::int64_t{7}, std::int64_t{4096}}) {
+        CAPTURE(batch);
+        const LazyFrame masked = d.lazy().filter_mask(ones_mask(101));
+        CHECK(fails(masked.head(1), batch));
+        CHECK(fails(masked.slice(2, 3), batch));
+        CHECK(fails(masked.tail(1), batch));
+        CHECK(fails(masked.head(0), batch));
+        CHECK(fails(masked.tail(0), batch));
+        CHECK(fails(d.lazy().concat(masked).tail(0), batch));
+        CHECK(fails(masked.concat(d.lazy()).tail(0), batch));
+        const LazyFrame whole = d.lazy().filter_mask(ones_mask(100));
+        CHECK(run(whole.head(1).collect(batch)).num_rows() == 1);
+        CHECK(run(whole.slice(2, 3).collect(batch)).num_rows() == 3);
+        CHECK(run(whole.tail(1).collect(batch)).num_rows() == 1);
+        CHECK(run(whole.tail(0).collect(batch)).num_rows() == 0);
+        CHECK(run(d.lazy().concat(whole).tail(0).collect(batch)).num_rows() ==
+              0);
+        CHECK(run(d.lazy().head(1).collect(batch)).num_rows() == 1);
+        CHECK(run(d.lazy().tail(0).collect(batch)).num_rows() == 0);
+    }
+}
+
+// A mask is a Bool Series: the plan refuses any other type when it is built,
+// as the eager filter does, and not when it runs. An empty mask of any type
+// stays, because it has no flags to misread and fails on the length alone.
+TEST_CASE("a lazy filter_mask refuses a mask that is not Bool at build") {
+    const DataFrame d = ramp_frame(100);
+    const auto built = [&](const Series& mask) {
+        return d.lazy().filter_mask(mask.share()).status().has_value();
+    };
+    CHECK(built(ones_mask(100)));
+    CHECK(built(ones_mask(0)));
+    CHECK(built(Series::flat_i64(nullptr, 0)));
+    const dstd::Vector<std::int64_t> ints(100, 1);
+    CHECK_FALSE(built(Series::flat_i64(ints.data(), 100)));
+    const dstd::Vector<double> floats(100, 1.0);
+    CHECK_FALSE(built(Series::flat(TypeId::Float64, floats.data(), 100)));
+    const auto got =
+        dftracer::utils::default_runtime()
+            .submit(d.lazy()
+                        .filter_mask(Series::flat_i64(ints.data(), 100))
+                        .collect())
+            .get();
+    REQUIRE_FALSE(got.has_value());
+    CHECK(dstd::String(got.error().message()).find("must be a Bool Series") !=
+          dstd::String::npos);
 }

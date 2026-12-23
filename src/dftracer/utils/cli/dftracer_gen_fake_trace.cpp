@@ -165,6 +165,7 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::Path> file_paths,
         }
 
         dstd::HashMap<dstd::String, ScalableBloomFilter> file_blooms;
+        dstd::HashSet<dstd::String> file_skips;
         std::size_t total_events = 0;
 
         for (const auto& chunk : chunks) {
@@ -204,9 +205,12 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::Path> file_paths,
 
             trace::index::put_chunk_statistics(*build, output.checkpoint_idx,
                                                output.statistics);
+            for (const auto& dim : output.skipped_blooms)
+                file_skips.insert(dim);
         }
 
         for (auto& [dim, bloom] : file_blooms) {
+            if (file_skips.count(dim)) continue;
             auto blob = bloom.serialize();
             trace::index::put_path_file(
                 *build, IndexExtension::Bloom, dim,

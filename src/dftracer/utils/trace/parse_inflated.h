@@ -57,7 +57,35 @@ struct NoRefused {
     void operator()(dstd::StringView, std::size_t) const {}
 };
 
-/// Hands the line `buf[begin, end)`, trimmed of blanks, to
+/// The end of the record in `buf[begin, end)`: without the blanks after it
+/// and the comma a JSON-array trace ends a record with, as a trace scan reads
+/// a line.
+inline std::size_t record_end(dstd::StringView buf, std::size_t begin,
+                              std::size_t end) {
+    while (end > begin && (buf[end - 1] == ' ' || buf[end - 1] == '\t' ||
+                           buf[end - 1] == '\r'))
+        --end;
+    if (end > begin && buf[end - 1] == ',') --end;
+    return end;
+}
+
+/// The start of the record in `buf[begin, end)`: past the blanks before it
+/// and the comma a JSON-array trace may start a record with instead of ending
+/// the one before with it.
+inline std::size_t record_start(dstd::StringView buf, std::size_t begin,
+                                std::size_t end) {
+    const auto blank = [&](std::size_t at) {
+        return buf[at] == ' ' || buf[at] == '\t' || buf[at] == '\r';
+    };
+    while (begin < end && blank(begin)) ++begin;
+    if (begin < end && buf[begin] == ',') {
+        ++begin;
+        while (begin < end && blank(begin)) ++begin;
+    }
+    return begin;
+}
+
+/// Hands the line `buf[begin, end)`, trimmed of blanks and its comma, to
 /// `refused(line, capacity)` when it starts with '{'; `capacity` is the bytes
 /// readable from the line in a buffer of `buf.size()` bytes plus the simdjson
 /// padding.
@@ -66,12 +94,8 @@ void hand_over_refused(dstd::StringView buf, std::size_t begin, std::size_t end,
                        Refused& refused) {
     const char* const base = buf.data();
     const std::size_t len = buf.size();
-    while (begin < end &&
-           (base[begin] == ' ' || base[begin] == '\t' || base[begin] == '\r'))
-        ++begin;
-    while (end > begin && (base[end - 1] == ' ' || base[end - 1] == '\t' ||
-                           base[end - 1] == '\r'))
-        --end;
+    begin = record_start(buf, begin, end);
+    end = record_end(buf, begin, end);
     if (end > begin && base[begin] == '{')
         refused(dstd::StringView(base + begin, end - begin),
                 len + simdjson::SIMDJSON_PADDING - begin);
@@ -153,11 +177,13 @@ std::size_t parse_lines(simdjson::dom::parser& parser, dstd::StringView buf,
         while (end < parse_size && base[end] != '\n') ++end;
         const bool long_line = end - start > PARSE_BATCH_BYTES / 2;
         if (long_line) {
-            if (end > start) {
-                auto r = parser.parse(base + start, end - start);
+            const std::size_t first = record_start(buf, start, end);
+            const std::size_t last = record_end(buf, first, end);
+            if (last > first) {
+                auto r = parser.parse(base + first, last - first);
                 if (!r.error())
                     emit(r.value_unsafe(),
-                         dstd::StringView(base + start, end - start));
+                         dstd::StringView(base + first, last - first));
                 else if constexpr (HAS_REFUSED)
                     hand_over_refused(buf, start, end, refused);
             }
@@ -169,11 +195,13 @@ std::size_t parse_lines(simdjson::dom::parser& parser, dstd::StringView buf,
         for (std::size_t at = start; at < parse_size;) {
             std::size_t stop = at;
             while (stop < parse_size && base[stop] != '\n') ++stop;
-            if (stop > at) {
-                auto r = parser.parse(base + at, stop - at);
+            const std::size_t first = record_start(buf, at, stop);
+            const std::size_t last = record_end(buf, first, stop);
+            if (last > first) {
+                auto r = parser.parse(base + first, last - first);
                 if (!r.error())
                     emit(r.value_unsafe(),
-                         dstd::StringView(base + at, stop - at));
+                         dstd::StringView(base + first, last - first));
                 else if constexpr (HAS_REFUSED)
                     hand_over_refused(buf, at, stop, refused);
             }
@@ -221,7 +249,8 @@ std::size_t parse_buffer(simdjson::dom::parser& parser,
         DFTracerEvent ev;
         simdjson::dom::element args_dom{};
         bool has_args = false;
-        if (!DFTracerEvent::parse_scalars(root, ev, args_dom, has_args)) return;
+        if (!DFTracerEvent::parse_scalars(root, ev, args_dom, has_args, src))
+            return;
         std::size_t ln = line_number++;
         EventRecord record{ev, json,     src,     chunk_buffer, checkpoint_idx,
                            ln, args_dom, has_args};

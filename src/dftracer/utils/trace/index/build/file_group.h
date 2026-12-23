@@ -16,6 +16,9 @@ struct GroupFailure {
     std::size_t tag;
     dstd::String path;
     dstd::String message;
+    /// Another build changed the file since the snapshot this one added to. A
+    /// build from a new snapshot can succeed.
+    bool is_conflict = false;
 };
 
 /// What a group published since its last commit().

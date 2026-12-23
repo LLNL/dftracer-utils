@@ -2,6 +2,8 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_DECIMAL_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_DECIMAL_H
 
+#include <dftracer/utils/dataframe/internal/decimal_arith.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -14,35 +16,27 @@ namespace dftracer::utils::dataframe {
 /// exact decimal arithmetic must not go through this path (see
 /// is_arithmetic_type's documentation).
 inline double decimal128_to_double(const void* bytes, std::int32_t scale) {
-    std::uint64_t low;
-    std::int64_t high;
-    std::memcpy(&low, bytes, sizeof(low));
-    std::memcpy(&high, static_cast<const std::uint8_t*>(bytes) + 8,
-                sizeof(high));
-    // Two's-complement identity: value = high * 2^64 + low, exact regardless
-    // of sign.
-    double raw = static_cast<double>(high) * 18446744073709551616.0 +
-                 static_cast<double>(low);
-    return raw / std::pow(10.0, static_cast<double>(scale));
+    // The magnitude, not the words: a negative value's high word times 2^64
+    // and its low word are two large terms that cancel in a double.
+    const I128 v = load_i128(bytes);
+    const double magnitude = static_cast<double>(abs_u128(v));
+    return (v < 0 ? -magnitude : magnitude) /
+           std::pow(10.0, static_cast<double>(scale));
 }
 
 /// Decodes a little-endian two's-complement Decimal256 (32 bytes) at `scale`
 /// into a double. Same precision caveat as decimal128_to_double.
 inline double decimal256_to_double(const void* bytes, std::int32_t scale) {
-    std::uint64_t w0, w1, w2;
-    std::int64_t w3;
-    const auto* p = static_cast<const std::uint8_t*>(bytes);
-    std::memcpy(&w0, p, 8);
-    std::memcpy(&w1, p + 8, 8);
-    std::memcpy(&w2, p + 16, 8);
-    std::memcpy(&w3, p + 24, 8);
-    const double p64 = 18446744073709551616.0;
-    double raw =
-        ((static_cast<double>(w3) * p64 + static_cast<double>(w2)) * p64 +
-         static_cast<double>(w1)) *
-            p64 +
-        static_cast<double>(w0);
-    return raw / std::pow(10.0, static_cast<double>(scale));
+    const Limbs256 v = load_limbs256(bytes);
+    const Limbs256 m = abs256(v);
+    constexpr double P64 = 18446744073709551616.0;  // 2^64
+    const double magnitude =
+        ((static_cast<double>(m[3]) * P64 + static_cast<double>(m[2])) * P64 +
+         static_cast<double>(m[1])) *
+            P64 +
+        static_cast<double>(m[0]);
+    return (is_negative256(v) ? -magnitude : magnitude) /
+           std::pow(10.0, static_cast<double>(scale));
 }
 
 /// Signed numeric ordering of two little-endian two's-complement Decimal128

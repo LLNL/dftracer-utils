@@ -89,6 +89,39 @@ TEST_SUITE("detail stats via View") {
         CHECK(d.grouped_duration.at("read").count() == 5);
     }
 
+    TEST_CASE("a loose or absent pid, tid or dur gives no value, not 0") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::String gz = dftu_utils_test::gzip_events(
+            env, "loose.pfw", [](dftu_utils_test::FileOut& ofs) {
+                for (int i = 0; i < 3; ++i)
+                    ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
+                        << R"("tid":2,"ts":)" << (1000 + i * 100)
+                        << R"(,"dur":10,"args":{}})" << "\n";
+                ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":"7",)"
+                    << R"("tid":-1,"ts":1e3,"dur":1.5,"args":{}})" << "\n";
+                ofs << R"({"ph":1,"name":"read","cat":"POSIX","ts":2000,)"
+                    << R"("dur":5,"args":{}})" << "\n";
+                // Whole numbers in other spellings read as those integers.
+                ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1.0,)"
+                    << R"("tid":2e0,"ts":1.5e3,"dur":1e2,"args":{}})" << "\n";
+            });
+        const dstd::Path idx = determine_index_path(gz);
+
+        dstd::Vector<dstd::String> group_by{"pid_tid"};
+        domains::analysis::statistics::DetailNeeds needs;
+        needs.group_by = &group_by;
+        domains::analysis::statistics::DetailedStatistics d =
+            detail_of(gz, idx, needs);
+
+        CHECK(d.events_scanned == 6);
+        CHECK(d.duration.count() == 5);
+        CHECK(d.duration.sum == 135);
+        CHECK(d.grouped_duration.size() == 2);
+        CHECK(d.grouped_duration.at("1:2").count() == 4);
+        CHECK(d.grouped_duration.at(":").count() == 1);
+    }
+
     TEST_CASE("a line the DOM parser refuses is scanned") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());

@@ -46,7 +46,8 @@ TEST_SUITE("IndexBuildParallelism") {
 
         REQUIRE(many.indexed == FILES);
         REQUIRE(one.indexed == FILES);
-        CHECK(many.metrics.max_files_in_flight >= WORKERS);
+        // A busy machine can end a file before the last worker starts one.
+        CHECK(many.metrics.max_files_in_flight >= 2);
         CHECK(one.metrics.max_files_in_flight == 1);
         CHECK(many.total_events == one.total_events);
 

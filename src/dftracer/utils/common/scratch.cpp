@@ -205,6 +205,7 @@ bool should_stage(dstd::CStringView dest) noexcept {
         return false;
     const dstd::Path& root = scratch_root();
     if (root.empty()) return false;
+    if (mode == "always") return true;
     // No gain when scratch and destination share a mount.
     return find_mountpoint(root).str() != find_mountpoint(dest).str();
 }
@@ -248,24 +249,6 @@ dstd::Optional<ScratchSession> staged_build_scratch(
         input_bytes * static_cast<std::uint64_t>(factor > 0 ? factor : 1));
     if (!scratch->valid()) scratch.reset();
     return scratch;
-}
-
-dstd::Result<void> publish_path(dstd::PathView src, dstd::PathView dst) {
-    const dstd::PathView parent = dst.parent();
-    if (!parent.empty()) dstd::fs::create_directories(parent).discard();
-    dstd::fs::remove_all(dst).discard();
-
-    if (dstd::fs::rename(src, dst)) return {};
-
-    // Cross-device rename fails; fall back to copy + remove.
-    const auto copied =
-        dstd::fs::copy_tree(src, dst, dstd::fs::CopyMode::Overwrite);
-    if (!copied) {
-        return make_error<"failed to publish {} to {}: {}">(
-            ErrorCode::Io, src.str(), dst.str(), copied.error().message());
-    }
-    dstd::fs::remove_all(src).discard();
-    return {};
 }
 
 }  // namespace dftracer::utils::common

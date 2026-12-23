@@ -474,6 +474,18 @@ DFTU_EXPORT dftu_series* dftu_series_mod(const dftu_series* a,
                                          const dftu_series* b);
 DFTU_EXPORT dftu_series* dftu_series_pow(const dftu_series* a,
                                          const dftu_series* b);
+/** dftu_series_floordiv and dftu_series_mod, except that an integer result
+ * by a zero divisor is 0, as pandas' nullable integer arrays give. A float
+ * result follows dftu_series_floordiv and dftu_series_mod. */
+DFTU_EXPORT dftu_series* dftu_series_floordiv_or_zero(const dftu_series* a,
+                                                      const dftu_series* b);
+DFTU_EXPORT dftu_series* dftu_series_mod_or_zero(const dftu_series* a,
+                                                 const dftu_series* b);
+DFTU_EXPORT dftu_series* dftu_series_floordiv_or_zero_scalar(
+    const dftu_series* a, dftu_scalar s, int32_t reverse);
+DFTU_EXPORT dftu_series* dftu_series_mod_or_zero_scalar(const dftu_series* a,
+                                                        dftu_scalar s,
+                                                        int32_t reverse);
 DFTU_EXPORT dftu_series* dftu_series_floordiv_scalar(const dftu_series* a,
                                                      dftu_scalar s,
                                                      int32_t reverse);
@@ -1652,6 +1664,10 @@ DFTU_EXPORT dftu_dataframe* dftu_dataframe_take(const dftu_dataframe* df,
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_take_i32(const dftu_dataframe* df,
                                                     const int64_t* idx,
                                                     int32_t n);
+/** The rows of `df` where the Bool `mask` is true, as a new frame the caller
+ * frees with dftu_dataframe_free. `mask` is borrowed and must hold one flag
+ * for each row of `df`. NULL, with nothing allocated, if `df` or `mask` is
+ * NULL, `mask` is not Bool or its length is not the row count of `df`. */
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_filter(const dftu_dataframe* df,
                                                   const dftu_series* mask);
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_slice(const dftu_dataframe* df,
@@ -1704,9 +1720,13 @@ DFTU_EXPORT dftu_dataframe* dftu_dataframe_drop_nans(const dftu_dataframe* df);
  * scalar. */
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_fill_nan(const dftu_dataframe* df,
                                                     dftu_scalar value);
-/** Distinct ROWS (keep first), hashing all columns as the composite key.
- * dftu_dataframe_drop_duplicates is an alias. */
+/** Distinct ROWS (keep first), hashing all columns, the index columns
+ * included, as the composite key. */
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_unique(const dftu_dataframe* df);
+/** Distinct ROWS (keep first) compared on every column that is not an index
+ * column, as dftu_lazyframe_drop_duplicates does; the rows keep their index. A
+ * frame with no index, or only index columns, compares every column. NULL if
+ * `df` is NULL or a column has no per-row value to compare. */
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_drop_duplicates(
     const dftu_dataframe* df);
 /** Distinct ROWS (keep first) keyed on the `n` `subset` columns only. NULL if
@@ -1816,9 +1836,13 @@ DFTU_EXPORT dftu_dataframe* dftu_dataframe_group_transform(
  * name whose first operand is a column) run over it: the op's remaining
  * operands are filled in signature order from `column2` (a second column
  * operand, the op's `in[1]` or a `series` slot), the scalars `a` then `b`
- * (an int / enum / index token reads the scalar as an integer, a double
- * token as a double, a `scalar` token as it is) and `text` (a `str` or
- * `char` token; NULL when the op takes none). Every other column passes
+ * (an int / enum / index token reads an I64 or U64 scalar as an integer, a
+ * double token reads any number as a double, a `scalar` token takes the scalar
+ * as it is) and `text` (a `str` or `char` token; NULL when the op takes none).
+ * A scalar of another kind (text, a float for an integer, null, an error
+ * value), or an integer that does not fit a 32-bit token, is refused: NULL,
+ * with a DFTU_TZ_ERROR_OTHER failure whose text names the option and the op
+ * (see dftu_tz_take_error). Every other column passes
  * through unchanged. The whole-column ops (cumulative, rolling, sort,
  * rank, the fills) are meaningful only over the entire table, which is why
  * the lazy plan runs this as a breaker (`dftu.frame.column_op`). NULL if a
@@ -2111,7 +2135,8 @@ DFTU_EXPORT dftu_expr* dftu_expr_is_na(const dftu_expr* a, int32_t na);
 /** A String literal; `value` is copied. */
 DFTU_EXPORT dftu_expr* dftu_expr_lit_str(const char* value, int32_t len);
 DFTU_EXPORT dftu_expr* dftu_expr_lit_bool(int32_t value);
-/** A null literal of dftu_dtype `type`. */
+/** A null literal of dftu_dtype `type`; 0 (unknown) takes the type of the
+ * other select arm or of a cast around it (see expr_lit_null). */
 DFTU_EXPORT dftu_expr* dftu_expr_lit_null(int32_t type);
 /** Checked arithmetic; `op` is 0 add, 1 sub, 2 mul, 3 div, 4 floor div,
  * 5 mod. */
@@ -2328,7 +2353,10 @@ DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_unique_by(const dftu_lazyframe* lf,
                                                      const char* const* subset,
                                                      int32_t n);
 
-/** Alias of dftu_lazyframe_unique. */
+/** Distinct rows (keep first) compared on every column that is not an index
+ * column, the columns a source returns beyond its schema included; the rows
+ * keep their index. A plan with no index gives dftu_lazyframe_unique. NULL if
+ * `lf` is NULL. */
 DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_drop_duplicates(
     const dftu_lazyframe* lf);
 
@@ -2486,7 +2514,9 @@ DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_memory_budget(
 DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_auto_spill(const dftu_lazyframe* lf);
 
 /** Keep rows where the positionally-aligned `mask` is true, as
- * DataFrame::filter. `mask` is borrowed. NULL if `lf` or `mask` is NULL. */
+ * DataFrame::filter. `mask` is borrowed. NULL if `lf` or `mask` is NULL, or if
+ * `mask` is neither Bool nor empty. A mask of another length than the rows is
+ * a collect error. */
 DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_filter_mask(const dftu_lazyframe* lf,
                                                        const dftu_series* mask);
 

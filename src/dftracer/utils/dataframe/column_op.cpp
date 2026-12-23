@@ -3,7 +3,10 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dataframe/internal/scalar.h>
+#include <dftracer/utils/dataframe/internal/tz.h>
 #include <dftracer/utils/dataframe/op.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 
@@ -15,26 +18,15 @@ namespace {
 using dftracer::utils::dataframe::DataFrame;
 using dftracer::utils::dataframe::Series;
 
-std::int64_t scalar_i64(const dftu_scalar& s) {
-    switch (s.kind) {
-        case DFTU_SCALAR_TAG_F64:
-            return static_cast<std::int64_t>(s.value.d);
-        case DFTU_SCALAR_TAG_U64:
-            return static_cast<std::int64_t>(s.value.u);
-        default:
-            return s.value.i;
-    }
-}
-
-double scalar_f64(const dftu_scalar& s) {
-    switch (s.kind) {
-        case DFTU_SCALAR_TAG_F64:
-            return s.value.d;
-        case DFTU_SCALAR_TAG_U64:
-            return static_cast<double>(s.value.u);
-        default:
-            return static_cast<double>(s.value.i);
-    }
+// Records why an option scalar is refused, for a caller that has only a null
+// result. `slot` is the scalar's place in the call: 0 is `a`, 1 is `b`.
+bool refuse_option(const dftu_op_desc* op, int slot, dftu_op_tok tok,
+                   const dftu_scalar& got) {
+    using namespace dftracer::utils;
+    dataframe::tz::record_failure(
+        dataframe::tz::Failure::Other,
+        dataframe::option_refusal(dstd::StringView(op->name), slot, tok, got));
+    return false;
 }
 
 // The op's operand slots, filled in signature order from the sources the
@@ -57,19 +49,13 @@ bool fill_args(
                 if (!column2) return false;
                 v.series = column2;
                 break;
-            case DFTU_TOK_I64:
-            case DFTU_TOK_U64:
-                if (used_scalars >= n_scalars) return false;
-                v.i64 = scalar_i64(scalars[used_scalars++]);
-                break;
-            case DFTU_TOK_F64:
-                if (used_scalars >= n_scalars) return false;
-                v.f64 = scalar_f64(scalars[used_scalars++]);
-                break;
             case DFTU_TOK_SCALAR:
                 if (used_scalars >= n_scalars) return false;
                 v.scalar = scalars[used_scalars++];
                 break;
+            case DFTU_TOK_I64:
+            case DFTU_TOK_U64:
+            case DFTU_TOK_F64:
             case DFTU_TOK_I32:
             case DFTU_TOK_CMP:
             case DFTU_TOK_PRIM:
@@ -77,11 +63,14 @@ bool fill_args(
             case DFTU_TOK_DTYPE:
             case DFTU_TOK_REDUCE:
             case DFTU_TOK_RANK:
-            case DFTU_TOK_ROLLING:
+            case DFTU_TOK_ROLLING: {
                 if (used_scalars >= n_scalars) return false;
-                v.i32 = static_cast<std::int32_t>(
-                    scalar_i64(scalars[used_scalars++]));
+                const dftu_scalar& s = scalars[used_scalars];
+                if (!dftracer::utils::dataframe::read_option(tok, s, v))
+                    return refuse_option(op, used_scalars, tok, s);
+                ++used_scalars;
                 break;
+            }
             case DFTU_TOK_STR:
                 if (!text || used_text) return false;
                 v.str.ptr = text->data();
@@ -107,6 +96,7 @@ dftu_dataframe* dftu_dataframe_column_op(const dftu_dataframe* df,
                                          const char* op_name,
                                          const char* column2, dftu_scalar a,
                                          dftu_scalar b, const char* text) {
+    dftracer::utils::dataframe::tz::clear_failure();
     if (!df || !column || !op_name) return nullptr;
     auto found = dftracer::utils::dataframe::find_op(op_name);
     if (!found) return nullptr;

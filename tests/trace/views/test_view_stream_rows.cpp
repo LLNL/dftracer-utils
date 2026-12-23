@@ -485,6 +485,45 @@ TEST_SUITE("trace scan - streaming row query") {
             CHECK(bnum(filtered, i, "dur") > 25);
     }
 
+    TEST_CASE("a filter on an escaped column keeps the row of its key") {
+        // A column name escapes a bracket, a backslash and a NUL of its key.
+        // A filter the scan cannot name in its query stays with the engine
+        // (Pushed::No); a pushed one names the key itself. Either keeps the
+        // one row whose key holds the value.
+        TestEnvironment env(200);
+        const dstd::Path gz = create_args_trace(
+            env, "escaped", {"a[0]b", "]", "k\\u0000z", "k\\\\u0000z", "a"});
+        const dstd::Path idx_dir = env.dir() / "escaped.dftindex";
+        REQUIRE(dftu_utils_test::build_index(gz, idx_dir, 256));
+        const auto plan = views::detail::scan::from_file(
+            gz, determine_index_path(gz, idx_dir.str()));
+        auto src = dstd::make_shared<ViewSource>(plan);
+        for (const dstd::StringView name :
+             {"args.a\\[0\\]b", "args.\\]", "args.k\\u0000z",
+              "args.k\\\\u0000z", "args.a"}) {
+            CAPTURE(name);
+            const int ci = column_index(*src, name);
+            for (const std::int64_t value :
+                 {std::int64_t{11}, std::int64_t{99}}) {
+                CAPTURE(value);
+                const auto pred = [&] {
+                    return dataframe::expr_cmp(
+                        dataframe::CmpOp::Eq, dataframe::col(ci),
+                        dataframe::detail::expr_scalar_i(value));
+                };
+                dataframe::ScanRequest req;
+                req.filters.push_back(pred());
+                dataframe::ScanResult sr = dftu_utils_test::ok(src->scan(req));
+                REQUIRE(sr.filters.size() == 1);
+                if (name == "args.a")
+                    CHECK(sr.filters[0] == dataframe::Pushed::Exact);
+                const dataframe::DataFrame kept = run(
+                    dataframe::LazyFrame::scan(src).filter(pred()).collect());
+                CHECK(kept.num_rows() == (value == 11 ? 1 : 0));
+            }
+        }
+    }
+
     TEST_CASE("ViewSource pushdown: non-translatable filter falls back (No)") {
         const views::detail::scan::ScanPlan v = shared_plan();
         auto src = dstd::make_shared<ViewSource>(v);

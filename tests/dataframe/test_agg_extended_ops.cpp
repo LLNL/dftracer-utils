@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -895,18 +896,74 @@ TEST_CASE("bitwise aggregates refuse a float and a text column") {
     CHECK_FALSE(dataframe::agg_check(*st).has_value());
 }
 
-TEST_CASE(
-    "bitwise aggregates refuse an unsupported column even when it is null") {
+TEST_CASE("bitwise aggregates take a typed part of nulls as no value") {
     const std::int64_t k[3] = {0, 0, 1};
     const std::uint8_t none[1] = {0};
     const double f[3] = {1.0, 2.0, 3.0};
+    const std::int64_t v[3] = {1, 2, 4};
     const Series sk = Series::flat_i64(k, 3);
     const Series sf = Series::flat(TypeId::Float64, f, 3, none);
+    const Series sv = Series::flat_i64(v, 3);
     dstd::Vector<const Series*> keys{&sk};
-    dstd::Vector<const Series*> values{&sf};
+    dstd::Vector<const Series*> nulls{&sf};
+    dstd::Vector<const Series*> ints{&sv};
     for (const AggOp op :
          {AggOp::BitwiseAnd, AggOp::BitwiseOr, AggOp::BitwiseXor}) {
-        auto st = folded({AggSpec{op, 0, "a"}}, keys, values);
-        CHECK_FALSE(dataframe::agg_check(*st).has_value());
+        auto st = folded({AggSpec{op, 0, "a"}}, keys, nulls);
+        dftu_utils_test::ok(dataframe::agg_check(*st));
+        DataFrame r = dataframe::agg_finalize(*st, "k");
+        CHECK(r.column("a").null_count() == 2);
+        auto other = folded({AggSpec{op, 0, "a"}}, keys, ints);
+        dataframe::agg_merge(*st, *other);
+        dftu_utils_test::ok(dataframe::agg_check(*st));
+        r = dataframe::agg_finalize(*st, "k");
+        CHECK(r.column("a").type() == TypeId::Int64);
+        CHECK(r.column("a").null_count() == 0);
+    }
+}
+
+TEST_CASE("bitwise aggregates type signed and unsigned parts as one column") {
+    const std::int64_t k[2] = {0, 0};
+    const std::int64_t small[2] = {1, 2};
+    const std::int64_t neg[2] = {-1, -1};
+    const std::uint64_t big[2] = {(1ULL << 63) + 5, (1ULL << 63) + 5};
+    const Series sk = Series::flat_i64(k, 2);
+    const Series ss = Series::flat_i64(small, 2);
+    const Series sn = Series::flat_i64(neg, 2);
+    const Series sb = Series::flat(TypeId::Uint64, big, 2);
+    dstd::Vector<const Series*> keys{&sk};
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::BitwiseOr, 0, "o"}};
+    const auto state = [&](const Series& v) {
+        dstd::Vector<const Series*> values{&v};
+        return folded(specs, keys, values);
+    };
+    // Each order, through a blob, the parts meet as UInt64.
+    for (const bool small_first : {true, false}) {
+        auto a = state(small_first ? ss : sb);
+        auto b = dataframe::agg_deserialize(
+            dataframe::agg_serialize(*state(small_first ? sb : ss)));
+        REQUIRE(b.has_value());
+        dataframe::agg_merge(*a, **b);
+        dftu_utils_test::ok(dataframe::agg_check(*a));
+        auto back = dataframe::agg_deserialize(dataframe::agg_serialize(*a));
+        REQUIRE(back.has_value());
+        const DataFrame r = dataframe::agg_finalize(**back, "k");
+        REQUIRE(r.column("o").type() == TypeId::Uint64);
+        CHECK(r.column("o").data<std::uint64_t>()[0] == (1ULL << 63) + 7);
+    }
+    // A negative part and one past INT64_MAX meet as floats, which no
+    // bitwise op takes, in each order and in a merge of many.
+    for (const bool neg_first : {true, false}) {
+        auto a = state(neg_first ? sn : sb);
+        auto b = state(neg_first ? sb : sn);
+        dataframe::agg_merge(*a, *b);
+        CHECK_FALSE(dataframe::agg_check(*a).has_value());
+        dstd::Vector<dataframe::AggStatePtr> parts;
+        parts.push_back(state(neg_first ? sn : sb));
+        parts.push_back(state(ss));
+        parts.push_back(state(neg_first ? sb : sn));
+        auto all = dataframe::agg_merge_many(parts);
+        REQUIRE(all != nullptr);
+        CHECK_FALSE(dataframe::agg_check(*all).has_value());
     }
 }

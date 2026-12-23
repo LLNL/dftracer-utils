@@ -199,7 +199,8 @@ TEST_CASE("a failed reserve keeps the standing reservation") {
     CHECK(arena.reserve(4 * MIB) == Status::OverBudget);
     CHECK(arena.reserved() == 512 * KIB);
     CHECK(arena.pool().reserved() == 512 * KIB);
-    CHECK(arena.reserve(SIZE_MAX) == Status::OverBudget);
+    // Past the whole cap too: the cap is checked first.
+    CHECK(arena.reserve(SIZE_MAX) == Status::OverCap);
     CHECK(arena.reserved() == 512 * KIB);
 }
 

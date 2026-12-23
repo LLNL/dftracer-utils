@@ -9,8 +9,10 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/store/committer.h>
 #include <dftracer/utils/store/io_fault.h>
+#include <dftracer/utils/store/writer.h>
 
 #include <cstddef>
+#include <iterator>
 #include <utility>
 
 namespace dftracer::utils::store::engine {
@@ -27,7 +29,17 @@ std::atomic<bool>& record_failure_armed() {
     return armed;
 }
 
+std::atomic<bool>& sync_failure_armed() {
+    static std::atomic<bool> armed{false};
+    return armed;
+}
+
 std::atomic<std::uint64_t>& batch_count() {
+    static std::atomic<std::uint64_t> count{0};
+    return count;
+}
+
+std::atomic<std::uint64_t>& entry_count() {
     static std::atomic<std::uint64_t> count{0};
     return count;
 }
@@ -171,11 +183,14 @@ struct Committer::StopWait {
 
 Committer::Committer(DataFileWriter& file, coro::Executor& executor,
                      std::uint64_t commit_bytes,
-                     std::chrono::milliseconds commit_interval)
+                     std::chrono::milliseconds commit_interval, RecordGate gate,
+                     GenerationSource generations)
     : file_(file),
       executor_(executor),
       commit_bytes_(commit_bytes),
-      commit_interval_(commit_interval) {}
+      commit_interval_(commit_interval),
+      gate_(gate),
+      generations_(generations) {}
 
 Committer::~Committer() {
     bool wait = false;
@@ -195,7 +210,7 @@ Committer::~Committer() {
         done_cv_.wait(lock, [this] { return loop_done_; });
     }
     dstd::Vector<PendingEntry> leftover;
-    drain(leftover);
+    drain(leftover, RecordSet{});
     free_entries(leftover);
 }
 
@@ -225,11 +240,18 @@ coro::detail::Coro Committer::run() {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             if (stopping_) break;
         }
-        {
+        if (gate_.request == nullptr) {
             coro::BlockingRegion blocking;
             // A failure latches; the next flush or close reports it.
-            commit_pending().discard();
+            record(RecordSet{}).discard();
+            continue;
         }
+        {
+            coro::BlockingRegion blocking;
+            // With a gate the task records only what shows nothing.
+            record(RecordSet{0, 0, true}).discard();
+        }
+        if (shown_pending()) gate_.request(gate_.context, executor_);
     }
     finish_loop();
 }
@@ -275,7 +297,7 @@ void Committer::wake() {
     if (state) state->on_wake();
 }
 
-void Committer::add_entry(PendingEntry&& entry) {
+std::uint64_t Committer::entry_bytes(const PendingEntry& entry) {
     // Raw segment bytes, as the writer quota counts them: the stored length of
     // a compressed extent says little about how much data waits.
     std::uint64_t bytes = 0;
@@ -284,13 +306,22 @@ void Committer::add_entry(PendingEntry&& entry) {
             bytes += segment.length;
         }
     }
+    return bytes;
+}
+
+void Committer::add_entry(PendingEntry&& entry) {
+    const std::uint64_t bytes = entry_bytes(entry);
     bool wake_now = false;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
+        entry.number = ++last_number_;
         entries_.push_back(std::move(entry));
         pending_bytes_ += bytes;
         wake_now = pending_bytes_ >= commit_bytes_;
     }
+#if DFTRACER_UTILS_TEST_PROBES
+    entry_count().fetch_add(1, std::memory_order_relaxed);
+#endif
     if (wake_now) wake();
 }
 
@@ -326,6 +357,7 @@ void Committer::on_changes(dstd::Span<const QueuedChange> changes) {
             PendingEntry entry;
             entry.batch = change.batch;
             entry.emit_drop = change.drop;
+            entry.number = ++last_number_;
             entries_.push_back(std::move(entry));
         }
         wake_now = pending_bytes_ >= commit_bytes_;
@@ -333,11 +365,50 @@ void Committer::on_changes(dstd::Span<const QueuedChange> changes) {
     if (wake_now) wake();
 }
 
-void Committer::drain(dstd::Vector<PendingEntry>& out) {
+std::uint64_t Committer::cutoff() const {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    out.swap(entries_);
-    entries_.clear();
-    pending_bytes_ = 0;
+    return last_number_;
+}
+
+void Committer::drain(dstd::Vector<PendingEntry>& out, RecordSet set) {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (set.through >= last_number_) {
+        out.swap(entries_);
+        entries_.clear();
+        pending_bytes_ = 0;
+    } else {
+        std::size_t kept = 0;
+        std::uint64_t bytes = 0;
+        for (PendingEntry& entry : entries_) {
+            const bool take = entry.number <= set.through ||
+                              (set.tag != 0 && tagged(entry, set.tag)) ||
+                              (set.hidden && !shows(entry));
+            PendingEntry* target = nullptr;
+            if (take) {
+                bytes += entry_bytes(entry);
+                out.push_back(PendingEntry{});
+                target = &out.back();
+            } else {
+                target = &entries_[kept++];
+            }
+            if (target == &entry) continue;
+            *target = std::move(entry);
+            entry.batch = nullptr;
+            entry.has_extent = false;
+            entry.extent.contexts.clear();
+        }
+        entries_.resize(kept);
+        // With a gate the entries that show data wait for it uncounted:
+        // counted bytes would wake the task at once, again and again.
+        pending_bytes_ =
+            set.hidden || pending_bytes_ <= bytes ? 0 : pending_bytes_ - bytes;
+    }
+    for (const PendingEntry& entry : out) {
+        if (shows(entry)) {
+            recording_shown_ = true;
+            break;
+        }
+    }
 }
 
 void Committer::free_entries(dstd::Vector<PendingEntry>& entries) noexcept {
@@ -360,6 +431,10 @@ dstd::Expected<void, dstd::Error> Committer::sync_file() {
             io_error("store group commit sync on a closed file"));
     }
     sync_calls().fetch_add(1, std::memory_order_relaxed);
+    if (sync_failure_armed().exchange(false, std::memory_order_acq_rel)) {
+        return dstd::Unexpected<dstd::Error>(
+            io_error("store group commit sync failed"));
+    }
     if (!file.sync(dstd::SyncMode::Data)) {
         return dstd::Unexpected<dstd::Error>(
             io_error("store group commit sync failed"));
@@ -382,41 +457,322 @@ dstd::Error Committer::error() const {
     return io_error("store group commit failed");
 }
 
-dstd::Expected<void, dstd::Error> Committer::commit_pending() {
+bool Committer::shows(const PendingEntry& entry) {
+    if (entry.has_extent) {
+        for (void* context : entry.extent.contexts) {
+            const auto* batch = static_cast<const PendingBatch*>(context);
+            if (batch != nullptr &&
+                batch->copy_item.state != CopyState::Building) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (entry.emit_drop) return true;
+    return entry.batch != nullptr &&
+           (entry.batch->publish ||
+            entry.batch->copy_item.state != CopyState::Building);
+}
+
+bool Committer::shown_pending(std::uint64_t cutoff) const {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (recording_shown_) return true;
+    for (const PendingEntry& entry : entries_) {
+        if (entry.number > cutoff) break;
+        if (shows(entry)) return true;
+    }
+    return false;
+}
+
+bool Committer::tagged(const PendingEntry& entry, std::uint64_t tag) {
+    if (entry.has_extent) {
+        for (void* context : entry.extent.contexts) {
+            const auto* batch = static_cast<const PendingBatch*>(context);
+            if (batch != nullptr && batch->tag == tag) return true;
+        }
+        return false;
+    }
+    return entry.batch != nullptr && entry.batch->tag == tag;
+}
+
+bool Committer::durable(const PendingEntry& entry) {
+    if (entry.has_extent) {
+        for (void* context : entry.extent.contexts) {
+            const auto* batch = static_cast<const PendingBatch*>(context);
+            if (batch != nullptr && batch->durable) return true;
+        }
+        return false;
+    }
+    return entry.batch != nullptr && entry.batch->durable;
+}
+
+dstd::Error Committer::released_error() {
+    return io_error("store group commit sync on a released file");
+}
+
+bool Committer::needs_sync(const PendingEntry& entry) {
+    // Drops, erases and copy states carry no data of their own.
+    return entry.has_extent && durable(entry);
+}
+
+std::uint64_t Committer::queued_through() const {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    return last_number_;
+}
+
+dstd::Expected<void, dstd::Error> Committer::sync_covering_locked() {
+    if (gone()) {
+        if (release_error_) {
+            return dstd::Unexpected<dstd::Error>(*release_error_);
+        }
+        return dstd::Unexpected<dstd::Error>(released_error());
+    }
+    // A record counted here was written, and an item queued here had its
+    // data written, before the sync starts, so the sync covers both.
+    const std::uint64_t through = records_.load(std::memory_order_acquire);
+    const std::uint64_t queued = queued_through();
+    auto synced = sync_file();
+    if (!synced) {
+        latch(synced.error());
+        return synced;
+    }
+    mark_synced(through, queued);
+    return synced;
+}
+
+dstd::Expected<void, dstd::Error> Committer::sync_covering() {
+    std::lock_guard<std::mutex> sync_lock(sync_mutex_);
+    return sync_covering_locked();
+}
+
+void Committer::mark_synced(std::uint64_t through, std::uint64_t queued) {
+    std::uint64_t seen = durable_synced_.load(std::memory_order_acquire);
+    while (seen < through && !durable_synced_.compare_exchange_weak(
+                                 seen, through, std::memory_order_acq_rel,
+                                 std::memory_order_acquire)) {
+    }
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (queued > synced_through_) synced_through_ = queued;
+}
+
+dstd::Expected<void, dstd::Error> Committer::sync_queued(std::uint64_t cutoff) {
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (cutoff <= synced_through_) return {};
+        for (const PendingEntry& entry : entries_) {
+            if (entry.number > cutoff) break;
+            if (needs_sync(entry)) {
+                any = true;
+                break;
+            }
+        }
+    }
+    if (!any) return {};
+#if DFTRACER_UTILS_TEST_PROBES
+    if (auto* probe = g_queued_sync_probe.load(std::memory_order_acquire)) {
+        probe();
+    }
+#endif
+    std::lock_guard<std::mutex> sync_lock(sync_mutex_);
+    {
+        // A sync that ran while this waited, such as the one of a close,
+        // covers the items: their data is on disk, whatever the file is now.
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (cutoff <= synced_through_) return {};
+    }
+    return sync_covering_locked();
+}
+
+dstd::Expected<void, dstd::Error> Committer::sync_recorded() {
+    if (durable_recorded_.load(std::memory_order_acquire) <=
+        durable_synced_.load(std::memory_order_acquire)) {
+        return {};
+    }
+    std::lock_guard<std::mutex> sync_lock(sync_mutex_);
+#if DFTRACER_UTILS_TEST_PROBES
+    if (auto* probe = g_ticket_sync_probe.load(std::memory_order_acquire)) {
+        probe();
+    }
+#endif
+    // A sync that ran while this waited for the lock may cover the record.
+    if (durable_recorded_.load(std::memory_order_acquire) <=
+        durable_synced_.load(std::memory_order_acquire)) {
+        return {};
+    }
+    return sync_covering_locked();
+}
+
+Committer::EndLocks Committer::lock_for_end() {
+    const auto take = [](std::mutex& mutex) {
+        std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+        if (lock.owns_lock()) return lock;
+#if DFTRACER_UTILS_TEST_PROBES
+        if (auto* probe =
+                g_release_wait_probe.load(std::memory_order_acquire)) {
+            probe();
+        }
+#endif
+        lock.lock();
+        return lock;
+    };
+    EndLocks locks;
+    locks.commit = take(commit_mutex_);
+    locks.sync = take(sync_mutex_);
+    return locks;
+}
+
+void Committer::finish_tickets_locked() {
+    if (gone()) return;
+    if (durable_recorded_.load(std::memory_order_acquire) <=
+        durable_synced_.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto synced = sync_covering_locked();
+    if (!synced) release_error_ = synced.error();
+}
+
+dstd::Expected<void, dstd::Error> Committer::close_blocks() {
+    const EndLocks locks = lock_for_end();
+    if (gone()) return dstd::Unexpected<dstd::Error>(released_error());
+    // No record comes after the blocks, which name every record so far.
+    file_state_ = FileState::Closing;
+    const std::uint64_t through = records_.load(std::memory_order_acquire);
+    const std::uint64_t queued = queued_through();
+    auto blocks = file_.close_blocks();
+    // The blocks sync the data, so the sync covers each record written and
+    // each item queued before it.
+    if (blocks) mark_synced(through, queued);
+    return blocks;
+}
+
+void Committer::release_file() {
+    const EndLocks locks = lock_for_end();
+    finish_tickets_locked();
+    file_.close_release();
+    file_state_ = FileState::Released;
+}
+
+dstd::Expected<void, dstd::Error> Committer::abandon_file() {
+    const EndLocks locks = lock_for_end();
+    finish_tickets_locked();
+    auto closed = file_.abandon();
+    file_state_ = FileState::Abandoned;
+    return closed;
+}
+
+dstd::Expected<void, dstd::Error> Committer::close_file() {
+    const EndLocks locks = lock_for_end();
+    if (gone()) return {};
+    file_state_ = FileState::Closing;
+    const std::uint64_t through = records_.load(std::memory_order_acquire);
+    const std::uint64_t queued = queued_through();
+    auto closed = file_.close();
+    if (file_.file().is_open()) {
+        // The close stopped before its data sync and left the descriptor.
+        finish_tickets_locked();
+        return closed;
+    }
+    // The descriptor goes only after the data sync of the close.
+    mark_synced(through, queued);
+    file_state_ = FileState::Released;
+    return closed;
+}
+
+void Committer::visit_floor_pending(std::uint64_t cutoff,
+                                    void (*visit)(void* context,
+                                                  const PendingBatch& batch),
+                                    void* context) {
+    std::lock_guard<std::mutex> commit_lock(commit_mutex_);
+    dstd::Vector<const PendingBatch*> batches;
+    {
+        const auto add = [&batches](const PendingBatch* batch) {
+            if (batch != nullptr && batch->floor_pending)
+                batches.push_back(batch);
+        };
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        for (const PendingEntry& entry : entries_) {
+            if (entry.number > cutoff) break;
+            if (!entry.has_extent) {
+                add(entry.batch);
+                continue;
+            }
+            for (void* item : entry.extent.contexts) {
+                add(static_cast<const PendingBatch*>(item));
+            }
+        }
+    }
+    // Only a record, under the commit lock, takes the batches off the queue,
+    // so they stay alive while `visit` reads them.
+    for (const PendingBatch* batch : batches) visit(context, *batch);
+}
+
+dstd::Expected<void, dstd::Error> Committer::record(
+    RecordSet set, dstd::Span<const ResolvedFloor> floors, RecordSync sync) {
     std::lock_guard<std::mutex> commit_lock(commit_mutex_);
     dstd::Vector<PendingEntry> drained;
     auto free_on_exit = dstd::defer([&] { free_entries(drained); });
-    drain(drained);
+    drain(drained, set);
+    const auto shown_done = dstd::defer([this] {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        recording_shown_ = false;
+    });
+#if DFTRACER_UTILS_TEST_PROBES
+    auto* probe = set.hidden && set.through == 0
+                      ? g_drain_probe.load(std::memory_order_acquire)
+                      : g_pending_drain_probe.load(std::memory_order_acquire);
+    if (probe != nullptr) probe();
+#endif
+    return record_locked(drained, floors, sync);
+}
 
+dstd::Expected<void, dstd::Error> Committer::record_locked(
+    dstd::Vector<PendingEntry>& drained, dstd::Span<const ResolvedFloor> floors,
+    RecordSync sync) {
     if (drained.empty()) {
         if (failed()) return dstd::Unexpected<dstd::Error>(error());
         return {};
     }
     if (failed()) return dstd::Unexpected<dstd::Error>(error());
-
-    bool durable = false;
-    for (const PendingEntry& entry : drained) {
-        if (entry.has_extent) {
-            for (void* context : entry.extent.contexts) {
-                const auto* batch = static_cast<const PendingBatch*>(context);
-                if (batch != nullptr && batch->durable) durable = true;
-            }
-        } else if (entry.batch != nullptr && entry.batch->durable) {
-            durable = true;
-        }
+    // An end of the file took the commit lock before this record: the file
+    // takes no record, and the items go with the writer.
+    if (file_state_ != FileState::Open) {
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error(WriterErrc::Closed,
+                        "store group commit record after the data file ended"));
+    }
+    if (auto decided = decide_generations(drained, floors); !decided) {
+        // The caller read every floor before it changed anything, so a copy
+        // with none is a broken invariant: nothing reaches the file.
+        latch(decided.error());
+        return decided;
     }
 
-    if (durable) {
-        auto synced = sync_file();
-        if (!synced) {
-            latch(synced.error());
-            return synced;
+    bool durable = false;
+    bool uncovered = false;
+    std::uint64_t covered = 0;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        covered = synced_through_;
+        for (const PendingEntry& entry : drained) {
+            durable = durable || Committer::durable(entry);
+            uncovered =
+                uncovered || (entry.number > covered && needs_sync(entry));
         }
+    }
+    if (uncovered && sync == RecordSync::Around) {
+        auto synced = sync_covering();
+        if (!synced) return synced;
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        covered = synced_through_;
     }
 
     const std::uint64_t sequence = next_sequence_;
     for (PendingEntry& entry : drained) {
         if (entry.has_extent) {
+            // Synced only when a sync that started after the data was
+            // written ended, so a reader may trust it unverified.
+            const std::uint8_t synced = entry.number <= covered ? 1 : 0;
             for (void* context : entry.extent.contexts) {
                 auto* batch = static_cast<PendingBatch*>(context);
                 if (batch == nullptr) continue;
@@ -443,7 +799,7 @@ dstd::Expected<void, dstd::Error> Committer::commit_pending() {
                     big.length = run.length;
                     big.crc = run.crc;
                     big.sequence = sequence;
-                    big.synced = durable ? 1 : 0;
+                    big.synced = synced;
                     file_.add(std::move(big));
                 }
             }
@@ -452,7 +808,7 @@ dstd::Expected<void, dstd::Error> Committer::commit_pending() {
             reference.length = entry.extent.length;
             reference.crc = entry.extent.crc;
             reference.sequence = sequence;
-            reference.synced = durable ? 1 : 0;
+            reference.synced = synced;
             reference.segments = std::move(entry.extent.segments);
             file_.add(std::move(reference));
             continue;
@@ -487,27 +843,77 @@ dstd::Expected<void, dstd::Error> Committer::commit_pending() {
         recorded = dstd::Unexpected<dstd::Error>(
             io_error("store group commit record write failed"));
     } else {
-        recorded = file_.commit();
+        // durable_synced_ only grows, so a stale read counts more records
+        // as unsynced, never fewer.
+        recorded =
+            file_.commit(records_.load(std::memory_order_relaxed) -
+                         durable_synced_.load(std::memory_order_acquire));
     }
     if (!recorded) {
         latch(recorded.error());
         return recorded;
     }
-    if (durable) {
-        auto synced = sync_file();
-        if (!synced) {
-            latch(synced.error());
-            return synced;
-        }
+    const std::uint64_t number = records_.load(std::memory_order_relaxed) + 1;
+    if (durable && sync == RecordSync::Ticket) {
+        // The ticket: sync_recorded() returns only once a sync that started
+        // after this record ends. Set before the count, so a sync that
+        // counts the record also sees the ticket.
+        durable_recorded_.store(number, std::memory_order_release);
     }
     ++next_sequence_;
-    records_.fetch_add(1, std::memory_order_release);
+    records_.store(number, std::memory_order_release);
+    if (durable && sync == RecordSync::Around) {
+        auto synced = sync_covering();
+        if (!synced) return synced;
+    }
+    return {};
+}
+
+dstd::Expected<void, dstd::Error> Committer::decide_generations(
+    dstd::Vector<PendingEntry>& drained,
+    dstd::Span<const ResolvedFloor> floors) {
+    if (generations_.generation == nullptr) return {};
+    std::size_t next = 0;
+    const auto decide = [this, floors, &next](PendingBatch* batch) {
+        if (batch == nullptr || !batch->floor_pending) {
+            return dstd::Expected<void, dstd::Error>{};
+        }
+        const std::uint32_t id = batch->copy_item.local_id;
+        if (id == 0 ||
+            (id < announced_copies_.size() && announced_copies_[id] != 0)) {
+            return dstd::Expected<void, dstd::Error>{};
+        }
+        auto generation =
+            generations_.generation(generations_.context, *batch, floors, next);
+        if (!generation) {
+            return dstd::Expected<void, dstd::Error>(
+                dstd::Unexpected<dstd::Error>(generation.error()));
+        }
+        batch->copy_item.generation = *generation;
+        return dstd::Expected<void, dstd::Error>{};
+    };
+    for (PendingEntry& entry : drained) {
+        if (entry.has_extent) {
+            for (void* context : entry.extent.contexts) {
+                auto decided = decide(static_cast<PendingBatch*>(context));
+                if (!decided) return decided;
+            }
+            continue;
+        }
+        auto decided = decide(entry.batch);
+        if (!decided) return decided;
+    }
     return {};
 }
 
 void CommitterTestHook::reset() {
     sync_calls().store(0, std::memory_order_relaxed);
     record_failure_armed().store(false, std::memory_order_relaxed);
+    sync_failure_armed().store(false, std::memory_order_relaxed);
+}
+
+void CommitterTestHook::fail_next_sync(bool fail) {
+    sync_failure_armed().store(fail, std::memory_order_relaxed);
 }
 
 std::uint64_t CommitterTestHook::syncs() {
@@ -520,6 +926,10 @@ void CommitterTestHook::fail_next_record(bool fail) {
 
 std::uint64_t CommitterTestHook::live_batches() {
     return batch_count().load(std::memory_order_relaxed);
+}
+
+std::uint64_t CommitterTestHook::entries() {
+    return entry_count().load(std::memory_order_relaxed);
 }
 
 }  // namespace dftracer::utils::store::engine

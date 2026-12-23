@@ -162,6 +162,9 @@ class TypeParams {
         return id == TypeId::Timestamp ? timezone_name(bits_.time.zone)
                                        : dstd::StringView();
     }
+    std::uint32_t timezone_id(TypeId id) const noexcept {
+        return id == TypeId::Timestamp ? bits_.time.zone : 0;
+    }
     std::int32_t decimal_precision(TypeId id) const noexcept {
         return decimal(id) ? bits_.decimal.precision : 0;
     }
@@ -269,6 +272,11 @@ struct DataType {
     TimeUnit time_unit() const noexcept { return params.time_unit(id); }
     /// Timestamp only; empty means no timezone (a naive timestamp).
     dstd::StringView timezone() const { return params.timezone(id); }
+    /// The id of @ref timezone in the process-wide zone table (0 for no zone),
+    /// read with no lock: two types have one zone when their ids are equal.
+    std::uint32_t timezone_id() const noexcept {
+        return params.timezone_id(id);
+    }
     /// Decimal128, Decimal256; 0 otherwise.
     std::int32_t decimal_precision() const noexcept {
         return params.decimal_precision(id);
@@ -740,16 +748,6 @@ enum class Interpolation : std::int32_t {
 enum class QuantileForm : std::int32_t {
     PandasGroup = 0,
     Numpy = 1,
-};
-
-/// How a float group sum or mean adds its rows. `Row` is pandas' Kahan sum in
-/// row order. `Chunked` folds fixed chunks of rows with Kahan and adds the
-/// chunk sums in chunk order: the chunks follow the row and group counts
-/// only, so the bits do not change with the threads, but they can differ from
-/// pandas' in the last place.
-enum class SumOrder : std::int32_t {
-    Row = 0,
-    Chunked = 1,
 };
 
 /// Mirrors dftu_groupwise_op: the group-wise transforms (one value per input

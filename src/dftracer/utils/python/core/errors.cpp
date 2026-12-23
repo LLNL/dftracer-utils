@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/no_destructor.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/python/core/errors.h>
 
 #include <atomic>
+#include <mutex>
 #include <new>
 #include <stdexcept>
+#include <utility>
 
 namespace dftracer::utils::python::core {
 
@@ -142,6 +147,128 @@ bool set_exit_cancel(const dftracer::utils::dstd::Error &error) {
 
 }  // namespace
 
+namespace {
+
+// A Python exception that a callback raised, kept until the error that stands
+// for it reaches Python. The error is held too: while it is, the block of its
+// message is alive, so the address of the message names it and no other.
+struct HeldException {
+    dstd::Error error;
+    PyObject *type = nullptr;
+    PyObject *value = nullptr;
+    PyObject *trace = nullptr;
+};
+
+struct HeldExceptions {
+    std::mutex mutex;
+    dstd::Vector<HeldException> items;
+};
+
+// The cap is for an error that nobody claims and that never reaches Python.
+constexpr std::size_t MAX_HELD_EXCEPTIONS = 32;
+
+HeldExceptions &held_exceptions() {
+    static dstd::NoDestructor<HeldExceptions> held;
+    return *held;
+}
+
+const char *message_key(const dstd::Error &error) {
+    return error.message().data();
+}
+
+// The references go outside the lock: letting go of one can run Python code.
+void release(HeldException &held) {
+    Py_XDECREF(held.type);
+    Py_XDECREF(held.value);
+    Py_XDECREF(held.trace);
+    held.type = held.value = held.trace = nullptr;
+}
+
+// Removes the exception that `error` stands for from the list and gives it.
+// Empty when it stands for none.
+dstd::Optional<HeldException> take_held(const dstd::Error &error) {
+    dstd::Optional<HeldException> found;
+    const char *key = message_key(error);
+    if (key == nullptr) return found;
+    HeldExceptions &held = held_exceptions();
+    std::lock_guard<std::mutex> lock(held.mutex);
+    for (auto it = held.items.begin(); it != held.items.end(); ++it) {
+        if (message_key(it->error) != key) continue;
+        found = std::move(*it);
+        held.items.erase(it);
+        break;
+    }
+    return found;
+}
+
+// Raises the exception that `error` stands for, once. False when it stands
+// for none.
+bool raise_held(const dstd::Error &error) {
+    dstd::Optional<HeldException> found = take_held(error);
+    if (!found) return false;
+    PyErr_Restore(found->type, found->value, found->trace);
+    return true;
+}
+
+}  // namespace
+
+dftracer::utils::dstd::Error take_py_exception(
+    dftracer::utils::dstd::StringView fallback) {
+    PyObject *type = nullptr;
+    PyObject *value = nullptr;
+    PyObject *trace = nullptr;
+    PyErr_Fetch(&type, &value, &trace);
+    PyErr_NormalizeException(&type, &value, &trace);
+    PyObject *str = value != nullptr ? PyObject_Str(value) : nullptr;
+    const char *text = str != nullptr ? PyUnicode_AsUTF8(str) : nullptr;
+    if (text == nullptr) PyErr_Clear();
+    dstd::Error error = dstd::Error::from_format<"{}">(
+        dstd::Condition::InvalidArgument,
+        text != nullptr ? dstd::StringView(text) : fallback);
+    Py_XDECREF(str);
+    HeldException taken{error, type, value, trace};
+    if (type == nullptr || message_key(error) == nullptr) {
+        release(taken);
+        return error;
+    }
+    dstd::Optional<HeldException> evicted;
+    {
+        HeldExceptions &held = held_exceptions();
+        std::lock_guard<std::mutex> lock(held.mutex);
+        if (held.items.size() >= MAX_HELD_EXCEPTIONS) {
+            evicted = std::move(held.items.front());
+            held.items.erase(held.items.begin());
+        }
+        held.items.push_back(std::move(taken));
+    }
+    if (evicted) release(*evicted);
+    return error;
+}
+
+bool OwnedException::claim(const dstd::Error &error) {
+    dstd::Optional<HeldException> found = take_held(error);
+    if (!found) return false;
+    type_ = std::exchange(found->type, nullptr);
+    value_ = std::exchange(found->value, nullptr);
+    trace_ = std::exchange(found->trace, nullptr);
+    return true;
+}
+
+bool OwnedException::raise() const {
+    if (type_ == nullptr) return false;
+    Py_INCREF(type_);
+    Py_XINCREF(value_);
+    Py_XINCREF(trace_);
+    PyErr_Restore(type_, value_, trace_);
+    return true;
+}
+
+void OwnedException::release() {
+    Py_XDECREF(std::exchange(type_, nullptr));
+    Py_XDECREF(std::exchange(value_, nullptr));
+    Py_XDECREF(std::exchange(trace_, nullptr));
+}
+
 void mark_exit_cancel() noexcept {
     g_exit_thread.store(PyThread_get_thread_ident(), std::memory_order_relaxed);
     g_exit_cancel.store(true, std::memory_order_release);
@@ -149,12 +276,21 @@ void mark_exit_cancel() noexcept {
 
 void set_py_error(const dftracer::utils::dstd::Error &error) {
     if (set_exit_cancel(error)) return;
+    if (raise_held(error)) return;
     PyErr_SetString(py_error_type_for(error), error.c_str());
+}
+
+void set_py_error(const dftracer::utils::dstd::Error &error,
+                  const OwnedException &owned) {
+    if (set_exit_cancel(error)) return;
+    if (owned.raise()) return;
+    set_py_error(error);
 }
 
 void set_typed_py_error(const std::exception &e) {
     if (const auto *de = dynamic_cast<const PyErrorException *>(&e)) {
         if (set_exit_cancel(de->error())) return;
+        if (raise_held(de->error())) return;
         PyErr_SetString(py_error_type_for(de->error()), e.what());
     } else if (dynamic_cast<const std::invalid_argument *>(&e)) {
         PyErr_SetString(g_dft_value_error, e.what());

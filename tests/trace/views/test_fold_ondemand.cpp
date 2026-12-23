@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/intern_cache.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -11,9 +14,15 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/parser.h>
+#include <dftracer/utils/json/path_index.h>
+#include <dftracer/utils/json/path_walk.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/trace/event.h>
+#include <dftracer/utils/trace/internal/parse_walks.h>
+#include <dftracer/utils/trace/views/event_source.h>
+#include <dftracer/utils/trace/views/fold_event.h>
+#include <dftracer/utils/trace/views/typed_rows.h>
 #include <doctest/doctest.h>
 #include <duql/filter_corpus.h>
 #include <trace/views/fold_shapes.h>
@@ -485,6 +494,7 @@ const char* const SCHEMA_LINES[] = {
     R"j({"ph":1,"args":{"a":1},"args":3,"x":1})j",
     R"j({"ph":1,"args":{"a":1},"x":1,"x":"two","x":[1]})j",
     R"j({"ph":1,"":1,"o":{"":2,"y":3},"e":[],"f":{}})j",
+    R"j({"ph":1,"":{"a":1,"":[2]},"args":{"":{"b":1},".c":2}})j",
     R"j({"ph":1,"args":{"fhash":{"a":1},"hhash":[1,2],"c":1}})j",
     R"j({"ph":1,"args":{"fhash":5,"hhash":null,"c":[]}})j",
     R"j({"ph":1,"name":"n","cat":"c","args":{"k":"v"},"cat":"d","name":"m"})j",
@@ -579,6 +589,95 @@ void check_append_lines(dstd::Span<const StringView> lines) {
             CHECK(od_batch.size() == dom_batch.size());
         }
     }
+}
+
+// append_dftracer_record given the line skips the guard on a line with no
+// dotted name, and keeps the events of the walk that always guards.
+void check_line_gate(dstd::Span<const StringView> lines) {
+    for (const bool needs_args : {true, false}) {
+        for (const bool capture_schema : {true, false}) {
+            CAPTURE(needs_args);
+            CAPTURE(capture_schema);
+            StringIntern guarded_intern;
+            StringIntern gated_intern;
+            DecodeHints guarded_hints;
+            DecodeHints gated_hints;
+            FoldEventBuffer guarded_batch;
+            FoldEventBuffer gated_batch;
+            for (StringView line : lines) {
+                CAPTURE(line);
+                simdjson::dom::element root;
+                if (!dom_parses(line, root)) continue;
+                const bool guarded_kept = append_dftracer_record(
+                    guarded_batch, root, guarded_intern, needs_args,
+                    capture_schema, guarded_hints, nullptr);
+                const bool gated_kept = append_dftracer_record(
+                    gated_batch, root, gated_intern, needs_args, capture_schema,
+                    gated_hints, nullptr, line);
+                REQUIRE(gated_kept == guarded_kept);
+                if (gated_kept)
+                    CHECK(describe_path(gated_batch.back(), gated_intern) ==
+                          describe_path(guarded_batch.back(), guarded_intern));
+            }
+        }
+    }
+}
+
+// Lines whose dotted name, escaped dot or dotted value sits at each offset of
+// a 16- or 32-byte block.
+dstd::Vector<String> gate_lines() {
+    dstd::Vector<String> lines;
+    const char* const fixed[] = {
+        R"j({"ph":1,"args":{"a\u002eb":1,"a":{"b":2}}})j",
+        R"j({"ph":1,"args":{"a":{"b":2},"a\u002eb":1}})j",
+        R"j({"ph":1,"args":{"a.b" :1,"a":{"b":2}}})j",
+        R"j({"ph":1,"args":{"a.b"
+:1,"a":{"b":2}}})j",
+        R"j({"ph":1,"args":{"f":"/x/y.h5","n":1.5,"a":{"b":2},"a.b":3}})j",
+        R"j({"ph":1,"args":{"n":1.5,": ":1,"a":{"b":2},"a.b":3}})j",
+        R"j({"ph":1,"args":{"n":1.5,"m":"x.y","a":{"b":2}}})j",
+        R"j({"ph":1,"a.b":1,"a":{"b":2}})j",
+        R"j({"ph":1,"x.y":"z.w"})j",
+        R"j({"ph":1,"args":{"a.":1,"a":{"":2}}})j",
+        R"j({"ph":1,"args":{"a":{"":2},"a.":1}})j",
+        R"j({"ph":1,"args":{".a":1,"":{"a":2}}})j",
+        R"j({"ph":1,"args":{"":{"a":2},".a":1}})j",
+        R"j({"ph":1,"a.":1,"a":{"":2}})j",
+        R"j({"ph":1,".a":1,"":{"a":2}})j",
+    };
+    for (const char* line : fixed) lines.emplace_back(line);
+    for (std::size_t pad = 0; pad < 72; ++pad) {
+        const auto around = [&](StringView head, StringView tail) {
+            String line(head);
+            line.append(pad, 'p');
+            line.append(tail);
+            lines.push_back(std::move(line));
+        };
+        around(R"j({"ph":1,"args":{"p":")j", R"j(","a":{"b":2},"a.b":3}})j");
+        around(R"j({"ph":1,"args":{"a.b":3,"p":")j", R"j(","a":{"b":2}}})j");
+        around(R"j({"ph":1,"args":{"p":")j", R"j(.","a":{"b":2},"q":1.5}})j");
+        around(R"j({"ph":1,"args":{"p":")j",
+               R"j(","a":{"b":2},"a\u002eb":3}})j");
+        around(R"j({"ph":1,"a":{"b":2},"p":")j", R"j(","a.b":3})j");
+        around(R"j({"ph":1,"args":{"p":")j", R"j(","a":{"":2},"a.":3}})j");
+        around(R"j({"ph":1,"args":{"p":")j", R"j(","":{"a":2},".a":3}})j");
+        around(R"j({"ph":1,"args":{"a.":3,"p":")j", R"j(","a":{"":2}}})j");
+        around(R"j({"ph":1,"args":{".a":3,"p":")j", R"j(","":{"a":2}}})j");
+        // A dot that makes the scan skip its string, then what comes after.
+        around(R"j({"ph":1,"args":{"p":"x.)j", R"j(","a":{"b":2},"a.b":3}})j");
+        around(R"j({"ph":1,"args":{"p":"x.)j",
+               R"j(\"","a":{"b":2},"a.b":3}})j");
+        around(R"j({"ph":1,"args":{"p":"x.)j",
+               R"j(\\","a":{"b":2},"a.b":3}})j");
+        around(R"j({"ph":1,"args":{"p":"x.)j", R"j(\":","a":{"b":2}}})j");
+        // A dotted name with an escaped quote, which ends the skip early.
+        const String key = String(pad, 'p') + R"j(\"b)j";
+        lines.push_back(R"j({"ph":1,"args":{"a.)j" + key + R"j(":3,"a":{")j" +
+                        key + R"j(":2}}})j");
+        lines.push_back(R"j({"ph":1,"args":{"a":{")j" + key + R"j(":2},"a.)j" +
+                        key + R"j(":3}})j");
+    }
+    return lines;
 }
 
 dstd::Vector<StringView> schema_corpus(dstd::Span<const String> generated) {
@@ -1218,6 +1317,190 @@ TEST_SUITE("FoldOnDemand") {
         check_append_lines(schema_corpus(generated));
     }
 
+    TEST_CASE("a DOM append given its line equals one that guards it") {
+        const dstd::Vector<String> generated = generated_lines(2000);
+        dstd::Vector<StringView> lines = schema_corpus(generated);
+        const dstd::Vector<String> gate = gate_lines();
+        for (const String& line : gate) lines.emplace_back(line);
+        check_line_gate(lines);
+    }
+
+    TEST_CASE("top-level names that meet give the DOM leaves and events") {
+        // o and o.z meet at the root, in both orders, near and past the 64
+        // members whose names a walk keeps.
+        dstd::Vector<String> lines{
+            R"({"ph":1,"o":{"z":1},"o.z":5})",
+            R"({"ph":1,"o.z":5,"o":{"z":1}})",
+            R"({"ph":1,"o":{"z":{"w":1}},"o.z.w":5,"args":{"a":1}})",
+            R"({"ph":1,"o.z":{"w":5},"o":{"z.w":1},"args":{"o":1}})",
+            R"({"ph":1,"o":1,"o":{"z":2}})",
+            R"({"ph":1,"o.z":1,"o.z":2,"o":{"z":3}})",
+        };
+        String many = R"({"ph":1,"o":{"z":1})";
+        for (int i = 0; i < 70; ++i) many += dstd::fmt<",\"k{}\":{}">(i, i);
+        lines.push_back(many + R"(,"o.z":5})");
+        String first = R"({"ph":1,"o.z":5)";
+        for (int i = 0; i < 70; ++i) first += dstd::fmt<",\"k{}\":{}">(i, i);
+        lines.push_back(first + R"(,"o":{"z":1}})");
+        const dstd::Vector<StringView> views = views_of(lines);
+        check_schema_lines(views);
+        check_append_lines(views);
+        check_line_gate(views);
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a dotted capture joins its path once, not once a record") {
+        const StringView line =
+            R"j({"ph":1,"args":{"io":{"off":1,"len":[1,{"k":"v"}]}},"obj":{"p":{"q":[1,2,{"r":"z"}]}}})j";
+        const dstd::Vector<String> names{"args.io.off", "io.len[1].k",
+                                         "obj.p.q[2].r"};
+        json::Document doc;
+        StringIntern intern;
+        dstd::InternCache cache(intern);
+        const std::uint64_t before = json::detail::g_path_joins.load();
+        for (int i = 0; i < 100; ++i) {
+            auto value = doc.parse(line);
+            REQUIRE(value);
+            FoldEvent ev;
+            extract_fold_event_into(ev, *value, intern, true, &cache, &names);
+            REQUIRE_FALSE(ValueAccess::broken(*value));
+        }
+        // One join a path and a form at most (a whole path, or the tail
+        // after its first key).
+        CHECK(json::detail::g_path_joins.load() - before <= 2 * names.size());
+    }
+
+    TEST_CASE("many dotted captures join each path once, not once a record") {
+        String line = R"({"ph":1,"obj":{)";
+        dstd::Vector<String> names;
+        for (int i = 0; i < 100; ++i) {
+            line += dstd::fmt<"{}\"k{}\":{}">(i == 0 ? "" : ",", i, i);
+            names.push_back(dstd::fmt<"obj.k{}">(i));
+        }
+        line += "}}";
+        json::Document doc;
+        StringIntern intern;
+        dstd::InternCache cache(intern);
+        const std::uint64_t before = json::detail::g_path_joins.load();
+        for (int i = 0; i < 100; ++i) {
+            auto value = doc.parse(line);
+            REQUIRE(value);
+            FoldEvent ev;
+            extract_fold_event_into(ev, *value, intern, true, &cache, &names);
+            REQUIRE_FALSE(ValueAccess::broken(*value));
+            REQUIRE(ev.args.size() == names.size());
+        }
+        CHECK(json::detail::g_path_joins.load() - before <= 2 * names.size());
+    }
+
+    TEST_CASE("the DOM append tests member names for a dot, never values") {
+        const auto repeat = [](StringView part, std::size_t times) {
+            String out;
+            for (std::size_t i = 0; i < times; ++i) out.append(part);
+            return out;
+        };
+        const String floats = repeat("0.5,", 16384);
+        const dstd::Vector<String> lines{
+            String(R"j({"ph":1,"args":{"v":")j") + repeat("abcdefg.", 8192) +
+                R"j("}})j",
+            String(R"j({"ph":1,"args":{"v":")j") + repeat(".", 65536) +
+                R"j("}})j",
+            String(R"j({"ph":1,"args":{"v":[)j") + floats + R"j(0.5]}})j",
+            String(R"j({"ph":1,"args":{"v":[)j") + floats +
+                R"j(0.5],"w":"x"}})j",
+            String(R"j({"ph":1,"args":{"v":")j") + repeat("a.", 32768) +
+                R"j(","a":{"b":2},"a.b":3}})j",
+        };
+        for (const String& line : lines) {
+            CAPTURE(line.size());
+            simdjson::dom::element root;
+            REQUIRE(dom_parses(line, root));
+            StringIntern intern;
+            DecodeHints hints;
+            FoldEventBuffer batch;
+            trace::internal::parse_walks::g_name_reads = 0;
+            trace::internal::parse_walks::g_count = true;
+            append_dftracer_record(batch, root, intern, true, true, hints,
+                                   nullptr, line);
+            trace::internal::parse_walks::g_count = false;
+            // The names v, w, a, b and a.b hold 7 bytes; the values hold the
+            // rest of the line.
+            CHECK(trace::internal::parse_walks::g_name_reads.load() > 0);
+            CHECK(trace::internal::parse_walks::g_name_reads.load() <= 7);
+        }
+    }
+
+    TEST_CASE("an object of more than 64 members takes the guard on a clash") {
+        // The names past 64 hold no repeat and no meet, a repeat of k3 or a
+        // dotted name that meets o.
+        String head = R"j({"ph":1,"args":{"o":{"z":1},"d.x":1)j";
+        for (int i = 0; i < 70; ++i) head += dstd::fmt<",\"k{}\":{}">(i, i);
+        const String clean = head + "}}";
+        const String repeat = head + R"j(,"k3":{"z":1}}})j";
+        const String meet = head + R"j(,"o.z":5}})j";
+        const struct {
+            const String* line;
+            bool clash;
+        } cases[] = {{&clean, false}, {&repeat, true}, {&meet, true}};
+        const dstd::Vector<String> paths{"args.k3.z", "args.o.z"};
+        auto& walks = trace::internal::parse_walks::g_guard_walks;
+        const auto guards = [&](auto&& read) {
+            walks = 0;
+            trace::internal::parse_walks::g_count = true;
+            read();
+            trace::internal::parse_walks::g_count = false;
+            return walks.load();
+        };
+        json::Document doc;
+        for (const auto& c : cases) {
+            CAPTURE(*c.line);
+            simdjson::dom::element root;
+            REQUIRE(dom_parses(*c.line, root));
+            for (int route = 0; route < 7; ++route) {
+                CAPTURE(route);
+                StringIntern intern;
+                DecodeHints hints;
+                FoldEvent ev;
+                FoldEventBuffer batch;
+                trace::views::detail::DecodeOptions options;
+                options.hints = route % 2 == 0 ? &hints : nullptr;
+                if (route >= 4) {
+                    options.paths = &paths;
+                    options.capture_schema = false;
+                }
+                const auto got = guards([&] {
+                    auto value = doc.parse(*c.line);
+                    REQUIRE(value);
+                    switch (route) {
+                        case 0:
+                        case 1:
+                            extract_fold_event_into(ev, *value, intern, true,
+                                                    nullptr, nullptr, true,
+                                                    options.hints);
+                            break;
+                        case 2:
+                            append_dftracer_record(batch, root, intern, true,
+                                                   true, hints, nullptr,
+                                                   *c.line);
+                            break;
+                        case 3:
+                        case 5:
+                            decode_record_into(ev, *value, intern, options);
+                            break;
+                        default:
+                            decode_record_into(ev, root, intern, options);
+                            break;
+                    }
+                });
+                if (c.clash)
+                    CHECK(got > 0);
+                else
+                    CHECK(got == 0);
+            }
+        }
+    }
+#endif
+
     TEST_CASE("the walkers descend exactly MAX_READ_DEPTH levels") {
         constexpr std::size_t LIMIT =
             dftracer::utils::common::constants::reader::MAX_READ_DEPTH;
@@ -1299,5 +1582,608 @@ TEST_SUITE("FoldOnDemand") {
         for (const auto& [key, v] : ev.args)
             if (v.index() == 1 && std::get<1>(v) == 1) leaf = true;
         CHECK(leaf);
+    }
+
+    TEST_CASE("every reader gives the nested value of a flattened key") {
+        // Each record holds 5 at the key its path names; a dotted member name
+        // beside a nested value holds 1.
+        struct Case {
+            const char* args;
+            const char* path;
+            const char* key;
+        };
+        const Case cases[] = {
+            {R"({"a.0":5})", "a[0]", "a.0"},
+            {R"({"a":{"0":5}})", "a[0]", "a.0"},
+            {R"({"a.0":1,"a":[5]})", "a[0]", "a.0"},
+            {R"({"a":[5],"a.0":1})", "a.0", "a.0"},
+            {R"({"a.b":5,"a":{"c":1}})", "a.b", "a.b"},
+            {R"({"a":{"c":1},"a.b":5})", "a.b", "a.b"},
+            {R"({"a.b":1,"a":{"b":5}})", "a.b", "a.b"},
+            {R"({"x":{"a.b.c":1,"a.b":{"c":1},"a":{"b.c":5}}})", "x.a.b.c",
+             "x.a.b.c"},
+            {R"({"x":{"a":{"b.c":5},"a.b":{"c":1},"a.b.c":1}})", "x.a.b.c",
+             "x.a.b.c"},
+            {R"({"a..b":1,"a":{"":{"b":5}}})", "a..b", "a..b"},
+            {R"({"a":{"":{"b":5}},"a..b":1})", "a..b", "a..b"},
+            {R"({"a":[1],"a.00":5})", "a.00", "a.00"},
+            {R"({"a.00":5,"a":[1]})", "a.00", "a.00"},
+            {R"({"a":{"1":1,"01":5}})", "a.01", "a.01"},
+            {R"({"a":[1],"a.18446744073709551616":5})",
+             "a.18446744073709551616", "a.18446744073709551616"},
+            {R"({"a":{"b":5},"a":{"b":1,"c":2}})", "a.b", "a.b"},
+            {R"({"":{"a":5},"a":1})", ".a", ".a"},
+            {R"({"a":1,"":{"a":5}})", ".a", ".a"},
+            {R"({".a":5,"a":1})", ".a", ".a"},
+            {R"({"a":{"b.c":5},"a":{"b":{"c":1}}})", "a.b.c", "a.b.c"},
+            {R"({"a.b":{"a.b":{"c":5}},"a.b":{"a":{"b.c":1}}})", "a.b.a.b.c",
+             "a.b.a.b.c"},
+            {R"({"a":{"x":1},"a.b":{"c":5},"a":{"b":{"c":1}}})", "a.b.c",
+             "a.b.c"},
+            {R"({"a":{"b":{"c.d":5}},"a":{"b.c":{"d":1}}})", "a.b.c.d",
+             "a.b.c.d"},
+        };
+        const auto values = [](const FoldEvent& ev, const StringIntern& intern,
+                               StringView key) {
+            dstd::Vector<std::int64_t> out;
+            for (const auto& [k, v] : ev.args)
+                if (intern.resolve(k) == key)
+                    out.push_back(std::get<std::int64_t>(v));
+            return out;
+        };
+        const dstd::Vector<std::int64_t> five{5};
+        json::Document doc;
+        for (const Case& c : cases) {
+            const StringView args_text(c.args);
+            CAPTURE(args_text);
+            // DUQL reads an empty member name only as a quoted key.
+            const StringView path(c.path);
+            const String term =
+                path.find("..") == StringView::npos && !path.starts_with('.')
+                    ? String(path)
+                    : dstd::fmt<"`{}`">(path);
+            const auto hit = duql::Query::from_string(term + " == 5");
+            const auto miss = duql::Query::from_string(term + " == 1");
+            REQUIRE(hit.has_value());
+            REQUIRE(miss.has_value());
+            dstd::Vector<String> names{String(c.path)};
+            String event = R"({"ph":"X","name":"r","args":)";
+            event += c.args;
+            event += "}";
+            for (const int mode : {0, 1, 2, 3}) {
+                const bool on_demand = mode & 1;
+                const bool needs_args = mode & 2;
+                CAPTURE(on_demand);
+                CAPTURE(needs_args);
+                StringIntern intern;
+                FoldEvent ev;
+                if (on_demand) {
+                    auto value = doc.parse(event);
+                    REQUIRE(value.has_value());
+                    extract_fold_event_into(ev, *value, intern, needs_args,
+                                            nullptr, &names);
+                } else {
+                    REQUIRE(read_dom_captures(event, ev, intern, needs_args,
+                                              &names));
+                }
+                duql::ValueMap scratch;
+                String keys;
+                CHECK(trace::views::detail::pod_matches(*hit, ev, intern,
+                                                        scratch, keys));
+                CHECK_FALSE(trace::views::detail::pod_matches(*miss, ev, intern,
+                                                              scratch, keys));
+                CHECK(values(ev, intern, c.key) == five);
+            }
+            for (const bool on_demand : {false, true}) {
+                CAPTURE(on_demand);
+                StringIntern intern;
+                FoldEvent ev;
+                PathOptions o{"plain"};
+                DecodeHints hints;
+                if (on_demand) {
+                    auto value = doc.parse(c.args);
+                    REQUIRE(value.has_value());
+                    decode_record_into(ev, *value, intern);
+                } else {
+                    REQUIRE(read_dom_path(c.args, ev, intern, o, hints));
+                }
+                CHECK(values(ev, intern, c.key) == five);
+            }
+            simdjson::dom::parser parser;
+            const StringView text(c.args);
+            const simdjson::padded_string padded(text.data(), text.size());
+            const json::JsonValue root(parser.parse(padded).value());
+            CHECK(root.at_column(c.path).get<std::int64_t>() == 5);
+            auto line = doc.parse(event);
+            REQUIRE(line.has_value());
+            CHECK(hit->matches(*line));
+            CHECK_FALSE(miss->matches(*line));
+        }
+    }
+
+    TEST_CASE("a typed row reads each field by its raw keys") {
+        struct Raw {
+            trace::index::Field<dstd::Optional<std::int64_t>, "a.b"> dotted;
+            trace::index::Field<dstd::Optional<std::int64_t>, ".a"> empty;
+            trace::index::Field<dstd::Optional<std::int64_t>, "a.00"> padded;
+            trace::index::Field<dstd::Optional<std::int64_t>, "c.d"> nested;
+        };
+        const StringView line =
+            R"({"a.b":1,".a":2,"":{"a":3},"a":[4],"a.00":5,"c.d":"x",)"
+            R"("c":{"d":6}})";
+        json::Document doc;
+        auto value = doc.parse(line);
+        REQUIRE(value.has_value());
+        const Raw row = trace::views::decode_row<Raw>(*value);
+        using Int = dstd::Optional<std::int64_t>;
+        CHECK(row.dotted.value == Int(1));
+        CHECK(row.empty.value == Int(3));
+        CHECK(row.padded.value == Int(5));
+        CHECK(row.nested.value == Int(6));
+        simdjson::dom::parser parser;
+        const simdjson::padded_string padded(line.data(), line.size());
+        const json::JsonValue root(parser.parse(padded).value());
+        String scratch;
+        for (const auto& [path, want] :
+             {dstd::Pair<StringView, std::int64_t>{"a.b", 1},
+              {".a", 3},
+              {"a.00", 5},
+              {"c.d", 6}}) {
+            CAPTURE(path);
+            CHECK(root.at_column(common::column_name_view(path, scratch))
+                      .get<std::int64_t>() == want);
+        }
+    }
+
+    TEST_CASE("only canonical list indexes rebuild an array") {
+        struct Case {
+            dstd::Vector<dstd::Pair<const char*, std::int64_t>> args;
+            const char* text;
+            bool array;
+        };
+        const Case cases[] = {
+            {{{"a.0", 1}, {"a.1", 2}}, "[1,2]", true},
+            {{{"a.1", 2}, {"a.01", 3}}, R"({"01":3,"1":2})", false},
+            {{{"a.0", 2}, {"a.00", 3}}, R"({"0":2,"00":3})", false},
+            {{{"a.0.0", 22}, {"a.0.00", 49}}, R"([{"0":22,"00":49}])", true},
+            {{{"a.18446744073709551616", 1}},
+             R"({"18446744073709551616":1})",
+             false},
+        };
+        for (const Case& c : cases) {
+            CAPTURE(c.text);
+            StringIntern intern;
+            FoldEvent ev;
+            for (const auto& [key, value] : c.args)
+                ev.args.emplace_back(intern.get_or_insert(key), value);
+            const auto cell =
+                trace::views::detail::container_cell(ev, intern, "a");
+            REQUIRE(cell.has_value());
+            CHECK(cell->kind == (c.array ? duql::Cell::Kind::Array
+                                         : duql::Cell::Kind::Object));
+            CHECK(std::get<String>(cell->value) == c.text);
+        }
+    }
+
+    TEST_CASE("a list index is canonical and fits in a size_t") {
+        std::size_t index = 7;
+        CHECK(json::detail::read_digit_key("0", index));
+        CHECK(index == 0);
+        CHECK(json::detail::read_digit_key("18446744073709551615", index));
+        CHECK(index == 18446744073709551615ULL);
+        for (const char* key : {"", "00", "01", "1a", "-1", "+1",
+                                "18446744073709551616", "99999999999999999999"})
+            CHECK_FALSE(json::detail::read_digit_key(key, index));
+    }
+
+    TEST_CASE("a nested container drops the dotted member that spells it") {
+        // A dotted member holds 1 where a nested list or object sits.
+        const char* const cases[] = {
+            R"({"a.b":1,"a":{"b":{"c":2}}})", R"({"a":{"b":{"c":2}},"a.b":1})",
+            R"({"a.b":1,"a":{"b":[]}})",      R"({"a":{"b":[]},"a.b":1})",
+            R"({"a.b":1,"a":{"b":{}}})",      R"({"a":{"b":{}},"a.b":1})",
+        };
+        const auto ones = [](const FoldEvent& ev, const StringIntern& intern) {
+            std::size_t n = 0;
+            for (const auto& [k, v] : ev.args)
+                if (intern.resolve(k) == "a.b" && v.index() == 1 &&
+                    std::get<1>(v) == 1)
+                    ++n;
+            return n;
+        };
+        const auto miss = duql::Query::from_string("a.b == 1");
+        REQUIRE(miss.has_value());
+        dstd::Vector<String> names{String("a.b")};
+        json::Document doc;
+        for (const char* args : cases) {
+            CAPTURE(args);
+            String event = R"({"ph":"X","name":"r","args":)";
+            event += args;
+            event += "}";
+            for (const int mode : {0, 1, 2, 3}) {
+                const bool on_demand = mode & 1;
+                const bool needs_args = mode & 2;
+                CAPTURE(on_demand);
+                CAPTURE(needs_args);
+                StringIntern intern;
+                FoldEvent ev;
+                if (on_demand) {
+                    auto value = doc.parse(event);
+                    REQUIRE(value.has_value());
+                    extract_fold_event_into(ev, *value, intern, needs_args,
+                                            nullptr, &names);
+                } else {
+                    REQUIRE(read_dom_captures(event, ev, intern, needs_args,
+                                              &names));
+                }
+                duql::ValueMap scratch;
+                String keys;
+                CHECK_FALSE(trace::views::detail::pod_matches(*miss, ev, intern,
+                                                              scratch, keys));
+                CHECK(ones(ev, intern) == 0);
+            }
+            for (const bool on_demand : {false, true}) {
+                CAPTURE(on_demand);
+                StringIntern intern;
+                FoldEvent ev;
+                PathOptions o{"plain"};
+                DecodeHints hints;
+                if (on_demand) {
+                    auto value = doc.parse(args);
+                    REQUIRE(value.has_value());
+                    decode_record_into(ev, *value, intern);
+                } else {
+                    REQUIRE(read_dom_path(args, ev, intern, o, hints));
+                }
+                CHECK(ones(ev, intern) == 0);
+            }
+            simdjson::dom::parser parser;
+            const StringView text(args);
+            const simdjson::padded_string padded(text.data(), text.size());
+            const json::JsonValue root(parser.parse(padded).value());
+            CHECK_FALSE(root.at_column("a.b").is_number());
+        }
+    }
+
+    TEST_CASE("a dotted member past the 64th dot loses to the nested value") {
+        // 66 nested `k` hold 5; the last two as one member `k.k` hold 1.
+        String args;
+        String path = "k";
+        for (int i = 0; i < 64; ++i) {
+            args += R"({"k":)";
+            path += ".k";
+        }
+        args += R"({"k":{"k":5},"k.k":1})";
+        path += ".k";
+        for (int i = 0; i < 64; ++i) args += "}";
+        const auto values = [&](const FoldEvent& ev,
+                                const StringIntern& intern) {
+            dstd::Vector<std::int64_t> out;
+            for (const auto& [k, v] : ev.args)
+                if (intern.resolve(k) == path)
+                    out.push_back(std::get<std::int64_t>(v));
+            return out;
+        };
+        const dstd::Vector<std::int64_t> five{5};
+        const String event = R"({"ph":"X","name":"r","args":)" + args + "}";
+        json::Document doc;
+        for (const bool on_demand : {false, true}) {
+            CAPTURE(on_demand);
+            StringIntern intern;
+            FoldEvent ev;
+            if (on_demand) {
+                auto value = doc.parse(event);
+                REQUIRE(value.has_value());
+                extract_fold_event_into(ev, *value, intern, true);
+            } else {
+                REQUIRE(read_dom_captures(event, ev, intern, true, nullptr));
+            }
+            CHECK(values(ev, intern) == five);
+        }
+        for (const bool on_demand : {false, true}) {
+            CAPTURE(on_demand);
+            StringIntern intern;
+            FoldEvent ev;
+            PathOptions o{"plain"};
+            DecodeHints hints;
+            if (on_demand) {
+                auto value = doc.parse(args);
+                REQUIRE(value.has_value());
+                decode_record_into(ev, *value, intern);
+            } else {
+                REQUIRE(read_dom_path(args, ev, intern, o, hints));
+            }
+            CHECK(values(ev, intern) == five);
+        }
+    }
+
+    TEST_CASE("a capture of a bracket key and of a list item stay apart") {
+        // `a[0]` names the key, a[0] the first list item.
+        const char* line =
+            R"({"ph":"X","name":"r","pid":1,"tid":1,"ts":1,"dur":1,)"
+            R"("args":{"a":[7,[8]],"a[0]":11}})";
+        const dstd::Pair<const char*, bool> cases[] = {
+            {"`a[0]` == 11 and a[0] == 7", true},
+            {"a[0] == 7 and `a[0]` == 11", true},
+            {"`a[0]` == 7", false},
+            {"a[0] == 11", false},
+            {"any(a[1]) == 8", true},
+            {"any(a[1]) == 7", false},
+        };
+        json::Document doc;
+        for (const auto& [text, want] : cases) {
+            const StringView where(text);
+            CAPTURE(where);
+            const auto query = duql::Query::from_string(text);
+            REQUIRE(query.has_value());
+            dstd::Vector<String> names(query->fields().begin(),
+                                       query->fields().end());
+            for (const String& path : query->any_paths()) names.push_back(path);
+            for (const int mode : {0, 1, 2, 3}) {
+                const bool on_demand = mode & 1;
+                const bool needs_args = mode & 2;
+                CAPTURE(on_demand);
+                CAPTURE(needs_args);
+                StringIntern intern;
+                FoldEvent ev;
+                if (on_demand) {
+                    auto value = doc.parse(line);
+                    REQUIRE(value.has_value());
+                    extract_fold_event_into(ev, *value, intern, needs_args,
+                                            nullptr, &names);
+                } else {
+                    REQUIRE(read_dom_captures(line, ev, intern, needs_args,
+                                              &names));
+                }
+                duql::ValueMap scratch;
+                String keys;
+                CHECK(trace::views::detail::pod_matches(*query, ev, intern,
+                                                        scratch, keys) == want);
+            }
+        }
+    }
+
+    TEST_CASE("a capture of an escaped column name reads its raw key") {
+        // A column name escapes the brackets of a key, so `meta.a\[0\]b`
+        // reaches the key a[0]b and not an item of a list a.
+        const char* line =
+            R"j({"ph":1,"meta":{"a[0]b":11,"a":[5]},"args":{"a[0]b":12,"]":13}})j";
+        json::Document doc;
+        const dstd::Vector<String> names{"meta.a\\[0\\]b", "args.a\\[0\\]b",
+                                         "\\]"};
+        check_captures(doc, line, names);
+        StringIntern intern;
+        FoldEvent ev;
+        auto value = doc.parse(line);
+        REQUIRE(value.has_value());
+        extract_fold_event_into(ev, *value, intern, false, nullptr, &names);
+        CHECK(describe(ev, intern) ==
+              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
+              "args{\"meta.a[0]b\"=i11 \"args.a[0]b\"=i12 \"]\"=i13} "
+              "top{} sp{}");
+    }
+}
+
+namespace {
+
+using dftracer::utils::trace::views::detail::FlatKeyGuard;
+
+// A member of a record the guard tests walk: an object when it has members,
+// else a scalar.
+struct Member {
+    String name;
+    dstd::Vector<Member> members;
+};
+
+struct Record {
+    dstd::Vector<Member> members;
+    // A key a value holds before the walk, put there without the guard.
+    const char* present = nullptr;
+};
+
+dstd::Vector<Member> random_members(std::uint64_t& state, std::size_t depth) {
+    static const char* const NAMES[] = {"a",   "b", "a.b",  "b.a",
+                                        "a.a", "x", "a.b.a"};
+    dstd::Vector<Member> out;
+    const std::size_t n = 1 + next_random(state) % 4;
+    for (std::size_t i = 0; i < n; ++i) {
+        Member m;
+        m.name = NAMES[next_random(state) % 7];
+        if (depth < 2 && next_random(state) % 3 == 0)
+            m.members = random_members(state, depth + 1);
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+// Walks `members` as a decoder fills a record: each scalar goes in, with
+// the next of `value`, when the guard admits it.
+void walk_members(FlatKeyGuard& keys, FoldEvent& ev, StringIntern& intern,
+                  String& path, dstd::Span<const Member> members,
+                  std::int64_t& value, FlatKeyGuard::Keys mode,
+                  String& admits) {
+    for (const Member& m : members) {
+        const std::size_t base = path.size();
+        if (base) path.push_back('.');
+        path.append(m.name);
+        const std::size_t mark = keys.enter(path, m.name.size());
+        if (!m.members.empty()) {
+            walk_members(keys, ev, intern, path, m.members, value, mode,
+                         admits);
+        } else {
+            const std::uint32_t id = intern.get_or_insert(path);
+            const std::int64_t v = value++;
+            const bool in = keys.admit(ev, id);
+            admits.push_back(in ? '1' : '0');
+            if (in && mode != FlatKeyGuard::Keys::Leaves)
+                ev.args.emplace_back(id, FoldEvent::ArgValue(v));
+            if (in && mode != FlatKeyGuard::Keys::Values) {
+                keys.note_leaf(ev.schema_leaves.size());
+                ev.schema_leaves.emplace_back(
+                    id, static_cast<std::uint8_t>(v & 0x7f));
+            }
+        }
+        keys.leave(mark);
+        path.resize(base);
+    }
+}
+
+// The admits, values and leaves a guard gives for `record`.
+String guarded(FlatKeyGuard& keys, StringIntern& intern, const Record& record,
+               FlatKeyGuard::Keys mode, std::int64_t first) {
+    FoldEvent ev;
+    keys.clear(intern, mode, &ev);
+    if (record.present) {
+        const std::uint32_t id = intern.get_or_insert(record.present);
+        if (mode != FlatKeyGuard::Keys::Leaves)
+            ev.args.emplace_back(id, FoldEvent::ArgValue(std::int64_t{-1}));
+        if (mode != FlatKeyGuard::Keys::Values)
+            ev.schema_leaves.emplace_back(id, std::uint8_t{0x7f});
+    }
+    String path;
+    String out;
+    std::int64_t value = first;
+    walk_members(keys, ev, intern, path, record.members, value, mode, out);
+    keys.finish(ev);
+    out.push_back('|');
+    for (const auto& [id, v] : ev.args)
+        out += dstd::fmt<"{}={};">(intern.resolve(id), std::get<1>(v));
+    out.push_back('|');
+    for (const auto& [id, tag] : ev.schema_leaves)
+        out += dstd::fmt<"{}:{};">(intern.resolve(id), tag);
+    return out;
+}
+
+Member scalar(StringView name) { return Member{String(name), {}}; }
+
+Member object(StringView name, dstd::Vector<Member> members) {
+    return Member{String(name), std::move(members)};
+}
+
+}  // namespace
+
+TEST_SUITE("FlatKeyGuard") {
+    TEST_CASE("a guard kept across records decides as a fresh one") {
+        // A record that repeats the last kept record skips the tracking, so
+        // records that share a start and then differ must still decide as a
+        // guard that saw no record before.
+        const Record clean{{scalar("a.b"), scalar("x"), scalar("b.a")}};
+        const Record clash{{scalar("a.b"), scalar("x"), scalar("b.a"),
+                            object("a", {scalar("b")})}};
+        const Record clash_early{
+            {scalar("a.b"), object("a", {scalar("b")}), scalar("b.a")}};
+        const Record shorter{{scalar("a.b"), scalar("x")}};
+        const Record present{{scalar("a.b"), scalar("x"), scalar("b.a")},
+                             "a.b"};
+        const Record container{
+            {object("a", {scalar("b.a")}), scalar("a.b"), scalar("a.b.a")}};
+        dstd::Vector<Record> records = {
+            clean,       clean,     clash,     clean, clean,    clash, clean,
+            clash_early, clean,     shorter,   clean, present,  clean, present,
+            present,     container, container, clean, container};
+        std::uint64_t state = dstd::hash::GOLDEN_RATIO;
+        dstd::Vector<Record> pool;
+        for (std::size_t i = 0; i < 24; ++i) {
+            Record r{random_members(state, 0)};
+            if (next_random(state) % 5 == 0) r.present = "a.b";
+            pool.push_back(std::move(r));
+        }
+        for (std::size_t i = 0; i < 3000; ++i) {
+            if (next_random(state) % 2 == 0 && !records.empty()) {
+                records.push_back(records.back());
+                continue;
+            }
+            Record r = pool[next_random(state) % pool.size()];
+            if (next_random(state) % 4 == 0) {
+                Record grown = r;
+                grown.members.push_back(next_random(state) % 2 == 0
+                                            ? object("a", {scalar("b")})
+                                            : scalar("x"));
+                records.push_back(r);
+                r = std::move(grown);
+            }
+            records.push_back(std::move(r));
+        }
+        for (const auto mode :
+             {FlatKeyGuard::Keys::Values, FlatKeyGuard::Keys::Leaves,
+              FlatKeyGuard::Keys::Both}) {
+            CAPTURE(static_cast<int>(mode));
+            StringIntern intern;
+            FlatKeyGuard kept;
+            for (std::size_t i = 0; i < records.size(); ++i) {
+                CAPTURE(i);
+                const auto first = static_cast<std::int64_t>(i * 100);
+                FlatKeyGuard fresh;
+                const String want =
+                    guarded(fresh, intern, records[i], mode, first);
+                CHECK(guarded(kept, intern, records[i], mode, first) == want);
+            }
+        }
+    }
+
+    TEST_CASE("a guard kept across records compares keys, not only shapes") {
+        // The second record walks members of the same sizes as the first,
+        // but its keys clash: the container "a.b" of a.b.c takes the key of
+        // the value a.b.
+        const Record first{
+            {scalar("x.y"), object("p", {object("q", {scalar("r")})})}};
+        const Record second{
+            {scalar("a.b"), object("a", {object("b", {scalar("c")})})}};
+        StringIntern intern;
+        for (const auto mode :
+             {FlatKeyGuard::Keys::Values, FlatKeyGuard::Keys::Leaves}) {
+            FlatKeyGuard kept;
+            FlatKeyGuard fresh;
+            (void)guarded(kept, intern, first, mode, 0);
+            const String got = guarded(kept, intern, second, mode, 10);
+            CHECK(got == guarded(fresh, intern, second, mode, 10));
+            CHECK(got.find("a.b=10;") == String::npos);
+            CHECK(got.find("a.b:10;") == String::npos);
+        }
+    }
+
+    TEST_CASE("a guard kept across interns takes no decision of the old one") {
+        // Both records walk keys of the same sizes and members, and each
+        // intern gives its two keys the same ids, but only the second
+        // record holds a container ("a.b" of a.b.c) at the key of a value.
+        const Record first{
+            {scalar("x.y"), object("p", {object("q", {scalar("r")})})}};
+        const Record second{
+            {scalar("a.b"), object("a", {object("b", {scalar("c")})})}};
+        StringIntern one;
+        StringIntern two;
+        CHECK(one.get_or_insert("x.y") == two.get_or_insert("a.b"));
+        CHECK(one.get_or_insert("p.q.r") == two.get_or_insert("a.b.c"));
+        for (const auto mode :
+             {FlatKeyGuard::Keys::Values, FlatKeyGuard::Keys::Leaves}) {
+            FlatKeyGuard kept;
+            FlatKeyGuard fresh;
+            (void)guarded(kept, one, first, mode, 0);
+            const String got = guarded(kept, two, second, mode, 10);
+            CHECK(got == guarded(fresh, two, second, mode, 10));
+            CHECK(got.find("a.b=10;") == String::npos);
+            CHECK(got.find("a.b:10;") == String::npos);
+        }
+        // An intern made where the last one was has its address too.
+        for (const auto mode :
+             {FlatKeyGuard::Keys::Values, FlatKeyGuard::Keys::Leaves}) {
+            FlatKeyGuard kept;
+            FlatKeyGuard fresh;
+            dstd::Optional<StringIntern> slot;
+            slot.emplace();
+            const std::uint32_t x_y = slot->get_or_insert("x.y");
+            const std::uint32_t p_q_r = slot->get_or_insert("p.q.r");
+            (void)guarded(kept, *slot, first, mode, 0);
+            const StringIntern* const before = &*slot;
+            slot.reset();
+            slot.emplace();
+            CHECK(&*slot == before);
+            CHECK(slot->get_or_insert("a.b") == x_y);
+            CHECK(slot->get_or_insert("a.b.c") == p_q_r);
+            const String got = guarded(kept, *slot, second, mode, 10);
+            CHECK(got == guarded(fresh, *slot, second, mode, 10));
+            CHECK(got.find("a.b=10;") == String::npos);
+            CHECK(got.find("a.b:10;") == String::npos);
+        }
     }
 }

@@ -13,7 +13,6 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_drain.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_fold.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 
@@ -29,14 +28,8 @@ dstd::Result<AggRun> start_aggregation(
     auto target = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
     if (!target) return target.error();
-    auto generation = target->generation();
-    if (!generation) return generation.error();
-    auto intern = trace::index::schemas::dft::agg::intern_for_index(
-        index_path, *generation);
     auto snapshot = target->snapshot();
     if (!snapshot) return snapshot.error();
-    auto dictionary = agg_dictionary(*snapshot, *intern);
-    if (!dictionary) return dictionary.error();
     auto serving = trace::index::schemas::dft::agg::tier::serving_config(
         *snapshot, config);
     if (!serving) return serving.error();
@@ -46,11 +39,10 @@ dstd::Result<AggRun> start_aggregation(
     auto cfg =
         dstd::make_shared<trace::index::schemas::dft::agg::AggregationConfig>(
             std::move(*serving));
-    auto factory = [cfg,
-                    intern](dftracer::utils::dstd::StringIntern& build_intern) {
+    auto factory = [cfg](dftracer::utils::dstd::StringIntern& build_intern) {
         return dstd::make_unique<
             trace::index::schemas::dft::agg::AggregationFold>(build_intern,
-                                                              intern, *cfg);
+                                                              *cfg);
     };
     return AggRun(dstd::Path(index_path), std::move(factory));
 }

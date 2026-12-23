@@ -142,7 +142,9 @@ build does nothing, so you can call it at the top of every script.
          * - ``--dimensions``
            - Args fields to index by name (bloom filter and min/max, no
              cap), nested ones included, comma-separated, e.g.
-             ``io.off,mode``
+             ``io.off,mode``.
+             A fixed field name such as ``pid`` or ``fhash`` keeps
+             that field's own index.
          * - ``--schema``
            - A registered record schema id for every file (default:
              detected per file)

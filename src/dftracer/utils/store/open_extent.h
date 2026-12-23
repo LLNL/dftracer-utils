@@ -39,6 +39,12 @@ inline std::atomic<std::size_t> g_dict_sample_bytes{std::size_t{8} << 20};
 /// lowers it to train both dictionaries on less data.
 inline std::atomic<std::uint64_t> g_dict_wait_bytes{std::uint64_t{16} << 20};
 
+#if DFTRACER_UTILS_TEST_PROBES
+/// The count of open extents that seal_all() and seal_lanes() sealed. For
+/// tests.
+inline std::atomic<std::uint64_t> g_lane_seals{0};
+#endif
+
 /// One written block of a data file: an extent of segments, or the run of a
 /// segment too big for an extent, in its stored form. `length` is the stored
 /// length rounded up to @ref EXTENT_ALIGN_BYTES. `crc` covers all `length`
@@ -100,17 +106,20 @@ class ExtentWriter {
 
     /// append() for a segment that `write` writes straight into the open
     /// extent, or into the buffer of its run, before this returns: `length`
-    /// bytes at `out`, called once.
+    /// bytes at `out`, called once. With `own_extent` the segment is a run
+    /// of its own whatever its length, written at once.
     dstd::Expected<void, dstd::Error> append_with(
         std::uint32_t namespace_id, std::size_t length, ExtentSegment info,
         void* context, PageCodec codec, SegmentWriteFn write,
-        void* write_context);
+        void* write_context, bool own_extent = false);
 
     /// Seals every open extent that holds bytes and starts its write, leaving a
     /// fresh open extent per namespace for later appends. An open extent with
     /// no bytes is left as it is, so repeated seals allocate nothing. No-op
     /// once a write failed, which it then reports.
     dstd::Expected<void, dstd::Error> seal_all();
+    /// seal_all() of the namespaces whose id has every bit of `bits` set.
+    dstd::Expected<void, dstd::Error> seal_lanes(std::uint32_t bits);
 
     /// Blocks until no extent write is in flight and returns the first write
     /// error, if any. Must not run on a thread of the owning executor.

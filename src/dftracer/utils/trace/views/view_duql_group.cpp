@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -20,6 +21,7 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_duql_internal.h>
+#include <dftracer/utils/trace/views/view_plan_ops.h>
 
 #include <algorithm>
 #include <cmath>
@@ -72,11 +74,28 @@ dstd::Optional<dataframe::TypeId> Applier::agg_type(
     return dstd::nullopt;
 }
 
+namespace {
+
+// The column a record field `t` reads whole, for the trace aggregation: a
+// list step reads its dotted twin, so `a[0]` reads the column `a.0`.
+dstd::Optional<dstd::String> trace_field(const duql::TermRef& t) {
+    if (const auto* f = whole_field(t)) return dstd::String(f->base);
+    const auto* f = t ? std::get_if<duql::TField>(&t->node) : nullptr;
+    if (!f || f->root != duql::FieldRoot::Record ||
+        f->neg_at != f->steps.size())
+        return dstd::nullopt;
+    dstd::String name;
+    common::append_column_key(name, dotted(f->base));
+    return name;
+}
+
+}  // namespace
+
 dstd::Result<dstd::Optional<dataframe::TypeId>> Applier::term_type(
     const duql::TermRef& t, dstd::StringView text) {
     if (!t) return dstd::Optional<dataframe::TypeId>();
-    if (const auto* f = whole_field(t))
-        if (const auto c = scan_column(dstd::String(f->base)))
+    if (const auto f = trace_field(t))
+        if (const auto c = scan_column(*f))
             return c->type.id == dataframe::TypeId::Unknown
                        ? dstd::Optional<dataframe::TypeId>()
                        : dstd::Optional<dataframe::TypeId>(c->type.id);
@@ -91,9 +110,9 @@ dstd::Result<dstd::Optional<dataframe::TypeId>> Applier::term_type(
 
 dstd::Optional<dataframe::query::VectorColumn> Applier::trace_column(
     const duql::TermRef& t) {
-    const auto* f = whole_field(t);
+    const auto f = trace_field(t);
     if (!f) return dstd::nullopt;
-    auto c = scan_column(dstd::String(f->base));
+    auto c = scan_column(*f);
     if (!c || c->json) return dstd::nullopt;
     return c;
 }
@@ -182,6 +201,17 @@ Status Applier::stage(const duql::PipelineGroup& group) {
             g.aggs.push_back(std::move(hidden));
             sums.emplace_back(a.name, std::move(valid));
         }
+    // The scan refuses two names of one column; ask it before either plan
+    // runs, so both refuse alike.
+    dstd::Vector<dstd::String> reads;
+    for (const auto& k : g.keys)
+        if (auto f = trace_field(k.term)) reads.push_back(std::move(*f));
+    for (const auto& a : g.aggs)
+        if (auto f = trace_field(a.arg)) reads.push_back(std::move(*f));
+    if (const auto probe =
+            detail::scan::select(detail::scan_plan_of(v_), std::move(reads));
+        probe->error)
+        return *probe->error;
     auto reason = trace_refusal(g, bucket);
     if (!reason) return reason.error();
     const dstd::String why = std::move(*reason);
@@ -327,18 +357,16 @@ Status Applier::trace_group(
     }
     dstd::Vector<GroupKey> keys;
     for (const auto& k : g.keys) {
-        keys.push_back(
-            GroupKey::field(dstd::String(whole_field(k.term)->base)));
-        keep_cols.push_back(dstd::String(whole_field(k.term)->base));
+        keys.push_back(GroupKey::field(*trace_field(k.term)));
+        keep_cols.push_back(*trace_field(k.term));
     }
     dstd::Vector<AggSpec> specs;
     for (std::size_t i = 0; i < g.aggs.size(); ++i) {
         const auto& a = g.aggs[i];
         dstd::String out = "__duql_agg_" + dstd::to_string(i);
-        specs.emplace_back(
-            *trace_op(a),
-            a.arg ? dstd::String(whole_field(a.arg)->base) : dstd::String(),
-            out, "", a.q);
+        specs.emplace_back(*trace_op(a),
+                           a.arg ? *trace_field(a.arg) : dstd::String(), out,
+                           "", a.q);
         keep_cols.push_back(std::move(out));
     }
     if (!keys.empty()) v = v.group_by(std::move(keys));
@@ -569,7 +597,11 @@ Status Applier::frame_group(
             if (!column) return column.error();
             by[i] = std::move(*column);
         }
-        auto input = call_input(a.fn == duql::AggFn::CountIf, a.arg, a.text, i);
+        // An aggregate other than a plugin one skips a list or object value,
+        // as count_distinct does and as a read with no path catalog sees one.
+        auto input = call_input(
+            a.fn == duql::AggFn::CountIf, a.arg, a.text, i,
+            a.fn != duql::AggFn::Udaf && a.fn != duql::AggFn::Plugin);
         if (!input) return input.error();
         const dstd::String in = std::move(*input);
         dstd::Vector<dstd::String> udaf_args;

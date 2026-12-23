@@ -4,225 +4,242 @@
 
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/concurrent_queue.h>
+#include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/queue.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/thread.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <coroutine>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 
 namespace dftracer::utils::coro {
 
 class TimerService {
    public:
     using Callback = dstd::Function<void()>;
+    /// Runs again after the delay it returns, and never again after none.
+    using RepeatingCallback =
+        dstd::Function<dstd::Optional<std::chrono::nanoseconds>()>;
     using TimerId = std::uint64_t;
+    using TimePoint = std::chrono::steady_clock::time_point;
 
     /// The id of a timeout that was not registered, so nothing fires it.
     static constexpr TimerId NO_TIMER = 0;
 
    private:
+    // One block per timeout, from its registration until it fires or the
+    // service stops; it holds every link the service keeps for it.
     struct Timer {
         TimerId id;
-        std::chrono::steady_clock::time_point expiry;
+        TimePoint expiry;
         Callback callback;
-        dstd::SharedPtr<std::atomic<bool>> cancelled;
+        std::atomic<bool> cancelled{false};
+        // It is a RepeatingTimer, and `callback` is empty.
+        const bool repeats;
+        // In buckets_, under tokens_mutex_.
+        Timer* bucket_next = nullptr;
+        // In pending_, under wake_mutex_.
+        Timer* pending_next = nullptr;
+        // In heap_, a pairing heap the timer thread owns.
+        Timer* child = nullptr;
+        Timer* sibling = nullptr;
 
-        bool operator>(const Timer& other) const {
-            return expiry > other.expiry;
-        }
+        Timer(TimerId timer_id, TimePoint when, Callback&& fn,
+              bool again = false) noexcept;
+    };
+    // Stays in its bucket while it runs, so a cancel finds it there, and goes
+    // back into heap_ with no new block.
+    struct RepeatingTimer : Timer {
+        RepeatingCallback next_delay;
+
+        RepeatingTimer(TimerId timer_id, TimePoint when,
+                       RepeatingCallback&& fn) noexcept;
     };
 
-    struct TimerRequest {
-        TimerId id;
-        std::chrono::steady_clock::time_point expiry;
-        Callback callback;
-        dstd::SharedPtr<std::atomic<bool>> cancelled;
-    };
+    static constexpr std::size_t BUCKETS = 64;
 
-    dstd::PriorityQueue<Timer, std::greater<Timer>> timer_heap_;
-    dstd::ConcurrentQueue<TimerRequest> pending_timers_;
-    dstd::Map<TimerId, dstd::SharedPtr<std::atomic<bool>>> cancellation_tokens_;
-    mutable std::mutex tokens_mutex_;  ///< Protects cancellation_tokens_
+    Timer* buckets_[BUCKETS] = {};     ///< Every live timer, by id.
+    mutable std::mutex tokens_mutex_;  ///< Protects buckets_ and cancelled.
+    Timer* pending_ = nullptr;
+    Timer* heap_ = nullptr;
     dstd::Thread timer_thread_;
     std::mutex wake_mutex_;
     std::condition_variable wake_cv_;
     std::atomic<bool> running_{false};
+    // Set by stop() and cleared by a start, both under wake_mutex_. A timer
+    // added while it is set is refused.
+    bool stopped_ = false;
+    // Set once the thread runs. Changed under start_mutex_.
+    std::atomic<bool> started_{false};
+    // Held by an attempt until its waiters have its outcome, and by stop().
+    std::mutex start_mutex_;
+    // A start that comes while an attempt runs waits on its own record, and
+    // the attempt fills it with its outcome.
+    struct StartWait {
+        StartWait* next = nullptr;
+        bool done = false;
+        dstd::Result<void> outcome;
+    };
+    // Protects attempting_, start_waits_ and each record's fields. Taken
+    // after start_mutex_ or alone; a waiter never holds start_mutex_.
+    std::mutex outcome_mutex_;
+    std::condition_variable outcome_cv_;
+    bool attempting_ = false;
+    StartWait* start_waits_ = nullptr;
     std::atomic<bool> retired_{false};
     std::atomic<bool> has_new_timers_{false};
     std::atomic<TimerId> next_id_{1};
 
+    dstd::Result<void> attempt_start();
+    void end_attempt(const dstd::Result<void>& outcome) noexcept;
+
    public:
     TimerService() = default;
-    ~TimerService() { stop(); }
+    ~TimerService();
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    /// Points where a test runs code to force a schedule.
+    enum class Probe : std::uint8_t {
+        /// A start found the service stopped and takes its lock next.
+        Checked,
+        /// A start marked the service running and makes its thread next.
+        Starting,
+        /// A start found another one in progress and waits for its outcome.
+        Waiting,
+        /// A start made its attempt and has not given its outcome out yet.
+        Attempted,
+        /// A stop found a start attempt in progress and waits for it.
+        StopWaits,
+        /// A registration made its timer and links it next.
+        Adding,
+    };
+    using ProbeHook = void (*)(Probe point) noexcept;
+    /// Null removes the hook.
+    static void set_probe(ProbeHook hook) noexcept;
+    /// The bytes of the one block of a repeating timeout.
+    static constexpr std::size_t REPEATING_BLOCK = sizeof(RepeatingTimer);
+#endif
 
     TimerService(const TimerService&) = delete;
     TimerService& operator=(const TimerService&) = delete;
     TimerService(TimerService&&) = delete;
     TimerService& operator=(TimerService&&) = delete;
 
-    /// Starts the timer thread. An error when the thread cannot be created,
-    /// and then the service stays stopped.
-    dstd::Result<void> start() {
-        if (retired_.load(std::memory_order_acquire)) return {};
-        bool expected = false;
-        if (!running_.compare_exchange_strong(expected, true)) {
-            return {};
-        }
+    /// Starts the timer thread. An error when the thread or its memory cannot
+    /// be had, and then the service stays stopped. A caller that comes while
+    /// another attempt runs gets the outcome of that attempt; a later call
+    /// tries again. Does nothing once retired.
+    dstd::Result<void> start();
 
-        auto thread = dstd::Thread::try_start([this]() { timer_loop(); });
-        if (!thread) {
-            running_.store(false, std::memory_order_release);
-            return dstd::Unexpected(thread.error());
-        }
-        timer_thread_ = std::move(*thread);
-        return {};
-    }
-
-    void stop() {
-        bool expected = true;
-        {
-            std::lock_guard<std::mutex> lock(wake_mutex_);
-            if (!running_.compare_exchange_strong(expected, false)) {
-                return;
-            }
-        }
-        wake_cv_.notify_all();
-
-        if (timer_thread_.joinable()) {
-            timer_thread_.join();
-        }
-
-        // Timers left over would never fire, and their memory is counted.
-        timer_heap_ = decltype(timer_heap_){};
-        TimerRequest req;
-        while (pending_timers_.try_dequeue(req)) {
-        }
-        std::lock_guard<std::mutex> lock(tokens_mutex_);
-        cancellation_tokens_.clear();
-    }
+    /// Stops the timer thread and frees the timers left, which never fire.
+    /// A timeout registered after it is refused until the next start().
+    void stop();
 
     /// Stops the timer thread for good. A later start() does nothing.
-    void retire() {
-        retired_.store(true, std::memory_order_release);
-        stop();
-        // Frees the queue blocks of a process-lifetime service. Callers retire
-        // it after every producer is gone, as a queue swap is not concurrent.
-        pending_timers_ = decltype(pending_timers_)(0);
-    }
+    void retire();
 
     /// Whether the timer thread is running.
     bool running() const noexcept {
         return running_.load(std::memory_order_acquire);
     }
 
+    /// NO_TIMER when the service is retired or stopped, and then nothing
+    /// fires @p callback.
     template <typename Duration>
     TimerId register_timeout(Duration duration, Callback callback) {
-        // Nothing would fire it, so the caller waits without a timeout.
-        if (retired_.load(std::memory_order_acquire)) return NO_TIMER;
-        auto expiry = dstd::steady_now() + duration;
-        TimerId id = next_id_.fetch_add(1, std::memory_order_relaxed);
-
-        // On the general pool: the timer keeps these past the caller's pool.
-        memory::detail::Scope scope{memory::detail::Manager::get().general()};
-        auto cancel_token = dstd::make_shared<std::atomic<bool>>(false);
-        {
-            std::lock_guard<std::mutex> lock(tokens_mutex_);
-            cancellation_tokens_[id] = cancel_token;
-        }
-
-        pending_timers_.enqueue(
-            TimerRequest{id, expiry, std::move(callback), cancel_token});
-        {
-            std::lock_guard<std::mutex> lock(wake_mutex_);
-            has_new_timers_.store(true, std::memory_order_release);
-        }
-        wake_cv_.notify_one();
-
-        return id;
+        return register_at(dstd::steady_now() + duration, std::move(callback));
     }
 
-    void cancel_timeout(TimerId id) {
-        std::lock_guard<std::mutex> lock(tokens_mutex_);
-        auto it = cancellation_tokens_.find(id);
-        if (it != cancellation_tokens_.end()) {
-            it->second->store(true, std::memory_order_release);
-        }
-        wake_cv_.notify_one();
+    /**
+     * @brief register_timeout() that returns the refusal of its memory, the
+     * timer and every link it needs, instead of ending the process.
+     *
+     * NO_TIMER when the service is retired or stopped, as register_timeout().
+     * The refusal is OverCap under the hard cap its allocation read, else
+     * OverBudget. @p callback must not allocate when it is moved.
+     */
+    template <typename Duration>
+    dstd::Expected<TimerId, memory::Status> try_register_timeout(
+        Duration duration, Callback callback) noexcept {
+        return try_register_at(dstd::steady_now() + duration,
+                               std::move(callback));
     }
+
+    /**
+     * @brief try_register_timeout() of a timeout that runs again and again.
+     *
+     * The first run comes after @p first, and each later one after the delay
+     * @p callback returned. No run allocates, so a full cap refuses only the
+     * registration. Runs never overlap. It ends when @p callback returns none,
+     * at cancel_timeout() or when the service stops.
+     */
+    template <typename Duration>
+    dstd::Expected<TimerId, memory::Status> try_register_repeating(
+        Duration first, RepeatingCallback callback) noexcept {
+        return try_register_repeating_at(dstd::steady_now() + first,
+                                         std::move(callback));
+    }
+
+    /// No run of the timeout begins after this returns. One that has begun
+    /// goes on, and its callback may call this too.
+    void cancel_timeout(TimerId id);
+
+    /**
+     * @brief Makes the copy of a service that a forked child has a new one.
+     *
+     * Call only in the child of a fork, before it uses the service. Its thread
+     * is not in the child, so nothing of it is joined or freed: the timeouts it
+     * held never fire, and their blocks stay. A retired service stays retired.
+     */
+    void renew_after_fork() noexcept;
 
    private:
-    void timer_loop() {
-        while (running_.load(std::memory_order_acquire)) {
-            process_pending_timers();
-
-            auto now = dstd::steady_now();
-
-            if (timer_heap_.empty()) {
-                std::unique_lock<std::mutex> lock(wake_mutex_);
-                wake_cv_.wait(lock, [this] {
-                    return !running_.load(std::memory_order_acquire) ||
-                           has_new_timers_.load(std::memory_order_acquire);
-                });
-                continue;
-            }
-
-            const Timer& next_timer = timer_heap_.top();
-
-            if (next_timer.expiry <= now) {
-                Timer timer = std::move(const_cast<Timer&>(timer_heap_.top()));
-                timer_heap_.pop();
-                // An idle service holds no counted memory. Each timer already
-                // allocates its token, so one more allocation is small.
-                if (timer_heap_.empty()) timer_heap_ = decltype(timer_heap_){};
-
-                if (!timer.cancelled->load(std::memory_order_acquire) &&
-                    timer.callback) {
-                    timer.callback();
-                }
-
-                {
-                    std::lock_guard<std::mutex> lock(tokens_mutex_);
-                    auto it = cancellation_tokens_.find(timer.id);
-                    if (it != cancellation_tokens_.end()) {
-                        cancellation_tokens_.erase(it);
-                    }
-                }
-            } else {
-                std::unique_lock<std::mutex> lock(wake_mutex_);
-                wake_cv_.wait_until(lock, next_timer.expiry, [this] {
-                    return !running_.load(std::memory_order_acquire) ||
-                           has_new_timers_.load(std::memory_order_acquire);
-                });
-            }
-        }
+    TimerId register_at(TimePoint expiry, Callback&& callback);
+    dstd::Expected<TimerId, memory::Status> try_register_at(
+        TimePoint expiry, Callback&& callback) noexcept;
+    dstd::Expected<TimerId, memory::Status> try_register_repeating_at(
+        TimePoint expiry, RepeatingCallback&& callback) noexcept;
+    TimerId take_id() noexcept {
+        return next_id_.fetch_add(1, std::memory_order_relaxed);
     }
-
-    void process_pending_timers() {
-        TimerRequest req;
-        while (has_new_timers_.exchange(false, std::memory_order_acq_rel)) {
-            while (pending_timers_.try_dequeue(req)) {
-                timer_heap_.push(Timer{req.id, req.expiry,
-                                       std::move(req.callback), req.cancelled});
-            }
-        }
-    }
+    TimerId add(Timer* timer) noexcept;
+    void run_repeating(RepeatingTimer* timer);
+    bool keep_repeating(RepeatingTimer* timer, bool wanted) noexcept;
+    void unlink(Timer* timer) noexcept;
+    static void destroy(Timer* timer) noexcept;
+    static Timer* meld(Timer* a, Timer* b) noexcept;
+    static Timer* pop_root(Timer* root) noexcept;
+    void free_all() noexcept;
+    bool unlink_cancelled(Timer* timer) noexcept;
+    void timer_loop();
+    void process_pending_timers();
 };
 
 /// The process-wide timers, made and started on first use, and stopped at
 /// shutdown after the runtime. An executor that names no timers of its own
 /// uses these. They stay stopped once shutdown began, and a timeout registered
-/// then returns TimerService::NO_TIMER.
+/// then returns TimerService::NO_TIMER. Ends the process when the timer thread
+/// cannot start: try_process_timers() returns that error instead.
 TimerService& process_timers();
+
+/// process_timers() that returns the start failure. A later call tries to
+/// start the thread again.
+dstd::Result<TimerService*> try_process_timers() noexcept;
 
 }  // namespace dftracer::utils::coro
 

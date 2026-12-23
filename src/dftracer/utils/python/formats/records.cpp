@@ -107,10 +107,6 @@ PyTypeObject g_batch_type = {
 template <class F>
 PyTypeObject g_iterator_type = {
     .ob_base = PyVarObject_HEAD_INIT(nullptr, 0).tp_name = nullptr};
-template <class F>
-dstd::String g_batch_name;
-template <class F>
-dstd::String g_iterator_name;
 
 void raise_reader(dstd::StringView message) {
     PyObject *text = make_str(message);
@@ -796,11 +792,8 @@ PyMethodDef g_function_defs[] = {
 
 template <class F>
 int init_records(PyObject *m) {
-    const dstd::String module =
-        dstd::String("dftracer.utils.formats.") + F::NAME + ".";
-    g_batch_name<F> = module + "RecordBatch";
     PyTypeObject &batch = g_batch_type<F>;
-    batch.tp_name = g_batch_name<F>.c_str();
+    batch.tp_name = TYPE_NAME<F, "RecordBatch">.data;
     batch.tp_basicsize = sizeof(BatchObject<F>);
     batch.tp_dealloc = Batch_dealloc<F>;
     batch.tp_repr = Batch_repr<F>;
@@ -814,9 +807,8 @@ int init_records(PyObject *m) {
     if (register_type(m, &batch, (attribute + "RecordBatch").c_str()) < 0)
         return -1;
 
-    g_iterator_name<F> = module + "RecordIterator";
     PyTypeObject &iterator = g_iterator_type<F>;
-    iterator.tp_name = g_iterator_name<F>.c_str();
+    iterator.tp_name = TYPE_NAME<F, "RecordIterator">.data;
     iterator.tp_basicsize = sizeof(IteratorObject<F>);
     iterator.tp_dealloc = Iterator_dealloc<F>;
     iterator.tp_flags = Py_TPFLAGS_DEFAULT;

@@ -11,6 +11,8 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/trace/index/build/chunk_indexer.h>
+#include <dftracer/utils/trace/index/index.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 
 #include <cstddef>
@@ -59,7 +61,8 @@ struct ResolverInput {
     /// The tier the caller would build. A file needs tier work when one of
     /// its extensions is missing, not current or built with other settings,
     /// or when bloom and zonemap together lack one of its extra_dimensions
-    /// (normalized by extra_dimension_name). Unset checks only that the tier
+    /// (flattened keys, as extra_dimension_name names them). Unset checks
+    /// only that the tier
     /// is current. Checked only with require_bloom.
     dstd::Optional<ChunkIndexerConfig> bloom_config;
 
@@ -107,6 +110,21 @@ struct ResolverResult {
 
     std::size_t total_cached() const { return cached.size(); }
 };
+
+/// What a build writes for each chunk of a file, besides its members.
+struct ChunkTiers {
+    const RecordSchema* schema = nullptr;
+    dstd::Optional<ChunkIndexerConfig> bloom_config;
+    /// The params hash of the aggregation rows.
+    dstd::Optional<std::uint64_t> aggregation;
+};
+
+/// True when new members of `file` can join its index: every extension that a
+/// build with `tiers` publishes is current for the old members too. Else that
+/// build must read the whole file. A catalog that is not current does not
+/// count, since an append leaves it out.
+dstd::Result<bool> can_append(const Snapshot& snapshot, const FileRef& file,
+                              const ChunkTiers& tiers);
 
 /// The files of `result` as scanned, to resolve them again without a scan.
 dstd::Vector<runtime::fs::FoundFile> scanned_entries(

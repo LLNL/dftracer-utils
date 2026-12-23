@@ -42,10 +42,15 @@ dstd::Error cancel_group(GroupState& group, std::uint32_t rank) noexcept;
 void cancel_group(GroupState& group, const PendingOp* op,
                   std::uint32_t rank) noexcept;
 
-/// Aborts @p group because the awaiting rank @p rank was cancelled, through
-/// @p executor, so the peers end too even when the waiter is never resumed.
+/// Aborts @p group because the awaiting rank @p rank was cancelled, and then
+/// ends its wait as @ref coro::detail::stop_or_resume does, in one job on
+/// @p executor. The abort comes first, so a collective that a peer in this
+/// process starts after the scope of the stopped task joined never succeeds. A
+/// peer in another process learns of the abort by a message. @p park is part of
+/// the awaited @ref Op, which lives until the wait ends.
 void abandon_group(const dstd::SharedPtr<GroupState>& group, std::uint32_t rank,
-                   coro::Executor* executor) noexcept;
+                   coro::Executor& executor, coro::detail::ParkNode*& park,
+                   std::coroutine_handle<> handle) noexcept;
 
 /// One coroutine suspended on a @ref PendingOp.
 struct OpWaiter {
@@ -107,7 +112,8 @@ class PendingOp {
               coro::detail::ParkNode*& node) noexcept;
 
     /// Removes the waiter @p handle when the call is still pending, and gives
-    /// true. False once the call ended or while another thread holds the call.
+    /// true. Waits for the lock of the call. False once the call ended or when
+    /// @p handle does not wait on it.
     bool withdraw(std::coroutine_handle<> handle) noexcept;
 
     /// Ends the call on its own, with @p why, for a call that stands alone.
@@ -380,11 +386,12 @@ class Op {
         if (!state_->withdraw(await_.handle)) return;
         await_.cancelled = true;
         if (group_) {
-            detail::abandon_group(group_, rank_, await_.executor);
-        } else {
-            state_->cancel_alone(
-                dstd::Error{dstd::Condition::Cancelled, "canceled a call"});
+            detail::abandon_group(group_, rank_, *await_.executor, await_.park,
+                                  await_.handle);
+            return;
         }
+        state_->cancel_alone(
+            dstd::Error{dstd::Condition::Cancelled, "canceled a call"});
         coro::detail::stop_or_resume(await_.executor, await_.park,
                                      await_.handle);
     }

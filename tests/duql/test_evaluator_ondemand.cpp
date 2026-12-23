@@ -3,6 +3,7 @@
 // filter on every event, on the first read and again after a rewind.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -11,6 +12,7 @@
 #include <dftracer/utils/duql/detail/query_access.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/json/path_walk.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <doctest/doctest.h>
@@ -566,4 +568,78 @@ TEST_CASE("mixed reads and queries on malformed lines never crash") {
             for (const auto& q : queries) CHECK_FALSE(q.matches(*parsed));
     }
     CHECK(accepted > 10000);
+}
+
+TEST_CASE("both evaluators read a quoted key that holds a bracket") {
+    const char* text =
+        R"({"args":{"a[0]b":11,"]":14,"e\\":[7],"a.e\\":[8],"p\\[q":12,)"
+        R"("obj":{"x[0]":5}}})";
+    const simdjson::padded_string padded{dstd::StringView(text)};
+    constexpr const char* FILTERS_WITH_BRACKETS[] = {
+        R"(args.`a[0]b` == 11)",  R"(args.`]` == 14)",
+        R"(args.`e\`[0] == 7)",   R"(args.`a.e\`[0] == 8)",
+        R"(args.`p\[q` == 12)",   R"(args.obj.`x[0]` == 5)",
+        R"(any(args.`e\`) == 7)",
+    };
+    simdjson::dom::parser dom_parser;
+    simdjson::ondemand::parser od_parser;
+    dstd::StringArena strings;
+    for (const char* filter : FILTERS_WITH_BRACKETS) {
+        CAPTURE(filter);
+        auto q = duql::Query::from_string(filter);
+        REQUIRE(q);
+        const auto& root = duql::detail::QueryAccess::root(*q);
+        CHECK(duql::evaluate_truth(
+                  root, json::JsonValue(dom_of(dom_parser, padded))) ==
+              duql::Truth::Yes);
+        simdjson::ondemand::document doc;
+        REQUIRE(od_parser.iterate(padded).get(doc) == simdjson::SUCCESS);
+        strings.clear();
+        const duql::OnDemandEvent event(
+            doc, dstd::StringView(padded.data(), padded.size()), strings);
+        CHECK(duql::evaluate_truth(root, event) == duql::Truth::Yes);
+    }
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+// A query joins its dotted paths when it is built, never per record, also
+// when it reads more of them than a small cache would hold.
+TEST_CASE("a query of many dotted paths joins none of them per record") {
+    dstd::String filter;
+    for (int i = 0; i < 12; ++i) {
+        if (i) filter += " or ";
+        filter += dstd::fmt<"k{}.v[0] == 99 or x{} == 99">(i, i);
+    }
+    auto q = duql::Query::from_string(filter);
+    REQUIRE(q);
+    const auto& root = duql::detail::QueryAccess::root(*q);
+    const simdjson::padded_string padded{
+        dstd::StringView(R"({"k3":{"v":[1]},"args":{"x4":2,"k5":{"v":[3]}}})")};
+    simdjson::dom::parser dom_parser;
+    simdjson::ondemand::parser od_parser;
+    dstd::StringArena strings;
+    const json::JsonValue dom(dom_of(dom_parser, padded));
+    const std::uint64_t before = json::detail::g_path_joins.load();
+    for (int r = 0; r < 20; ++r) {
+        CHECK(duql::evaluate_truth(root, dom) != duql::Truth::Yes);
+        simdjson::ondemand::document doc;
+        REQUIRE(od_parser.iterate(padded).get(doc) == simdjson::SUCCESS);
+        strings.clear();
+        const duql::OnDemandEvent event(
+            doc, dstd::StringView(padded.data(), padded.size()), strings);
+        CHECK(duql::evaluate_truth(root, event) != duql::Truth::Yes);
+    }
+    CHECK(json::detail::g_path_joins.load() == before);
+}
+#endif
+
+TEST_CASE("a raw JSON path keeps a backslash and a bracket as path text") {
+    const simdjson::padded_string padded{
+        dstd::StringView(R"({"stamp\\u0000":7,"e\\":[9]})")};
+    simdjson::dom::parser parser;
+    const json::JsonValue root(dom_of(parser, padded));
+    CHECK(root.at("stamp\\u0000").exists());
+    CHECK(!root.at_column("stamp\\u0000").exists());
+    CHECK(root.at("e\\[0]").exists());
+    CHECK(root.at_column("e\\\\[0]").exists());
 }

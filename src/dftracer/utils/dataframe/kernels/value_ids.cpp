@@ -736,34 +736,63 @@ bool range_span(const dftu_series& h, std::int64_t n, std::int64_t limit,
         T lo, hi;
         bool any;
     };
+    // The span in unsigned arithmetic, so no signed difference overflows.
+    using U = std::make_unsigned_t<T>;
+    auto span_of = [](T lo, T hi) {
+        return static_cast<std::uint64_t>(
+            static_cast<U>(static_cast<U>(hi) - static_cast<U>(lo)));
+    };
+    // The rows of a sample span no more than all of them: a sample that
+    // spans `limit` already shows that the column does, with no pass over it.
+    {
+        constexpr std::int64_t SAMPLE = 512;
+        const std::int64_t stride = std::max<std::int64_t>(1, n / SAMPLE);
+        Span2 s{T{}, T{}, false};
+        for (std::int64_t r = 0; r < n; r += stride) {
+            if (!ok(r)) continue;
+            const T x = base[idx ? idx[r] : r];
+            if (!s.any) s = Span2{x, x, true};
+            s.lo = std::min(s.lo, x);
+            s.hi = std::max(s.hi, x);
+        }
+        if (s.any && span_of(s.lo, s.hi) >= static_cast<std::uint64_t>(limit))
+            return false;
+    }
     const std::int64_t chunks = (n + 0xFFFF) >> 16;
     dstd::Vector<Span2> part(static_cast<std::size_t>(chunks),
                              Span2{T{}, T{}, false});
+    // A chunk that spans `limit` alone ends the scan of the chunks after it.
+    std::atomic<bool> wide{false};
     parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
         for (std::int64_t c = c0; c < c1; ++c) {
+            if (wide.load(std::memory_order_relaxed)) return;
             const std::int64_t e = std::min(n, (c + 1) << 16);
-            if (!idx && !m) {
-                // No null and no index: a branch-free scan.
+            Span2 s{T{}, T{}, false};
+            const bool scan_rows = idx || m;
+            if (!scan_rows) {
                 T lo = base[c << 16];
                 T hi = lo;
                 for (std::int64_t r = c << 16; r < e; ++r) {
                     lo = std::min(lo, base[r]);
                     hi = std::max(hi, base[r]);
                 }
-                part[static_cast<std::size_t>(c)] = Span2{lo, hi, true};
-                continue;
-            }
-            Span2 s{T{}, T{}, false};
-            for (std::int64_t r = c << 16; r < e; ++r) {
-                if (!ok(r)) continue;
-                const T x = base[idx ? idx[r] : r];
-                if (!s.any) s = Span2{x, x, true};
-                s.lo = std::min(s.lo, x);
-                s.hi = std::max(s.hi, x);
+                s = Span2{lo, hi, true};
+            } else {
+                for (std::int64_t r = c << 16; r < e; ++r) {
+                    if (!ok(r)) continue;
+                    const T x = base[idx ? idx[r] : r];
+                    if (!s.any) s = Span2{x, x, true};
+                    s.lo = std::min(s.lo, x);
+                    s.hi = std::max(s.hi, x);
+                }
             }
             part[static_cast<std::size_t>(c)] = s;
+            if (s.any &&
+                span_of(s.lo, s.hi) >= static_cast<std::uint64_t>(limit))
+                wide.store(true, std::memory_order_relaxed);
         }
     });
+    if (wide.load(std::memory_order_relaxed)) return false;
     Span2 all{T{}, T{}, false};
     for (const Span2& s : part) {
         if (!s.any) continue;
@@ -771,12 +800,7 @@ bool range_span(const dftu_series& h, std::int64_t n, std::int64_t limit,
         all.lo = std::min(all.lo, s.lo);
         all.hi = std::max(all.hi, s.hi);
     }
-    // The span in unsigned arithmetic, so no signed difference overflows.
-    using U = std::make_unsigned_t<T>;
-    const std::uint64_t span =
-        all.any ? static_cast<std::uint64_t>(static_cast<U>(
-                      static_cast<U>(all.hi) - static_cast<U>(all.lo)))
-                : 0;
+    const std::uint64_t span = all.any ? span_of(all.lo, all.hi) : 0;
     if (span >= static_cast<std::uint64_t>(limit)) return false;
     out.rows = rows;
     out.type = h.type;
@@ -815,14 +839,14 @@ struct ShortTextHash {
     }
 };
 
-// A string key column whose values are all 16 bytes or less (12 for views):
-// each chunk numbers its rows on its own table, and the chunks' few values
-// then meet one shared table, so equal values share an id. False, with no
-// ids, when a value is longer or a chunk holds many distinct values. With
-// IDS false, only `width` (a null counts as one value) and no ids.
+// Ids of a string key column of short values: each chunk numbers its rows,
+// then the chunks' values meet one shared table. False for a long value or
+// many values over all chunks. With IDS false only `width` (a null is one
+// value); with `rows`, the first row of each id, ascending.
 template <bool IDS>
 bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
-                          std::size_t& width) {
+                          std::size_t& width,
+                          dstd::Vector<std::int64_t>* rows = nullptr) {
     switch (h.type) {
         case TypeId::String:
         case TypeId::Binary:
@@ -835,12 +859,20 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
     const std::uint8_t* views =
         h.encoding == Encoding::View ? h.data.data() : nullptr;
     if (!views && h.encoding != Encoding::Flat) return false;
+    if (!all_short_text(h, n, SHORT_VIEW_BYTES)) return false;
     const std::uint8_t* m = h.validity.block() ? h.validity.data() : nullptr;
     constexpr std::int64_t CHUNK = std::int64_t{1} << 16;
-    constexpr std::size_t MANY = CHUNK / 16;
     const std::int64_t chunks = (n + CHUNK - 1) / CHUNK;
+    // Past this many values the serial merge of the chunks' tables costs more
+    // than one split by hash. A chunk adds to the count PUBLISH values at a
+    // time, so chunks with many do not wait on one counter.
+    constexpr std::size_t PUBLISH = 512;
+    const std::int64_t value_budget =
+        std::max(3 * CHUNK / 16, std::max(CHUNK, n) / 16);
+    std::atomic<std::int64_t> values_seen{0};
     struct Local {
         dstd::Vector<ShortText> keys;
+        dstd::Vector<std::int64_t> rows;
         std::int32_t null_local = -1;
         dstd::Vector<std::int32_t> global;
     };
@@ -876,6 +908,7 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
                         loc.null_local =
                             static_cast<std::int32_t>(loc.keys.size());
                         loc.keys.push_back(ShortText{~std::uint64_t{0}, 0, 0});
+                        if (rows) loc.rows.push_back(r);
                     }
                     id = loc.null_local;
                 } else {
@@ -891,13 +924,17 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
                     } else {
                         auto [it, fresh] = table.try_emplace(
                             k, static_cast<std::int32_t>(loc.keys.size()));
-                        if (fresh) loc.keys.push_back(k);
-                        // Many distinct values: the per-chunk tables and
-                        // their serial merge cost more than one split by
-                        // hash.
-                        if (fresh && loc.keys.size() > MANY) {
-                            many.store(true, std::memory_order_relaxed);
-                            return;
+                        if (fresh) {
+                            loc.keys.push_back(k);
+                            if (rows) loc.rows.push_back(r);
+                            if (loc.keys.size() % PUBLISH == 0 &&
+                                values_seen.fetch_add(
+                                    static_cast<std::int64_t>(PUBLISH),
+                                    std::memory_order_relaxed) >=
+                                    value_budget) {
+                                many.store(true, std::memory_order_relaxed);
+                                return;
+                            }
                         }
                         id = it->second;
                         sl = Slot{k, id};
@@ -928,19 +965,26 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
             return false;
         }
         width = first.size();
+        if (rows) *rows = std::move(first);
         return true;
     }
     // The null key is the length no value has, so it meets the table too.
     dstd::HashMap<ShortText, std::int32_t, ShortTextHash> shared;
+    std::size_t most = 0, all_keys = 0;
+    for (const Local& loc : locals) {
+        most = std::max(most, loc.keys.size());
+        all_keys += loc.keys.size();
+    }
+    shared.reserve(std::min(all_keys, 2 * most));
     for (Local& loc : locals) {
         if constexpr (IDS) loc.global.resize(loc.keys.size());
         for (std::size_t j = 0; j < loc.keys.size(); ++j) {
-            const std::int32_t g =
-                shared
-                    .try_emplace(loc.keys[j],
-                                 static_cast<std::int32_t>(shared.size()))
-                    .first->second;
-            if constexpr (IDS) loc.global[j] = g;
+            const auto placed = shared.try_emplace(
+                loc.keys[j], static_cast<std::int32_t>(shared.size()));
+            if constexpr (IDS) {
+                loc.global[j] = placed.first->second;
+                if (rows && placed.second) rows->push_back(loc.rows[j]);
+            }
         }
     }
     width = shared.size();
@@ -959,8 +1003,9 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
 }
 
 bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
-                    std::size_t& width) {
-    return short_text_numbering<true>(h, n, gid, width);
+                    std::size_t& width,
+                    dstd::Vector<std::int64_t>* rows = nullptr) {
+    return short_text_numbering<true>(h, n, gid, width, rows);
 }
 
 // The longest span a raw-id key column may have.
@@ -972,7 +1017,7 @@ std::int64_t raw_id_limit(std::int64_t n) {
 // range, or of a FLAT or VIEW string column of short values, below `width`;
 // equal values share an id. False for any other column.
 bool raw_ids(const dftu_series& c, std::int64_t n, IdVector& gid,
-             std::size_t& width) {
+             std::size_t& width, dstd::Vector<std::int64_t>* rows = nullptr) {
     const std::int64_t limit = raw_id_limit(n);
     switch (c.type) {
         case TypeId::Int8:
@@ -992,7 +1037,7 @@ bool raw_ids(const dftu_series& c, std::int64_t n, IdVector& gid,
         case TypeId::Uint64:
             return range_ids<std::uint64_t>(c, n, limit, gid, width);
         default:
-            return short_text_ids(c, n, gid, width);
+            return short_text_ids(c, n, gid, width, rows);
     }
 }
 
@@ -1083,6 +1128,60 @@ void combine_partitioned_wide(IdVector& comb,
 }
 
 }  // namespace
+
+bool all_short_text(const dftu_series& h, std::int64_t n,
+                    std::uint32_t view_bytes) {
+    switch (h.type) {
+        case TypeId::String:
+        case TypeId::Binary:
+        case TypeId::LargeString:
+        case TypeId::LargeBinary:
+            break;
+        default:
+            return false;
+    }
+    constexpr std::int64_t CHUNK = std::int64_t{1} << 16;
+    std::atomic<bool> long_cell{false};
+    auto scan = [&](auto&& over_long) {
+        parallel_for(
+            (n + CHUNK - 1) / CHUNK, 1, [&](std::int64_t c0, std::int64_t c1) {
+                for (std::int64_t c = c0; c < c1; ++c) {
+                    if (long_cell.load(std::memory_order_relaxed)) return;
+                    if (over_long(c * CHUNK, std::min(n, (c + 1) * CHUNK)))
+                        long_cell.store(true, std::memory_order_relaxed);
+                }
+            });
+        return !long_cell.load();
+    };
+    if (h.encoding == Encoding::View) {
+        if (!h.data.block()) return false;
+        const std::uint8_t* views = h.data.data();
+        return scan([&](std::int64_t b, std::int64_t e) {
+            std::uint32_t over = 0;
+            for (std::int64_t r = b; r < e; ++r) {
+                std::uint32_t len;
+                std::memcpy(&len, views + static_cast<std::size_t>(r) * 16, 4);
+                over |= len > view_bytes;
+            }
+            return over != 0;
+        });
+    }
+    if (h.encoding != Encoding::Flat || !h.offsets.block()) return false;
+    auto offsets = [&](const auto* off) {
+        return scan([&](std::int64_t b, std::int64_t e) {
+            std::uint32_t over = 0;
+            for (std::int64_t r = b; r < e; ++r)
+                over |= static_cast<std::uint64_t>(off[r + 1] - off[r]) >
+                        SHORT_TEXT_BYTES;
+            return over != 0;
+        });
+    };
+    return h.wide_offsets()
+               ? offsets(
+                     reinterpret_cast<const std::int64_t*>(h.offsets.data()))
+               : offsets(
+                     reinterpret_cast<const std::int32_t*>(h.offsets.data()));
+}
 
 bool short_text_distinct(const dftu_series& h, std::size_t& count) {
     if (h.length < FAST_ROWS ||
@@ -1194,11 +1293,15 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
     return first;
 }
 
-bool key_range(const dftu_series& h, std::int64_t n, KeyRange& out) {
+bool key_range(const dftu_series& h, std::int64_t n, std::size_t most_width,
+               KeyRange& out) {
     if (n < FAST_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
-        !parallel_backend_installed())
+        !parallel_backend_installed() || most_width < 2)
         return false;
-    const std::int64_t limit = raw_id_limit(n);
+    // A span under `limit` takes span + 2 ids, the null id last.
+    const std::int64_t limit =
+        static_cast<std::int64_t>(std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(raw_id_limit(n)), most_width - 1));
     switch (h.type) {
         case TypeId::Int8:
             return range_span<std::int8_t>(h, n, limit, out);
@@ -1234,9 +1337,13 @@ bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
     dstd::Vector<std::int64_t> first;
     auto column = [&](const dftu_series& c, IdVector& ids, std::size_t& width,
                       bool& dense) {
-        if (fast && raw_ids(c, n, ids, width)) {
-            dense = false;
-            return true;
+        if (fast) {
+            dstd::Vector<std::int64_t> rows;
+            if (raw_ids(c, n, ids, width, &rows)) {
+                dense = !rows.empty();
+                if (dense) first = std::move(rows);
+                return true;
+            }
         }
         // value_ids reads a selection row by row; its caller gathers it.
         if (raw_only_selection && c.encoding == Encoding::Selection)

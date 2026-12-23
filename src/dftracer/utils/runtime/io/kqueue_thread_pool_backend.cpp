@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/runtime/io/kqueue_thread_pool_backend.h>
 #include <sys/event.h>
 #include <sys/time.h>
@@ -11,7 +12,6 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstring>
 
 namespace dftracer::utils::runtime::io {
 
@@ -27,7 +27,9 @@ dstd::Result<void> KqueueThreadPoolBackend::start() {
 
     kqueue_fd_.reset(::kqueue());
     if (!kqueue_fd_.valid()) {
-        DFTRACER_UTILS_LOG_ERROR("kqueue() failed: {}", std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR(
+            "{}",
+            dstd::internal::errno_error(errno, "kqueue() failed").message());
         return {};
     }
 
@@ -35,8 +37,10 @@ dstd::Result<void> KqueueThreadPoolBackend::start() {
     struct kevent ev{};
     EV_SET(&ev, SHUTDOWN_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
     if (::kevent(kqueue_fd_.get(), &ev, 1, nullptr, 0, nullptr) < 0) {
-        DFTRACER_UTILS_LOG_ERROR("kevent(register EVFILT_USER) failed: {}",
-                                 std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR(
+            "{}", dstd::internal::errno_error(
+                      errno, "kevent(register EVFILT_USER) failed")
+                      .message());
     }
 
     DFTRACER_UTILS_LOG_DEBUG("kqueue+threadpool backend started (kqueue_fd={})",

@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/runtime/runtime.h>
 
 #include <atomic>
@@ -26,15 +27,37 @@ namespace dftracer::utils::python::runtime {
 bool enter_python();
 void leave_python();
 
+/// Calls `fn()` with the GIL held, and takes it first on a thread that has
+/// none. It does nothing once the interpreter exits: `fn` is not called, and a
+/// thread that wanted to let go of Python objects leaves them to the process
+/// exit.
+template <typename Fn>
+void with_gil(Fn &&fn) {
+    if (!Py_IsInitialized()) return;
+    if (PyGILState_Check()) {
+        fn();
+        return;
+    }
+    if (!enter_python()) return;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    fn();
+    PyGILState_Release(gil);
+    leave_python();
+}
+
 /// The type-erased completion of a native task, shared by the Python handle
 /// and the task that fills it. The task stores its result here and marks the
 /// state done on the worker that ran it, so a handle dropped before the end
 /// only drops its reference and the task finishes on its own. Nothing waits on
 /// a thread: blocking calls wait on a condition variable and done callbacks run
 /// on the worker that finished the task.
+///
+/// A task that fails with a Python exception (a plan builder that raised) keeps
+/// that exception here. Each get() raises the same exception object, and the
+/// last owner of the state lets it go, with the GIL taken for it.
 class AsyncState {
    public:
-    virtual ~AsyncState() = default;
+    virtual ~AsyncState();
 
     /// Blocks until the task ends. Call it with the GIL released.
     void wait();
@@ -42,6 +65,26 @@ class AsyncState {
     /// Converts the finished task's result, or sets the Python exception and
     /// gives null. Call it with the GIL held, after wait().
     virtual PyObject *to_python() = 0;
+
+    /// Shows the exception the state owns to the collector, for the tp_traverse
+    /// of the handle: the exception can reach the handle through its traceback,
+    /// and the collector must see that cycle. It shows nothing while the task
+    /// runs, because a worker may be taking the exception then.
+    ///
+    /// It never shows the handle that add_callback holds or the callbacks it
+    /// queued: a running task owns them until it ends, as a thread owns what
+    /// it runs on. Showing them would let the collector free a pending handle
+    /// that only its own callback holds, and the callback would be lost. They
+    /// are released when the task ends, and a cycle through them is then
+    /// plain garbage.
+    int traverse(visitproc visit, void *arg) const {
+        return done() ? owned_.traverse(visit, arg) : 0;
+    }
+    /// Lets go of the exception for the tp_clear of the handle, once the task
+    /// has ended. The GIL must be held.
+    void clear() {
+        if (done()) owned_.release();
+    }
 
     /// Asks the task to stop. It then ends with a Cancelled error.
     void cancel() { stop_.request_stop(runtime_->executor()); }
@@ -73,6 +116,15 @@ class AsyncState {
     /// once, after the result is stored.
     void finish();
 
+    /// Takes the Python exception that `error` stands for, if any. Call it
+    /// before @ref finish; it needs no GIL.
+    void own_exception(const dstd::Error &error) { owned_.claim(error); }
+    /// Sets the Python exception for the failed task: the one it owns, or else
+    /// the one `error` maps to. The GIL must be held.
+    void raise_error(const dstd::Error &error) const {
+        core::set_py_error(error, owned_);
+    }
+
    private:
     dstd::String name_;
     std::atomic<common::TaskIndex> id_{-1};
@@ -84,11 +136,13 @@ class AsyncState {
     std::atomic<bool> done_{false};
     dstd::Vector<PyObject *> callbacks_;
     PyObject *owner_{nullptr};
+    core::OwnedException owned_;
 };
 
 /// The state of a task that gives a @ref coro::TaskResult of `T`. `Convert` is
-/// called as `PyObject *(coro::TaskResult<T> &)` with the GIL held; it may move
-/// the value out, and it sets the Python exception for an error result.
+/// called as `PyObject *(coro::TaskResult<T> &)` with the GIL held, for a task
+/// that gave a value, and may move the value out. For an error the state sets
+/// the Python exception itself and `Convert` is not called.
 template <typename T, typename Convert>
 class TypedAsyncState final : public AsyncState {
    public:
@@ -97,11 +151,18 @@ class TypedAsyncState final : public AsyncState {
         : AsyncState(std::move(name), std::move(stop), std::move(runtime)),
           convert_(std::move(convert)) {}
 
-    PyObject *to_python() override { return convert_(*result_); }
+    PyObject *to_python() override {
+        if (!*result_) {
+            raise_error(result_->error());
+            return nullptr;
+        }
+        return convert_(*result_);
+    }
 
     void complete(coro::TaskResult<T> result) {
         result_.emplace(std::move(result));
         result_->discard();
+        if (!*result_) own_exception(result_->error());
         finish();
     }
 

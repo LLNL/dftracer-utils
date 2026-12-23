@@ -8,6 +8,7 @@
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/common/versions.h>
 #include <dftracer/utils/common/worker_share.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/config.h>
@@ -143,6 +144,12 @@ PyObject* py_process_memory_budget(PyObject*, PyObject*) {
     return PyLong_FromSize_t(dftracer::utils::memory::config().budget);
 }
 
+// _group_by_spills() -> int: the group-bys that wrote their states to disk.
+PyObject* py_group_by_spills(PyObject*, PyObject*) {
+    return PyLong_FromUnsignedLongLong(
+        dftracer::utils::dataframe::lazy_internal::group_by_spills());
+}
+
 // scan_file(path, index_dir="", format="") -> LazyFrame: a deferred scan over
 // `path`, planned by the reader that claims it, or by the one `format` names.
 // `index_dir` names the index directory that lets the scan skip chunks; empty
@@ -247,6 +254,9 @@ PyMethodDef dftracer_utils_methods[] = {
      "Set the memory budget and the process runtime's thread counts."},
     {"_process_memory_budget", py_process_memory_budget, METH_NOARGS,
      "_process_memory_budget() -> int\n\nThe memory budget in effect, bytes."},
+    {"_group_by_spills", py_group_by_spills, METH_NOARGS,
+     "_group_by_spills() -> int\n\nHow many group-bys of this process wrote "
+     "their states to disk."},
     {"set_log_level", py_set_log_level, METH_VARARGS,
      "set_log_level(level: str) -> None\n\n"
      "Set the C++ logger level (trace|debug|info|warn|error|off)."},

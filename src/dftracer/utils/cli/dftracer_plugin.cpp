@@ -12,6 +12,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -23,7 +24,6 @@
 
 #include <cerrno>
 #include <cstdio>
-#include <cstring>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -382,14 +382,16 @@ int run_check(dstd::StringView argv0, dstd::PathView lib, dstd::PathView tests,
 
     int fds[2];
     if (::pipe(fds) != 0) {
-        DFTRACER_UTILS_LOG_ERROR("Error: cannot make a pipe: {}",
-                                 std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR("{}", dstd::internal::errno_error(
+                                           errno, "Error: cannot make a pipe")
+                                           .message());
         return 1;
     }
     const pid_t child = ::fork();
     if (child < 0) {
-        DFTRACER_UTILS_LOG_ERROR("Error: cannot fork: {}",
-                                 std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR(
+            "{}",
+            dstd::internal::errno_error(errno, "Error: cannot fork").message());
         return 1;
     }
     if (child == 0) {

@@ -397,7 +397,7 @@ class OrderedJoin : public Cursor {
         } else {
             // Under the hard cap the left rows' gather is asked first.
             memory::Reservation room;
-            if (memory::config().hard_cap != 0) {
+            if (memory::explicit_hard_cap() != 0) {
                 std::size_t need = 0;
                 for (const Series& c : lm.columns)
                     need = dstd::bits::add_sat(
@@ -452,7 +452,7 @@ class OrderedJoin : public Cursor {
     // each segment, their join and the take into the output order, each with
     // its index.
     dstd::Result<memory::Reservation> gather_room() const {
-        if (memory::config().hard_cap == 0) return memory::Reservation{};
+        if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
         constexpr std::size_t GATHER_COPIES = 3;
         const std::size_t n = out_ref_.size();
         dstd::Vector<const Seg*> segs;

@@ -16,6 +16,7 @@
 #include <dftracer/utils/trace/views/view_plan.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -73,10 +74,22 @@ struct ScanUnit {
     dstd::SharedPtr<const duql::Query> query;
     // One per file, so the tasks of a scan load its member table once.
     dstd::SharedPtr<trace::index::gzip::CheckpointIndexer> indexer;
+    // The stat of the file's members in the index snapshot that planned the
+    // unit; none when no index held the file then.
+    dstd::Optional<dftracer::utils::store::SourceStat> members;
 };
 
+#if DFTRACER_UTILS_TEST_PROBES
+/// Runs in a scan worker before it asks whether to stop at a batch of `unit`
+/// (`sealed` false), and once it sealed `unit` (`sealed` true). For tests.
+inline std::atomic<void (*)(const ScanUnit& unit, bool sealed)>
+    g_scan_unit_probe{nullptr};
+#endif
+
 // The bytes a scan unit is admitted by against the plan's memory budget.
-std::uint64_t unit_reserve_bytes(const ScanUnit& unit);
+// `schema_only`: every fold of the scan reads schema leaves and no rows.
+std::uint64_t unit_reserve_bytes(const ScanUnit& unit,
+                                 bool schema_only = false);
 
 // The record_schema every file of `plan` was indexed under, or is detected as
 // when unindexed; a file without records (empty, or only metadata) takes no

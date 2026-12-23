@@ -335,3 +335,83 @@ TEST_CASE("quantifiers over a list column agree with the row evaluator") {
         return m;
     });
 }
+
+TEST_CASE("an element filter reads a raw member name with a bracket") {
+    // xs: [{a[0]: 11}], [{a[0]: 5}]
+    const dstd::Vector<std::int32_t> offs = {0, 1, 2};
+    const dstd::Vector<std::int64_t> vals = {11, 5};
+    dstd::Vector<dataframe::Series> members;
+    members.push_back(dataframe::Series::flat_i64(vals.data(), 2, nullptr));
+    dataframe::DataFrame f;
+    f.names = dstd::make_shared_strings({"xs"});
+    f.columns.push_back(dataframe::Series::list(
+        offs, dataframe::Series::structs({"a[0]"}, std::move(members))));
+    const char* const JSON[] = {R"([{"a[0]":11}])", R"([{"a[0]":5}])"};
+    const char* const FORMS[] = {"any(xs, .`a[0]` == 11)"};
+    check_forms(FORMS, f, 2, [&](std::int64_t r) {
+        ValueMap m;
+        m["xs"] = Cell::json(JSON[r], true);
+        return m;
+    });
+    auto q = parse("any(xs, .`a[0]` == 11)");
+    REQUIRE(q.has_value());
+    const dataframe::Series mask =
+        dftu_utils_test::ok(dataframe::evaluate_mask(**q, f));
+    CHECK(column_truth(mask, 0) == Truth::Yes);
+    CHECK(column_truth(mask, 1) == Truth::No);
+}
+
+TEST_CASE("a plain frame column with a bracket in its name is found") {
+    const dstd::Vector<std::int64_t> vals = {1, 5};
+    dataframe::DataFrame f;
+    f.names = dstd::make_shared_strings({"size[B]"});
+    f.columns.push_back(dataframe::Series::flat_i64(vals.data(), 2, nullptr));
+    // A plain compare and an expression take different lowerings.
+    for (const char* text : {"`size[B]` > 1", "`size[B]` + 0 > 1"}) {
+        INFO("query: ", dstd::String(text));
+        auto q = parse(text);
+        REQUIRE(q.has_value());
+        const dataframe::Series mask =
+            dftu_utils_test::ok(dataframe::evaluate_mask(**q, f));
+        CHECK(column_truth(mask, 0) == Truth::No);
+        CHECK(column_truth(mask, 1) == Truth::Yes);
+    }
+}
+
+TEST_CASE("an element filter reads the raw member, not its escaped spelling") {
+    // xs: [{a[0]: 11, a\[0\]: 5}]
+    const dstd::Vector<std::int32_t> offs = {0, 1};
+    const dstd::Vector<std::int64_t> raw = {11};
+    const dstd::Vector<std::int64_t> escaped = {5};
+    dstd::Vector<dataframe::Series> members;
+    members.push_back(dataframe::Series::flat_i64(raw.data(), 1, nullptr));
+    members.push_back(dataframe::Series::flat_i64(escaped.data(), 1, nullptr));
+    dataframe::DataFrame f;
+    f.names = dstd::make_shared_strings({"xs"});
+    f.columns.push_back(dataframe::Series::list(
+        offs,
+        dataframe::Series::structs({"a[0]", "a\\[0\\]"}, std::move(members))));
+    auto q = parse("any(xs, .`a[0]` == 11)");
+    REQUIRE(q.has_value());
+    const dataframe::Series mask =
+        dftu_utils_test::ok(dataframe::evaluate_mask(**q, f));
+    CHECK(column_truth(mask, 0) == Truth::Yes);
+}
+
+TEST_CASE("a quantifier reads an outer raw-named column from its own row") {
+    // xs: [9, 20], []; size[B]: 10, 20
+    const dstd::Vector<std::int32_t> offs = {0, 2, 2};
+    const dstd::Vector<std::int64_t> items = {9, 20};
+    const dstd::Vector<std::int64_t> sizes = {10, 20};
+    dataframe::DataFrame f;
+    f.names = dstd::make_shared_strings({"xs", "size[B]"});
+    f.columns.push_back(dataframe::Series::list(
+        offs, dataframe::Series::flat_i64(items.data(), 2, nullptr)));
+    f.columns.push_back(dataframe::Series::flat_i64(sizes.data(), 2, nullptr));
+    auto q = parse("any(xs, . == ^.`size[B]`)");
+    REQUIRE(q.has_value());
+    const dataframe::Series mask =
+        dftu_utils_test::ok(dataframe::evaluate_mask(**q, f));
+    CHECK(column_truth(mask, 0) == Truth::No);
+    CHECK(column_truth(mask, 1) == Truth::No);
+}

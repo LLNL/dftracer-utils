@@ -19,8 +19,6 @@ PyObject *g_sequence_abc = nullptr;
 template <class F>
 PyTypeObject g_mutable_type = {
     .ob_base = PyVarObject_HEAD_INIT(nullptr, 0).tp_name = nullptr};
-template <class F>
-dstd::String g_mutable_name;
 
 template <class F>
 MutableObject<F> *as_mutable(PyObject *o) {
@@ -780,10 +778,8 @@ int init_mutable_value(PyObject *m) {
         Py_DECREF(abc);
         if (!g_mapping_abc || !g_sequence_abc) return -1;
     }
-    g_mutable_name<F> =
-        dstd::String("dftracer.utils.formats.") + F::NAME + ".MutableValue";
     PyTypeObject &type = g_mutable_type<F>;
-    type.tp_name = g_mutable_name<F>.c_str();
+    type.tp_name = TYPE_NAME<F, "MutableValue">.data;
     type.tp_basicsize = sizeof(MutableObject<F>);
     type.tp_dealloc = Mutable_dealloc<F>;
     type.tp_repr = Mutable_repr<F>;

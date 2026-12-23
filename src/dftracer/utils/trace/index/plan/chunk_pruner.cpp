@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -71,7 +72,8 @@ dstd::Result<Positions> any_positions(const Snapshot& snapshot,
     if (!listed) return listed.error();
     for (const dstd::String& path : query.any_paths()) {
         found.clear();
-        for (const dstd::String& base : {path, "args." + path}) {
+        const dstd::String key = common::decode_column_key(path, true);
+        for (const dstd::String& base : {key, "args." + key}) {
             for (const auto& [p, stat] : *listed) {
                 if (p.size() <= base.size() + 1 || !p.starts_with(base) ||
                     p[base.size()] != '.')
@@ -79,9 +81,11 @@ dstd::Result<Positions> any_positions(const Snapshot& snapshot,
                 const dstd::StringView k =
                     dstd::StringView(p).substr(base.size() + 1);
                 if (!is_position(k)) continue;
-                if (const auto position = dstd::from_chars<std::uint64_t>(k))
-                    found.emplace_back(*position,
-                                       dstd::String(p.data(), p.size()));
+                if (const auto position = dstd::from_chars<std::uint64_t>(k)) {
+                    dstd::String name;
+                    common::append_column_key(name, p);
+                    found.emplace_back(*position, std::move(name));
+                }
             }
             if (!found.empty() || path.starts_with("args.")) break;
         }
@@ -144,11 +148,15 @@ duql::detail::QueryNodePtr expand(const duql::detail::QueryNode& node,
 
 // The query with every any() leaf replaced by the OR of the leaf on each
 // array position the file's catalog holds, which matches exactly the same
-// records; nullopt when the query has no any() leaf.
+// records; nullopt when the query has no any() leaf or the file has no
+// current catalog, whose positions may miss some the members hold.
 dstd::Result<dstd::Optional<Query>> expand_any(const Snapshot& snapshot,
                                                const FileRef& file,
                                                const Query& query) {
-    if (query.any_paths().empty()) return dstd::Optional<Query>();
+    if (query.any_paths().empty() ||
+        !trace::index::extension_current(
+            snapshot, file, trace::index::store::IndexExtension::Catalog))
+        return dstd::Optional<Query>();
     const auto positions = any_positions(snapshot, file, query);
     if (!positions) return positions.error();
     duql::detail::QueryNodePtr root =

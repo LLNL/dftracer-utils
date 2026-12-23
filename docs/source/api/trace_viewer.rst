@@ -351,13 +351,30 @@ Inspecting the schema
 ---------------------
 
 ``column_info()`` maps every column discoverable from the index to its type (``"int64"`` / ``"float64"`` / ``"string"`` / ``"json"``).
-It reads index metadata, so it is cheap.
+It reads the path catalog of the index when the catalog is current for the file, and else scans the file.
+It writes what the scan found to the index when the index takes it, and else the viewer keeps it while the file does not change.
 It does not need the whole trace materialized the way ``collect().columns`` does, which also only sees the columns present in the collected rows.
 
 ``schema_tree()`` returns the same paths as a nested dict with each node's observed ``type``, ``count`` and declared field.
 
-A file whose index holds no path catalog is scanned once for the catalog, and
-the later calls read it. The first full scan of a trace also writes the catalog.
+An ``Indexer`` build writes the path catalog, also a build with no bloom tier.
+A build that appends new gzip members adds their paths to the catalog of the
+old members.
+When the index holds no catalog of the old members, the append writes none,
+and the first schema call scans the whole file.
+Every schema call (``columns``, ``schema``, ``collect_schema()``,
+``column_info()`` and the schema of a lazy or filtered plan) reads it, so they
+all list the same columns.
+A file whose index holds no path catalog (such as an index built by an older
+version) is scanned once for the catalog, and the later calls read it.
+When the index cannot take the catalog (a read-only or locked index), the
+viewer keeps what the scan found while the file does not change, so its later
+schema calls do not scan that file again.
+After a change to the file, such as an append, the viewer reads the index
+again, and scans the file again only if the index still holds no catalog.
+A trace file with no index yet lists its ``args`` columns only after its first
+indexed read or a ``columns`` call.
+The first full scan of a trace also writes the catalog.
 A full scan is a ``collect`` or ``stream`` with no filter, time window or row limit.
 So ``columns``, ``schema_tree()`` and duql wildcard paths such as
 ``args.counters.*.p50`` see every field without a ``dftracer_index`` build.

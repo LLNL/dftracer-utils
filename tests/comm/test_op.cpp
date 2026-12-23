@@ -54,6 +54,34 @@ struct ParkedPair {
     std::atomic<bool> registered{false};
 };
 
+/// Stops the armed scope from inside a park: after the registry read the
+/// owner's cancel flag and before the wait is queued.
+struct StopInParkExecutor : dftu_comm_test::QueueExecutor {
+    coro::detail::ParkNode* park(
+        void* waiter, coro::detail::ParkCancelFn cancel) noexcept override {
+        coro::detail::ParkNode* node = registry.park(waiter, cancel);
+        if (coro::Scope* scope = std::exchange(armed, nullptr)) {
+            scope->request_stop();
+            ++stopped;
+        }
+        return node;
+    }
+
+    coro::Scope* armed = nullptr;
+    int stopped = 0;
+};
+
+/// Once armed, runs the handle posted last first, as a pool can with two jobs
+/// of one stop.
+struct NewestFirstExecutor : dftu_comm_test::QueueExecutor {
+    void post(std::coroutine_handle<> handle) noexcept override {
+        std::lock_guard<std::mutex> lock(mutex);
+        ready.insert(armed ? ready.begin() : ready.end(), handle);
+    }
+
+    bool armed = false;
+};
+
 }  // namespace
 
 TEST_SUITE("CommOp") {
@@ -255,6 +283,75 @@ TEST_SUITE("CommOp") {
         auto later_outcome = later.wait();
         REQUIRE_FALSE(later_outcome.has_value());
         CHECK(later_outcome.error().message() == ended.error().message());
+    }
+
+    TEST_CASE("a stop between the park and the queue of a wait is not lost") {
+        StopInParkExecutor exec;
+        comm::Communicator communicator = make_communicator(2, exec);
+        comm::Group world0 = communicator.world(0);
+        std::atomic<bool> driver_done{false};
+        dstd::Optional<dstd::Error> driver_error;
+        bool child_end = false;
+
+        auto body = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+            scope.spawn([&]() -> coro::CoroTask<void> {
+                comm::Op<void> call = world0.barrier();
+                exec.armed = &scope;
+                auto outcome = co_await call;
+                (void)outcome;
+                child_end = true;
+            });
+            co_return;
+        };
+        auto driver = drive(coro::with_scope(body), driver_done, driver_error);
+        exec.post(driver.release());
+        exec.run();
+
+        CHECK(exec.stopped == 1);
+        CHECK(driver_done.load());
+        CHECK_FALSE(child_end);
+        CHECK(exec.parked() == 0);
+        // Ends a wait that the stop missed, so a failure does not leak it.
+        if (!driver_done.load()) {
+            exec.cancel_all();
+            exec.run();
+        }
+    }
+
+    TEST_CASE("a peer's call fails once the stopped scope has joined") {
+        NewestFirstExecutor exec;
+        comm::Communicator communicator = make_communicator(2, exec);
+        comm::Group world0 = communicator.world(0);
+        comm::Group world1 = communicator.world(1);
+        std::atomic<bool> driver_done{false};
+        dstd::Optional<dstd::Error> driver_error;
+        std::atomic<bool> parked{false};
+        dstd::Optional<comm::OpStatus> later;
+
+        auto body = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+            scope.spawn([&]() -> coro::CoroTask<void> {
+                comm::Op<void> call = world0.barrier();
+                ParkedWait wait{call, parked};
+                auto outcome = co_await wait;
+                (void)outcome;
+            });
+            co_await dftu_comm_test::wait_flag(parked);
+            exec.armed = true;
+            scope.request_stop();
+        };
+        auto outer = [&]() -> coro::CoroTask<void> {
+            auto joined = coro::with_scope(body);
+            co_await joined;
+            later = world1.barrier().status();
+        };
+        auto driver = drive(outer(), driver_done, driver_error);
+        exec.post(driver.release());
+        exec.run();
+
+        CHECK(driver_done.load());
+        CHECK_FALSE(driver_error.has_value());
+        CHECK(later == comm::OpStatus::Canceled);
+        CHECK(exec.parked() == 0);
     }
 
     TEST_CASE("a stopped scope leaves a barrier that will never complete") {

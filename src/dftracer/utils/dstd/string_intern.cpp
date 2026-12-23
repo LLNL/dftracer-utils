@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fatal.h>
-#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/hasher.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -74,6 +73,11 @@ class ChunkBlockAllocator {
     char** tail_;
 };
 
+std::uint64_t next_identity() noexcept {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 void StringIntern::release_bytes(void* p, std::size_t bytes) noexcept {
@@ -82,7 +86,8 @@ void StringIntern::release_bytes(void* p, std::size_t bytes) noexcept {
 
 StringIntern::StringIntern(memory::Pool* pool)
     : pool_(pool ? pool : &memory::detail::Manager::get().general()),
-      shards_(make_owned<Shard>(SHARDS)) {}
+      shards_(make_owned<Shard>(SHARDS)),
+      identity_(next_identity()) {}
 
 StringIntern::~StringIntern() {
     for (std::size_t s = 0; s < SHARDS; ++s) {
@@ -104,12 +109,6 @@ std::uint32_t StringIntern::find(StringView sv) const {
 }
 
 std::uint32_t StringIntern::get_or_insert(StringView sv) {
-    auto id = try_get_or_insert(sv);
-    if (!id) fatal(id.error().c_str());
-    return *id;
-}
-
-Result<std::uint32_t> StringIntern::try_get_or_insert(StringView sv) {
     const auto h = hash(sv);
     if (auto id = lookup(h, sv); id != NO_ID) return id;
 
@@ -117,25 +116,14 @@ Result<std::uint32_t> StringIntern::try_get_or_insert(StringView sv) {
     std::lock_guard lock(sh.mu);
     if (auto id = lookup(h, sv); id != NO_ID) return id;
 
-    const bool det = deterministic_ids_.load(std::memory_order_acquire);
+    const char* record = write_record(sh, sv);
     std::uint32_t id;
-    if (det) {
-        id = static_cast<std::uint32_t>(h & (FAST_CAPACITY - 1));
-        if (const auto* existing = slot_value(id)) {
-            if (record_view(existing) == sv) return id;
-            return Unexpected<Error>(collision(existing, sv));
-        }
-    } else {
+    // A loaded id holds its slot, so the next free one is taken.
+    do {
         id = static_cast<std::uint32_t>(
-            string_count_.fetch_add(1, std::memory_order_relaxed));
-    }
-
-    const char* rec = write_record(sh, sv);
-    if (!bind_slot(id, rec, det)) {
-        return Unexpected<Error>(collision(slot_value(id), sv));
-    }
+            next_id_.fetch_add(1, std::memory_order_relaxed));
+    } while (!bind_slot(id, record));
     index_insert(sh, h, id);
-    if (det) advance_string_count(id);
     return id;
 }
 
@@ -147,19 +135,17 @@ StringIntern::InsertStatus StringIntern::insert_at_id(std::uint32_t id,
     Shard& sh = shards_[shard_of(h)];
     std::lock_guard lock(sh.mu);
 
-    if (const auto* existing = slot_value(id)) {
-        return record_view(existing) == sv ? InsertStatus::Ok
-                                           : InsertStatus::Conflict;
+    if (slot_value(id) == nullptr) {
+        const auto known = lookup(h, sv);
+        const char* record =
+            known != NO_ID ? slot_value(known) : write_record(sh, sv);
+        if (bind_slot(id, record)) {
+            if (known == NO_ID) index_insert(sh, h, id);
+            return InsertStatus::Ok;
+        }
     }
-
-    if (auto existing_id = lookup(h, sv); existing_id != NO_ID) {
-        bind_slot(id, slot_value(existing_id), true);
-    } else {
-        bind_slot(id, write_record(sh, sv), true);
-        index_insert(sh, h, id);
-    }
-    advance_string_count(id);
-    return InsertStatus::Ok;
+    return record_view(slot_value(id)) == sv ? InsertStatus::Ok
+                                             : InsertStatus::Conflict;
 }
 
 StringView StringIntern::resolve(std::uint32_t id) const {
@@ -240,15 +226,6 @@ const StringIntern::ChunkRef* StringIntern::chunk_ref(std::uint32_t i) const {
 
 std::size_t StringIntern::shard_of(std::size_t h) {
     return (h >> 40) & (SHARDS - 1);
-}
-
-Error StringIntern::collision(const void* existing, StringView sv) {
-    return Error(
-        Condition::InvalidArgument,
-        StringView(fmt<"string intern: deterministic id collision between "
-                       "'{}' and '{}'; the dictionary is too large for this "
-                       "id space">(record_view(existing), sv)
-                       .c_str()));
 }
 
 std::uint32_t StringIntern::add_chunk(std::size_t bytes) {
@@ -370,15 +347,6 @@ StringIntern::Index* StringIntern::grow_index(Shard& sh) {
     return fresh;
 }
 
-void StringIntern::advance_string_count(std::uint32_t id) {
-    const std::size_t need = static_cast<std::size_t>(id) + 1;
-    auto cur = string_count_.load(std::memory_order_relaxed);
-    while (need > cur && !string_count_.compare_exchange_weak(
-                             cur, need, std::memory_order_release,
-                             std::memory_order_relaxed)) {
-    }
-}
-
 /// A slot holds `id + 1`, so a reader stops at the first empty slot and never
 /// sees a hole below the count it returns.
 void StringIntern::log_entry(std::uint32_t id) {
@@ -388,28 +356,21 @@ void StringIntern::log_entry(std::uint32_t id) {
     block[n & (BLOCK_SIZE - 1)].store(id + 1, std::memory_order_release);
 }
 
-bool StringIntern::bind_slot(std::uint32_t id, const void* record, bool cas) {
-    const auto* str = static_cast<const char*>(record);
+bool StringIntern::bind_slot(std::uint32_t id, const void* record) {
     if (id >= FAST_CAPACITY) {
         fatal("string intern: exhausted the id space at", id_text(id).c_str());
     }
     auto& dir = entry(directory_, id >> BLOCK_BITS);
     auto* block = ensure_array(dir, BLOCK_SIZE);
-    auto& slot = block[id & (BLOCK_SIZE - 1)];
-    if (cas) {
-        const char* expected = nullptr;
-        if (!slot.compare_exchange_strong(expected, str,
-                                          std::memory_order_acq_rel))
-            return false;
-    } else {
-        slot.store(str, std::memory_order_release);
-    }
+    const char* expected = nullptr;
+    if (!block[id & (BLOCK_SIZE - 1)].compare_exchange_strong(
+            expected, static_cast<const char*>(record),
+            std::memory_order_acq_rel))
+        return false;
     log_entry(id);
     return true;
 }
 
-/// Deterministic ids are this hash, so it must agree across processes and stay
-/// as stored. It is XXH3, whose output is fixed by its specification.
 std::size_t StringIntern::hash(StringView sv) const {
     return static_cast<std::size_t>(hash::xxh3_64(sv));
 }

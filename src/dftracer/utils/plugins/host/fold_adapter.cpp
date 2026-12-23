@@ -17,6 +17,7 @@
 #include <dftracer/utils/dstd/hash/fnv1a.h>
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -125,8 +126,8 @@ bool io_ok(plugins::AbiTask* task, dstd::StringView op, std::int64_t result) {
     ) {
         status = DFTU_E_UNSUPPORTED;
     }
-    const dstd::String text = dstd::fmt<"{}: {} (errno {})">(
-        op, dstd::StringView(std::strerror(err)), err);
+    const dstd::String text = dstd::fmt<"{} (errno {})">(
+        dstd::internal::errno_error(err, op).message(), err);
     task->fail(status, text);
     return false;
 }
@@ -854,7 +855,7 @@ void host_sketch_free(void*, ::dftu_sketch* s) {
 // needs every dyn column, not a lookup by name (see utils::plugins::Batch's
 // per-batch column cache for the per-row-loop counterpart).
 struct DynCols {
-    dstd::Vector<dstd::Pair<dstd::StringView, dftu_series*>> cols;
+    dstd::Vector<dstd::Pair<dstd::String, dftu_series*>> cols;
 
     explicit DynCols(const dftu_dataframe* df) {
         static constexpr dstd::StringView ARGS_PREFIX = "args.";
@@ -864,7 +865,8 @@ struct DynCols {
             if (!name) continue;
             dstd::StringView nv{name};
             if (!nv.starts_with(ARGS_PREFIX)) continue;
-            cols.emplace_back(nv.substr(ARGS_PREFIX.size()),
+            cols.emplace_back(dftracer::utils::trace::views::detail::column_key(
+                                  nv.substr(ARGS_PREFIX.size())),
                               dftu_dataframe_column(df, name));
         }
     }
@@ -1034,6 +1036,7 @@ dftu_status host_trace_read(::dftu_ctx* ctx, void* h, const char* path,
             dftracer::utils::json::Document document;
             dftracer::utils::dstd::InternCache cache(intern);
             trace::views::detail::FoldEventBuffer batch_events;
+            trace::views::detail::DecodeHints hints;
             auto detected = trace::index::detect_file_schema(p);
             if (!detected) co_return detected.error();
             const trace::index::RecordSchema& schema = **detected;
@@ -1041,7 +1044,9 @@ dftu_status host_trace_read(::dftu_ctx* ctx, void* h, const char* path,
             const trace::index::RecordSchema* declared =
                 schema.fields.empty() ? nullptr : &schema;
             const trace::views::detail::DecodeOptions by_path_options{
-                .capture_schema = false, .record_schema = declared};
+                .capture_schema = false,
+                .record_schema = declared,
+                .hints = &hints};
             trace::views::View v = trace::views::View::from_file(p);
             auto scanned = co_await v.for_each_batch(
                 [&](std::size_t, dstd::Span<const dstd::StringView> events) {
@@ -1058,8 +1063,8 @@ dftu_status host_trace_read(::dftu_ctx* ctx, void* h, const char* path,
                                 fe, record, intern, by_path_options, &cache);
                         else
                             trace::views::detail::extract_fold_event_into(
-                                fe, record, intern, /*needs_args=*/true,
-                                &cache);
+                                fe, record, intern, /*needs_args=*/true, &cache,
+                                nullptr, false, &hints);
                         if (json::detail::ValueAccess::broken(record))
                             batch_events.discard_last();
                     }
@@ -1395,7 +1400,8 @@ int PluginFold::match_query(const Query& q, const dftu_dataframe* df,
 // The same field reads as the scan's pod_matches, so plan_duql and
 // duql_matches agree with it.
 bool PluginFold::passes_query(const FoldEvent& ev) {
-    return trace::views::detail::pod_matches(*query_, ev, *intern_, qmap_);
+    return trace::views::detail::pod_matches(*query_, ev, *intern_, qmap_,
+                                             qkeys_);
 }
 
 // Materialize the (query-passing, non-metadata) events of this batch into a

@@ -25,7 +25,37 @@ namespace dftracer::utils::dataframe {
 
 namespace {
 
-constexpr const char* ROW = "__dftu_row__";
+// The names of the temporary columns of one transform. The prefix is one that
+// no column of the plan starts with, a data column or a label of its index, so
+// a temporary column never takes the place of a column of the plan.
+class Scratch {
+   public:
+    explicit Scratch(const LazyFrame& plan) {
+        const Schema in = plan.output_schema();
+        for (std::size_t i = 1; starts_a_name(in); ++i)
+            prefix_ = dstd::fmt<"__dftu{}_">(i);
+    }
+
+    dstd::String row() const { return named("row"); }
+
+    dstd::String named(dstd::StringView stem) const {
+        return dstd::fmt<"{}{}__">(prefix_, stem);
+    }
+
+    dstd::String tmp(dstd::StringView stem, std::size_t i) const {
+        return dstd::fmt<"{}{}_{}__">(prefix_, stem, i);
+    }
+
+   private:
+    bool starts_a_name(const Schema& in) const {
+        return std::any_of(
+            in.fields.begin(), in.fields.end(), [&](const Field& f) {
+                return dstd::StringView(f.name).starts_with(prefix_);
+            });
+    }
+
+    dstd::String prefix_ = "__dftu_";
+};
 
 // `name` is a column the plan's own schema produced or a temporary column the
 // transform has just added, so a miss is a broken transform.
@@ -139,19 +169,55 @@ OneSpec one_spec(dftu_window_func func, dstd::CStringView out) {
     return {spec(func, dstd::nullopt, out)};
 }
 
+// The columns a transform leaves as they are: the keys and the label columns of
+// the plan's index, which move with the rows and are no values.
+dstd::Vector<dstd::String> not_values(const LazyFrame& plan,
+                                      dstd::Span<const dstd::String> keys) {
+    dstd::Vector<dstd::String> out(keys.begin(), keys.end());
+    for (dstd::String& name : plan.index_names())
+        if (std::find(out.begin(), out.end(), name) == out.end())
+            out.push_back(std::move(name));
+    return out;
+}
+
+// `plan` with its row numbers in the row column of `s`. with_row_index drops
+// the index and its label columns; here they stay, and the index is declared
+// again.
+dstd::Result<LazyFrame> with_row(const LazyFrame& plan, const Scratch& s) {
+    const dstd::String row = s.row();
+    const dstd::Vector<dstd::String> index = plan.index_names();
+    if (index.empty()) return plan.with_row_index(row);
+    const dstd::Result<LazyFrame> flat = plan.with_index({});
+    if (!flat) return flat.error();
+    return flat->with_row_index(row).with_index(index);
+}
+
+// `plan` with the label columns of its index as ordinary columns.
+dstd::Result<LazyFrame> unindexed(const LazyFrame& plan) {
+    if (plan.index_names().empty()) return plan;
+    return plan.with_index({});
+}
+
+// The label columns of `plan`'s index, then `columns`: what a transform keeps
+// of a plan.
+dstd::Vector<dstd::String> with_labels(const LazyFrame& plan,
+                                       dstd::Span<const dstd::String> columns) {
+    dstd::Vector<dstd::String> out = plan.index_names();
+    for (const dstd::String& c : columns)
+        if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
+    return out;
+}
+
 dstd::Result<dstd::Vector<dstd::String>> value_columns(
     const LazyFrame& plan, dstd::Span<const dstd::String> keys, Agg agg) {
-    auto specs = plan.reduce_specs(agg, keys);
+    const dstd::Vector<dstd::String> skip = not_values(plan, keys);
+    auto specs = plan.reduce_specs(agg, skip);
     if (!specs) return specs.error();
     dstd::Vector<dstd::String> out;
     for (const GroupAgg& g : *specs) out.push_back(g.column);
     if (out.empty())
         return invalid_argument<"group_by transform: no eligible columns">();
     return out;
-}
-
-dstd::String tmp(dstd::StringView stem, std::size_t i) {
-    return dstd::fmt<"__dftu_{}_{}__">(stem, i);
 }
 
 TypeId column_type(const LazyFrame& p, dstd::StringView c) {
@@ -171,11 +237,6 @@ bool may_be_temporal(const LazyFrame& p, dstd::StringView c) {
     return is_temporal_type(t) || t == TypeId::Unknown;
 }
 
-bool is_unsigned_type(TypeId t) {
-    return t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
-           t == TypeId::Uint64;
-}
-
 // `c` in the reverse order. `-1 - c` never overflows, where `-c` does at the
 // most negative value. An unsigned column goes through Int64 bits and back,
 // so a Uint64 above the Int64 range keeps its place. A float negates, since
@@ -184,7 +245,7 @@ Expr reversed(const LazyFrame& p, dstd::StringView c) {
     const TypeId t = column_type(p, c);
     if (t == TypeId::Float32 || t == TypeId::Float64)
         return ref(p, c) * lit(-1.0);
-    if (is_unsigned_type(t))
+    if (is_unsigned_int_id(t))
         return expr_cast(
             TypeId::Uint64,
             lit(std::int64_t{-1}) - expr_cast(TypeId::Int64, ref(p, c)));
@@ -214,12 +275,13 @@ template <class Takes>
 dstd::Result<dstd::Vector<dstd::String>> value_columns_with(
     const LazyFrame& plan, dstd::Span<const dstd::String> keys, Agg agg,
     Takes takes) {
-    auto specs = plan.reduce_specs(agg, keys);
+    const dstd::Vector<dstd::String> skip = not_values(plan, keys);
+    auto specs = plan.reduce_specs(agg, skip);
     if (!specs) return specs.error();
     dstd::Vector<dstd::String> out;
     for (const Field& f : plan.output_schema().fields) {
         const bool key =
-            std::find(keys.begin(), keys.end(), f.name) != keys.end();
+            std::find(skip.begin(), skip.end(), f.name) != skip.end();
         const bool broadcast =
             std::any_of(specs->begin(), specs->end(),
                         [&](const GroupAgg& g) { return g.column == f.name; });
@@ -247,9 +309,10 @@ bool is_value_bool(const Field& f, dstd::Span<const dstd::String> keys) {
 // trues as pandas does.
 LazyFrame bools_as_ints(const LazyFrame& plan,
                         dstd::Span<const dstd::String> keys) {
+    const dstd::Vector<dstd::String> skip = not_values(plan, keys);
     LazyFrame out = plan;
     for (const Field& f : plan.output_schema().fields)
-        if (is_value_bool(f, keys))
+        if (is_value_bool(f, skip))
             out = out.with_column(f.name,
                                   expr_cast(TypeId::Int64, ref(out, f.name)));
     return out;
@@ -260,9 +323,10 @@ dstd::Result<LazyFrame> ints_as_bools(dstd::Result<LazyFrame> done,
                                       const LazyFrame& plan,
                                       dstd::Span<const dstd::String> keys) {
     if (!done) return done;
+    const dstd::Vector<dstd::String> skip = not_values(plan, keys);
     LazyFrame out = std::move(*done);
     for (const Field& f : plan.output_schema().fields)
-        if (is_value_bool(f, keys))
+        if (is_value_bool(f, skip))
             out = out.with_column(f.name,
                                   expr_cast(TypeId::Bool, ref(out, f.name)));
     return out;
@@ -271,10 +335,11 @@ dstd::Result<LazyFrame> ints_as_bools(dstd::Result<LazyFrame> done,
 // The value columns of `plan` typed Float16, in schema order.
 dstd::Vector<dstd::String> half_columns(const LazyFrame& plan,
                                         dstd::Span<const dstd::String> keys) {
+    const dstd::Vector<dstd::String> skip = not_values(plan, keys);
     dstd::Vector<dstd::String> out;
     for (const Field& f : plan.output_schema().fields)
         if (f.type.id == TypeId::Float16 &&
-            std::find(keys.begin(), keys.end(), f.name) == keys.end())
+            std::find(skip.begin(), skip.end(), f.name) == skip.end())
             out.push_back(f.name);
     return out;
 }
@@ -328,8 +393,9 @@ bool runs_on_halves(GroupwiseOp kind) {
 dstd::Result<void> refuse_bool(const LazyFrame& plan,
                                dstd::Span<const dstd::String> keys,
                                dstd::StringView what) {
+    const dstd::Vector<dstd::String> skip = not_values(plan, keys);
     for (const Field& f : plan.output_schema().fields)
-        if (is_value_bool(f, keys))
+        if (is_value_bool(f, skip))
             return invalid_argument<
                 "group_by {}: column {} of type {} is not taken">(
                 what, f.name, type_name(f.type.id));
@@ -340,14 +406,14 @@ dstd::Result<void> refuse_bool(const LazyFrame& plan,
 // a time at run time, which pandas refuses and a cast would take as 0/1 or
 // raw ticks. `(c - c) + (c + c)` is refused for each of them and taken by a
 // number or a Duration (a NaN in it stays unread).
-LazyFrame refuses_untyped_non_ratios(const LazyFrame& plan,
+LazyFrame refuses_untyped_non_ratios(const LazyFrame& plan, const Scratch& s,
                                      dstd::Span<const dstd::String> columns) {
     LazyFrame out = plan;
     std::size_t i = 0;
     for (const dstd::String& c : columns) {
         if (column_type(plan, c) != TypeId::Unknown) continue;
         out = out.with_column(
-            tmp("noratio", i++),
+            s.tmp("noratio", i++),
             (ref(out, c) - ref(out, c)) + (ref(out, c) + ref(out, c)));
     }
     return out;
@@ -360,9 +426,10 @@ LazyFrame refuses_untyped_non_ratios(const LazyFrame& plan,
 dstd::Result<void> refuse_temporal(const LazyFrame& plan,
                                    dstd::Span<const dstd::String> keys,
                                    GroupwiseOp kind, dstd::StringView what) {
+    const dstd::Vector<dstd::String> skip = not_values(plan, keys);
     for (const Field& f : plan.output_schema().fields) {
         if (!is_temporal_type(f.type.id) ||
-            std::find(keys.begin(), keys.end(), f.name) != keys.end())
+            std::find(skip.begin(), skip.end(), f.name) != skip.end())
             continue;
         const bool taken =
             kind == GroupwiseOp::Diff
@@ -389,43 +456,72 @@ dstd::Result<dstd::Vector<dstd::String>> lag_columns(
     return value_columns(plan, keys, Agg::Sum);
 }
 
-// One window column per value column, then the rows back in input order and
-// `post` under the column's own name.
+// A plan with its row numbers in `row`, and in `reversed` their negation when
+// the order is the reverse one.
+struct OrderedRows {
+    LazyFrame plan;
+    dstd::String row;
+    dstd::String reversed;
+
+    const dstd::String& order() const {
+        return reversed.empty() ? row : reversed;
+    }
+};
+
+dstd::Result<OrderedRows> ordered_rows(const LazyFrame& plan, const Scratch& s,
+                                       bool reverse) {
+    dstd::Result<LazyFrame> rows = with_row(plan, s);
+    if (!rows) return rows.error();
+    dstd::String row = s.row();
+    if (!reverse) return OrderedRows{std::move(*rows), std::move(row), {}};
+    dstd::String reversed = s.named("rev_row");
+    LazyFrame out =
+        rows->with_column(reversed, ref(*rows, row) * lit(std::int64_t{-1}));
+    return OrderedRows{std::move(out), std::move(row), std::move(reversed)};
+}
+
+// One window column per value column, in row order or in its reverse, then the
+// rows back in input order and `post` under the column's own name.
 template <class Spec, class Post>
-LazyFrame per_column(const LazyFrame& plan, dstd::Span<const dstd::String> keys,
-                     dstd::Span<const dstd::String> columns, Spec make_spec,
-                     Post post) {
-    LazyFrame out = plan.with_row_index(ROW);
+dstd::Result<LazyFrame> per_column(const LazyFrame& plan, const Scratch& s,
+                                   dstd::Span<const dstd::String> keys,
+                                   dstd::Span<const dstd::String> columns,
+                                   Spec make_spec, Post post,
+                                   bool reverse = false) {
+    dstd::Result<OrderedRows> rows = ordered_rows(plan, s, reverse);
+    if (!rows) return rows.error();
+    LazyFrame out = std::move(rows->plan);
     dstd::Vector<dstd::String> outs;
     dstd::Vector<dftu_window_spec> specs;
     for (std::size_t i = 0; i < columns.size(); ++i)
-        outs.push_back(tmp("w", i));
+        outs.push_back(s.tmp("w", i));
     for (std::size_t i = 0; i < columns.size(); ++i)
         specs.push_back(make_spec(columns[i], outs[i]));
-    const dstd::String row = ROW;
-    out = window(out, keys, dstd::Span<const dstd::String>(&row, 1), specs)
-              .sort_by(ROW);
+    out = window(out, keys, dstd::Span<const dstd::String>(&rows->order(), 1),
+                 specs)
+              .sort_by(rows->row);
     for (std::size_t i = 0; i < columns.size(); ++i)
         out = out.with_column(columns[i], post(out, columns[i], outs[i]));
-    return out.select(
-        dstd::Vector<dstd::String>(columns.begin(), columns.end()));
+    return out.select(with_labels(plan, columns));
 }
 
 // per_column over the value columns `agg` broadcasts to.
 template <class Spec, class Post>
 dstd::Result<LazyFrame> per_value_column(const LazyFrame& plan,
+                                         const Scratch& s,
                                          dstd::Span<const dstd::String> keys,
-                                         Agg agg, Spec make_spec, Post post) {
+                                         Agg agg, Spec make_spec, Post post,
+                                         bool reverse = false) {
     const dstd::Result<dstd::Vector<dstd::String>> columns =
         value_columns(plan, keys, agg);
     if (!columns) return columns.error();
-    return per_column(plan, keys, *columns, make_spec, post);
+    return per_column(plan, s, keys, *columns, make_spec, post, reverse);
 }
 
 // A running op over the value columns `agg` broadcasts to. The window skips a
 // null, and a float column's NaN is skipped too, as pandas skips it: the
 // window reads a copy with each NaN as null, and keep_null puts it back.
-dstd::Result<LazyFrame> running(const LazyFrame& plan,
+dstd::Result<LazyFrame> running(const LazyFrame& plan, const Scratch& s,
                                 dstd::Span<const dstd::String> keys, Agg agg,
                                 dftu_window_func func) {
     const dstd::Result<dstd::Vector<dstd::String>> columns =
@@ -440,13 +536,13 @@ dstd::Result<LazyFrame> running(const LazyFrame& plan,
             feed.push_back(c);
             continue;
         }
-        feed.push_back(tmp("nn", i));
+        feed.push_back(s.tmp("nn", i));
         fed = fed.with_column(
             feed.back(), expr_select(expr_is_na(ref(fed, c)), expr_lit_null(t),
                                      ref(fed, c)));
     }
     return per_column(
-        fed, keys, *columns,
+        fed, s, keys, *columns,
         [&](dstd::CStringView c, dstd::CStringView o) {
             const auto at = std::find(columns->begin(), columns->end(),
                                       dstd::StringView(c));
@@ -461,14 +557,17 @@ dstd::Result<LazyFrame> running(const LazyFrame& plan,
         });
 }
 
-dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
+dstd::Result<LazyFrame> ranked(const LazyFrame& plan, const Scratch& s,
                                dstd::Span<const dstd::String> keys,
                                RankMethod method, bool ascending) {
     const dstd::Result<dstd::Vector<dstd::String>> found =
         value_columns_with(plan, keys, Agg::Sum, [](TypeId) { return true; });
     if (!found) return found.error();
     const dstd::Vector<dstd::String>& columns = *found;
-    LazyFrame out = plan.with_row_index(ROW);
+    dstd::Result<LazyFrame> rows = with_row(plan, s);
+    if (!rows) return rows.error();
+    LazyFrame out = std::move(*rows);
+    const dstd::String row = s.row();
     for (std::size_t i = 0; i < columns.size(); ++i) {
         const dstd::String& c = columns[i];
         dstd::String key = c;
@@ -477,20 +576,20 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
         // present values leaves a NaN out, as pandas does.
         const TypeId t = column_type(out, c);
         if (is_temporal_type(t) || t == TypeId::Bool) {
-            key = tmp("ticks", i);
+            key = s.tmp("ticks", i);
             out = out.with_column(key, expr_cast(TypeId::Int64, ref(out, c)));
         } else if (t == TypeId::Float32 || t == TypeId::Float64) {
-            key = tmp("nn", i);
+            key = s.tmp("nn", i);
             out = out.with_column(
                 key, expr_select(expr_is_na(ref(out, c)), expr_lit_null(t),
                                  ref(out, c)));
         }
         if (!ascending) {
-            const dstd::String neg = tmp("neg", i);
+            const dstd::String neg = s.tmp("neg", i);
             out = out.with_column(neg, reversed(out, key));
             key = neg;
         }
-        const dstd::String rk = tmp("rk", i);
+        const dstd::String rk = s.tmp("rk", i);
         Expr value = expr_col(0);
         switch (method) {
             // Ties share a rank only when the row index is not part of the
@@ -501,7 +600,7 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
                 value = ref(out, rk);
                 break;
             case RankMethod::Ordinal: {
-                const dstd::String order[] = {key, ROW};
+                const dstd::String order[] = {key, row};
                 out = window(out, keys, order,
                              one_spec(DFTU_WINDOW_ROW_NUMBER, rk));
             }
@@ -517,9 +616,9 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
                 // The max rank is the min rank in the opposite order, mirrored
                 // through the group's count of present values; average is the
                 // mean of the two.
-                const dstd::String rev = tmp("rev", i);
-                const dstd::String cnt = tmp("n", i);
-                const dstd::String rk2 = tmp("rk2", i);
+                const dstd::String rev = s.tmp("rev", i);
+                const dstd::String cnt = s.tmp("n", i);
+                const dstd::String rk2 = s.tmp("rk2", i);
                 out = out.with_column(rev, reversed(out, key));
                 const dftu_window_spec rank_specs[] = {
                     spec(DFTU_WINDOW_RANK, dstd::nullopt, rk),
@@ -540,22 +639,29 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan,
         const Expr missing = is_temporal_column(out, c)
                                  ? expr_lit_null(TypeId::Float64)
                                  : expr_cast(TypeId::Float64, ref(out, c));
-        out = out.with_column(tmp("res", i),
+        out = out.with_column(s.tmp("res", i),
                               expr_select(expr_is_na(ref(out, c)), missing,
                                           expr_cast(TypeId::Float64, value)));
     }
-    out = out.sort_by(ROW);
+    out = out.sort_by(row);
     for (std::size_t i = 0; i < columns.size(); ++i)
-        out = out.with_column(columns[i], ref(out, tmp("res", i)));
-    return out.select(columns);
+        out = out.with_column(columns[i], ref(out, s.tmp("res", i)));
+    return out.select(with_labels(plan, columns));
 }
 
-LazyFrame counter(const LazyFrame& plan, dstd::Span<const dstd::String> part,
-                  dstd::Span<const dstd::String> order, dftu_window_func func,
-                  dstd::StringView out_name) {
-    const dstd::String w = "__dftu_rn__";
-    LazyFrame out = plan.with_row_index(ROW);
-    out = window(out, part, order, one_spec(func, w)).sort_by(ROW);
+// The counter is one data column and no index. The labels of the index are
+// ordinary columns first, so a label named like the counter is not the counter.
+dstd::Result<LazyFrame> counter(const LazyFrame& plan, const Scratch& s,
+                                dstd::Span<const dstd::String> part,
+                                dstd::Span<const dstd::String> order,
+                                dftu_window_func func,
+                                dstd::StringView out_name) {
+    const dstd::String w = s.named("rn");
+    const dstd::String row = s.row();
+    const dstd::Result<LazyFrame> flat = unindexed(plan);
+    if (!flat) return flat.error();
+    LazyFrame out = flat->with_row_index(row);
+    out = window(out, part, order, one_spec(func, w)).sort_by(row);
     out = out.with_column(dstd::String(out_name),
                           ref(out, w) - lit(std::int64_t{1}));
     return out.select({dstd::String(out_name)});
@@ -563,67 +669,53 @@ LazyFrame counter(const LazyFrame& plan, dstd::Span<const dstd::String> part,
 
 // The nearest present value before (or, over the reversed row order, after)
 // each row within its group.
-dstd::Result<LazyFrame> filled(const LazyFrame& plan,
+dstd::Result<LazyFrame> filled(const LazyFrame& plan, const Scratch& s,
                                dstd::Span<const dstd::String> keys,
                                bool backward) {
-    const dstd::Result<dstd::Vector<dstd::String>> found =
-        value_columns(plan, keys, Agg::First);
-    if (!found) return found.error();
-    const dstd::Vector<dstd::String>& columns = *found;
-    LazyFrame out = plan.with_row_index(ROW);
-    dstd::String order = ROW;
-    if (backward) {
-        order = "__dftu_rev_row__";
-        out = out.with_column(order, ref(out, ROW) * lit(std::int64_t{-1}));
-    }
-    dstd::Vector<dstd::String> outs;
-    dstd::Vector<dftu_window_spec> specs;
-    for (std::size_t i = 0; i < columns.size(); ++i)
-        outs.push_back(tmp("w", i));
-    for (std::size_t i = 0; i < columns.size(); ++i)
-        specs.push_back(spec(DFTU_WINDOW_FILL_FORWARD, columns[i], outs[i]));
-    out = window(out, keys, dstd::Span<const dstd::String>(&order, 1), specs)
-              .sort_by(ROW);
-    for (std::size_t i = 0; i < columns.size(); ++i)
-        out = out.with_column(columns[i], ref(out, outs[i]));
-    return out.select(columns);
+    return per_value_column(
+        plan, s, keys, Agg::First,
+        [](dstd::CStringView c, dstd::CStringView o) {
+            return spec(DFTU_WINDOW_FILL_FORWARD, c, o);
+        },
+        [](const LazyFrame& p, dstd::StringView, dstd::StringView o) {
+            return ref(p, o);
+        },
+        backward);
 }
 
 // A trailing frame of `n` rows within the group, null until it holds `n`
 // present values (the FRAME_* minimum count).
-dstd::Result<LazyFrame> rolling(const LazyFrame& plan,
+dstd::Result<LazyFrame> rolling(const LazyFrame& plan, const Scratch& s,
                                 dstd::Span<const dstd::String> keys,
                                 dftu_window_func func, std::int64_t n) {
     if (n < 1)
         return invalid_argument<"rolling: the window must be at least 1">();
     return per_value_column(
-        plan, keys, Agg::Sum,
+        plan, s, keys, Agg::Sum,
         [func, n](dstd::CStringView c, dstd::CStringView o) {
-            dftu_window_spec s = spec(func, c, o, n);
-            s.param.frame.preceding = n - 1;
-            s.param.frame.following = 0;
-            return s;
+            dftu_window_spec w = spec(func, c, o, n);
+            w.param.frame.preceding = n - 1;
+            w.param.frame.following = 0;
+            return w;
         },
         [](const LazyFrame& p, dstd::StringView, dstd::StringView o) {
             return ref(p, o);
         });
 }
 
-LazyFrame positional(const LazyFrame& plan, dstd::Span<const dstd::String> keys,
-                     CmpOp cmp, std::int64_t rn, bool from_end) {
+dstd::Result<LazyFrame> positional(const LazyFrame& plan, const Scratch& s,
+                                   dstd::Span<const dstd::String> keys,
+                                   CmpOp cmp, std::int64_t rn, bool from_end) {
     const dstd::Vector<dstd::String> input = plan.schema();
-    LazyFrame out = plan.with_row_index(ROW);
-    dstd::String order = ROW;
-    if (from_end) {
-        order = "__dftu_rev_row__";
-        out = out.with_column(order, ref(out, ROW) * lit(std::int64_t{-1}));
-    }
-    const dstd::String w = "__dftu_rn__";
-    out = window(out, keys, dstd::Span<const dstd::String>(&order, 1),
+    dstd::Result<OrderedRows> rows = ordered_rows(plan, s, from_end);
+    if (!rows) return rows.error();
+    LazyFrame out = std::move(rows->plan);
+    const dstd::String w = s.named("rn");
+    out = window(out, keys, dstd::Span<const dstd::String>(&rows->order(), 1),
                  one_spec(DFTU_WINDOW_ROW_NUMBER, w));
     out = out.filter(
                  expr_cmp(cmp, ref(out, w), Scalar{detail::expr_scalar_i(rn)}))
-              .sort_by(ROW);
+              .sort_by(rows->row);
     return out.select(input);
 }
 
@@ -635,31 +727,33 @@ namespace {
 // of the LazyGroupBy members the cases below read; `halves` are the Float32
 // lanes of Float16 columns.
 dstd::Result<LazyFrame> transform_kind(
-    const LazyFrame& plan, dstd::Span<const dstd::String> keys,
-    GroupwiseOp kind, std::int64_t n, RankMethod method, bool ascending,
+    const LazyFrame& plan, const Scratch& s,
+    dstd::Span<const dstd::String> keys, GroupwiseOp kind, std::int64_t n,
+    RankMethod method, bool ascending,
     dstd::Span<const dstd::String> halves = {}) {
     switch (kind) {
         case GroupwiseOp::CumSum:
             if (auto ok = refuse_temporal(plan, keys, kind, "cumsum"); !ok)
                 return ok.error();
-            return running(bools_as_ints(plan, keys), keys, Agg::Sum,
+            return running(bools_as_ints(plan, keys), s, keys, Agg::Sum,
                            DFTU_WINDOW_RUNNING_SUM);
         case GroupwiseOp::CumProd:
             if (auto ok = refuse_temporal(plan, keys, kind, "cumprod"); !ok)
                 return ok.error();
-            return running(bools_as_ints(plan, keys), keys, Agg::Sum,
+            return running(bools_as_ints(plan, keys), s, keys, Agg::Sum,
                            DFTU_WINDOW_RUNNING_PROD);
         case GroupwiseOp::CumMax:
-            return ints_as_bools(running(bools_as_ints(plan, keys), keys,
+            return ints_as_bools(running(bools_as_ints(plan, keys), s, keys,
                                          Agg::Max, DFTU_WINDOW_RUNNING_MAX),
                                  plan, keys);
         case GroupwiseOp::CumMin:
-            return ints_as_bools(running(bools_as_ints(plan, keys), keys,
+            return ints_as_bools(running(bools_as_ints(plan, keys), s, keys,
                                          Agg::Min, DFTU_WINDOW_RUNNING_MIN),
                                  plan, keys);
         case GroupwiseOp::CumCount: {
-            const dstd::String row = ROW;
-            return counter(plan, keys, dstd::Span<const dstd::String>(&row, 1),
+            const dstd::String row = s.row();
+            return counter(plan, s, keys,
+                           dstd::Span<const dstd::String>(&row, 1),
                            DFTU_WINDOW_ROW_NUMBER, "cumcount");
         }
         case GroupwiseOp::Shift: {
@@ -667,7 +761,7 @@ dstd::Result<LazyFrame> transform_kind(
                 n >= 0 ? DFTU_WINDOW_LAG : DFTU_WINDOW_LEAD;
             const std::int64_t offset = n >= 0 ? n : -n;
             return per_value_column(
-                plan, keys, Agg::First,
+                plan, s, keys, Agg::First,
                 [func, offset](dstd::CStringView c, dstd::CStringView o) {
                     return spec(func, c, o, offset);
                 },
@@ -684,7 +778,7 @@ dstd::Result<LazyFrame> transform_kind(
                 lag_columns(plan, keys, kind, "diff");
             if (!columns) return columns.error();
             return per_column(
-                plan, keys, *columns,
+                plan, s, keys, *columns,
                 [&plan](dstd::CStringView c, dstd::CStringView o) {
                     return may_be_temporal(plan, c)
                                ? spec(DFTU_WINDOW_LAG, c, o, 1)
@@ -700,7 +794,8 @@ dstd::Result<LazyFrame> transform_kind(
                 lag_columns(plan, keys, kind, "pct_change");
             if (!columns) return columns.error();
             return per_column(
-                refuses_untyped_non_ratios(plan, *columns), keys, *columns,
+                refuses_untyped_non_ratios(plan, s, *columns), s, keys,
+                *columns,
                 [](dstd::CStringView c, dstd::CStringView o) {
                     return spec(DFTU_WINDOW_LAG, c, o, 1);
                 },
@@ -725,30 +820,30 @@ dstd::Result<LazyFrame> transform_kind(
                 });
         }
         case GroupwiseOp::Rank:
-            return ranked(plan, keys, method, ascending);
+            return ranked(plan, s, keys, method, ascending);
         case GroupwiseOp::NGroup:
             if (keys.empty())
                 return invalid_argument<"ngroup: the group-by has no keys">();
-            return counter(plan, {}, keys, DFTU_WINDOW_DENSE_RANK, "ngroup");
+            return counter(plan, s, {}, keys, DFTU_WINDOW_DENSE_RANK, "ngroup");
         case GroupwiseOp::Head:
-            return positional(plan, keys, CmpOp::Le, n, false);
+            return positional(plan, s, keys, CmpOp::Le, n, false);
         case GroupwiseOp::Tail:
-            return positional(plan, keys, CmpOp::Le, n, true);
+            return positional(plan, s, keys, CmpOp::Le, n, true);
         case GroupwiseOp::Nth:
-            return n >= 0 ? positional(plan, keys, CmpOp::Eq, n + 1, false)
-                          : positional(plan, keys, CmpOp::Eq, -n, true);
+            return n >= 0 ? positional(plan, s, keys, CmpOp::Eq, n + 1, false)
+                          : positional(plan, s, keys, CmpOp::Eq, -n, true);
         case GroupwiseOp::FFill:
-            return filled(plan, keys, false);
+            return filled(plan, s, keys, false);
         case GroupwiseOp::BFill:
-            return filled(plan, keys, true);
+            return filled(plan, s, keys, true);
         case GroupwiseOp::RollingSum:
-            return rolling(plan, keys, DFTU_WINDOW_FRAME_SUM, n);
+            return rolling(plan, s, keys, DFTU_WINDOW_FRAME_SUM, n);
         case GroupwiseOp::RollingMean:
-            return rolling(plan, keys, DFTU_WINDOW_FRAME_MEAN, n);
+            return rolling(plan, s, keys, DFTU_WINDOW_FRAME_MEAN, n);
         case GroupwiseOp::RollingMin:
-            return rolling(plan, keys, DFTU_WINDOW_FRAME_MIN, n);
+            return rolling(plan, s, keys, DFTU_WINDOW_FRAME_MIN, n);
         case GroupwiseOp::RollingMax:
-            return rolling(plan, keys, DFTU_WINDOW_FRAME_MAX, n);
+            return rolling(plan, s, keys, DFTU_WINDOW_FRAME_MAX, n);
     }
     dstd::fatal("group_by transform: unknown transform");
 }
@@ -760,13 +855,14 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
                                            dstd::Span<const dstd::String> keys,
                                            GroupwiseOp kind, std::int64_t n,
                                            RankMethod method, bool ascending) {
+    const Scratch s(plan);
     if (!runs_on_halves(kind))
-        return transform_kind(plan, keys, kind, n, method, ascending);
+        return transform_kind(plan, s, keys, kind, n, method, ascending);
     const dstd::Vector<dstd::String> halves = half_columns(plan, keys);
     if (halves.empty())
-        return transform_kind(plan, keys, kind, n, method, ascending);
+        return transform_kind(plan, s, keys, kind, n, method, ascending);
     dstd::Result<LazyFrame> out =
-        transform_kind(halves_as_floats(plan, halves), keys, kind, n, method,
+        transform_kind(halves_as_floats(plan, halves), s, keys, kind, n, method,
                        ascending, halves);
     if (!keeps_halves(kind)) return out;
     return floats_as_halves(std::move(out), halves);
@@ -786,9 +882,10 @@ dstd::Result<LazyFrame> LazyGroupBy::transform(GroupwiseOp kind, std::int64_t n,
     dstd::Result<LazyFrame> composed =
         composed_transform(plan_, keys_, kind, n, method, ascending);
     if (!composed) return composed.error();
-    if (auto native = native_group_transform(plan_, keys_, kind, n,
-                                             composed->output_schema()))
-        return std::move(*native);
+    if (plan_.index_names().empty())
+        if (auto native = native_group_transform(plan_, keys_, kind, n,
+                                                 composed->output_schema()))
+            return std::move(*native);
     return composed;
 }
 

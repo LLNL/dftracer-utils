@@ -10,10 +10,10 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_types_windowed.cpp test_types_reshape.cpp
                            test_field.cpp test_op_registry.cpp test_op_parity.cpp test_op_peak_memory.cpp
                            test_lazyframe.cpp test_join.cpp test_concat.cpp test_lazy_frame_ops.cpp
-                           test_lazyframe_abi.cpp test_drop_rename_by_name.cpp test_lazy_ops.cpp test_lazy_plan.cpp test_source_hooks.cpp test_spill.cpp test_native_frame.cpp test_native_frame_alignment.cpp test_frame_buffers.cpp test_join_spill.cpp test_agg_state.cpp
+                           test_lazyframe_abi.cpp test_drop_rename_by_name.cpp test_lazy_ops.cpp test_lazy_plan.cpp test_source_hooks.cpp test_run_first.cpp test_spill.cpp test_native_frame.cpp test_native_frame_alignment.cpp test_frame_buffers.cpp test_join_spill.cpp test_agg_state.cpp
                            test_agg_extended_ops.cpp test_sketch_quantile.cpp
                            test_expr_string.cpp test_expr_string_ops.cpp test_expr_duql.cpp test_filter_duql.cpp
-                           test_expr_infer_type.cpp
+                           test_expr_infer_type.cpp test_column_op_types.cpp
                            test_type_parameter_propagation.cpp
                            test_lazyframe_output_schema.cpp
                            test_node_registry.cpp
@@ -31,7 +31,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_nested_take_where.cpp test_nested_view.cpp
                            test_groupby_scale.cpp test_group_kept.cpp test_cap_gaps.cpp
                            test_group_by_memory.cpp
-                           test_group_transform_unknown_types.cpp
+                           test_group_transform_unknown_types.cpp test_group_transform_index.cpp
                            test_float16_transforms.cpp
                            test_float_keys.cpp
                            test_string_simd.cpp test_string_match.cpp test_expr_string_methods.cpp
@@ -95,16 +95,12 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
       "${CMAKE_CURRENT_BINARY_DIR}/workdirs/${target_name}")
   file(MAKE_DIRECTORY "${test_working_directory}")
 
-  # test_group_kept runs in parts, below.
-  if(NOT bin_exec STREQUAL "test_group_kept")
+  # These two run in parts, below.
+  set(cap_sweeps test_group_kept test_cap_gaps)
+  if(NOT bin_exec IN_LIST cap_sweeps)
     add_test(NAME dataframe/${bin_exec} COMMAND ${target_name})
     set_tests_properties(dataframe/${bin_exec} PROPERTIES
                          WORKING_DIRECTORY "${test_working_directory}")
-  endif()
-  # Its caps sweep ops that make hundreds of MiB, as test_group_kept does.
-  if(bin_exec STREQUAL "test_cap_gaps")
-    set_tests_properties(dataframe/${bin_exec} PROPERTIES RESOURCE_LOCK
-                                                          group_kept)
   endif()
   if(bin_exec STREQUAL "test_tz" OR bin_exec STREQUAL "test_tz_kernels")
     target_compile_definitions(
@@ -133,30 +129,87 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     set_tests_properties(dataframe/${bin_exec} PROPERTIES TIMEOUT ${peak_timeout}
                                                           RUN_SERIAL TRUE)
   endif()
-  # Sweeps hard caps over ops that make hundreds of MiB each, which a debug
-  # sanitizer build runs many times slower. Its cases run in parts, in file
-  # order, so each part stays under the time limit; the last part takes all
-  # the cases past it.
-  if(bin_exec STREQUAL "test_group_kept")
-    set(kept_parts 1 26 30 31 32 34 42 54)
-    set(kept_ends 25 29 30 31 33 41 53 100000)
-    foreach(part RANGE 7)
-      list(GET kept_parts ${part} kept_first)
-      list(GET kept_ends ${part} kept_last)
-      set(kept_name dataframe/${bin_exec}_part${part})
-      add_test(NAME ${kept_name}
-               COMMAND ${target_name} --order-by=file --first=${kept_first}
-                       --last=${kept_last})
+  # They sweep hard caps over ops of hundreds of MiB, too slow under a sanitizer
+  # for one time limit. Parts run cases in file order, and the last takes all the
+  # cases past it. A part_split case runs by subcase, and its last part takes the
+  # subcases the others do not name.
+  if(bin_exec IN_LIST cap_sweeps)
+    if(bin_exec STREQUAL "test_group_kept")
+      set(part_firsts 1 11 11 11 12 14 17 17 17 17 18 18 19 19 19 19 20 22 26 27
+                      28 30 35 37 37 37 37 37 37 37 37 38 40 40 40 40 40
+                      40 40 41)
+      set(part_lasts 10 11 11 11 13 16 17 17 17 17 18 18 19 19 19 19 21 25 26 27
+                     29 34 36 37 37 37 37 37 37 37 37 39 40 40 40 40 40
+                     40 40 100000)
+      set(part_split 11 17 18 19 37 40)
+      set(keys_a "spread and unique keys")
+      set(keys_b "short range and spread integer keys")
+      set(rooms_a "rooms from the first step")
+      set(rooms_b "rooms from the second step")
+      set(rooms_c "rooms from the third step")
+      set(rooms_d "rooms from the fourth step")
+      set(window_a "a tumbling window")
+      set(lower_a "the length of each value")
+      set(lower_b "the last value")
+      set(ops_a "wrap of tabs")
+      set(ops_b "json of control bytes")
+      set(ops_c "split and an empty replace")
+      set(part_subcases
+          "--subcase=${keys_a}"
+          "--subcase=${keys_b}"
+          "--subcase-exclude=${keys_a},${keys_b}"
+          "--subcase=${rooms_a}"
+          "--subcase=${rooms_b}"
+          "--subcase=${rooms_c}"
+          "--subcase-exclude=${rooms_a},${rooms_b},${rooms_c}"
+          "--subcase=${window_a}"
+          "--subcase-exclude=${window_a}"
+          "--subcase=${rooms_a}"
+          "--subcase=${rooms_b}"
+          "--subcase=${rooms_c}"
+          "--subcase-exclude=${rooms_a},${rooms_b},${rooms_c}"
+          "--subcase=${lower_a},${rooms_a}"
+          "--subcase=${lower_a},${rooms_b}"
+          "--subcase=${lower_a},${rooms_c}"
+          "--subcase=${lower_a},${rooms_d}"
+          "--subcase=${lower_b},${rooms_a}"
+          "--subcase=${lower_b},${rooms_b}"
+          "--subcase=${lower_b},${rooms_c}"
+          "--subcase-exclude=${lower_a},${rooms_a},${rooms_b},${rooms_c}"
+          "--subcase=${ops_a},${rooms_a}"
+          "--subcase=${ops_a},${rooms_b}"
+          "--subcase=${ops_a},${rooms_c}"
+          "--subcase=${ops_a},${rooms_d}"
+          "--subcase=${ops_b}"
+          "--subcase=${ops_c}"
+          "--subcase-exclude=${ops_a},${ops_b},${ops_c}")
+    else()
+      set(part_firsts 1 15 17 17 18)
+      set(part_lasts 14 16 17 17 100000)
+      set(part_split 17)
+      set(rooms_a "rooms from 32 MiB")
+      set(part_subcases "--subcase=${rooms_a}" "--subcase-exclude=${rooms_a}")
+    endif()
+    set(part 0)
+    foreach(part_first part_last IN ZIP_LISTS part_firsts part_lasts)
+      set(part_args --order-by=file --first=${part_first} --last=${part_last})
+      if(part_first IN_LIST part_split)
+        list(POP_FRONT part_subcases part_subcase)
+        list(APPEND part_args "${part_subcase}")
+      endif()
+      set(part_name dataframe/${bin_exec}_part${part})
+      add_test(NAME ${part_name} COMMAND ${target_name} ${part_args})
       # Each part sweeps caps of up to a few GiB, so the parts take turns.
-      set(kept_dir "${test_working_directory}/part${part}")
-      file(MAKE_DIRECTORY "${kept_dir}")
-      set_tests_properties(${kept_name} PROPERTIES WORKING_DIRECTORY
-                                                   "${kept_dir}"
+      set(part_dir "${test_working_directory}/part${part}")
+      file(MAKE_DIRECTORY "${part_dir}")
+      set_tests_properties(${part_name} PROPERTIES WORKING_DIRECTORY
+                                                   "${part_dir}"
                                                    RESOURCE_LOCK group_kept)
       if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
          OR DFTRACER_UTILS_ENABLE_ASAN OR DFTRACER_UTILS_ENABLE_UBSAN)
-        set_tests_properties(${kept_name} PROPERTIES TIMEOUT 1800)
+        set_tests_properties(${part_name} PROPERTIES TIMEOUT 1800)
       endif()
+      math(EXPR part "${part} + 1")
     endforeach()
   endif()
   # A thread polls live bytes for the peak; under a parallel run it gets too

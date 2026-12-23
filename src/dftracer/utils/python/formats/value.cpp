@@ -153,10 +153,6 @@ template <class F>
 PyTypeObject g_document_type = {
     .ob_base = PyVarObject_HEAD_INIT(nullptr, 0).tp_name = nullptr};
 template <class F>
-dstd::String g_value_name;
-template <class F>
-dstd::String g_document_name;
-template <class F>
 PyObject *g_kinds[F::KIND_COUNT] = {};
 
 template <class F>
@@ -633,9 +629,8 @@ int init_value(PyObject *m) {
     const dstd::String module =
         dstd::String("dftracer.utils.formats.") + F::NAME + ".";
     if (init_kind<F>(m, module) < 0) return -1;
-    g_value_name<F> = module + "Value";
     PyTypeObject &type = g_value_type<F>;
-    type.tp_name = g_value_name<F>.c_str();
+    type.tp_name = TYPE_NAME<F, "Value">.data;
     type.tp_basicsize = sizeof(ValueObject<F>);
     type.tp_dealloc = Value_dealloc<F>;
     type.tp_repr = Value_repr<F>;
@@ -655,9 +650,8 @@ int init_value(PyObject *m) {
     attribute += "Value";
     if (register_type(m, &type, attribute.c_str()) < 0) return -1;
 
-    g_document_name<F> = module + "_Document";
     PyTypeObject &document = g_document_type<F>;
-    document.tp_name = g_document_name<F>.c_str();
+    document.tp_name = TYPE_NAME<F, "_Document">.data;
     document.tp_basicsize = sizeof(DocumentObject<F>);
     document.tp_dealloc = Document_dealloc<F>;
     document.tp_flags = Py_TPFLAGS_DEFAULT;

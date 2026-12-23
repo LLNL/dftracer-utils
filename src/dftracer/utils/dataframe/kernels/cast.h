@@ -12,6 +12,10 @@ namespace dftracer::utils::dataframe {
 /// pair.
 Series cast(const Series& v, TypeId target);
 
+/// Whether a column of type `src` casts to `dst`: the pairs for which @ref
+/// cast, and dftu_series_cast, return a column and not an invalid one.
+bool cast_supported(TypeId src, TypeId dst);
+
 /// SIMD fast path for the numeric casts Highway maps onto one ConvertTo /
 /// Promote / Demote (float <-> same-width int, float widen/narrow). Writes `n`
 /// converted values to `dv` and returns true; returns false for pairs it does

@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -14,9 +15,12 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/store/store.h>
+#include <dftracer/utils/trace/index/store/types.h>
 #include <dftracer/utils/trace/views/view.h>
 
 #include <cstdint>
+#include <mutex>
 #include <utility>
 
 namespace dftracer::utils::trace::index::extensions {}
@@ -49,6 +53,47 @@ struct ContainmentArgs {
 
 namespace dftracer::utils::trace::views::detail {
 
+/// A shared pointer that any thread may copy, read, set and reset at once. A
+/// plan holds one for its resolver: the fold slices of a scan build it while
+/// copies of the plan are made on other threads.
+template <class T>
+class LockedSharedPtr {
+   public:
+    LockedSharedPtr() = default;
+    LockedSharedPtr(const LockedSharedPtr& other) : ptr_(other.get()) {}
+    LockedSharedPtr& operator=(const LockedSharedPtr& other) {
+        if (this != &other) set(other.get());
+        return *this;
+    }
+
+    dstd::SharedPtr<T> get() const {
+        const std::lock_guard<std::mutex> lock(mu_);
+        return ptr_;
+    }
+    /// Reads through a copy, which keeps the value alive until the end of the
+    /// expression.
+    dstd::SharedPtr<T> operator->() const { return get(); }
+    explicit operator bool() const { return get() != nullptr; }
+    void set(dstd::SharedPtr<T> next) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        ptr_.swap(next);
+    }
+    void reset() { set(nullptr); }
+    /// Replaces the pointer with `fn(current)` under the lock, so two updates
+    /// never lose each other's change.
+    template <class Fn>
+    void update(Fn&& fn) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        dstd::SharedPtr<T> next =
+            fn(static_cast<const dstd::SharedPtr<T>&>(ptr_));
+        ptr_.swap(next);
+    }
+
+   private:
+    mutable std::mutex mu_;
+    dstd::SharedPtr<T> ptr_;
+};
+
 /// Query-derived fold schema (distinct agg fields + per-spec mapping), a pure
 /// function of the plan. Cached lazily on the plan so the per-event fold builds
 /// it once, not per event. Defined in view_aggregate.h.
@@ -71,6 +116,18 @@ struct BuildStep {
         dstd::Optional<duql::Query>)>
         run;
 };
+
+/// The path catalog a schema call scanned for a file whose index could not
+/// take it, valid only for the file revision it read.
+struct ScannedCatalog {
+    /// The stat of the file's members the scan read.
+    dftracer::utils::store::SourceStat revision;
+    dstd::HashMap<dstd::String, dftracer::utils::trace::index::store::PathStat>
+        paths;
+};
+
+/// The scanned catalogs, by file path.
+using ScannedCatalogs = dstd::Map<dstd::String, ScannedCatalog>;
 
 struct ViewPlan;
 /// `st`, after adding it to the plan's scan counter.
@@ -143,6 +200,8 @@ struct ViewPlan {
     /// Paths a row scan with an empty select names as schema columns after
     /// its own; the scan still returns every path.
     dstd::Vector<dataframe::Field> named_columns;
+    /// Of `named_columns`, those that read a list or object value as null.
+    dstd::Vector<dstd::String> scalar_columns;
 
     /// Pagination. `limit` caps the output (0 = unlimited); `offset` skips that
     /// many leading rows/events first. Applied to collect()'s materialized rows
@@ -193,12 +252,12 @@ struct ViewPlan {
     /// Memoized fold schema (ensure_schema builds it once before the parallel
     /// fold; workers read it race-free). Mutable so a const plan can cache it;
     /// shared_ptr so plan copies share one build.
-    mutable dstd::SharedPtr<const AggSchema> schema;
+    mutable LockedSharedPtr<const AggSchema> schema;
 
     /// Index-backed name maps, built lazily by ensure_resolver when the plan
     /// has a FilePath/HostName group key; used by the post-aggregation re-key
     /// pass.
-    mutable dstd::SharedPtr<
+    mutable LockedSharedPtr<
         const dftracer::utils::trace::index::plan::GroupResolver>
         resolver;
 
@@ -209,12 +268,19 @@ struct ViewPlan {
     /// terminal executes the plan.
     dstd::SharedPtr<const BuildStep> build_step;
 
+    /// The catalogs ensure_catalog scanned and the index could not take
+    /// (read-only or locked). A schema call reads one only when the index
+    /// still holds no current catalog of the file at the revision it read.
+    /// Copies of the plan share it, so each file is scanned once.
+    dstd::SharedPtr<LockedSharedPtr<const ScannedCatalogs>> scanned_catalogs =
+        dstd::make_shared<LockedSharedPtr<const ScannedCatalogs>>();
+
     /// The files' record_schema, memoized by plan_record_schema.
-    mutable dstd::SharedPtr<const dftracer::utils::trace::index::RecordSchema>
+    mutable LockedSharedPtr<const dftracer::utils::trace::index::RecordSchema>
         record_schema;
     /// Why the files have no one record_schema, when plan_record_schema fell
     /// back to dftracer's.
-    mutable dstd::SharedPtr<const dstd::Error> record_schema_error;
+    mutable LockedSharedPtr<const dstd::Error> record_schema_error;
     /// The error a builder met (a refused argument, an unreadable index).
     /// Every copy of the plan keeps it, and a terminal returns it first.
     dstd::SharedPtr<const dstd::Error> error;

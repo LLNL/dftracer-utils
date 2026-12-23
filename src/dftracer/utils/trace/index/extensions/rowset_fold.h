@@ -96,6 +96,7 @@ class RowSetFold : public trace::views::detail::Fold {
     // Per distinct row set, the keys of its sealed rows.
     dstd::Vector<dftracer::utils::dstd::StringViewSet> seen_;
     duql::ValueMap scratch_;
+    dstd::String keys_;
 };
 
 }  // namespace dftracer::utils::trace::index::extensions

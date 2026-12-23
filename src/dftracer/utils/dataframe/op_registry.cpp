@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 dftu_series* dftu_series_take_i32(const dftu_series* v, const std::int64_t* idx,
@@ -115,13 +116,25 @@ dftracer::utils::dataframe::OpDesc handle_of(
                                               std::shared_ptr<const void>(op));
 }
 
-// A name resolves to the last built-in row that carries it: the tables are
+// The row of each built-in by name, so a lookup is one hash and not a scan of
+// every row. A name resolves to the last row that carries it: the tables are
 // append only, so a row that supersedes another of the same name comes later.
+struct BuiltinRows {
+    std::unordered_map<dftracer::utils::dstd::StringView, std::uint32_t> rows;
+    BuiltinRows() {
+        rows.reserve(BUILTIN_COUNT);
+        for (std::uint32_t i = 0; i < BUILTIN_COUNT; ++i)
+            rows[BUILTINS[i].name] = i;
+    }
+};
+
 dftracer::utils::dataframe::OpDesc find_handle_locked(
     dftracer::utils::dstd::StringView name) {
-    for (std::uint32_t i = BUILTIN_COUNT; i-- > 0;)
-        if (name == BUILTINS[i].name)
-            return dftracer::utils::dataframe::OpDesc(&BUILTINS[i]);
+    const auto& rows =
+        dftracer::utils::dstd::Singleton<BuiltinRows>::get().rows;
+    const auto row = rows.find(name);
+    if (row != rows.end())
+        return dftracer::utils::dataframe::OpDesc(&BUILTINS[row->second]);
     for (const auto& op : user_ops())
         if (op->name == name) return handle_of(op);
     return {};

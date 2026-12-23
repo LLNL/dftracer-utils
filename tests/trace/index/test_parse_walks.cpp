@@ -148,16 +148,16 @@ struct NamespaceDigest {
     std::uint64_t digest;
 };
 constexpr NamespaceDigest RECORDED[] = {
-    {"dftu.idx.bloom", 10635532687888647070ULL},
+    {"dftu.idx.bloom", 18245594549580589007ULL},
     {"dftu.idx.core.catalog", 13277922137834801935ULL},
     {"dftu.idx.core.members", 7697722678485111383ULL},
     {"dftu.idx.core.profile", 12883975498841085017ULL},
     {"dftu.idx.core.rowset", 6585397510590508660ULL},
-    {"dftu.idx.counts", 14528743384093093223ULL},
+    {"dftu.idx.counts", 7461335764328203269ULL},
     {"dftu.idx.dft.metadata", 8564637570051539016ULL},
     {"dftu.idx.dft.stats", 13276905867863997891ULL},
     {"dftu.idx.postings", 12146455479429525479ULL},
-    {"dftu.idx.zonemap", 7630839300815478310ULL},
+    {"dftu.idx.zonemap", 17678388836868221017ULL},
 };
 
 // The test directory is cut out of each record, since its length varies. A

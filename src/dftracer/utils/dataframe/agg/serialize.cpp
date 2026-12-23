@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -17,6 +18,8 @@ namespace {
 
 // Set in a FieldStat's domain byte when a nonzero ecarry follows it.
 constexpr std::uint8_t HAS_ECARRY = 0x80;
+// Set when the float sum is wide: its scaled part is the bits of esum.
+constexpr std::uint8_t HAS_WIDE = 0x40;
 
 template <class T>
 void put(dstd::String& s, T v) {
@@ -70,7 +73,8 @@ void stat_from_words(const std::uint64_t (&w)[STAT_WORDS], FieldStat& f) {
 
 void put_head(dstd::String& s, const FieldStat& f) {
     put(s, static_cast<std::uint8_t>(static_cast<std::uint8_t>(f.domain) |
-                                     (f.ecarry ? HAS_ECARRY : 0)));
+                                     (f.ecarry ? HAS_ECARRY : 0) |
+                                     (f.wide ? HAS_WIDE : 0)));
     if (f.ecarry) put(s, f.ecarry);
 }
 
@@ -173,9 +177,11 @@ struct Reader {
     }
     void get_head(FieldStat& f) {
         const std::uint8_t b = get<std::uint8_t>();
-        const std::uint8_t d = b & static_cast<std::uint8_t>(~HAS_ECARRY);
+        const std::uint8_t d =
+            b & static_cast<std::uint8_t>(~(HAS_ECARRY | HAS_WIDE));
         if (d > static_cast<std::uint8_t>(FieldStatDomain::F64)) fail();
         f.domain = static_cast<FieldStatDomain>(d);
+        f.wide = (b & HAS_WIDE) != 0;
         if (b & HAS_ECARRY) f.ecarry = get<std::int64_t>();
     }
     FieldStat get_stat(bool compact) {
@@ -217,6 +223,11 @@ struct Reader {
         if (!count(n)) return false;
         v.resize(n);
         return true;
+    }
+    // As resized, for each of `vs` in turn.
+    template <class... Vs>
+    bool all_resized(std::size_t n, Vs&... vs) {
+        return (resized(vs, n) && ...);
     }
     // Reads every element of `v` as a `W`.
     template <class W, class V>
@@ -275,8 +286,7 @@ constexpr int QUANTILE_FORM_SHIFT = 8;
 constexpr char DYN_FULL_MAGIC[4] = {'D', 'F', 'T', 'F'};
 constexpr char DYN_LIGHT_MAGIC[4] = {'D', 'F', 'T', 'E'};
 
-dstd::String agg_serialize(const AggState& st_in, bool compact) {
-    const AggState& st = settled(st_in);
+dstd::String agg_serialize(const AggState& st, bool compact) {
     dstd::String s;
     if (compact) s.append(COMPACT_MAGIC, sizeof(COMPACT_MAGIC));
     put(s, static_cast<std::uint32_t>(st.specs.size()));
@@ -321,6 +331,9 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
     }
     put_flag(s, st.has_fl);
     if (st.has_fl) put_padded<std::uint8_t>(s, st.nf, st.field_is_str, 0);
+    put_padded<std::uint8_t>(s, st.nf, st.field_json, 0);
+    // The specs fix how many value columns have a form, often none.
+    put_all<std::uint8_t>(s, st.raw_form);
     const std::int64_t ng = st.ngroups();
     put(s, ng);
     for (std::size_t k = 0; k < st.nkeys; ++k) {
@@ -331,7 +344,12 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
         for (std::uint8_t v : st.nkey_cols[k]) put(s, v);
     }
     put_all<std::uint64_t>(s, st.counts);
-    for (const FieldStat& f : st.fstats) put_stat(s, f, compact);
+    // The stats as settle_light would leave them, read in place: a serialize
+    // leaves its input as it was.
+    const std::size_t nstats =
+        st.light_on ? static_cast<std::size_t>(ng) * st.nf : st.fstats.size();
+    for (std::size_t i = 0; i < nstats; ++i)
+        put_stat(s, st.field_stat(i), compact);
     if (st.has_fl) {
         put_all<std::uint64_t>(s, st.fl_first);
         put_all<std::uint64_t>(s, st.fl_last);
@@ -346,6 +364,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
     if (st.has_arg) {
         put_all<double>(s, st.arg_by);
         put_all<std::uint8_t>(s, st.arg_has);
+        put_all<std::int64_t>(s, st.arg_row);
         put_all_bytes(s, st.arg_repr);
     }
     put_flag(s, st.has_set);
@@ -447,6 +466,7 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
     // As the position slots, the bitwise slots follow from the specs.
     if (st.has_bw) {
         put_all<std::uint8_t>(s, st.bw_type);
+        put_all<std::uint8_t>(s, st.bw_sign);
         put_all<std::uint64_t>(s, st.bw_acc);
         put_all<std::uint8_t>(s, st.bw_seen);
     }
@@ -592,6 +612,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             "format");
     if (marked) r.p += sizeof(COMPACT_MAGIC);
     AggStatePtr st(new AggState());
+    st->float_bound = std::numeric_limits<double>::max();
     const std::uint32_t ns = r.get<std::uint32_t>();
     const std::uint32_t nkeys = r.get<std::uint32_t>();
     st->nkeys = nkeys;
@@ -675,12 +696,26 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (st->has_fl) {
         if (!r.resized(st->field_is_str, nf)) return corrupt_blob();
         r.get_all<std::uint8_t>(st->field_is_str);
+    } else {
+        // The flag follows the type, so a blob with no first or last keeps
+        // only the type.
+        for (std::uint32_t i = 0; i < nf; ++i)
+            st->field_is_str[i] = is_text_field_type(st->field_type[i]) ? 1 : 0;
+    }
+    if (!r.resized(st->field_json, nf)) return corrupt_blob();
+    r.get_all<std::uint8_t>(st->field_json);
+    if (!r.count(st->raw_form.size())) return corrupt_blob();
+    for (RawForm& f : st->raw_form) {
+        const std::uint8_t v = r.get<std::uint8_t>();
+        if (v > static_cast<std::uint8_t>(RawForm::IntBig) ||
+            (f == RawForm::None) != (v == 0))
+            return corrupt_blob();
+        f = static_cast<RawForm>(v);
     }
     const std::int64_t ng = r.get<std::int64_t>();
     if (ng < 0) return corrupt_blob();
-    if (!r.resized(st->ikey_cols, nkeys)) return corrupt_blob();
-    if (!r.resized(st->skey_cols, nkeys)) return corrupt_blob();
-    if (!r.resized(st->nkey_cols, nkeys)) return corrupt_blob();
+    if (!r.all_resized(nkeys, st->ikey_cols, st->skey_cols, st->nkey_cols))
+        return corrupt_blob();
     const auto groups = static_cast<std::size_t>(ng);
     for (std::uint32_t k = 0; k < nkeys; ++k) {
         if (st->key_is_bytes[k]) {
@@ -703,12 +738,9 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         st->fstats[i] = r.get_stat(compact);
     if (st->has_fl) {
         const std::size_t sz = static_cast<std::size_t>(ng) * nf;
-        if (!r.resized(st->fl_first, sz)) return corrupt_blob();
-        if (!r.resized(st->fl_last, sz)) return corrupt_blob();
-        if (!r.resized(st->fl_first_idx, sz)) return corrupt_blob();
-        if (!r.resized(st->fl_last_idx, sz)) return corrupt_blob();
-        if (!r.resized(st->fl_first_s, sz)) return corrupt_blob();
-        if (!r.resized(st->fl_last_s, sz)) return corrupt_blob();
+        if (!r.all_resized(sz, st->fl_first, st->fl_last, st->fl_first_idx,
+                           st->fl_last_idx, st->fl_first_s, st->fl_last_s))
+            return corrupt_blob();
         r.get_all<std::uint64_t>(st->fl_first);
         r.get_all<std::uint64_t>(st->fl_last);
         r.get_all<std::int64_t>(st->fl_first_idx);
@@ -728,11 +760,12 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (st->has_arg) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_arg;
         const std::size_t rz = static_cast<std::size_t>(ng) * st->n_arg_repr;
-        if (!r.resized(st->arg_by, sz)) return corrupt_blob();
-        if (!r.resized(st->arg_has, sz)) return corrupt_blob();
-        if (!r.resized(st->arg_repr, rz)) return corrupt_blob();
+        if (!r.all_resized(sz, st->arg_by, st->arg_has, st->arg_row) ||
+            !r.resized(st->arg_repr, rz))
+            return corrupt_blob();
         r.get_all<double>(st->arg_by);
         r.get_all<std::uint8_t>(st->arg_has);
+        r.get_all<std::int64_t>(st->arg_row);
         r.get_all_bytes(st->arg_repr);
     }
     if (st->has_set != r.flag()) return corrupt_blob();
@@ -777,10 +810,9 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (st->has_occ != r.flag()) return corrupt_blob();
     if (st->has_occ) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_occ;
-        if (!r.resized(st->occ_total, sz)) return corrupt_blob();
-        if (!r.resized(st->occ_ts, sz)) return corrupt_blob();
-        if (!r.resized(st->occ_te, sz)) return corrupt_blob();
-        if (!r.resized(st->occ_deltas, sz)) return corrupt_blob();
+        if (!r.all_resized(sz, st->occ_total, st->occ_ts, st->occ_te,
+                           st->occ_deltas))
+            return corrupt_blob();
         r.get_all<std::uint64_t>(st->occ_total);
         r.get_all<std::uint64_t>(st->occ_ts);
         r.get_all<std::uint64_t>(st->occ_te);
@@ -932,12 +964,17 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     }
     if (st->has_bw) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_bw;
-        if (!r.count(st->n_bw + sz * 9)) return corrupt_blob();
+        if (!r.count(st->n_bw * 2 + sz * 9)) return corrupt_blob();
         for (std::size_t i = 0; i < st->n_bw; ++i) {
             const std::uint8_t t = r.get<std::uint8_t>();
             if (t > static_cast<std::uint8_t>(TypeId::Map))
                 return corrupt_blob();
             st->bw_type[i] = static_cast<TypeId>(t);
+        }
+        for (std::size_t i = 0; i < st->n_bw; ++i) {
+            st->bw_sign[i] = r.get<std::uint8_t>();
+            if (st->bw_sign[i] > (BW_NEG | BW_BIG | BW_MIXED))
+                return corrupt_blob();
         }
         st->bw_acc.resize(sz);
         st->bw_seen.resize(sz);

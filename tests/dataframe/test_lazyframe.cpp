@@ -17,8 +17,10 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -385,6 +387,25 @@ class RaggedCursor : public Cursor {
    private:
     int step_ = 0;
     dstd::SharedPtr<dstd::StringIntern> intern_;
+};
+
+// A Cursor of `morsels` morsels of two rows of the column "v".
+class TwoRows : public Cursor {
+   public:
+    explicit TwoRows(int morsels) : left_(morsels) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t) override {
+        if (left_ == 0) co_return MorselResult(dstd::nullopt);
+        --left_;
+        const dstd::Vector<std::int64_t> v{1, 2};
+        Morsel m;
+        m.columns.push_back(Series::flat_i64(v.data(), 2));
+        m.rows = 2;
+        co_return MorselResult(std::move(m));
+    }
+
+   private:
+    int left_;
 };
 
 class RaggedSource : public Source {
@@ -770,6 +791,157 @@ TEST_SUITE("lazyframe") {
     }
 
     TEST_CASE(
+        "streaming group_by with no key is one group, even over no rows") {
+        const DataFrame df = gv_frame();
+        const dstd::Vector<dstd::String> none;
+        const dstd::Vector<GroupAgg> aggs{{Agg::Count, "", "n", 0.0},
+                                          {Agg::Sum, "v", "total", 0.0}};
+        for (const std::int64_t batch : {0, 1, 2, 4096}) {
+            CAPTURE(batch);
+            // The count reads no column: the rows of the morsel are its count.
+            const DataFrame all =
+                run(df.lazy().group_by(none, aggs).collect(batch));
+            REQUIRE(all.num_rows() == 1);
+            CHECK(all.column("n").data<std::int64_t>()[0] == 6);
+            CHECK(all.column("total").data<std::int64_t>()[0] == 21);
+            const DataFrame empty =
+                run(df.lazy().head(0).group_by(none, aggs).collect(batch));
+            REQUIRE(empty.num_rows() == 1);
+            CHECK(empty.column("n").data<std::int64_t>()[0] == 0);
+            CHECK(empty.column("total").type() == TypeId::Int64);
+            CHECK(empty.column("total").data<std::int64_t>()[0] == 0);
+        }
+    }
+
+    TEST_CASE(
+        "streaming group_by with no key over no rows is bound to the types of "
+        "its columns, as the eager group_by is") {
+        const dstd::Vector<dstd::String> text{"a", "b", "c", "d", "e", "f"};
+        const DataFrame df = test_types::frame(
+            {"g", "v", "f", "s"}, i64s({0, 1, 0, 1, 0, 1}),
+            i64s({1, 2, 3, 4, 5, 6}), f64s({0.5, 1.5, 2.5, 3.5, 4.5, 5.5}),
+            Series::strings(text));
+        const dstd::Vector<dstd::String> none;
+        constexpr Agg OPS[] = {Agg::Sum,   Agg::Mean, Agg::Min,  Agg::Max,
+                               Agg::First, Agg::Last, Agg::Count};
+        for (const std::int64_t batch : {0, 1, 2, 4096})
+            for (const Agg op : OPS)
+                for (const char* name : {"v", "f", "s"}) {
+                    CAPTURE(batch);
+                    CAPTURE(static_cast<int>(op));
+                    CAPTURE(name);
+                    const dstd::Vector<GroupAgg> aggs{{op, name, "out", 0.0}};
+                    const auto want = df.head(0).group_by(none, aggs);
+                    const auto got = run_result(
+                        df.lazy().head(0).group_by(none, aggs).collect(batch));
+                    REQUIRE(got.has_value() == want.has_value());
+                    if (!want) {
+                        CHECK(got.error().format() == want.error().format());
+                        continue;
+                    }
+                    REQUIRE(got->num_rows() == 1);
+                    REQUIRE(want->num_rows() == 1);
+                    const Series& a = got->column("out");
+                    const Series& b = want->column("out");
+                    CHECK(a.type() == b.type());
+                    CHECK(a.null_count() == b.null_count());
+                    if (a.null_count() == 0 && a.type() == TypeId::Int64)
+                        CHECK(a.data<std::int64_t>()[0] ==
+                              b.data<std::int64_t>()[0]);
+                    if (a.null_count() == 0 && a.type() == TypeId::Float64)
+                        CHECK(a.data<double>()[0] == b.data<double>()[0]);
+                }
+    }
+
+    TEST_CASE(
+        "group_by with no key asks for the typed input only when no row came") {
+        const dstd::Vector<GroupAgg> aggs{{Agg::Sum, "v", "out", 0.0}};
+        const std::int64_t zero = 0;
+        const DataType i64 = Series::flat_i64(&zero, 1).data_type();
+        for (const int morsels : {0, 1, 3}) {
+            CAPTURE(morsels);
+            auto asked = dstd::make_shared<int>(0);
+            lazy_internal::TypedInput typed = [asked, i64] {
+                ++*asked;
+                return dstd::Vector<Field>{Field{"v", i64, true}};
+            };
+            auto made = lazy_internal::make_group_by(
+                dstd::make_unique<TwoRows>(morsels), {"v"}, {}, aggs,
+                memory::NO_SPILL_BUDGET, {}, {}, std::move(typed));
+            REQUIRE(made);
+            const DataFrame out =
+                dftu_utils_test::ok(dftracer::utils::default_runtime()
+                                        .submit(drain_cursor(std::move(*made)))
+                                        .get());
+            REQUIRE(out.columns.size() == 1);
+            CHECK(out.columns[0].type() == TypeId::Int64);
+            CHECK(out.columns[0].data<std::int64_t>()[0] == 3 * morsels);
+            CHECK(*asked == (morsels == 0 ? 1 : 0));
+        }
+    }
+
+    TEST_CASE(
+        "a column op is typed by the op in the plan, before it runs and over "
+        "no rows") {
+        struct Op {
+            const char* name;
+            std::int64_t a;
+            std::int64_t b;
+        };
+        const Op ops[] = {
+            {"dftu.series.rolling", 2, 1}, {"dftu.series.rolling_var", 2, 0},
+            {"dftu.series.cumsum", 0, 0},  {"dftu.series.diff", 0, 0},
+            {"dftu.series.sin", 0, 0},     {"dftu.series.is_nan", 0, 0},
+            {"dftu.series.rank", 0, 0},    {"dftu.series.argsort", 0, 0}};
+        const dstd::Vector<dstd::String> none;
+        const dstd::Vector<GroupAgg> aggs{{Agg::Sum, "a", "out", 0.0}};
+        std::size_t ran = 0;
+        for (const TypeId type : {TypeId::Int8, TypeId::Uint16, TypeId::Int64,
+                                  TypeId::Float32, TypeId::Float64})
+            for (const Op& op : ops) {
+                CAPTURE(static_cast<int>(type));
+                CAPTURE(op.name);
+                const DataFrame df =
+                    test_types::frame({"a"}, i64s({3, 1, 2, 4}).cast(type));
+                dftu_scalar a{};
+                a.kind = DFTU_SCALAR_TAG_I64;
+                a.value.i = op.a;
+                dftu_scalar b = a;
+                b.value.i = op.b;
+                OpArgs args;
+                args.str(1, "a")
+                    .str(2, op.name)
+                    .str(3, "")
+                    .scalar(4, Scalar{a})
+                    .scalar(5, Scalar{b})
+                    .str(6, "");
+                const LazyFrame plan =
+                    df.lazy().frame_op("dftu.frame.column_op", args, {},
+                                       dstd::to_strings(df.names));
+                const auto eager = run_result(plan.collect());
+                if (!eager) continue;
+                ++ran;
+                const Schema schema = plan.output_schema();
+                REQUIRE(schema.fields.size() == 1);
+                CHECK(schema.fields[0].type == eager->column("a").data_type());
+                const auto want = eager->head(0).group_by(none, aggs);
+                for (const std::int64_t batch : {0, 1, 4096}) {
+                    CAPTURE(batch);
+                    const auto got = run_result(
+                        plan.head(0).group_by(none, aggs).collect(batch));
+                    REQUIRE(got.has_value() == want.has_value());
+                    if (!want) {
+                        CHECK(got.error().format() == want.error().format());
+                        continue;
+                    }
+                    CHECK(got->column("out").type() ==
+                          want->column("out").type());
+                }
+            }
+        CHECK(ran > 0);
+    }
+
+    TEST_CASE(
         "streaming group_by(vector<string>) composite key across morsels") {
         DataFrame df = gpv_frame();
         dstd::Vector<GroupAgg> aggs{{Agg::Sum, "v", "sum", 0.0},
@@ -861,6 +1033,105 @@ TEST_SUITE("lazyframe") {
         check_columns_match(
             a, b,
             {{"n", Cmp::Int}, {"sum_x", Cmp::Near}, {"sum_y", Cmp::Near}});
+    }
+
+    TEST_CASE(
+        "group_by dyn float sums keep the exact sum past the max double") {
+        constexpr double M = 1e308;
+        // One group; arg.x cancels after passing the largest double, arg.y
+        // does not cancel and arg.z holds a tiny cell after the big ones.
+        const dstd::Vector<double> x{M, M, -M, -M, 0.0, 0.0};
+        const dstd::Vector<double> y{M, M, -M, 0.0, 0.0, 0.0};
+        const dstd::Vector<double> z{M, M, -M, -M, 5e-324, 0.0};
+        const dstd::Vector<std::int64_t> g(6, 0);
+        DataFrame df = test_types::frame(
+            {"g", "arg.x", "arg.y", "arg.z"}, Series::flat_i64(g.data(), 6),
+            Series::flat_f64(x.data(), 6), Series::flat_f64(y.data(), 6),
+            Series::flat_f64(z.data(), 6));
+        const dstd::Vector<GroupAgg> aggs{{Agg::Count, "", "n", 0.0}};
+        const dstd::Vector<AggDynSpec> dyn{{AggOp::Sum, 0.0, "sum_"},
+                                           {AggOp::Mean, 0.0, "mean_"}};
+        const dstd::Vector<dstd::String> keys{"g"};
+        const LazyFrame plan = df.lazy().group_by(keys, aggs, dyn, "arg.");
+        const LazyFrame spill =
+            df.lazy().memory_budget(2000).group_by(keys, aggs, dyn, "arg.");
+        for (const std::int64_t batch : {0, 1, 2, 3, 6}) {
+            CAPTURE(batch);
+            const DataFrame out =
+                run(batch == 0 ? plan.collect() : plan.collect(batch));
+            REQUIRE(out.num_rows() == 1);
+            CHECK(out.column("sum_x").data<double>()[0] == 0.0);
+            CHECK(out.column("mean_x").data<double>()[0] == 0.0);
+            CHECK(out.column("sum_y").data<double>()[0] == doctest::Approx(M));
+            CHECK(out.column("mean_y").data<double>()[0] ==
+                  doctest::Approx(M / 6.0));
+            CHECK(out.column("sum_z").data<double>()[0] == 5e-324);
+        }
+        dstd::Vector<DataFrame> parts = run_stream(spill, 1);
+        REQUIRE_FALSE(parts.empty());
+        double sum_x = 0.0, sum_y = 0.0, sum_z = 0.0;
+        for (const DataFrame& part : parts)
+            for (std::int64_t r = 0; r < part.num_rows(); ++r) {
+                sum_x += part.column("sum_x").data<double>()[r];
+                sum_y += part.column("sum_y").data<double>()[r];
+                sum_z += part.column("sum_z").data<double>()[r];
+            }
+        CHECK(sum_x == 0.0);
+        CHECK(sum_y == doctest::Approx(M));
+        CHECK(sum_z == 5e-324);
+    }
+
+    TEST_CASE("partials merge in pairs only where the pairs cost less") {
+        constexpr std::size_t N = 32;
+        constexpr double M = 4000.0;
+        const double serial = static_cast<double>(N) * M;
+        // The same groups in every partial: the pairs add no group, and they
+        // run in parallel.
+        CHECK(lazy_internal::pairs_cost(N, M, M, 14) <
+              lazy_internal::PAIR_MARGIN * serial);
+        // Partials that share few of their groups: each level adds groups.
+        CHECK(lazy_internal::pairs_cost(N, M, 50.0 * M, 14) > serial);
+        // One worker runs the pairs one after the other and adds the last
+        // merge, so they cost no less than the serial merge.
+        CHECK(lazy_internal::pairs_cost(N, M, M, 1) >= serial);
+        // More workers never cost more.
+        CHECK(lazy_internal::pairs_cost(N, M, 5.0 * M, 14) <=
+              lazy_internal::pairs_cost(N, M, 5.0 * M, 4));
+
+        const auto partial = [](std::int64_t from, std::int64_t to) {
+            dstd::Vector<std::int64_t> k;
+            dstd::Vector<double> x;
+            for (std::int64_t i = from; i < to; ++i) {
+                k.push_back(i);
+                x.push_back(1.0);
+            }
+            const auto n = static_cast<std::int64_t>(k.size());
+            const Series key = Series::flat_i64(k.data(), n);
+            const Series v = Series::flat_f64(x.data(), n);
+            const dstd::Vector<const Series*> keys{&key};
+            const dstd::Vector<const Series*> values{&v};
+            const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Sum, 0, "s"}};
+            return dftu_utils_test::ok(group_agg_state(keys, values, specs));
+        };
+        dstd::Vector<AggStatePtr> same, disjoint;
+        for (std::int64_t i = 0; i < 8; ++i) {
+            same.push_back(partial(0, 100));
+            disjoint.push_back(partial(i * 100, i * 100 + 100));
+        }
+        CHECK_FALSE(lazy_internal::pairs_pay(disjoint));
+        // The pool's threads price the pairs, not the machine's cores: one
+        // thread runs them one after the other, two run them side by side.
+        set_parallel_backend(nullptr, nullptr);
+        CHECK_FALSE(lazy_internal::pairs_pay(same));
+        std::size_t two = 2;
+        set_parallel_backend(
+            [](void*, std::int64_t n, std::int64_t,
+               void (*body)(void*, std::int64_t, std::int64_t),
+               void* ctx) { body(ctx, 0, n); },
+            &two, [](void* c) { return *static_cast<std::size_t*>(c); });
+        CHECK(lazy_internal::pairs_pay(same));
+        CHECK_FALSE(lazy_internal::pairs_pay(disjoint));
+        set_parallel_backend(nullptr, nullptr);
     }
 
     TEST_CASE("group_by dyn that spills gives every part all dyn columns") {
@@ -3322,5 +3593,24 @@ TEST_SUITE("lazyframe") {
         auto [chunk_rows, streamed] = run_stream_probe(df.stream(2));
         CHECK(chunk_rows.empty());
         CHECK(streamed.num_columns() == 0);
+    }
+
+    TEST_CASE("a frame with no column gives a typed null and no column 0") {
+        const DataFrame none;
+        const auto typed =
+            dftracer::utils::default_runtime()
+                .submit(none.lazy()
+                            .with_column("n", expr_lit_null(TypeId::Int64))
+                            .collect())
+                .get();
+        REQUIRE(typed.has_value());
+        REQUIRE(typed->num_columns() == 1);
+        CHECK(typed->columns[0].type() == TypeId::Int64);
+        CHECK(typed->num_rows() == 0);
+        const auto copied =
+            dftracer::utils::default_runtime()
+                .submit(none.lazy().with_column("copy", col(0)).collect())
+                .get();
+        CHECK_FALSE(copied.has_value());
     }
 }

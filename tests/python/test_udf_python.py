@@ -617,6 +617,25 @@ def test_an_expression_keeps_a_closed_batch_udf_running():
     assert _collect(_frame(x=[1.0, 2.0]), r=expr)["r"] == [2.0, 4.0]
 
 
+def test_a_closed_batch_udf_that_its_function_reaches_is_freed():
+    import gc
+    import weakref
+
+    def cycle():
+        # A scope of its own: the one of the fixture would keep the UDF.
+        with dft.udf.scope():
+
+            @dft.udf(batch=True, returns=np.float64)
+            def looped(x):
+                return x if looped else x
+
+            return weakref.ref(looped.func)
+
+    gone = cycle()
+    gc.collect()
+    assert gone() is None
+
+
 def test_a_udf_stays_registered_until_closed_not_until_collected():
     import gc
 

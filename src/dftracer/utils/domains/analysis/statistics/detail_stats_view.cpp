@@ -17,6 +17,7 @@
 
 using dftracer::utils::json::JsonValue;
 using dftracer::utils::trace::DFTracerEvent;
+using dftracer::utils::trace::LooseAxis;
 
 namespace dftracer::utils::domains::analysis::statistics {
 
@@ -38,6 +39,13 @@ static void append_id(dstd::String& key, Int v) {
     if (ec == std::errc()) key.append(buf, ptr - buf);
 }
 
+// An absent or loose pid or tid has no value, as the fold makes it null.
+static void append_axis(dstd::String& key, const DFTracerEvent& ev,
+                        LooseAxis axis, std::uint32_t member, std::uint64_t v) {
+    if ((ev.members & member) != 0 && !is_loose(ev.loose, axis))
+        append_id(key, v);
+}
+
 static void build_group_key(dstd::String& key,
                             dstd::Span<const dstd::String> group_by,
                             const DFTracerEvent& ev) {
@@ -50,13 +58,13 @@ static void build_group_key(dstd::String& key,
         } else if (dim == "cat") {
             key += ev.cat;
         } else if (dim == "pid") {
-            append_id(key, ev.pid);
+            append_axis(key, ev, LooseAxis::Pid, trace::detail::TopPid, ev.pid);
         } else if (dim == "tid") {
-            append_id(key, ev.tid);
+            append_axis(key, ev, LooseAxis::Tid, trace::detail::TopTid, ev.tid);
         } else if (dim == "pid_tid") {
-            append_id(key, ev.pid);
+            append_axis(key, ev, LooseAxis::Pid, trace::detail::TopPid, ev.pid);
             key.push_back(':');
-            append_id(key, ev.tid);
+            append_axis(key, ev, LooseAxis::Tid, trace::detail::TopTid, ev.tid);
         } else if (dim == "fhash" || dim == "hhash") {
             if (ev.args.exists()) key += ev.args[dim].get<dstd::StringView>();
         }

@@ -146,11 +146,13 @@ coro::CoroTask<dstd::Result<dstd::String>> run_flamegraph_partial(
 // Run caller-owned `folds` as one fused scan of `plan`, sharing `intern` so
 // their ids agree and per-worker slices merge. `dyn_prune` (optional) is
 // forwarded to fuse() so a cursor's narrow() can still prune units not yet
-// claimed.
+// claimed. With `catalog` false no catalog fold rides along: `folds` hold
+// their own.
 coro::CoroTask<dstd::Result<ExportStats>> run_folds(
     const ViewPlan& plan, dstd::Span<Fold* const> folds,
     dftracer::utils::dstd::StringIntern& intern,
-    DynamicPrune* dyn_prune = nullptr, coro::AsyncSemaphore* gate = nullptr);
+    DynamicPrune* dyn_prune = nullptr, coro::AsyncSemaphore* gate = nullptr,
+    bool catalog = true);
 
 // Build-only terminal: materialize the filtered-trace MV (row query) or the
 // rollup (aggregation) and return scan stats. A no-op when the MV already
@@ -239,9 +241,16 @@ struct AggBranch {
 /// the line, plus its raw JSON bytes.
 using BranchConsumer = dstd::Function<void(json::Value&, dstd::StringView)>;
 
+/// A consumer that also gets the place (ScanUnit::seq) of the scan unit its
+/// line is in, so a branch can put its rows back in scan order.
+using BranchUnitConsumer =
+    dstd::Function<void(json::Value&, dstd::StringView, std::size_t)>;
+
 struct BranchHooks {
     dstd::Optional<duql::Query> predicate;  // nullopt = match all
+    /// Set one of make_consumer and make_unit_consumer.
     dstd::Function<BranchConsumer()> make_consumer;
+    dstd::Function<BranchUnitConsumer()> make_unit_consumer;
     dstd::Function<dstd::Result<void>()> finalize;
     dstd::Optional<AggBranch> agg;
     bool wants_metadata = false;  // the consumer reads metadata records as rows

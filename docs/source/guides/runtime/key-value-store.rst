@@ -35,7 +35,9 @@ The next section shows the default mode, which keeps Python objects.
 A scope inside it is one file path, a sequence of paths or ``None`` for the root.
 A batch is atomic for one namespace and one scope.
 The ``with`` block commits on a clean exit and discards the batch on an exception.
+
 A reader sees a batch after ``flush``, ``close`` or a full extent.
+This holds for the first batch of a writer to a scope too, which starts a new copy.
 A reader in another process looks for new data at most once per second.
 Call ``refresh`` before ``snapshot`` to look at once.
 
@@ -78,6 +80,13 @@ Each scope then holds the keys of every writer, and the newest copy wins for a k
 
 A shared namespace has no fold and refuses erases with ``Unsupported``.
 ``drop`` still clears the whole scope, and ``pack`` merges the copies of a scope into one.
+
+Write from several processes
+----------------------------
+
+Processes that write one store order their changes with a lock file in the store folder.
+A batch commit takes no lock, and a ``flush`` or ``close`` does.
+:doc:`store-from-several-processes` gives the rules, the failures and the file system checks.
 
 Store typed keys and values
 ---------------------------
@@ -285,6 +294,7 @@ Measure on your own file system before you choose how often to run ``pack``.
 What's next
 -----------
 
+- :doc:`store-from-several-processes` to share one store between processes or hosts.
 - :doc:`custom-io` to run your own I/O backend or file system.
 - :doc:`memory-budget` to keep a scan inside a memory ceiling.
 - :doc:`performance` to tune the runtime when a run is slow.

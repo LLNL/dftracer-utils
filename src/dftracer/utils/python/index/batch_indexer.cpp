@@ -291,7 +291,6 @@ static bool requested_bloom_fields(
     if (!dftracer::utils::python::core::parse_string_seq(
             self->bloom_fields, "bloom_fields must be a sequence of str", out))
         return false;
-    for (dftracer::utils::dstd::String& f : out) f = extra_dimension_name(f);
     return true;
 }
 
@@ -517,10 +516,6 @@ static PyObject* Indexer_build_async(IndexerObject* self, PyObject* args,
     return python::runtime::submit_task_handle(
         shared_runtime(self), std::move(task), "indexer-build",
         [](dstd::Result<trace::index::IndexStatus>& result) -> PyObject* {
-            if (!result) {
-                python::core::set_py_error(result.error());
-                return nullptr;
-            }
             return status_dict(*result);
         });
 }

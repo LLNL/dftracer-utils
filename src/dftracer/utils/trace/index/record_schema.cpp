@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/calendar.h>
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
@@ -122,18 +123,19 @@ dstd::Result<void> for_each_head_line(const dstd::File& file,
             }
             zs.next_out = reinterpret_cast<std::uint8_t*>(out.data());
             zs.avail_out = static_cast<std::uint32_t>(out.size());
-            const int rc = zng_inflate(&zs, Z_NO_FLUSH);
+            const int rc = fileio::compress::run_inflate_stream(zs, Z_NO_FLUSH);
             const std::size_t got = out.size() - zs.avail_out;
             feed(dstd::StringView(out.data(), got));
             if (rc == Z_STREAM_END) {
-                if ((eof && zs.avail_in == 0) || zng_inflateReset(&zs) != Z_OK)
+                if ((eof && zs.avail_in == 0) ||
+                    fileio::compress::reset_inflate_stream(zs) != Z_OK)
                     break;
             } else if ((rc != Z_OK && rc != Z_BUF_ERROR) ||
                        (eof && zs.avail_in == 0 && got == 0)) {
                 break;
             }
         }
-        zng_inflateEnd(&zs);
+        fileio::compress::close_inflate_stream(zs);
     }
     if (!done && !text.empty()) emit(dstd::StringView(text));
     return {};
@@ -267,10 +269,17 @@ class Detector {
         if (s.require.empty())
             return std::any_of(
                 s.fields.begin(), s.fields.end(),
-                [&](const FieldSpec& f) { return record.at(f.path).exists(); });
+                [&](const FieldSpec& f) { return has_path(record, f.path); });
         return std::all_of(
             s.require.begin(), s.require.end(),
-            [&](dstd::StringView path) { return record.at(path).exists(); });
+            [&](dstd::StringView path) { return has_path(record, path); });
+    }
+
+    // A schema path is a raw key, so a bracket in it is no list step.
+    static bool has_path(const json::JsonValue& record, dstd::StringView path) {
+        static thread_local dstd::String scratch;
+        return record.at_column(common::column_name_view(path, scratch))
+            .exists();
     }
 
     // More required paths, then a user schema over a built-in, then the

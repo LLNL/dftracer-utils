@@ -376,7 +376,26 @@ duql::PatternPtr compiled(duql::PatternResult r) {
     return r ? std::move(*r) : nullptr;
 }
 
+// The regex of str_extract: null where the pattern does not compile or has
+// fewer capture groups than `group` asks for.
+duql::PatternPtr compile_extract(dftracer::utils::dstd::StringView pattern,
+                                 std::int64_t group) {
+    if (group < 0) return nullptr;
+    auto re = compiled(duql::compile_regex(pattern, false));
+    if (!re || static_cast<std::size_t>(group) > duql::capture_count(*re))
+        return nullptr;
+    return re;
+}
+
 }  // namespace
+
+namespace dftracer::utils::dataframe {
+
+bool str_extract_accepts(dstd::StringView pattern, std::int64_t group) {
+    return compile_extract(pattern, group) != nullptr;
+}
+
+}  // namespace dftracer::utils::dataframe
 
 dftu_series* dftu_series_str_eq(const dftu_series* v, const char* rhs,
                                 std::int32_t rhs_size) {
@@ -445,14 +464,12 @@ dftu_series* dftu_series_str_extract(const dftu_series* v, const char* pattern,
     DFTU_FLAT_OPERAND(
         v, flat_v,
         dftu_series_str_extract(flat_v, pattern, pattern_size, group));
-    const auto re = compiled(duql::compile_regex(
-        dftracer::utils::dstd::StringView(
-            pattern, static_cast<std::size_t>(pattern_size)),
-        false));
+    const auto re =
+        compile_extract(dftracer::utils::dstd::StringView(
+                            pattern, static_cast<std::size_t>(pattern_size)),
+                        group);
     if (!re) return nullptr;
-    const auto g = static_cast<std::size_t>(group);
-    if (g > duql::capture_count(*re)) return nullptr;
-    return str_extract_flat(v, *re, g);
+    return str_extract_flat(v, *re, static_cast<std::size_t>(group));
 }
 
 dftu_series* dftu_series_str_regex_replace(const dftu_series* v,

@@ -37,7 +37,8 @@ coro::CoroTask<void> FileGroup::publish() {
         }
         result_.failures.push_back(
             GroupFailure{entries_[i].tag, std::move(entries_[i].path),
-                         dstd::String(errors[i]->message())});
+                         dstd::String(errors[i]->message()),
+                         trace::index::is_conflict(*errors[i])});
     }
     builds_.clear();
     entries_.clear();

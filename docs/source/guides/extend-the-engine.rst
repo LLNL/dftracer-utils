@@ -177,3 +177,4 @@ Runtime and C ABI
    runtime/communicator
    runtime/custom-io
    runtime/key-value-store
+   runtime/store-from-several-processes

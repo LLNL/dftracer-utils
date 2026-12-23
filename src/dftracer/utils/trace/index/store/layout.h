@@ -81,8 +81,9 @@ inline constexpr std::uint8_t FRAME = 0;
 ///            that carry one file hash, whatever their category, name or
 ///            host, as a PARTIAL value. The file id is the dictionary id of
 ///            the hash text, and NO_FILE for the events with no hash.
-/// The ids are the index root's dictionary ids. The extra id is that of the
-/// extra group key values joined by 0x1F, the empty text when there are none.
+/// The ids are those of the file's own DICT records, and another file may give
+/// the same id to another text. The extra id is that of the extra group key
+/// values joined by 0x1F, the empty text when there are none.
 namespace agg_kind {
 inline constexpr std::uint8_t PARTIAL = 0;
 inline constexpr std::uint8_t META = 1;

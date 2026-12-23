@@ -126,6 +126,36 @@ TEST_SUITE("MetadataCollector") {
         dstd::fs::remove_all(test_dir).has_value();
     }
 
+    TEST_CASE("MetadataCollector - each comma layout gives one event hash") {
+        const dstd::Path dir =
+            dftu_utils_test::make_unique_test_path("metadata_comma");
+        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        const dstd::String a =
+            R"({"id":1,"pid":1,"tid":1,"name":"read","cat":"IO","ph":2,"ts":1,"dur":1})";
+        const dstd::String b =
+            R"({"id":2,"pid":1,"tid":1,"name":"write","cat":"IO","ph":2,"ts":2,"dur":1})";
+        const dstd::String layouts[] = {
+            "[\n" + a + "\n" + b + "\n]\n",
+            "[\n" + a + ",\n" + b + "\n]\n",
+            "[\n" + a + "\n," + b + "\n]\n",
+        };
+        dstd::Vector<std::size_t> hashes;
+        for (std::size_t i = 0; i < 3; ++i) {
+            CAPTURE(i);
+            const dstd::Path file = dftu_utils_test::write_gz_trace(
+                dstd::PathView(dir) /
+                    (dstd::String("t") + dstd::to_string(i) + ".pfw.gz"),
+                layouts[i]);
+            auto output = collect_metadata(hashed_input(file));
+            CHECK(output.success);
+            CHECK(output.valid_events == 2);
+            hashes.push_back(output.event_hash);
+        }
+        CHECK(hashes[1] == hashes[0]);
+        CHECK(hashes[2] == hashes[0]);
+        dstd::fs::remove_all(dir).has_value();
+    }
+
     TEST_CASE("MetadataCollector - Extended fields for compressed files") {
         // Create temp directory
         dstd::Path test_dir =

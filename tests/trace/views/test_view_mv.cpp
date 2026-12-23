@@ -8,6 +8,8 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/store/transaction.h>
+#include <dftracer/utils/trace/index/cache/mv_store.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -234,6 +236,29 @@ TEST_SUITE("ViewMV") {
         CHECK(mv_dir_count(gz) == 0);
     }
 
+    TEST_CASE("MV - a stale view whose builder holds its lock stays") {
+        MixedTrace mixed(30, 20);
+        const dstd::Path& gz = mixed.gz;
+        const dstd::Path& idx = mixed.idx;
+
+        materialize_reads(gz, idx);
+        REQUIRE(mv_dir_count(gz) == 1);
+        const dstd::String dir = mv_root(gz);
+        dstd::File lock =
+            dftracer::utils::trace::index::cache::lock_view_dir(dir);
+        REQUIRE(lock.is_open());
+
+        create_mixed_trace(mixed.env, 100, 0);
+        StringSink first;
+        dftu_utils_test::ok(reads_view(gz, idx).sink_json(first).get());
+        CHECK(mv_dir_count(gz) == 1);
+
+        dftracer::utils::trace::index::cache::unlock_view_dir(lock);
+        StringSink second;
+        dftu_utils_test::ok(reads_view(gz, idx).sink_json(second).get());
+        CHECK(mv_dir_count(gz) == 0);
+    }
+
     TEST_CASE("MV - distributed materialize across shards read as one") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
@@ -318,6 +343,71 @@ TEST_SUITE("ViewMV") {
                               "")))
                       .value());
     }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("MV - a stale view keeps its tree while a part store stays") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        auto write_reads = [&](dstd::StringView sub, int ts0, int reads) {
+            dstd::Path d = env.dir() / sub;
+            REQUIRE(dstd::fs::create_directories(d).has_value());
+            dstd::Path pfw = d / "trace.pfw";
+            dftu_utils_test::FileOut ofs(pfw);
+            for (int i = 0; i < reads; ++i)
+                ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
+                       R"("tid":1,"ts":)"
+                    << (ts0 + i) << R"(,"dur":10,"args":{}})" << "\n";
+            ofs.close();
+            return test_view_common::gzip_pfw(pfw.str());
+        };
+        dstd::Path a = write_reads("da", 1000, 30);
+        dstd::Path b = write_reads("db", 900000, 30);
+        const dstd::Vector<ViewFile> both{{a, determine_index_path(a)},
+                                          {b, determine_index_path(b)}};
+        const dstd::Path vroot = env.dir() / "mv";
+        auto full = [&]() {
+            return View::from_files(both)
+                .duql(R"(name == "read")")
+                .views_root(vroot);
+        };
+        const dstd::Path dir = dftu_utils_test::ok(full().materialize_dir());
+        REQUIRE(!dir.empty());
+        const dstd::Path parts(
+            dftracer::utils::trace::index::view_parts_dir(dir));
+        dstd::Vector<dstd::Path> stores;
+        for (int r = 0; r < 2; ++r) {
+            const dstd::Path sub =
+                parts / (dstd::String("shard-") + dstd::to_string(r));
+            REQUIRE(dstd::fs::create_directories(sub).has_value());
+            TraceWriteOptions opts;
+            opts.output_path = (sub / "part.pfw.gz").str();
+            opts.build_index = true;
+            dftu_utils_test::ok(
+                View::from_file(both[r].file_path, both[r].index_path)
+                    .duql(R"(name == "read")")
+                    .sink_trace(opts)
+                    .get());
+            stores.push_back(dftracer::utils::trace::index::store_dir(
+                determine_index_path(sub, "")));
+            REQUIRE(dstd::fs::exists(stores.back().view()).value());
+        }
+        dftu_utils_test::ok(full().register_materialized(dir));
+
+        // The base changes, so the next read removes the view, and the store
+        // of one rank's part cannot retire.
+        write_reads("da", 1000, 40);
+        dftracer::utils::store::internal::fail_retire_rename_of(
+            stores[1].view());
+        StringSink first;
+        dftu_utils_test::ok(full().sink_json(first).get());
+        CHECK(dstd::fs::exists(dir.view()).value());
+        CHECK(dstd::fs::exists(stores[1].view()).value());
+
+        StringSink second;
+        dftu_utils_test::ok(full().sink_json(second).get());
+        CHECK_FALSE(dstd::fs::exists(dir.view()).value());
+    }
+#endif
 
     TEST_CASE("MV - a view is its own index root and a repeat query is no-op") {
         const MixedTrace mixed(30, 20);

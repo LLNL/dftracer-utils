@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/memory_budget.h>
 #include <dftracer/utils/coro/scope.h>
@@ -35,9 +36,9 @@
 #include <dftracer/utils/dataframe/internal/run_counters.h>
 #include <dftracer/utils/dataframe/internal/schema_types.h>  // dftu_schema
 #include <dftracer/utils/dataframe/internal/spill.h>  // external-merge spill
-#include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/join.h>            // HashJoin (join cursor)
 #include <dftracer/utils/dataframe/kernels/field_stat.h>  // field_stat_reduce (SIMD)
+#include <dftracer/utils/dataframe/lazy/column_op_types.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -52,6 +53,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/function_ref.h>
+#include <dftracer/utils/dstd/hash/fnv1a.h>
 #include <dftracer/utils/dstd/hash/hash.h>
 #include <dftracer/utils/dstd/hash/partition.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -100,6 +102,25 @@ using namespace lazy_internal;
 Cursor::~Cursor() = default;
 
 namespace {
+
+// An expression over a frame with no column, such as a typed null, takes its
+// row count from one null column of the frame's `rows` and never reads it. One
+// that reads a column gets no input, and its error, as before.
+dstd::Result<Series> eval_no_columns(const Expr& root, std::int64_t rows) {
+    if (expr_max_col(root) >= 0) return eval(root, {});
+    const Series sizing = Series::nulls(TypeId::Int64, rows);
+    const Series* const input = &sizing;
+    return eval(root, dstd::Span<const Series* const>(&input, 1));
+}
+
+dstd::Result<dstd::Vector<Series>> eval_many_no_columns(
+    dstd::Span<const Expr> roots, std::int64_t rows) {
+    for (const Expr& root : roots)
+        if (expr_max_col(root) >= 0) return eval_many(roots, {});
+    const Series sizing = Series::nulls(TypeId::Int64, rows);
+    const Series* const input = &sizing;
+    return eval_many(roots, dstd::Span<const Series* const>(&input, 1));
+}
 
 // Keeps rows where `pred` is true; pulls upstream until it has a non-empty
 // morsel or the input ends.
@@ -169,6 +190,20 @@ class PartHolder {
 // in memory for that column only. At least two parts.
 coro::CoroTask<dstd::Result<DataFrame>> join_parts(
     dstd::Vector<DataFrame> parts) {
+    // Under a hard cap the join is admitted first: each column lists its
+    // parts' chunks and their first rows, 32 bytes a part.
+    memory::Reservation room;
+    if (memory::explicit_hard_cap() != 0 && !parts.empty()) {
+        const std::size_t need = dstd::bits::mul_sat(
+            dstd::bits::mul_sat(parts.size(), parts.front().columns.size()),
+            std::size_t{32});
+        room = memory::detail::current_pool().try_reserve(need);
+        if (!room)
+            co_return dstd::Unexpected(
+                dstd::Error::from_format<"collect: no memory for {} bytes to "
+                                         "join {} parts">(
+                    dstd::Condition::OutOfMemory, need, parts.size()));
+    }
     dstd::Vector<const DataFrame*> ptrs;
     ptrs.reserve(parts.size());
     for (const DataFrame& p : parts) ptrs.push_back(&p);
@@ -190,6 +225,29 @@ coro::CoroTask<dstd::Result<DataFrame>> join_parts(
     for (auto& f : failed)
         if (f) co_return *f;
     co_return out;
+}
+
+// Moves the columns of `f` named in `names` after the others, in that order.
+void columns_to_back(DataFrame& f, dstd::Span<const dstd::String> names) {
+    DataFrame out;
+    out.names.reserve(f.names.size());
+    out.columns.reserve(f.columns.size());
+    for (std::size_t c = 0; c < f.names.size(); ++c) {
+        if (std::find(names.begin(), names.end(), f.names[c].view()) !=
+            names.end())
+            continue;
+        out.names.push_back(std::move(f.names[c]));
+        out.columns.push_back(std::move(f.columns[c]));
+    }
+    for (const dstd::String& n : names) {
+        const int at = column_index_of(f.names, n);
+        if (at < 0) continue;
+        out.names.push_back(std::move(f.names[static_cast<std::size_t>(at)]));
+        out.columns.push_back(
+            std::move(f.columns[static_cast<std::size_t>(at)]));
+    }
+    f.names = std::move(out.names);
+    f.columns = std::move(out.columns);
 }
 
 coro::CoroTask<dstd::Result<DataFrame>> drain_stream(
@@ -260,13 +318,22 @@ coro::CoroTask<dstd::Result<DataFrame>> drain_cursor(
     co_return co_await join_parts(std::move(parts));
 }
 
-dstd::Result<void> unpack_rest(DataFrame& f, NameCache& cache) {
+// Replaces the rest column of `f` with its fields, before the column
+// `before` or, with no such column, after the others. Each column of `named`
+// joins the fields at its place by name, the place the scan gives it once
+// the source types it.
+dstd::Result<void> unpack_rest(DataFrame& f, NameCache& cache,
+                               dstd::StringView before = {},
+                               dstd::Span<const dstd::String> named = {}) {
     const int at = column_index_of(f.names, REST_COLUMN);
     if (at < 0) return {};
     const Series rest = std::move(f.columns[static_cast<std::size_t>(at)]);
     f.names.erase(f.names.begin() + at);
     f.columns.erase(f.columns.begin() + at);
     DataFrame fields = rest_fields(rest, &cache);
+    const int tail = before.empty() ? -1 : column_index_of(f.names, before);
+    std::size_t put =
+        tail < 0 ? f.names.size() : static_cast<std::size_t>(tail);
     for (std::size_t i = 0; i < fields.names.size(); ++i) {
         if (fields.names[i].view().find('\0') != dstd::StringView::npos)
             return invalid_argument<
@@ -277,9 +344,30 @@ dstd::Result<void> unpack_rest(DataFrame& f, NameCache& cache) {
                 "column '{}' is both a plan column and a column the scan "
                 "returned beyond the plan's schema; rename or drop one of "
                 "them">(dstd::StringView{fields.names[i]});
-        f.names.push_back(std::move(fields.names[i]));
-        f.columns.push_back(std::move(fields.columns[i]));
     }
+    for (const dstd::String& name : named) {
+        const int from = column_index_of(f.names, name);
+        if (from < 0) continue;
+        std::size_t to = 0;
+        while (to < fields.names.size() &&
+               fields.names[to].view() < dstd::StringView(name))
+            ++to;
+        fields.names.insert(
+            fields.names.begin() + static_cast<std::ptrdiff_t>(to),
+            std::move(f.names[static_cast<std::size_t>(from)]));
+        fields.columns.insert(
+            fields.columns.begin() + static_cast<std::ptrdiff_t>(to),
+            std::move(f.columns[static_cast<std::size_t>(from)]));
+        f.names.erase(f.names.begin() + from);
+        f.columns.erase(f.columns.begin() + from);
+        if (static_cast<std::size_t>(from) < put) --put;
+    }
+    f.names.insert(f.names.begin() + static_cast<std::ptrdiff_t>(put),
+                   std::make_move_iterator(fields.names.begin()),
+                   std::make_move_iterator(fields.names.end()));
+    f.columns.insert(f.columns.begin() + static_cast<std::ptrdiff_t>(put),
+                     std::make_move_iterator(fields.columns.begin()),
+                     std::make_move_iterator(fields.columns.end()));
     return {};
 }
 
@@ -288,7 +376,9 @@ dstd::Result<void> unpack_rest(DataFrame& f, NameCache& cache) {
 // out_names(), else the static plan schema.
 dstd::Result<DataFrame> frame_from_morsel(
     Morsel&& m, NameCache& cache, dstd::Span<const dstd::String> static_names,
-    const dstd::Optional<dstd::Vector<dstd::String>>& out_names) {
+    const dstd::Optional<dstd::Vector<dstd::String>>& out_names,
+    dstd::StringView rest_before = {},
+    dstd::Span<const dstd::String> rest_named = {}) {
     DataFrame out;
     out.columns = std::move(m.columns);
     if (!m.name_ids().empty()) {
@@ -301,8 +391,22 @@ dstd::Result<DataFrame> frame_from_morsel(
         out.names =
             out_names ? cache.schema(*out_names) : cache.fixed(static_names);
     }
-    auto unpacked = unpack_rest(out, cache);
+    auto unpacked = unpack_rest(out, cache, rest_before, rest_named);
     if (!unpacked) return unpacked.error();
+    if (out.names.size() != out.columns.size()) {
+        if (out.names.empty())
+            return invalid_argument<
+                "a result has {} columns but the plan lists no column name: "
+                "a scan whose listed columns were all dropped cannot name the "
+                "columns it returns beyond its schema, so keep a listed "
+                "column; a step after pivot, to_dummies or describe cannot "
+                "name the columns it passes on, so apply it before that "
+                "step">(out.columns.size());
+        return invalid_argument<
+            "a result has {} columns but {} names: a step after pivot, "
+            "to_dummies or describe cannot name the columns it passes on; "
+            "apply it before that step">(out.columns.size(), out.names.size());
+    }
     return out;
 }
 
@@ -313,7 +417,7 @@ MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
     // Under the hard cap the kept rows' copy made FLAT is asked first. The
     // heap counts it once it is made.
     memory::Reservation kept_room;
-    if (memory::config().hard_cap != 0 && m.rows > 0) {
+    if (memory::explicit_hard_cap() != 0 && m.rows > 0) {
         dstd::Vector<std::uint8_t> bits(
             static_cast<std::size_t>((m.rows + 7) / 8), 0);
         mask_row_bits(*mask.handle(), 0, m.rows, bits.data());
@@ -343,6 +447,7 @@ MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
     for (const Series& c : kept.columns) out.columns.push_back(c.materialize());
     out.rows = out.columns.empty() ? 0 : out.columns.front().length();
     if (out.rows == 0) return dstd::Optional<Morsel>{};
+    if (m.numbered) out.set_row_id(m.row_id());
     out.ordering = m.ordering;
     out.ordered_column = m.ordered_column;
     out.ordered_descending = m.ordered_descending;
@@ -353,9 +458,13 @@ class FilterCursor : public RowFilterCursor<FilterCursor> {
     friend class RowFilterCursor<FilterCursor>;
 
    public:
-    FilterCursor(dstd::UniquePtr<Cursor> in, Expr pred)
+    // With `named`, the plan names its columns by its data (pivot,
+    // to_dummies): if no row of the first morsel stays, it goes on as a morsel
+    // of no rows, so the result still has the columns.
+    FilterCursor(dstd::UniquePtr<Cursor> in, Expr pred, bool named = false)
         : RowFilterCursor<FilterCursor>(std::move(in)),
-          pred_(std::move(pred)) {}
+          pred_(std::move(pred)),
+          named_(named) {}
 
    private:
     // Dropping rows can only shrink the surviving set of an already-ordered
@@ -365,7 +474,13 @@ class FilterCursor : public RowFilterCursor<FilterCursor> {
         auto evaluated = eval(pred_, column_ptrs(m.columns));
         if (!evaluated) return evaluated.error();
         Series mask = std::move(*evaluated);
-        return keep_masked_rows(std::move(m), mask);
+        if (!named_ || shown_) return keep_masked_rows(std::move(m), mask);
+        shown_ = true;
+        auto none = try_slice_morsel(m, 0, 0);
+        if (!none) return none.error();
+        MorselResult kept = keep_masked_rows(std::move(m), mask);
+        if (!kept || *kept) return kept;
+        return dstd::Optional<Morsel>(std::move(*none));
     }
 
    public:
@@ -377,6 +492,8 @@ class FilterCursor : public RowFilterCursor<FilterCursor> {
 
    private:
     Expr pred_;
+    bool named_;
+    bool shown_ = false;
 };
 
 // Keeps rows where a precomputed mask is true. The mask is fixed against this
@@ -394,7 +511,9 @@ class FilterMaskCursor : public RowFilterCursor<FilterMaskCursor> {
     MorselResult apply(Morsel&& m) {
         const std::int64_t n = m.rows;
         if (off_ + n > mask_.length())
-            return invalid_argument<"filter_mask: mask shorter than input">();
+            return invalid_argument<
+                "Boolean index has wrong length: {} instead of at least {}">(
+                mask_.length(), off_ + n);
         // Series::slice only supports byte-per-element FLAT types, not the
         // bit-packed Bool layout, so the sub-mask is re-packed by hand
         // instead (same bit math as IsDupCursor's mask build). A null mask row
@@ -406,6 +525,15 @@ class FilterMaskCursor : public RowFilterCursor<FilterMaskCursor> {
         off_ += n;
         Series sub_mask = Series::flat(TypeId::Bool, sub.data(), n);
         return keep_masked_rows(std::move(m), sub_mask);
+    }
+
+    // Once the input has ended, a mask with flags left over was for more rows.
+    MorselResult end_check() const {
+        if (off_ != mask_.length())
+            return invalid_argument<
+                "Boolean index has wrong length: {} instead of {}">(
+                mask_.length(), off_);
+        return dstd::Optional<Morsel>{};
     }
 
     Series mask_;
@@ -436,6 +564,7 @@ class SelectCursor : public MapCursor<SelectCursor> {
         Morsel out;
         out.rows = m.rows;
         out.batch_index = m.batch_index;
+        out.numbered = m.numbered;
         out.ordering = m.ordering;
         out.ordered_descending = m.ordered_descending;
         if (m.ordering == Ordering::ByColumn) {
@@ -477,6 +606,55 @@ class SelectCursor : public MapCursor<SelectCursor> {
     mutable NameCache names_;
     dstd::Vector<int> idx_;
     dstd::Optional<dstd::HashSet<dstd::String>> rest_drop_;
+};
+
+// A rename changes names only: the morsels pass through. The names a cursor
+// below it reports from its data (a group-by does) go through the rename too.
+class RenamedNamesCursor : public Cursor {
+   public:
+    // `names` are all the columns of the output, as the list rename gives them.
+    RenamedNamesCursor(dstd::UniquePtr<Cursor> in,
+                       dstd::Vector<dstd::String> names)
+        : in_(std::move(in)), all_(std::move(names)) {}
+
+    // `map` takes each old name to its new one.
+    RenamedNamesCursor(dstd::UniquePtr<Cursor> in,
+                       dstd::HashMap<dstd::String, dstd::String> map)
+        : in_(std::move(in)), map_(std::move(map)) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        return in_->next(max_rows);
+    }
+
+    bool try_next(std::int64_t max_rows, MorselResult& out) override {
+        return in_->try_next(max_rows, out);
+    }
+
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        dstd::Optional<dstd::Vector<dstd::String>> names = in_->out_names();
+        if (!names) return names;
+        if (!all_.empty()) return all_;
+        for (dstd::String& n : *names)
+            if (auto it = map_.find(n); it != map_.end()) n = it->second;
+        return names;
+    }
+
+    coro::CoroTask<bool> narrow(const Expr& predicate) override {
+        return in_->narrow(predicate);
+    }
+
+    std::uint64_t resident_bytes() const override {
+        return in_->resident_bytes();
+    }
+
+    coro::CoroTask<std::uint64_t> reclaim(std::uint64_t want) override {
+        return in_->reclaim(want);
+    }
+
+   private:
+    dstd::UniquePtr<Cursor> in_;
+    dstd::Vector<dstd::String> all_;
+    dstd::HashMap<dstd::String, dstd::String> map_;
 };
 
 // Renames the fields of the rest column, the last one; the plan columns are
@@ -571,6 +749,7 @@ class AlignCursor : public MapCursor<AlignCursor> {
         Morsel out;
         out.rows = m.rows;
         out.batch_index = m.batch_index;
+        out.numbered = m.numbered;
         out.ordering =
             m.ordering == Ordering::ByColumn ? Ordering::Unordered : m.ordering;
         const dstd::Vector<std::uint32_t>& ids = m.name_ids();
@@ -640,12 +819,15 @@ class WithColumnCursor : public MapCursor<WithColumnCursor> {
     // the ordered column itself invalidates the claim: the new values have no
     // known relation to it.
     MorselResult apply(Morsel&& m) {
-        auto evaluated = eval(expr_, column_ptrs(m.columns));
+        auto evaluated = m.columns.empty()
+                             ? eval_no_columns(expr_, m.rows)
+                             : eval(expr_, column_ptrs(m.columns));
         if (!evaluated) return evaluated.error();
         Series nc = std::move(*evaluated);
         Morsel out;
         out.rows = m.rows;
         out.batch_index = m.batch_index;
+        out.numbered = m.numbered;
         out.ordering = m.ordering;
         out.ordered_column = m.ordered_column;
         out.ordered_descending = m.ordered_descending;
@@ -682,17 +864,20 @@ class WithColumnCursor : public MapCursor<WithColumnCursor> {
 };
 
 // Emits the global row window [offset, offset+len); stops once len rows are out
-// (so head() short-circuits the scan).
+// (so head() short-circuits the scan). With `drain`, a mask step runs below it
+// and tells a mask of the wrong length only where its input ends, so the rows
+// after the window are read and dropped one morsel at a time, none kept.
 class SliceCursor : public Cursor {
    public:
     SliceCursor(dstd::UniquePtr<Cursor> in, std::int64_t offset,
-                std::int64_t len)
+                std::int64_t len, bool drain)
         : in_(std::move(in)),
           offset_(offset),
           len_(len),
           end_(len > std::numeric_limits<std::int64_t>::max() - offset
                    ? std::numeric_limits<std::int64_t>::max()
-                   : offset + len) {}
+                   : offset + len),
+          drain_(drain) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         while (emitted_ < len_) {
@@ -701,6 +886,11 @@ class SliceCursor : public Cursor {
             if (!m) co_return dstd::nullopt;
             MorselResult windowed = apply(*m);
             if (!windowed || *windowed) co_return windowed;
+        }
+        while (drain_ && in_) {
+            auto task = in_->next(max_rows);
+            auto m = co_await std::move(task).or_fail();
+            if (!m) in_.reset();
         }
         co_return dstd::nullopt;
     }
@@ -723,6 +913,15 @@ class SliceCursor : public Cursor {
                 return true;
             }
         }
+        while (drain_ && in_) {
+            MorselResult m;
+            if (!in_->try_next(max_rows, m)) return false;
+            if (!m) {
+                out = std::move(m);
+                return true;
+            }
+            if (!*m) in_.reset();
+        }
         out = dstd::Optional<Morsel>{};
         return true;
     }
@@ -738,25 +937,31 @@ class SliceCursor : public Cursor {
         if (!part) return part.error();
         emitted_ += w_end - w_start;
         // The window is full, so the input and any room it holds go now.
-        if (emitted_ >= len_) in_.reset();
+        if (emitted_ >= len_ && !drain_) in_.reset();
         return dstd::Optional<Morsel>(std::move(*part));
     }
 
     dstd::UniquePtr<Cursor> in_;
     std::int64_t offset_, len_, end_;
     std::int64_t seen_ = 0, emitted_ = 0;
+    bool drain_;
 };
 
 // Keeps the last n rows: consumes the input streaming, holding at most n rows
 // (plus one morsel) in a ring, then emits the tail once.
 class TailCursor : public Cursor {
    public:
-    TailCursor(dstd::UniquePtr<Cursor> in, std::int64_t n)
-        : in_(std::move(in)), n_(n) {}
+    TailCursor(dstd::UniquePtr<Cursor> in, std::int64_t n, bool drain)
+        : in_(std::move(in)), n_(n), drain_(drain) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         if (done_) co_return dstd::nullopt;
         if (n_ <= 0) {
+            while (drain_ && in_) {
+                auto task = in_->next(max_rows);
+                auto m = co_await std::move(task).or_fail();
+                if (!m) in_.reset();
+            }
             done_ = true;
             co_return dstd::nullopt;
         }
@@ -783,6 +988,15 @@ class TailCursor : public Cursor {
             return true;
         }
         if (n_ <= 0) {
+            while (drain_ && in_) {
+                MorselResult m;
+                if (!in_->try_next(max_rows, m)) return false;
+                if (!m) {
+                    out = std::move(m);
+                    return true;
+                }
+                if (!*m) in_.reset();
+            }
             done_ = true;
             out = dstd::Optional<Morsel>{};
             return true;
@@ -818,7 +1032,7 @@ class TailCursor : public Cursor {
         // Under the hard cap the join of the held rows is asked first: a
         // column not FLAT is made FLAT, then joined.
         memory::Reservation room;
-        if (memory::config().hard_cap != 0) {
+        if (memory::explicit_hard_cap() != 0) {
             constexpr std::size_t JOIN_COPIES = 2;
             std::size_t need = 0;
             for (const Morsel& m : buf_)
@@ -856,6 +1070,7 @@ class TailCursor : public Cursor {
 
     dstd::UniquePtr<Cursor> in_;
     std::int64_t n_;
+    bool drain_;
     bool done_ = false;
     dstd::Deque<Morsel> buf_;
     std::int64_t total_ = 0;
@@ -923,6 +1138,8 @@ class DropNullsCursor : public Cursor {
 
    private:
     dstd::Result<Morsel> drop_morsel(Morsel&& m) {
+        const std::int64_t batch_index = m.batch_index;
+        const bool numbered = m.numbered;
         DataFrame tmp;
         tmp.names.assign(m.columns.size(), dstd::SharedString());
         for (Series& c : m.columns) tmp.columns.push_back(std::move(c));
@@ -942,6 +1159,9 @@ class DropNullsCursor : public Cursor {
             r->names.pop_back();
         }
         Morsel out;
+        // Dropping rows keeps the ones that stay in their place.
+        out.batch_index = batch_index;
+        out.numbered = numbered;
         out.columns.reserve(r->columns.size());
         for (const Series& c : r->columns)
             out.columns.push_back(c.materialize());
@@ -985,6 +1205,7 @@ class FillNullCursor : public MapCursor<FillNullCursor> {
 
     Morsel apply(Morsel&& m) {
         const std::int64_t bi = m.batch_index;
+        const bool numbered = m.numbered;
         const Ordering ord = m.ordering;
         const std::int32_t ordered_column = m.ordered_column;
         const bool ordered_descending = m.ordered_descending;
@@ -1005,6 +1226,7 @@ class FillNullCursor : public MapCursor<FillNullCursor> {
                 std::move(fields.names), std::move(fields.columns), rows);
         }
         out.batch_index = bi;
+        out.numbered = numbered;
         out.ordering = ordered_col_changes ? Ordering::Unordered : ord;
         out.ordered_column = ordered_column;
         out.ordered_descending = ordered_descending;
@@ -1037,6 +1259,7 @@ class WithRowIndexCursor : public MapCursor<WithRowIndexCursor> {
         Morsel out;
         out.rows = m.rows;
         out.batch_index = m.batch_index;
+        out.numbered = m.numbered;
         out.ordering = Ordering::ByColumn;
         out.ordered_column = 0;
         out.ordered_descending = false;
@@ -1386,8 +1609,8 @@ class TopkCursor : public Cursor {
                                     sch_, dstd::Vector<dstd::String>{name_},
                                     dstd::Vector<bool>{largest_}, budget_);
                 if (!merged) co_return merged.error();
-                sorted_ =
-                    dstd::make_unique<SliceCursor>(std::move(*merged), 0, k_);
+                sorted_ = dstd::make_unique<SliceCursor>(std::move(*merged), 0,
+                                                         k_, false);
                 auto sorted_next = sorted_->next(max_rows);
                 co_return co_await std::move(sorted_next);
             }
@@ -1679,9 +1902,9 @@ class NodeCursor final : public Cursor {
 // text, and a struct cell also writes its marks and each field's length and
 // name.
 std::size_t row_key_bytes(const Morsel& m) {
-    constexpr std::size_t CELL_TEXT = 24;
-    constexpr std::size_t STRUCT_MARKS = 2;
     auto cell_bytes = [](auto& self, const Series& c) -> std::size_t {
+        constexpr std::size_t CELL_TEXT = 24;
+        constexpr std::size_t STRUCT_MARKS = 2;
         if (c.type() != TypeId::Struct) return CELL_TEXT;
         std::size_t bytes = STRUCT_MARKS;
         for (std::int64_t f = 0; f < c.num_children(); ++f)
@@ -1723,7 +1946,7 @@ class RowKeyCursor : public Cursor {
         // cannot take goes out in parts, and a part whose keys pass that size
         // ends early or asks for the rest.
         constexpr std::size_t KEY_COPIES = 3;
-        const bool capped = memory::config().hard_cap != 0;
+        const bool capped = memory::explicit_hard_cap() != 0;
         if (capped && key_bytes_ == UNKNOWN) key_bytes_ = row_key_bytes(held_);
         std::int64_t n = held_.rows - off_;
         memory::Reservation room;
@@ -2003,6 +2226,10 @@ class IsDupCursor : public Cursor {
                 return dstd::bits::add_sat(
                     spill::fold_bytes(st, m.rows, {}, {}, 0, 0),
                     dstd::bits::mul_sat(row_key_bytes(m), KEY_COPIES));
+            },
+            [](const Morsel&) { return 0.0; },
+            [](AggState&, const Morsel&, std::int64_t) -> dstd::Result<void> {
+                return {};
             });
         auto accumulated = co_await std::move(accumulating);
         if (!accumulated) co_return accumulated.error();
@@ -2096,12 +2323,19 @@ class IsDupCursor : public Cursor {
 class ToDummiesCursor : public Cursor {
    public:
     ToDummiesCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
-                    dstd::Vector<dstd::String> sch, dstd::String column)
+                    dstd::Vector<dstd::String> sch, dstd::String column,
+                    dstd::Span<const Field> fields)
         : first_(std::move(in)),
           spool_(budget / share::SPOOL),
           budget_(budget),
           sch_(std::move(sch)),
-          column_(std::move(column)) {}
+          column_(std::move(column)) {
+        for (const Field& f : fields)
+            if (f.name == column_) {
+                declared_ = f.type.id;
+                break;
+            }
+    }
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         if (!built_) {
@@ -2155,10 +2389,22 @@ class ToDummiesCursor : public Cursor {
     }
 
    private:
+    // The eager refusal of a column with no per-row value to key on.
+    dstd::Result<void> require_keyed(TypeId type) const {
+        if (is_orderable_type(type)) return {};
+        return invalid_argument<
+            "to_dummies: column '{}' has type '{}' with no per-row value to "
+            "key on">(column_, type_name(type));
+    }
+
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
         auto at = require_col(sch_, column_, "to_dummies");
         if (!at) co_return at.error();
         ci_ = *at;
+        if (declared_ != TypeId::Unknown) {
+            auto keyed = require_keyed(declared_);
+            if (!keyed) co_return keyed.error();
+        }
 
         dstd::HashSet<dstd::String> seen;
         dstd::Vector<Series> chunks;
@@ -2168,6 +2414,8 @@ class ToDummiesCursor : public Cursor {
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
             const Series& col = m->columns[static_cast<std::size_t>(ci_)];
+            auto keyed = require_keyed(col.type());
+            if (!keyed) co_return keyed.error();
             dstd::Vector<Series> one;
             one.push_back(col.share());
             dstd::Vector<std::int64_t> keep;
@@ -2188,9 +2436,10 @@ class ToDummiesCursor : public Cursor {
             if (!joined) co_return joined.error();
             uniq = joined->drop_nulls().unique().materialize();
         }
-        const std::int64_t d = uniq.length();
+        // No row gave a value: no column of dummies, as the eager frame.
+        const std::int64_t d = chunks.empty() ? 0 : uniq.length();
         dstd::Vector<Series> one;
-        one.push_back(uniq.share());
+        if (d > 0) one.push_back(uniq.share());
         for (std::int64_t u = 0; u < d; ++u)
             uniq_idx_.emplace(row_key(one, u, refusal), static_cast<int>(u));
         if (refusal.refused()) co_return refusal.error();
@@ -2218,6 +2467,7 @@ class ToDummiesCursor : public Cursor {
     dstd::String column_;
     bool built_ = false;
     int ci_ = 0;
+    TypeId declared_ = TypeId::Unknown;
     dstd::HashMap<dstd::String, int> uniq_idx_;
     dstd::Vector<dstd::String> produced_;
 };
@@ -2273,7 +2523,7 @@ class TakeCursor : public Cursor {
             if (local.empty()) continue;
             // Under the hard cap each piece's gather is asked first.
             memory::Reservation room;
-            if (memory::config().hard_cap != 0) {
+            if (memory::explicit_hard_cap() != 0) {
                 std::size_t need =
                     dstd::bits::mul_sat(local.size(), sizeof(std::int64_t));
                 for (const Series& c : m->columns)
@@ -2307,7 +2557,7 @@ class TakeCursor : public Cursor {
         // its take with the index of a nested column's child values, and the
         // row index.
         memory::Reservation out_room;
-        if (memory::config().hard_cap != 0) {
+        if (memory::explicit_hard_cap() != 0) {
             constexpr std::size_t ORDER_COPIES = 3;
             std::size_t need =
                 dstd::bits::mul_sat(back.size(), sizeof(std::int64_t));
@@ -2350,11 +2600,25 @@ class TakeCursor : public Cursor {
 // partition by partition, in no particular row order.
 // Whether `lf` can return columns beyond its schema: its source can, or a
 // plan it joins or concatenates can.
-bool can_carry_rest(const LazyFrame& lf);
+bool can_carry_rest(const LazyFrame& lf, bool from_source = true);
+bool data_named(const LazyFrame& lf);
+bool schema_is_empty(const LazyFrame& lf);
+
+// Whether a join adds columns of a right plan that names them only when it
+// runs (pivot, to_dummies): the plan schema has none of them.
+bool names_right_from_data(const LazyFrame& other, JoinHow how) {
+    return how != JoinHow::Semi && how != JoinHow::Anti &&
+           how != JoinHow::Nest && schema_is_empty(other);
+}
 
 // The plan `other` as a cursor whose morsels end in a rest column when
-// `rest`, and carry none when not.
-CursorResult concat_side(const LazyFrame& other, bool rest);
+// `rest`, and carry none when not. With `ordered` its scan hands the rows out
+// in order.
+CursorResult concat_side(const LazyFrame& other, bool rest, bool ordered);
+
+// The frames of plan `other`, with its scan handing the rows out in order.
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_ordered(
+    const LazyFrame& other, std::int64_t rows);
 
 // The right side's rest column while it passes through a join, apart from
 // the left one's.
@@ -2392,7 +2656,9 @@ class JoinCursor : public Cursor {
                dstd::Vector<dstd::String> left_on,
                dstd::Vector<dstd::String> right_on, JoinHow how,
                dstd::String suffix, std::uint64_t budget, bool nulls_equal,
-               bool suffix_extras)
+               bool suffix_extras,
+               dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held = {},
+               bool ordered_right = false)
         : in_(std::move(in)),
           sch_(std::move(sch)),
           left_fields_(std::move(left_fields)),
@@ -2407,7 +2673,9 @@ class JoinCursor : public Cursor {
           right_rest_(has_rest(sch_) && how_ != JoinHow::Semi &&
                       how_ != JoinHow::Anti && how_ != JoinHow::Nest &&
                       can_carry_rest(other_)),
-          suffix_extras_(suffix_extras) {}
+          suffix_extras_(suffix_extras),
+          left_held_(std::move(left_held)),
+          ordered_right_(ordered_right) {}
 
     std::uint64_t resident_bytes() const override {
         return governor_.reserved();
@@ -2439,6 +2707,13 @@ class JoinCursor : public Cursor {
             auto taken = feed_.try_take(gov_.rows(max_rows));
             if (!taken) co_return taken.error();
             Morsel part = std::move(*taken);
+            const std::int64_t part_rows = part.rows;
+            const bool part_numbered = part.numbered;
+            const std::int64_t part_id = part.row_id();
+            if (part_numbered)
+                left_end_ = std::max(left_end_, part_id + part_rows);
+            else
+                left_numbered_ = false;
             DataFrame left = frame_of(std::move(part.columns), sch_names_);
             if (templates_.empty())
                 for (const Series& c : left.columns)
@@ -2446,9 +2721,18 @@ class JoinCursor : public Cursor {
             auto probed = join_->probe(left);
             if (!probed) co_return probed.error();
             DataFrame out = std::move(*probed);
-            gov_.observe(part.rows, out.num_rows(),
+            gov_.observe(part_rows, out.num_rows(),
                          spill::columns_bytes(flat_columns(out)));
-            if (out.num_rows() > 0) co_return finish_morsel(std::move(out));
+            if (out.num_rows() > 0) {
+                const bool keeps_place =
+                    part_numbered && out.num_rows() <= part_rows;
+                auto done = finish_morsel(std::move(out));
+                // The rows come out in the order of the left rows, so within
+                // the id range of the left part. A part that grows past its
+                // range would meet the ids of the next one, so it keeps none.
+                if (done && *done && keeps_place) (*done)->set_row_id(part_id);
+                co_return done;
+            }
         }
         if (!flushed_) {
             flushed_ = true;
@@ -2461,6 +2745,8 @@ class JoinCursor : public Cursor {
             if (rest.num_rows() > 0) {
                 auto done = finish_morsel(std::move(rest));
                 if (!done) co_return done.error();
+                // Right rows with no left match come after every left row.
+                if (left_numbered_) (**done).set_row_id(left_end_);
                 flush_.set(std::move(**done));
             }
         }
@@ -2473,12 +2759,17 @@ class JoinCursor : public Cursor {
     // the budget.
     // The right plan's frames. With a right rest column they keep it, as
     // RIGHT_REST_COLUMN, so every frame has the same columns.
+    // With `ordered_right_`, a slice after the join takes rows by their place,
+    // so the right scan hands them out in order too.
     coro::AsyncGenerator<dstd::Result<DataFrame>> right_frames(
         std::int64_t max_rows) const {
-        if (!right_rest_) return other_.stream(max_rows);
+        if (!right_rest_) {
+            return ordered_right_ ? stream_ordered(other_, max_rows)
+                                  : other_.stream(max_rows);
+        }
         dstd::Vector<dstd::String> names = other_.schema();
         names.emplace_back(RIGHT_REST_COLUMN);
-        auto side = concat_side(other_, true);
+        auto side = concat_side(other_, true, ordered_right_);
         if (!side) return failed_stream(side.error());
         return named_frames(std::move(*side), dstd::make_shared_strings(names),
                             max_rows);
@@ -2506,14 +2797,28 @@ class JoinCursor : public Cursor {
             static_cast<std::size_t>(column_index_of(f.names, REST_COLUMN));
         DataFrame fields = rest_fields(f.columns[l], &names_);
         const dstd::String sfx = suffix_.empty() ? "_right" : suffix_;
+        // The fields that come from the right side take their names from the
+        // left side only, so one right field never renames another.
+        const std::size_t left_fields = fields.names.size();
+        auto in_left_fields = [&](dstd::StringView n) {
+            for (std::size_t k = 0; k < left_fields; ++k)
+                if (fields.names[k].view() == n) return true;
+            return false;
+        };
         auto taken = [&](dstd::StringView n) {
-            return column_index_of(f.names, n) >= 0 ||
-                   column_index_of(fields.names, n) >= 0;
+            return column_index_of(f.names, n) >= 0 || in_left_fields(n);
         };
         for (std::size_t i = 0; i < right.names.size(); ++i) {
             dstd::String name{right.names[i].view()};
-            if (suffix_extras_ ||
-                std::find(sch_.begin(), sch_.end(), name) != sch_.end())
+            // Where the left source lists its columns, a right field takes
+            // the suffix when the left side holds its name, as it does on an
+            // indexed scan; else any batch may hold one of that name.
+            const bool held =
+                left_held_ ? std::find(left_held_->begin(), left_held_->end(),
+                                       name) != left_held_->end() ||
+                                 in_left_fields(name)
+                           : suffix_extras_;
+            if (held || std::find(sch_.begin(), sch_.end(), name) != sch_.end())
                 name += sfx;
             if (taken(name))
                 return invalid_argument<
@@ -2548,7 +2853,7 @@ class JoinCursor : public Cursor {
             auto crossing = build_cross(max_rows);
             co_return co_await std::move(crossing);
         }
-        if (!right_rest_ &&
+        if (!right_rest_ && !ordered_right_ &&
             (budget_ == memory::NO_SPILL_BUDGET || how_ == JoinHow::Cross)) {
             auto collecting = other_.collect();
             DataFrame right = co_await std::move(collecting).or_fail();
@@ -2895,6 +3200,9 @@ class JoinCursor : public Cursor {
     Governor governor_{"join"};
     MorselFeed feed_;
     ResultChunks flush_;
+    // The end of the left row ids, and whether every left part had one.
+    std::int64_t left_end_ = 0;
+    bool left_numbered_ = true;
     // A cross join whose right side is spooled.
     bool cross_ = false;
     dstd::UniquePtr<spill::Spool> cross_right_;
@@ -2910,6 +3218,9 @@ class JoinCursor : public Cursor {
     bool started_ = false;
     bool right_rest_;
     bool suffix_extras_;
+    // The columns the left rows can hold, when the source listed them.
+    dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held_;
+    bool ordered_right_;
 };
 
 // Vertical concatenation: every morsel of the left plan, then every morsel
@@ -2917,8 +3228,12 @@ class JoinCursor : public Cursor {
 // share a schema (checked when the op is built), so morsels pass through.
 class ConcatCursor : public Cursor {
    public:
-    ConcatCursor(dstd::UniquePtr<Cursor> in, LazyFrame other, bool rest)
-        : in_(std::move(in)), other_(std::move(other)), rest_(rest) {}
+    ConcatCursor(dstd::UniquePtr<Cursor> in, LazyFrame other, bool rest,
+                 bool ordered)
+        : in_(std::move(in)),
+          other_(std::move(other)),
+          rest_(rest),
+          ordered_(ordered) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         if (in_) {
@@ -2926,10 +3241,12 @@ class ConcatCursor : public Cursor {
             auto m = co_await std::move(task).or_fail();
             if (m) {
                 m->ordering = Ordering::Unordered;
+                number(*m, left_seen_, 0);
                 co_return MorselResult(std::move(m));
             }
             in_.reset();
-            auto side = concat_side(other_, rest_);
+            left_end_ = end_;
+            auto side = concat_side(other_, rest_, ordered_);
             if (!side) co_return side.error();
             right_ = std::move(*side);
         }
@@ -2941,14 +3258,29 @@ class ConcatCursor : public Cursor {
             co_return MorselResult(dstd::nullopt);
         }
         m->ordering = Ordering::Unordered;
+        number(*m, right_seen_, left_end_);
         co_return MorselResult(std::move(m));
     }
 
    private:
+    // Each side numbers its rows from 0, so the right side's row ids move
+    // past every row id of the left side.
+    void number(Morsel& m, std::int64_t& seen, std::int64_t base) {
+        if (!m.numbered) m.set_row_id(seen);
+        seen += m.rows;
+        m.set_row_id(m.row_id() + base);
+        end_ = std::max(end_, m.row_id() + m.rows);
+    }
+
     dstd::UniquePtr<Cursor> in_;
     LazyFrame other_;
     bool rest_;
+    bool ordered_;
     dstd::UniquePtr<Cursor> right_;
+    std::int64_t left_seen_ = 0;
+    std::int64_t right_seen_ = 0;
+    std::int64_t left_end_ = 0;
+    std::int64_t end_ = 0;
 };
 
 // Every morsel of `in`, unchanged, shown to a tap on the way; the tap's end
@@ -3121,8 +3453,24 @@ struct DropNansOp {};
 struct FillNanOp {
     dftu_scalar value;
 };
+// An op that runs once its input is a frame: it makes the plan of its
+// result from that frame (see run_first). `names` are the columns of its
+// output when they are known before it runs, else none.
+struct DeferredOp {
+    dstd::String label;
+    dstd::SharedPtr<PlanBuilder> build;
+    dstd::Vector<dstd::String> names;
+    // The op as a function of the frame, in place of `build`: it needs that
+    // frame whole, so it is the first waiting op of its round.
+    dstd::SharedPtr<FrameStep> step = nullptr;
+};
 struct WithRowIndexOp {
     dstd::String name;
+};
+// Moves the columns `names` to the front, in their order; every other column
+// follows in its order, the rest column's fields among them.
+struct FrontOp {
+    dstd::Vector<dstd::String> names;
 };
 struct NullCountOp {};
 struct ExplodeOp {
@@ -3173,6 +3521,10 @@ struct SortByOp {
 };
 struct UniqueOp {
     dstd::Vector<dstd::String> subset;
+    // With no subset, the columns the rows are not compared on (the index
+    // columns of a drop_duplicates); every other column is, the columns a scan
+    // returns beyond its schema among them.
+    dstd::Vector<dstd::String> skip;
 };
 struct SampleOp {
     std::int64_t n;
@@ -3201,6 +3553,9 @@ struct PivotOp {
 };
 struct ToDummiesOp {
     dstd::String column;
+    // The fields of the input, for typed output when no row reaches the op;
+    // empty when the plan does not list every column of its input.
+    dstd::Vector<Field> fields;
 };
 struct DescribeOp {};
 struct ReverseOp {};
@@ -3223,10 +3578,53 @@ struct JoinOp {
     dstd::String suffix;
     dstd::Vector<Field> left_fields;
     bool nulls_equal = false;
+    // What `other` is, read once when it is set, so that a right-nested chain
+    // of joins reads each plan once and not once per level above it: the
+    // fields of its output, whether it names columns by its data, and whether
+    // it can return columns beyond its schema.
+    dstd::Vector<Field> right_fields;
+    bool right_named = false;
+    bool right_rest = false;
 };
+
+// Reads what `join` keeps of its right plan.
+void read_right(JoinOp& join) {
+    join.right_fields = join.other.output_schema().fields;
+    join.right_named = data_named(join.other);
+    join.right_rest = can_carry_rest(join.other);
+}
+
+void set_right(JoinOp& join, LazyFrame other) {
+    join.other = std::move(other);
+    read_right(join);
+}
+
 struct ConcatOp {
     LazyFrame other;
+    // What `other` is, read once when it is set, as in JoinOp: whether it
+    // names columns by its data, and whether it can return columns beyond its
+    // schema. A plan that concatenates itself level on level reads each level
+    // once, not once per path to it.
+    bool other_named = false;
+    bool other_rest = false;
 };
+
+void read_other(ConcatOp& concat) {
+    concat.other_named = data_named(concat.other);
+    concat.other_rest = can_carry_rest(concat.other);
+}
+
+void set_other(ConcatOp& concat, LazyFrame other) {
+    concat.other = std::move(other);
+    read_other(concat);
+}
+
+ConcatOp make_concat(LazyFrame other) {
+    ConcatOp concat{std::move(other)};
+    read_other(concat);
+    return concat;
+}
+
 struct TapOp {
     dstd::SharedPtr<const detail::Tap> tap;
 };
@@ -3276,7 +3674,8 @@ class LazyOp {
                   GroupByOp, SortByOp, UniqueOp, SampleOp, HeadByOp, IsDupOp,
                   GroupByDynamicOp, PivotOp, ToDummiesOp, DescribeOp, ReverseOp,
                   TakeOp, FilterMaskOp, SortByMultiOp, JoinOp, ConcatOp,
-                  UnnestOp, FrameOp, NodeOp, TapOp, DropNansOp, FillNanOp>
+                  UnnestOp, FrameOp, NodeOp, TapOp, DropNansOp, FillNanOp,
+                  DeferredOp, FrontOp>
         node;
 };
 
@@ -3294,6 +3693,7 @@ struct PlanAccess {
         const LazyFrame& lf) {
         return lf.index_;
     }
+    static const PlanFlags& flags(const LazyFrame& lf) { return lf.flags_; }
     static const Source& source(const LazyFrame& lf) { return *lf.source_; }
     static const dstd::SharedPtr<const Source>& source_ptr(
         const LazyFrame& lf) {
@@ -3310,9 +3710,17 @@ struct PlanAccess {
         const LazyFrame& lf) {
         return lf.run_counters_;
     }
+    static LazyFrame with_op(const LazyFrame& lf, LazyOp op) {
+        return lf.with_op(std::move(op));
+    }
     static LazyFrame with_run(LazyFrame lf,
                               dstd::SharedPtr<RunCounters> counters) {
         lf.run_counters_ = std::move(counters);
+        return lf;
+    }
+    static LazyFrame with_index_decl(LazyFrame lf,
+                                     dstd::SharedPtr<const IndexDecl> index) {
+        lf.index_ = std::move(index);
         return lf;
     }
     static LazyFrame make(dstd::SharedPtr<const Source> source,
@@ -3321,6 +3729,11 @@ struct PlanAccess {
                           dstd::SharedPtr<const IndexDecl> index = nullptr) {
         return LazyFrame(std::move(source), std::move(ops), memory_budget,
                          nullptr, std::move(index));
+    }
+    static LazyFrame with_source_budget(LazyFrame lf, std::uint64_t budget) {
+        if (auto held = lf.source_->with_memory_budget(budget))
+            lf.source_ = std::move(held);
+        return lf;
     }
     static LazyFrame failed(const LazyFrame& lf, dstd::Error error) {
         return lf.failed(std::move(error));
@@ -3465,21 +3878,53 @@ dstd::Vector<dstd::String> without_rest(dstd::Vector<dstd::String> names) {
     return names;
 }
 
+// `items` with those `names` name first, in the order of `names`; the others
+// follow in their order. A name no item has is skipped.
+template <class Item, class NameOf>
+void move_front(dstd::Vector<Item>& items, dstd::Span<const dstd::String> names,
+                NameOf name_of) {
+    std::size_t at = 0;
+    for (const dstd::String& want : names) {
+        const auto from =
+            std::find_if(items.begin() + static_cast<std::ptrdiff_t>(at),
+                         items.end(), [&](const Item& item) {
+                             return dstd::StringView(name_of(item)) ==
+                                    dstd::StringView(want);
+                         });
+        if (from == items.end()) continue;
+        std::rotate(items.begin() + static_cast<std::ptrdiff_t>(at), from,
+                    from + 1);
+        ++at;
+    }
+}
+
+dstd::StringView string_name(dstd::StringView name) { return name; }
+const dstd::String& field_name(const Field& field) { return field.name; }
+
+template <class T, class... Ts>
+concept OneOf = (std::is_same_v<T, Ts> || ...);
+
 // The ops that leave the frame's columns, its types and its index as they are.
-// Each of the three visitors below answers them with its own input, so the
-// seven are named here once instead of in every visitor.
+// The visitors below answer them with their own input, so the seven are named
+// here once instead of in every visitor.
 template <class T>
-concept FormPassthrough =
-    std::is_same_v<T, FilterOp> || std::is_same_v<T, SliceOp> ||
-    std::is_same_v<T, TailOp> || std::is_same_v<T, DropNullsOp> ||
-    std::is_same_v<T, FillNullOp> || std::is_same_v<T, DropNansOp> ||
-    std::is_same_v<T, FillNanOp>;
+concept FormPassthrough = OneOf<T, FilterOp, SliceOp, TailOp, DropNullsOp,
+                                FillNullOp, DropNansOp, FillNanOp>;
+
+// The ops that pick, order or repeat rows: the column names and the index stay,
+// but a type may change (an explode gives the type of the elements).
+template <class T>
+concept RowsOnly =
+    OneOf<T, ExplodeOp, TopkOp, SortByOp, SortByMultiOp, UniqueOp, SampleOp,
+          HeadByOp, ReverseOp, TakeOp, FilterMaskOp, TapOp>;
 
 dstd::Vector<dstd::String> out_schema(const LazyOp& op,
                                       dstd::Vector<dstd::String> in) {
     return std::visit(
         Overloaded{
             [&](const FormPassthrough auto&) { return in; },
+            [&](const RowsOnly auto&) { return in; },
+            [&](const OneOf<NullCountOp, ConcatOp> auto&) { return in; },
             [&](const SelectOp& o) { return without_rest(o.names); },
             [&](const RenameOp& o) { return o.names; },
             [&](const DropOp& o) {
@@ -3498,9 +3943,6 @@ dstd::Vector<dstd::String> out_schema(const LazyOp& op,
                 in.insert(in.begin(), o.name);
                 return in;
             },
-            [&](const NullCountOp&) { return in; },
-            [&](const ExplodeOp&) { return in; },
-            [&](const TopkOp&) { return in; },
             [&](const UnpivotOp& o) {
                 dstd::Vector<dstd::String> s = o.id_vars;
                 s.push_back("variable");
@@ -3515,10 +3957,6 @@ dstd::Vector<dstd::String> out_schema(const LazyOp& op,
                 for (const GroupAgg& a : o.aggs) s.push_back(a.out);
                 return s;
             },
-            [&](const SortByOp&) { return in; },
-            [&](const UniqueOp&) { return in; },
-            [&](const SampleOp&) { return in; },
-            [&](const HeadByOp&) { return in; },
             [&](const IsDupOp& o) {
                 return dstd::Vector<dstd::String>{o.unique ? "is_unique"
                                                            : "is_duplicated"};
@@ -3533,18 +3971,19 @@ dstd::Vector<dstd::String> out_schema(const LazyOp& op,
             [&](const PivotOp&) { return dstd::Vector<dstd::String>{}; },
             [&](const ToDummiesOp&) { return dstd::Vector<dstd::String>{}; },
             [&](const DescribeOp&) { return dstd::Vector<dstd::String>{}; },
-            [&](const ReverseOp&) { return in; },
-            [&](const TakeOp&) { return in; },
-            [&](const FilterMaskOp&) { return in; },
-            [&](const SortByMultiOp&) { return in; },
+            [&](const FrontOp& o) {
+                move_front(in, o.names, string_name);
+                return in;
+            },
             [&](const JoinOp& o) {
+                dstd::Vector<dstd::String> right;
+                right.reserve(o.right_fields.size());
+                for (const Field& f : o.right_fields) right.push_back(f.name);
                 auto joined = join_out_names<dstd::String>(
-                    in, o.other.schema(), o.left_on, o.right_on, o.how,
-                    o.suffix);
+                    in, right, o.left_on, o.right_on, o.how, o.suffix);
                 return joined ? std::move(*joined) : in;
             },
-            [&](const ConcatOp&) { return in; },
-            [&](const TapOp&) { return in; },
+            [&](const DeferredOp& o) { return o.names; },
             [&](const UnnestOp& o) { return o.out_names; },
             [&](const FrameOp& o) { return o.out_names; },
             [&](const NodeOp& o) {
@@ -3574,6 +4013,14 @@ IndexList index_present(IndexList index,
 
 IndexList plan_index(const LazyFrame& lf);
 
+// The name of a frame op without its "dftu.frame." prefix, which is how the
+// index rules and the native twins name it; null when it has none.
+dstd::StringView frame_op_base(dstd::StringView name) {
+    constexpr dstd::StringView PREFIX = "dftu.frame.";
+    return name.starts_with(PREFIX) ? name.substr(PREFIX.size())
+                                    : dstd::StringView();
+}
+
 // The index after `op` runs on a plan whose index is `index` and whose columns
 // are `in`: the rules of frame_op_index_rules.def, as the eager ops apply
 // them. `out` is the output columns (empty when only the run knows them).
@@ -3586,18 +4033,8 @@ IndexList index_through(const LazyOp& op, IndexList index,
     return std::visit(
         Overloaded{
             [&](const FormPassthrough auto&) { return index; },
-            [&](const WithColumnOp&) { return index; },
-            [&](const ExplodeOp&) { return index; },
-            [&](const TopkOp&) { return index; },
-            [&](const SortByOp&) { return index; },
-            [&](const SortByMultiOp&) { return index; },
-            [&](const UniqueOp&) { return index; },
-            [&](const SampleOp&) { return index; },
-            [&](const HeadByOp&) { return index; },
-            [&](const ReverseOp&) { return index; },
-            [&](const TakeOp&) { return index; },
-            [&](const FilterMaskOp&) { return index; },
-            [&](const TapOp&) { return index; },
+            [&](const RowsOnly auto&) { return index; },
+            [&](const OneOf<WithColumnOp, FrontOp> auto&) { return index; },
             [&](const SelectOp& o) { return index_present(index, o.names); },
             [&](const DropOp& o) {
                 return dropped_names(std::move(index), o.names);
@@ -3632,11 +4069,6 @@ IndexList index_through(const LazyOp& op, IndexList index,
                         }
                 return index;
             },
-            [&](const WithRowIndexOp&) { return IndexList{}; },
-            [&](const NullCountOp&) { return IndexList{}; },
-            [&](const IsDupOp&) { return IndexList{}; },
-            [&](const DescribeOp&) { return IndexList{}; },
-            [&](const UnpivotOp&) { return IndexList{}; },
             [&](const GroupByOp& o) { return keys_only(o.keys); },
             [&](const GroupByDynamicOp& o) {
                 return keys_only(
@@ -3659,10 +4091,15 @@ IndexList index_through(const LazyOp& op, IndexList index,
                            : IndexList{};
             },
             [&](const FrameOp& o) {
-                const dstd::Optional<IndexRule> rule = index_rule_of(o.name);
+                const dstd::Optional<IndexRule> rule =
+                    index_rule_of(frame_op_base(o.name));
                 return rule && *rule == IndexRule::Keep
                            ? index_present(index, o.out_names)
                            : IndexList{};
+            },
+            [&](const OneOf<WithRowIndexOp, NullCountOp, IsDupOp, DescribeOp,
+                            UnpivotOp, DeferredOp> auto&) {
+                return IndexList{};
             },
             [&](const NodeOp&) { return index_present(index, out); }},
         op.node);
@@ -3800,96 +4237,57 @@ DataType unpivot_value_type(const Schema& in,
     return scalar(TypeId::Unknown);
 }
 
-// The column a `dftu.frame.column_op` writes where the kernel changes its
-// type, as the kernel types it: numpy's result type for floordiv, mod and pow,
-// Float64 (or a Float32 or Float16 column's own type) for pct_change, the
-// 64-bit type of the column's sign for a running sum or product (Int64 for a
-// Bool one) and the column's difference type, or a Duration for a temporal
-// one, for a diff.
-static dstd::Optional<Field> column_op_field(const FrameOp& o,
-                                             const Schema& in) {
-    if (o.name != "dftu.frame.column_op" || !o.args ||
-        o.args->strings_at(1).empty() || o.args->strings_at(2).empty())
-        return dstd::nullopt;
-    const dstd::String& op = o.args->strings_at(2).front();
-    if (op == "dftu.series.pct_change") {
-        const dstd::String& name = o.args->strings_at(1).front();
-        const Field* f = find_field(in, name);
-        const bool narrow = f && (f->type.id == TypeId::Float32 ||
-                                  f->type.id == TypeId::Float16);
-        return Field{name, scalar(narrow ? f->type.id : TypeId::Float64), true};
-    }
-    // A Bool column's running max or min stays Bool, so only its sum and
-    // product are here.
-    if (op == "dftu.series.cumsum" || op == "dftu.series.cum_prod") {
-        const dstd::String& name = o.args->strings_at(1).front();
-        const Field* f = find_field(in, name);
-        if (!f) return dstd::nullopt;
-        if (f->type.id == TypeId::Bool)
-            return Field{name, scalar(TypeId::Int64), true};
-        const TypeId to = running_type(f->type.id);
-        if (to == f->type.id) return dstd::nullopt;
-        return Field{name, scalar(to), true};
-    }
-    if (op == "dftu.series.diff") {
-        const dstd::String& name = o.args->strings_at(1).front();
-        const Field* f = find_field(in, name);
-        if (!f) return dstd::nullopt;
-        if (is_temporal_type(f->type.id))
-            return Field{
-                name,
-                duration_of(date_diff_unit(f->type.id, f->type.time_unit())),
-                true};
-        const TypeId to = diff_type(f->type.id);
-        if (to == f->type.id) return dstd::nullopt;
-        return Field{name, scalar(to), true};
-    }
-    const bool binary = op == "dftu.series.floordiv" ||
-                        op == "dftu.series.mod" || op == "dftu.series.pow";
-    const bool with_scalar = op == "dftu.series.floordiv_scalar" ||
-                             op == "dftu.series.mod_scalar" ||
-                             op == "dftu.series.pow_scalar";
-    if (!binary && !with_scalar) return dstd::nullopt;
-    const dstd::String& name = o.args->strings_at(1).front();
-    const Field* f = find_field(in, name);
-    if (!f) return dstd::nullopt;
-    const auto operand = [](TypeId t) {
-        return t == TypeId::Bool || is_float_id(t) || is_signed_int_id(t) ||
-               is_unsigned_int_id(t) || t == TypeId::Decimal128 ||
-               t == TypeId::Decimal256;
-    };
-    const TypeId a = f->type.id;
-    TypeId out = TypeId::Unknown;
-    if (binary) {
-        const dstd::Vector<dstd::String>& second = o.args->strings_at(3);
-        const Field* g =
-            second.empty() ? nullptr : find_field(in, second.front());
-        if (g && operand(a) && operand(g->type.id)) {
-            out = numpy_result_type(a, g->type.id);
-            if (out == TypeId::Bool) out = TypeId::Int8;
-        }
-    } else if (const std::int32_t kind = o.args->scalar_at(4).kind;
-               operand(a) &&
-               (kind == DFTU_SCALAR_TAG_F64 || kind == DFTU_SCALAR_TAG_I64 ||
-                kind == DFTU_SCALAR_TAG_U64)) {
-        const TypeId col = numpy_result_type(a, a);
-        out = kind == DFTU_SCALAR_TAG_F64
-                  ? (is_float_id(col) ? col : TypeId::Float64)
-              : col == TypeId::Bool ? TypeId::Int64
-                                    : col;
-    }
-    if (out == TypeId::Unknown) return dstd::nullopt;
-    return Field{name, scalar(out), true};
+// The last field of `name`: the column that a column op reads and writes when
+// a frame has two of one name.
+const Field* find_last_field(const Schema& s, dstd::StringView name) {
+    for (std::size_t i = s.fields.size(); i-- > 0;)
+        if (s.fields[i].name == name) return &s.fields[i];
+    return nullptr;
 }
 
-Schema out_types(const LazyOp& op, Schema in) {
+// The name of the column a `dftu.frame.column_op` writes, or null for a frame
+// op that is not a column op.
+static const dstd::String* column_op_name(const FrameOp& o) {
+    if (o.name != COLUMN_OP || !o.args || o.args->strings_at(1).empty() ||
+        o.args->strings_at(2).empty() || o.args->strings_at(3).empty() ||
+        o.args->strings_at(6).empty())
+        return nullptr;
+    return &o.args->strings_at(1).front();
+}
+
+// The type of the column that column op `o` writes, by the rule of its op (see
+// column_op_type): no op runs to find the type, so a user or plugin op gives an
+// Unknown column and the plan waits until it runs. The op reads and writes the
+// last column of its name.
+static DataType column_op_result(const FrameOp& o, const Schema& in,
+                                 dstd::StringView name) {
+    const dstd::String& second = o.args->strings_at(3).front();
+    const Field* first = find_last_field(in, name);
+    if (!first || first->type.id == TypeId::Unknown)
+        return scalar(TypeId::Unknown);
+    const Field* other = second.empty() ? nullptr
+                         : dstd::StringView{second} == name
+                             ? first
+                             : find_last_field(in, second);
+    const DataType* other_type =
+        other && other->type.id != TypeId::Unknown ? &other->type : nullptr;
+    dstd::Optional<DataType> type =
+        column_op_type(o.args->strings_at(2).front(), first->type, other_type,
+                       o.args->scalar_at(4), o.args->scalar_at(5),
+                       o.args->strings_at(6).front());
+    return type ? std::move(*type) : scalar(TypeId::Unknown);
+}
+
+// `types` is scratch for the column types an expression reads: a walk over
+// many ops hands one vector to each, so a deep plan allocates it once.
+Schema out_types(const LazyOp& op, Schema in, dstd::Vector<DataType>& types) {
     return std::visit(
         Overloaded{
             // None of these ops change a field's type. fill_null among them:
             // dftu_series_fillna runs only on a numeric-dispatchable column
             // (Int8-64/Uint8-64/Float32/64, none with nested parameters) and
             // leaves every other column untouched.
-            [&](const FormPassthrough auto&) { return in; },
+            [&](const FormPassthrough auto&) { return std::move(in); },
             [&](const SelectOp& o) {
                 Schema out;
                 out.fields.reserve(o.names.size());
@@ -3919,7 +4317,7 @@ Schema out_types(const LazyOp& op, Schema in) {
                                              f.name) != o.names.end();
                         }),
                     in.fields.end());
-                return in;
+                return std::move(in);
             },
             [&](const RenameColumnsOp& o) {
                 dstd::Vector<dstd::String> names;
@@ -3929,10 +4327,10 @@ Schema out_types(const LazyOp& op, Schema in) {
                                               rename_map(o.from, o.to));
                 for (std::size_t i = 0; i < names.size(); ++i)
                     in.fields[i].name = std::move(names[i]);
-                return in;
+                return std::move(in);
             },
             [&](const WithColumnOp& o) {
-                dstd::Vector<DataType> types;
+                types.clear();
                 types.reserve(in.fields.size());
                 for (const Field& f : in.fields) types.push_back(f.type);
                 auto inferred = infer_type(o.expr, types);
@@ -3945,16 +4343,16 @@ Schema out_types(const LazyOp& op, Schema in) {
                     it->type = t;
                 else
                     in.fields.push_back(Field{o.name, t, true});
-                return in;
+                return std::move(in);
             },
             [&](const WithRowIndexOp& o) {
                 in.fields.insert(in.fields.begin(),
                                  Field{o.name, scalar(TypeId::Int64), true});
-                return in;
+                return std::move(in);
             },
             [&](const NullCountOp&) {
                 for (Field& f : in.fields) f.type = scalar(TypeId::Int64);
-                return in;
+                return std::move(in);
             },
             [&](const ExplodeOp& o) {
                 for (Field& f : in.fields) {
@@ -3966,9 +4364,9 @@ Schema out_types(const LazyOp& op, Schema in) {
                                  ? f.type.fields.front().type
                                  : scalar(TypeId::Unknown);
                 }
-                return in;
+                return std::move(in);
             },
-            [&](const TopkOp&) { return in; },
+            [&](const TopkOp&) { return std::move(in); },
             [&](const UnpivotOp& o) {
                 Schema out;
                 for (const dstd::String& name : o.id_vars) {
@@ -3994,10 +4392,10 @@ Schema out_types(const LazyOp& op, Schema in) {
                 out.fields.insert(out.fields.end(), aggf.begin(), aggf.end());
                 return out;
             },
-            [&](const SortByOp&) { return in; },
-            [&](const UniqueOp&) { return in; },
-            [&](const SampleOp&) { return in; },
-            [&](const HeadByOp&) { return in; },
+            [&](const SortByOp&) { return std::move(in); },
+            [&](const UniqueOp&) { return std::move(in); },
+            [&](const SampleOp&) { return std::move(in); },
+            [&](const HeadByOp&) { return std::move(in); },
             [&](const IsDupOp& o) {
                 return Schema{{Field{o.unique ? "is_unique" : "is_duplicated",
                                      scalar(TypeId::Bool), true}}};
@@ -4015,21 +4413,25 @@ Schema out_types(const LazyOp& op, Schema in) {
             [&](const PivotOp&) { return Schema{}; },
             [&](const ToDummiesOp&) { return Schema{}; },
             [&](const DescribeOp&) { return Schema{}; },
-            [&](const ReverseOp&) { return in; },
-            [&](const TakeOp&) { return in; },
-            [&](const FilterMaskOp&) { return in; },
-            [&](const SortByMultiOp&) { return in; },
+            [&](const ReverseOp&) { return std::move(in); },
+            [&](const TakeOp&) { return std::move(in); },
+            [&](const FilterMaskOp&) { return std::move(in); },
+            [&](const FrontOp& o) {
+                move_front(in.fields, o.names, field_name);
+                return std::move(in);
+            },
+            [&](const SortByMultiOp&) { return std::move(in); },
             [&](const JoinOp& o) {
                 Schema out;
                 auto joined =
-                    join_out_fields(in.fields, o.other.output_schema().fields,
-                                    o.left_on, o.right_on, o.how, o.suffix);
-                if (!joined) return in;
+                    join_out_fields(in.fields, o.right_fields, o.left_on,
+                                    o.right_on, o.how, o.suffix);
+                if (!joined) return std::move(in);
                 out.fields = std::move(*joined);
                 return out;
             },
-            [&](const ConcatOp&) { return in; },
-            [&](const TapOp&) { return in; },
+            [&](const ConcatOp&) { return std::move(in); },
+            [&](const TapOp&) { return std::move(in); },
             [&](const UnnestOp& o) {
                 Schema out;
                 for (const Field& f : in.fields) {
@@ -4057,108 +4459,140 @@ Schema out_types(const LazyOp& op, Schema in) {
             },
             [&](const FrameOp& o) {
                 Schema out;
-                const dstd::Optional<Field> arith = column_op_field(o, in);
+                out.fields.reserve(o.out_names.size());
+                const dstd::String* column = nullptr;
+                std::size_t written = o.out_names.size();
+                bool column_known = false;
                 for (std::size_t i = 0; i < o.out_names.size(); ++i) {
                     const dstd::String& name = o.out_names[i];
                     if (i < o.out_types.size()) {
                         out.fields.push_back(Field{name, o.out_types[i], true});
                         continue;
                     }
-                    if (arith && arith->name == name) {
-                        out.fields.push_back(*arith);
+                    if (!column_known) {
+                        column = column_op_name(o);
+                        column_known = true;
+                        if (column)
+                            for (std::size_t j = o.out_names.size(); j-- > 0;)
+                                if (o.out_names[j] == *column) {
+                                    written = j;
+                                    break;
+                                }
+                    }
+                    if (column && i == written) {
+                        out.fields.push_back(Field{
+                            name, column_op_result(o, in, *column), true});
                         continue;
                     }
-                    const Field* f = find_field(in, name);
+                    const Field* f =
+                        i < in.fields.size() && in.fields[i].name == name
+                            ? &in.fields[i]
+                            : find_field(in, name);
                     out.fields.push_back(
                         f ? *f : Field{name, scalar(TypeId::Unknown), true});
                 }
+                return out;
+            },
+            [&](const DeferredOp& o) {
+                Schema out;
+                for (const dstd::String& name : o.names)
+                    out.fields.push_back(
+                        Field{name, scalar(TypeId::Unknown), true});
                 return out;
             },
             [&](const NodeOp& o) { return declared_or_empty(o, in); }},
         op.node);
 }
 
+Schema out_types(const LazyOp& op, Schema in) {
+    dstd::Vector<DataType> types;
+    return out_types(op, std::move(in), types);
+}
+
+// The parts of describe_op: an op as `verb` alone, as `verb` and the text that
+// `field` holds, or as `verb` and the names that `field` lists.
+template <class Op>
+auto described(dstd::StringView verb) {
+    return [verb](const Op&) { return dstd::String(verb); };
+}
+template <class Op>
+auto described(dstd::StringView verb, dstd::String Op::* field) {
+    return [verb, field](const Op& o) {
+        return dstd::fmt<"{} {}">(verb, o.*field);
+    };
+}
+template <class Op>
+auto described(dstd::StringView verb, dstd::Vector<dstd::String> Op::* field) {
+    return [verb, field](const Op& o) {
+        return dstd::fmt<"{} [{}]">(verb, join_names(o.*field));
+    };
+}
+
 dstd::String describe_op(const LazyOp& op) {
     return std::visit(
         Overloaded{
-            [](const FilterOp&) { return dstd::String("filter"); },
-            [](const SelectOp& o) {
-                return dstd::fmt<"select [{}]">(join_names(o.names));
-            },
-            [](const DropOp& o) {
-                return dstd::fmt<"drop [{}]">(join_names(o.names));
-            },
+            described<FilterOp>("filter"),
+            described("select", &SelectOp::names),
+            described("drop", &DropOp::names),
             [](const RenameColumnsOp& o) {
                 return dstd::fmt<"rename_columns [{}] -> [{}]">(
                     join_names(o.from), join_names(o.to));
             },
-            [](const WithColumnOp& o) {
-                return dstd::fmt<"with_column {}">(o.name);
-            },
-            [](const RenameOp& o) {
-                return dstd::fmt<"rename [{}]">(join_names(o.names));
-            },
-            [](const SliceOp&) { return dstd::String("slice"); },
-            [](const TailOp&) { return dstd::String("tail"); },
-            [](const DropNullsOp&) { return dstd::String("drop_nulls"); },
-            [](const FillNullOp&) { return dstd::String("fill_null"); },
-            [](const DropNansOp&) { return dstd::String("drop_nans"); },
-            [](const FillNanOp&) { return dstd::String("fill_nan"); },
-            [](const WithRowIndexOp& o) {
-                return dstd::fmt<"with_row_index {}">(o.name);
-            },
-            [](const NullCountOp&) { return dstd::String("null_count"); },
-            [](const ExplodeOp& o) {
-                return dstd::fmt<"explode {}">(o.column);
-            },
-            [](const UnpivotOp&) { return dstd::String("unpivot"); },
-            [](const TopkOp& o) { return dstd::fmt<"topk {}">(o.name); },
+            described("with_column", &WithColumnOp::name),
+            described("rename", &RenameOp::names),
+            described<SliceOp>("slice"),
+            described<TailOp>("tail"),
+            described<DropNullsOp>("drop_nulls"),
+            described<FillNullOp>("fill_null"),
+            described<DropNansOp>("drop_nans"),
+            described<FillNanOp>("fill_nan"),
+            described("with_row_index", &WithRowIndexOp::name),
+            described("to_front", &FrontOp::names),
+            described<NullCountOp>("null_count"),
+            described("explode", &ExplodeOp::column),
+            described<UnpivotOp>("unpivot"),
+            described("topk", &TopkOp::name),
             [](const GroupByOp& o) {
                 return dstd::fmt<"group_by {}">(join_names(o.keys));
             },
-            [](const SortByOp& o) { return dstd::fmt<"sort_by {}">(o.name); },
+            described("sort_by", &SortByOp::name),
             [](const UniqueOp& o) {
                 return o.subset.empty()
                            ? dstd::String("unique")
                            : dstd::fmt<"unique [{}]">(join_names(o.subset));
             },
-            [](const SampleOp&) { return dstd::String("sample"); },
+            described<SampleOp>("sample"),
             [](const HeadByOp& o) {
                 return dstd::fmt<"head_by [{}] {}">(join_names(o.keys), o.n);
             },
             [](const IsDupOp& o) {
                 return dstd::String(o.unique ? "is_unique" : "is_duplicated");
             },
-            [](const GroupByDynamicOp& o) {
-                return dstd::fmt<"group_by_dynamic {}">(o.time_col);
-            },
-            [](const PivotOp& o) { return dstd::fmt<"pivot on {}">(o.on); },
-            [](const ToDummiesOp& o) {
-                return dstd::fmt<"to_dummies {}">(o.column);
-            },
-            [](const DescribeOp&) { return dstd::String("describe"); },
-            [](const ReverseOp&) { return dstd::String("reverse"); },
+            described("group_by_dynamic", &GroupByDynamicOp::time_col),
+            described("pivot on", &PivotOp::on),
+            described("to_dummies", &ToDummiesOp::column),
+            described<DescribeOp>("describe"),
+            described<ReverseOp>("reverse"),
             [](const TakeOp& o) {
                 return dstd::fmt<"take [{}]">(o.indices.size());
             },
-            [](const FilterMaskOp&) { return dstd::String("filter_mask"); },
-            [](const SortByMultiOp& o) {
-                return dstd::fmt<"sort_by_multi [{}]">(join_names(o.by));
-            },
+            described<FilterMaskOp>("filter_mask"),
+            described("sort_by_multi", &SortByMultiOp::by),
             [](const JoinOp& o) {
                 return dstd::fmt<"join {} [{}] = [{}]{}">(
                     join_how_name(o.how), join_names(o.left_on),
                     join_names(o.right_on),
                     o.nulls_equal ? " nulls_equal" : "");
             },
-            [](const ConcatOp&) { return dstd::String("concat"); },
-            [](const TapOp&) { return dstd::String("tap"); },
+            described<ConcatOp>("concat"),
+            described<TapOp>("tap"),
             [](const UnnestOp& o) {
                 return dstd::fmt<"unnest {}{}">(
                     o.column, o.keep_empty ? " keep_empty" : "");
             },
-            [](const FrameOp& o) { return dstd::fmt<"frame_op {}">(o.name); },
-            [](const NodeOp& o) { return dstd::fmt<"op {}">(o.name); }},
+            described("frame_op", &FrameOp::name),
+            described("deferred", &DeferredOp::label),
+            described("op", &NodeOp::name)},
         op.node);
 }
 
@@ -4171,76 +4605,252 @@ enum class RestRule : std::uint8_t { Moves, Keys, Omits };
 
 RestRule rest_rule(const LazyOp& op, dstd::Span<const dstd::String> in) {
     return std::visit(
-        Overloaded{[](const FilterOp&) { return RestRule::Moves; },
-                   [](const SelectOp& o) {
-                       return std::find(o.names.begin(), o.names.end(),
-                                        REST_COLUMN) != o.names.end()
-                                  ? RestRule::Moves
-                                  : RestRule::Omits;
-                   },
-                   [](const WithColumnOp&) { return RestRule::Moves; },
-                   [](const RenameOp&) { return RestRule::Moves; },
-                   [](const DropOp&) { return RestRule::Moves; },
-                   [](const RenameColumnsOp&) { return RestRule::Moves; },
-                   [](const SliceOp&) { return RestRule::Moves; },
-                   [](const TailOp&) { return RestRule::Moves; },
-                   [](const DropNullsOp&) { return RestRule::Moves; },
-                   [](const FillNullOp&) { return RestRule::Moves; },
-                   [](const DropNansOp&) { return RestRule::Moves; },
-                   [](const FillNanOp&) { return RestRule::Moves; },
-                   [](const WithRowIndexOp&) { return RestRule::Moves; },
-                   [](const NullCountOp&) { return RestRule::Omits; },
-                   [](const ExplodeOp&) { return RestRule::Moves; },
-                   [](const UnpivotOp&) { return RestRule::Omits; },
-                   [](const TopkOp&) { return RestRule::Moves; },
-                   [](const GroupByOp&) { return RestRule::Omits; },
-                   [](const SortByOp&) { return RestRule::Moves; },
-                   [](const UniqueOp& o) {
-                       return o.subset.empty() ? RestRule::Keys
-                                               : RestRule::Moves;
-                   },
-                   [](const SampleOp&) { return RestRule::Moves; },
-                   [](const HeadByOp&) { return RestRule::Moves; },
-                   [](const IsDupOp&) { return RestRule::Keys; },
-                   [](const GroupByDynamicOp&) { return RestRule::Omits; },
-                   [](const PivotOp&) { return RestRule::Omits; },
-                   [](const ToDummiesOp&) { return RestRule::Omits; },
-                   [](const DescribeOp&) { return RestRule::Omits; },
-                   [](const ReverseOp&) { return RestRule::Moves; },
-                   [](const TakeOp&) { return RestRule::Moves; },
-                   [](const FilterMaskOp&) { return RestRule::Moves; },
-                   [](const SortByMultiOp&) { return RestRule::Moves; },
-                   [](const JoinOp&) { return RestRule::Moves; },
-                   [](const ConcatOp&) { return RestRule::Moves; },
-                   [](const UnnestOp&) { return RestRule::Moves; },
-                   // A frame op that returns every input column keeps the rest
-                   // column too; one that does not builds its output from what
-                   // it names.
-                   [&](const FrameOp& o) {
-                       for (std::size_t i = 0; i + 1 < in.size(); ++i)
-                           if (std::find(o.out_names.begin(), o.out_names.end(),
-                                         in[i]) == o.out_names.end())
-                               return RestRule::Omits;
-                       return RestRule::Moves;
-                   },
-                   // A plugin node declares its output over the schema the plan
-                   // hands it, which is exactly the columns a plan step names:
-                   // the rest column is never part of that schema, so it is
-                   // dropped before the node runs.
-                   [](const NodeOp&) { return RestRule::Omits; },
-                   [](const TapOp&) { return RestRule::Moves; }},
+        Overloaded{
+            [](const SelectOp& o) {
+                return std::find(o.names.begin(), o.names.end(), REST_COLUMN) !=
+                               o.names.end()
+                           ? RestRule::Moves
+                           : RestRule::Omits;
+            },
+            [](const FormPassthrough auto&) { return RestRule::Moves; },
+            // A UniqueOp takes its own rule below, the closer match.
+            [](const RowsOnly auto&) { return RestRule::Moves; },
+            [](const OneOf<WithColumnOp, RenameOp, DropOp, RenameColumnsOp,
+                           WithRowIndexOp, FrontOp, JoinOp, ConcatOp,
+                           UnnestOp> auto&) { return RestRule::Moves; },
+            [](const UniqueOp& o) {
+                return o.subset.empty() ? RestRule::Keys : RestRule::Moves;
+            },
+            [](const IsDupOp&) { return RestRule::Keys; },
+            [](const OneOf<NullCountOp, UnpivotOp, GroupByOp, GroupByDynamicOp,
+                           PivotOp, ToDummiesOp, DescribeOp,
+                           DeferredOp> auto&) { return RestRule::Omits; },
+            // A frame op that returns every input column keeps the rest column
+            // too; one that does not builds its output from what it names.
+            [&](const FrameOp& o) {
+                for (std::size_t i = 0; i + 1 < in.size(); ++i)
+                    if (std::find(o.out_names.begin(), o.out_names.end(),
+                                  in[i]) == o.out_names.end())
+                        return RestRule::Omits;
+                return RestRule::Moves;
+            },
+            // A plugin node declares its output over the schema the plan hands
+            // it, which is exactly the columns a plan step names: the rest
+            // column is never part of that schema, so it is dropped before the
+            // node runs.
+            [](const NodeOp&) { return RestRule::Omits; }},
         op.node);
 }
 
-bool can_carry_rest(const LazyFrame& lf) {
-    if (detail::PlanAccess::source(lf).undeclared_columns()) return true;
-    for (const auto& op : detail::PlanAccess::ops(lf)) {
-        if (const auto* j = std::get_if<JoinOp>(&op->node))
-            if (can_carry_rest(j->other)) return true;
-        if (const auto* c = std::get_if<ConcatOp>(&op->node))
-            if (can_carry_rest(c->other)) return true;
+// Whether `op` adds the columns of another plan to its input: a join that
+// returns right rows, or a concat.
+const LazyFrame* added_plan(const LazyOp& op) {
+    if (const auto* j = std::get_if<JoinOp>(&op.node))
+        return j->how != JoinHow::Semi && j->how != JoinHow::Anti &&
+                       j->how != JoinHow::Nest
+                   ? &j->other
+                   : nullptr;
+    if (const auto* c = std::get_if<ConcatOp>(&op.node)) return &c->other;
+    return nullptr;
+}
+
+// What a join or a concat read of the plan it adds when it was built, in the
+// field `of_join` or `of_concat`; null for any other op.
+const bool* added_fact(const LazyOp& op, bool JoinOp::* of_join,
+                       bool ConcatOp::* of_concat) {
+    if (const auto* j = std::get_if<JoinOp>(&op.node)) return &(j->*of_join);
+    if (const auto* c = std::get_if<ConcatOp>(&op.node))
+        return &(c->*of_concat);
+    return nullptr;
+}
+
+// Whether the plan `added` that `op` adds can return columns beyond its schema.
+bool added_can_carry_rest(const LazyOp& op, const LazyFrame& added) {
+    const bool* known =
+        added_fact(op, &JoinOp::right_rest, &ConcatOp::other_rest);
+    return known ? *known : can_carry_rest(added);
+}
+
+// Whether the plan `added` that `op` adds names some of its columns only when
+// it runs.
+bool added_data_named(const LazyOp& op, const LazyFrame& added) {
+    const bool* known =
+        added_fact(op, &JoinOp::right_named, &ConcatOp::other_named);
+    return known ? *known : data_named(added);
+}
+
+// Whether `op` names its output columns by the data it reads.
+bool names_by_data(const LazyOp& op) {
+    return std::holds_alternative<PivotOp>(op.node) ||
+           std::holds_alternative<ToDummiesOp>(op.node) ||
+           std::holds_alternative<DescribeOp>(op.node);
+}
+
+// Whether the schema of `lf` lists no column.
+bool schema_is_empty(const LazyFrame& lf) {
+    switch (detail::PlanAccess::flags(lf).schema) {
+        case detail::SchemaState::Source:
+            return !detail::PlanAccess::source(lf).has_columns();
+        case detail::SchemaState::Empty:
+            return true;
+        case detail::SchemaState::Filled:
+            return false;
+        case detail::SchemaState::Unknown:
+            break;
     }
-    return false;
+    return lf.output_schema().fields.empty();
+}
+
+// The key of a column name for PlanFlags::listed. It is never 0.
+std::uint64_t listed_key(dstd::StringView name) {
+    return dstd::hash::fnv1a_hash(name) | 1;
+}
+
+// The column that the schema lists after `op`, as PlanFlags::listed gives it:
+// a with_column names one, and an op that leaves the columns as they are keeps
+// the one of its input.
+std::uint64_t listed_after(const LazyOp& op, const detail::PlanFlags& in) {
+    return std::visit(
+        Overloaded{[&](const FormPassthrough auto&) { return in.listed; },
+                   [](const WithColumnOp& o) -> std::uint64_t {
+                       return o.name == REST_COLUMN ? 0 : listed_key(o.name);
+                   },
+                   [&](const DropOp& o) -> std::uint64_t {
+                       return std::any_of(o.names.begin(), o.names.end(),
+                                          [&](dstd::StringView n) {
+                                              return listed_key(n) == in.listed;
+                                          })
+                                  ? 0
+                                  : in.listed;
+                   },
+                   [](const auto&) -> std::uint64_t { return 0; }},
+        op.node);
+}
+
+// Whether the schema lists a column after `op`, when it did as `in` says
+// before: the count of fields that out_types gives, kept where the op settles
+// it and left to the schema where only the columns of its input can. A drop
+// that leaves the column that `listed` keys keeps it filled.
+detail::SchemaState schema_after(const LazyOp& op, detail::SchemaState in,
+                                 bool keeps_listed) {
+    using detail::SchemaState;
+    const auto counted = [](bool any) {
+        return any ? SchemaState::Filled : SchemaState::Empty;
+    };
+    return std::visit(
+        Overloaded{
+            [&](const FormPassthrough auto&) { return in; },
+            [&](const RowsOnly auto&) { return in; },
+            [&](const OneOf<RenameColumnsOp, FrontOp, NullCountOp,
+                            ConcatOp> auto&) { return in; },
+            [](const OneOf<WithColumnOp, WithRowIndexOp, UnpivotOp, IsDupOp,
+                           GroupByDynamicOp> auto&) {
+                return SchemaState::Filled;
+            },
+            [](const OneOf<PivotOp, ToDummiesOp, DescribeOp> auto&) {
+                return SchemaState::Empty;
+            },
+            [](const OneOf<JoinOp, NodeOp> auto&) {
+                return SchemaState::Unknown;
+            },
+            [&](const SelectOp& o) {
+                return counted(std::any_of(
+                    o.names.begin(), o.names.end(),
+                    [](dstd::StringView n) { return n != REST_COLUMN; }));
+            },
+            [&](const RenameOp& o) { return counted(!o.names.empty()); },
+            [&](const DropOp&) {
+                if (keeps_listed) return SchemaState::Filled;
+                return in == SchemaState::Empty ? in : SchemaState::Unknown;
+            },
+            [&](const GroupByOp& o) {
+                if (!o.dyn.empty()) return SchemaState::Empty;
+                return o.keys.empty() ? SchemaState::Unknown
+                                      : SchemaState::Filled;
+            },
+            [&](const UnnestOp&) {
+                return in == SchemaState::Empty ? in : SchemaState::Unknown;
+            },
+            [&](const FrameOp& o) { return counted(!o.out_names.empty()); },
+            [&](const DeferredOp& o) { return counted(!o.names.empty()); }},
+        op.node);
+}
+
+// The plans `op` joins, concatenates or reads as operands.
+dstd::Vector<const LazyFrame*> operands_of(const LazyOp& op) {
+    dstd::Vector<const LazyFrame*> out;
+    if (const auto* j = std::get_if<JoinOp>(&op.node)) out.push_back(&j->other);
+    if (const auto* c = std::get_if<ConcatOp>(&op.node))
+        out.push_back(&c->other);
+    if (const auto* f = std::get_if<FrameOp>(&op.node); f && f->args)
+        for (const LazyFrame& frame : f->args->frames()) out.push_back(&frame);
+    return out;
+}
+
+// The flags of a plan after `op` is added to it. Each is the state of a walk
+// over the ops: a column set that opens at an op, and closes at one that names
+// its whole output (a select of names, a group by), as its rest rule says.
+detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
+    const LazyFrame* added = added_plan(op);
+    const auto* join = std::get_if<JoinOp>(&op.node);
+    const bool names_right =
+        join && added && names_right_from_data(*added, join->how);
+    const bool added_named = added && added_data_named(op, *added);
+    const bool opens_named = names_by_data(op) || added_named || names_right;
+    const bool opens_rest = added && (added_can_carry_rest(op, *added) ||
+                                      added_named || names_right);
+    const bool omits = rest_rule(op, {}) == RestRule::Omits;
+    if (opens_named)
+        flags.named = true;
+    else if (omits)
+        flags.named = false;
+    if (opens_rest) {
+        flags.rest = true;
+        flags.rest_from_source = true;
+    } else if (omits) {
+        flags.rest = false;
+        flags.rest_from_source = false;
+    }
+    flags.names_columns = flags.names_columns || names_by_data(op);
+    const auto reads = [&flags](const LazyFrame& operand) {
+        flags.names_columns = flags.names_columns ||
+                              detail::PlanAccess::flags(operand).names_columns;
+    };
+    if (join) reads(join->other);
+    if (const auto* c = std::get_if<ConcatOp>(&op.node)) reads(c->other);
+    if (const auto* f = std::get_if<FrameOp>(&op.node); f && f->args)
+        for (const LazyFrame& frame : f->args->frames()) reads(frame);
+    const std::uint64_t listed = listed_after(op, flags);
+    flags.schema = schema_after(op, flags.schema, listed != 0);
+    flags.listed = listed;
+    return flags;
+}
+
+detail::PlanFlags fold_flags(
+    const Source& source, dstd::Span<const dstd::SharedPtr<const LazyOp>> ops) {
+    detail::PlanFlags flags;
+    flags.rest_from_source = source.undeclared_columns();
+    for (const auto& op : ops) flags = flags_after(flags, *op);
+    return flags;
+}
+
+// Whether `lf` can return columns beyond its schema: its source can (with
+// `from_source`), or an op adds a plan that can.
+bool can_carry_rest(const LazyFrame& lf, bool from_source) {
+    const detail::PlanFlags& flags = detail::PlanAccess::flags(lf);
+    // A plan with no schema names every column by its data: it has no rest
+    // column to carry them in.
+    return (from_source ? flags.rest_from_source : flags.rest) &&
+           (detail::PlanAccess::ops(lf).empty() || !schema_is_empty(lf));
+}
+
+// Whether `lf` names some of its columns only when it runs: its ops leave it
+// no schema (pivot, to_dummies, describe), or it joins or concatenates a plan
+// that is so, or has packed columns of one. An op that names its whole output
+// ends it.
+bool data_named(const LazyFrame& lf) {
+    return detail::PlanAccess::flags(lf).named ||
+           (!detail::PlanAccess::ops(lf).empty() && schema_is_empty(lf));
 }
 
 // The plan whose rows `op` adds to its input's columns, when that plan can
@@ -4249,11 +4859,11 @@ bool can_carry_rest(const LazyFrame& lf) {
 const LazyFrame* rest_partner(const LazyOp& op) {
     if (const auto* j = std::get_if<JoinOp>(&op.node))
         return j->how != JoinHow::Semi && j->how != JoinHow::Anti &&
-                       j->how != JoinHow::Nest && can_carry_rest(j->other)
+                       j->how != JoinHow::Nest && j->right_rest
                    ? &j->other
                    : nullptr;
     if (const auto* c = std::get_if<ConcatOp>(&op.node))
-        return can_carry_rest(c->other) ? &c->other : nullptr;
+        return c->other_rest || c->other_named ? &c->other : nullptr;
     return nullptr;
 }
 
@@ -4267,6 +4877,44 @@ dstd::Vector<dstd::String> rest_out_schema(const LazyOp& op,
     if (!out.empty() && !std::holds_alternative<IsDupOp>(op.node))
         out.emplace_back(REST_COLUMN);
     return out;
+}
+
+// Where the fields of the rest column go after `op`, as a count of the columns
+// of `out`, its schema after `op` over `in`: the fields stay after the `at`
+// columns of `in` before them, as named columns of the scan would. With no
+// such answer they go after the others.
+std::size_t rest_place(const LazyOp& op, dstd::Span<const dstd::String> in,
+                       std::size_t at, dstd::Span<const dstd::String> out) {
+    if (!has_rest(out)) return out.size();
+    const std::size_t last = out.size() - 1;
+    const std::size_t kept = in.size() - 1;
+    if (at > kept) return last;
+    if (std::holds_alternative<RenameOp>(op.node) ||
+        (kept <= last && std::equal(in.begin(), in.end() - 1, out.begin())))
+        return at;
+    if (std::holds_alternative<SelectOp>(op.node)) {
+        const dstd::Span<const dstd::String> before = in.subspan(0, at);
+        std::size_t place = 0;
+        while (place < last && std::find(before.begin(), before.end(),
+                                         out[place]) != before.end())
+            ++place;
+        return place;
+    }
+    dstd::Vector<dstd::String> named(in.begin(), in.end() - 1);
+    named.insert(named.begin() + static_cast<std::ptrdiff_t>(at),
+                 dstd::String(REST_COLUMN));
+    const dstd::Vector<dstd::String> moved = out_schema(op, std::move(named));
+    if (moved.size() != out.size()) return last;
+    std::size_t place = last;
+    for (std::size_t i = 0, j = 0; i < moved.size(); ++i) {
+        if (moved[i] == REST_COLUMN && place == last) {
+            place = i;
+            continue;
+        }
+        if (j == last || moved[i] != out[j]) return last;
+        ++j;
+    }
+    return place;
 }
 
 int col_index(dstd::Span<const dstd::String> sch, dstd::StringView name) {
@@ -4591,8 +5239,14 @@ dstd::Optional<SourceApplication> offer_op(const Source& source,
         schema_changing = true;
         return source.apply_aggregation(*spec);
     }
-    if (const auto* u = std::get_if<UniqueOp>(&op.node))
-        return source.apply_distinct(u->subset);
+    if (const auto* u = std::get_if<UniqueOp>(&op.node)) {
+        if (u->skip.empty()) return source.apply_distinct(u->subset);
+        // The rows are compared on every column but the skipped ones, which a
+        // source can name only when it declares every column it returns.
+        if (source.undeclared_columns()) return dstd::nullopt;
+        return source.apply_distinct(dropped_names(
+            dstd::Vector<dstd::String>(names.begin(), names.end()), u->skip));
+    }
     if (const auto* o = std::get_if<SortByOp>(&op.node)) {
         if (!o->nulls_last) return dstd::nullopt;
         return source.apply_sort({{o->name}, {o->descending}});
@@ -4878,16 +5532,21 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
     }
     // Each new column: its width and a bit a row, or for text the text of
     // the columns it reads and a few words a row, so a cast of a number to
-    // text fits too. The compiler's other temporaries are windows of a few
-    // rows.
+    // text fits too. eval_many admits the temporaries of its windows itself.
+    // A direct column has no window, so its room is counted apart.
     dstd::Vector<DataType> types;
     types.reserve(sub.columns.size());
     for (const Series& c : sub.columns) types.push_back(c.data_type());
     const auto rows = static_cast<std::size_t>(sub.num_rows());
     constexpr std::size_t TEXT_ROW_BYTES = 32;
-    std::size_t out_bytes = 0;
+    std::size_t direct_bytes = 0;
+    std::size_t computed_bytes = 0;
     for (const Expr& e : outs) {
         if (expr_col_index(e) >= 0) continue;
+        std::int32_t a, b;
+        BinaryOp op;
+        std::size_t& out_bytes =
+            direct(e, op, a, b) ? direct_bytes : computed_bytes;
         const Expr local = expr_remap_cols(e, old_to_new);
         const dstd::Result<DataType> t = infer_type(local, types);
         const dstd::Optional<std::size_t> w =
@@ -4904,18 +5563,30 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
         // The windows' parts and the column they join into.
         out_bytes += 2 * text;
     }
-    memory::Reservation out_room;
-    if (out_bytes != 0) {
-        out_room = memory::detail::current_pool().try_reserve(out_bytes);
-        if (!out_room)
+    const auto column_room =
+        [](std::size_t bytes) -> dstd::Result<memory::Reservation> {
+        if (bytes == 0) return memory::Reservation{};
+        memory::Reservation room =
+            memory::detail::current_pool().try_reserve(bytes);
+        if (!room)
             return dstd::Unexpected(
                 dstd::Error::from_format<
                     "lazy: no memory for {} bytes of new columns">(
-                    dstd::Condition::OutOfMemory, out_bytes));
-    }
+                    dstd::Condition::OutOfMemory, bytes));
+        return room;
+    };
+    const auto direct_room = column_room(direct_bytes);
+    if (!direct_room) return direct_room.error();
+    // Under a hard cap eval_many asks for these columns itself, and shares one
+    // among equal expressions, so a room asked here could refuse what fits.
+    const auto computed_room =
+        column_room(memory::explicit_hard_cap() != 0 ? 0 : computed_bytes);
+    if (!computed_room) return computed_room.error();
     dstd::Vector<Series> comp;
     if (!computed.empty()) {
-        auto evaluated = eval_many(computed, column_ptrs(sub.columns));
+        auto evaluated = sub.columns.empty()
+                             ? eval_many_no_columns(computed, sub.num_rows())
+                             : eval_many(computed, column_ptrs(sub.columns));
         if (!evaluated) return evaluated.error();
         comp = std::move(*evaluated);
     }
@@ -4961,29 +5632,77 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
     return dstd::Optional<DataFrame>(std::move(out));
 }
 
+// Whether `ops` hold a mask step, or concat a plan that holds one. A mask of
+// the wrong length shows only when its input ends, which a slice above it can
+// stop short of.
+bool has_mask_step(dstd::Span<const dstd::SharedPtr<const LazyOp>> ops) {
+    for (const auto& op : ops) {
+        if (std::holds_alternative<FilterMaskOp>(op->node)) return true;
+        if (const auto* c = std::get_if<ConcatOp>(&op->node))
+            if (has_mask_step(detail::PlanAccess::ops(c->other))) return true;
+    }
+    return false;
+}
+
+// A plan inside another one, which runs under the budget of the outer plan
+// unless it sets its own.
+LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget) {
+    if (detail::PlanAccess::memory_budget(inner) != 0) return inner;
+    return inner.memory_budget(budget == memory::NO_SPILL_BUDGET ? 0 : budget);
+}
+
 // Build the cursor for one op over `in`, resolving names against `sch` (the
 // op's input schema).
 // `own_rest`: the rest column of `sch` comes from the input, not from a
-// partner plan of `op`.
-CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
-                         dstd::Span<const dstd::String> sch,
-                         std::uint64_t budget, bool own_rest,
-                         const dstd::SharedPtr<RunCounters>& counters) {
+// partner plan of `op`. `order_after`: a slice later in the plan takes rows by
+// their place, so a plan the op reads must hand its rows out in order.
+// `mask_below`: a mask step runs below `op` (see has_mask_step).
+CursorResult make_cursor(
+    const LazyOp& op, dstd::UniquePtr<Cursor> in,
+    dstd::Span<const dstd::String> sch, std::uint64_t budget, bool own_rest,
+    const dstd::SharedPtr<RunCounters>& counters, bool order_after = false,
+    bool mask_below = false,
+    const dstd::SharedPtr<const dstd::Vector<dstd::String>>& left_held = {},
+    TypedInput typed = {}) {
     const auto own_sch = [&] {
         return dstd::Vector<dstd::String>(sch.begin(), sch.end());
     };
     return std::visit(
         Overloaded{
             [&](const FilterOp& o) -> CursorResult {
-                return dstd::make_unique<FilterCursor>(std::move(in), o.pred);
+                return dstd::make_unique<FilterCursor>(std::move(in), o.pred,
+                                                       sch.empty());
             },
             [&](const SelectOp& o) -> CursorResult {
                 dstd::Vector<int> idx;
                 idx.reserve(o.names.size());
-                for (const dstd::String& nm : without_rest(o.names))
+                for (const dstd::String& nm : without_rest(o.names)) {
                     idx.push_back(col_index(sch, nm));
+                    // A name the rest column may hold is no column here.
+                    if (idx.back() < 0)
+                        return not_found<"select: no column named {}">(nm);
+                }
                 if (has_rest(sch) && o.names.size() != idx.size())
                     idx.push_back(static_cast<int>(sch.size()) - 1);
+                return dstd::make_unique<SelectCursor>(std::move(in),
+                                                       std::move(idx));
+            },
+            [&](const FrontOp& o) -> CursorResult {
+                if (sch.empty()) return std::move(in);
+                dstd::Vector<int> idx(sch.size());
+                std::iota(idx.begin(), idx.end(), 0);
+                std::size_t at = 0;
+                for (const dstd::String& name : o.names) {
+                    const int from = col_index(sch, name);
+                    if (from < 0 || name == REST_COLUMN) continue;
+                    const auto pos =
+                        std::find(idx.begin() + static_cast<std::ptrdiff_t>(at),
+                                  idx.end(), from);
+                    if (pos == idx.end()) continue;
+                    std::rotate(idx.begin() + static_cast<std::ptrdiff_t>(at),
+                                pos, pos + 1);
+                    ++at;
+                }
                 return dstd::make_unique<SelectCursor>(std::move(in),
                                                        std::move(idx));
             },
@@ -4993,8 +5712,9 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
                     std::move(in), o.expr, col_index(sch, o.name),
                     sch.size() - (rest ? 1 : 0), rest);
             },
-            [&](const RenameOp&) -> CursorResult {
-                return std::move(in);  // names-only; data passes through
+            [&](const RenameOp& o) -> CursorResult {
+                return dstd::make_unique<RenamedNamesCursor>(std::move(in),
+                                                             o.names);
             },
             [&](const DropOp& o) -> CursorResult {
                 const bool rest = has_rest(sch);
@@ -5013,8 +5733,18 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
                                                 o.names.end()));
             },
             [&](const RenameColumnsOp& o) -> CursorResult {
-                if (!has_rest(sch)) return std::move(in);
                 auto map = rename_map(o.from, o.to);
+                // The plan was not checked when it was built if its columns
+                // are named by its data: a frame that holds two columns of one
+                // name, or a rename that makes two, is refused here.
+                if (!has_rest(sch)) {
+                    auto out = renamed_names(
+                        dstd::Vector<dstd::String>(sch.begin(), sch.end()),
+                        map);
+                    if (!out) return out.error();
+                    return dstd::make_unique<RenamedNamesCursor>(
+                        std::move(in), std::move(map));
+                }
                 auto out = renamed_names(
                     dstd::Vector<dstd::String>(sch.begin(), sch.end() - 1),
                     map);
@@ -5025,10 +5755,11 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
             },
             [&](const SliceOp& o) -> CursorResult {
                 return dstd::make_unique<SliceCursor>(std::move(in), o.offset,
-                                                      o.len);
+                                                      o.len, mask_below);
             },
             [&](const TailOp& o) -> CursorResult {
-                return dstd::make_unique<TailCursor>(std::move(in), o.n);
+                return dstd::make_unique<TailCursor>(std::move(in), o.n,
+                                                     mask_below);
             },
             [&](const DropNullsOp&) -> CursorResult {
                 return dstd::make_unique<DropNullsCursor>(std::move(in),
@@ -5066,7 +5797,8 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
             },
             [&](const GroupByOp& o) -> CursorResult {
                 return make_group_by(std::move(in), own_sch(), o.keys, o.aggs,
-                                     budget, o.dyn, o.dyn_prefix);
+                                     budget, o.dyn, o.dyn_prefix,
+                                     std::move(typed));
             },
             [&](const SortByOp& o) -> CursorResult {
                 return make_sort_merge(std::move(in), own_sch(),
@@ -5101,24 +5833,19 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
                                                            o.mask.share());
             },
             [&](const JoinOp& o) -> CursorResult {
-                // The right plan runs under the budget of this plan unless it
-                // sets its own.
-                LazyFrame other = o.other;
-                if (budget != memory::NO_SPILL_BUDGET && budget > 0 &&
-                    detail::PlanAccess::memory_budget(other) == 0)
-                    other = other.memory_budget(budget);
-                other =
-                    detail::PlanAccess::with_run(std::move(other), counters);
+                LazyFrame other = detail::PlanAccess::with_run(
+                    within_budget(o.other, budget), counters);
                 return dstd::make_unique<JoinCursor>(
                     std::move(in), own_sch(), o.left_fields, std::move(other),
                     o.left_on, o.right_on, o.how, o.suffix, budget,
-                    o.nulls_equal, own_rest);
+                    o.nulls_equal, own_rest, left_held, order_after);
             },
             [&](const ConcatOp& o) -> CursorResult {
                 return dstd::make_unique<ConcatCursor>(
                     std::move(in),
-                    detail::PlanAccess::with_run(o.other, counters),
-                    has_rest(sch));
+                    detail::PlanAccess::with_run(within_budget(o.other, budget),
+                                                 counters),
+                    has_rest(sch), order_after);
             },
             [&](const TapOp& o) -> CursorResult {
                 return dstd::make_unique<TapCursor>(std::move(in), own_sch(),
@@ -5140,9 +5867,8 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
                 if (o.name == COMPARE_AGG_OP &&
                     budget != memory::NO_SPILL_BUDGET && budget > 0 &&
                     o.args->frames().size() == 1) {
-                    LazyFrame other = o.args->frames().front();
-                    if (detail::PlanAccess::memory_budget(other) == 0)
-                        other = other.memory_budget(budget);
+                    LazyFrame other =
+                        within_budget(o.args->frames().front(), budget);
                     return make_compare_agg(std::move(in), own_sch(),
                                             std::move(other), o.args->i64_at(2),
                                             budget);
@@ -5150,9 +5876,8 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
                 if ((o.name == ASOF_OP || o.name == INTERVAL_OP) &&
                     budget != memory::NO_SPILL_BUDGET && budget > 0 &&
                     o.args->frames().size() == 1) {
-                    LazyFrame other = o.args->frames().front();
-                    if (detail::PlanAccess::memory_budget(other) == 0)
-                        other = other.memory_budget(budget);
+                    LazyFrame other =
+                        within_budget(o.args->frames().front(), budget);
                     auto joined = make_ordered_join(in, sch, o.name, *o.args,
                                                     other, budget);
                     if (!joined || *joined) return joined;
@@ -5170,9 +5895,16 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
                 const bool elementwise =
                     o.name == COLUMN_OP &&
                     column_op_elementwise(o.args->strings_at(2).front());
+                auto args = o.args;
+                if (args && !args->frames().empty()) {
+                    dstd::Vector<LazyFrame> sides;
+                    for (const LazyFrame& side : args->frames())
+                        sides.push_back(within_budget(side, budget));
+                    args = args->with_frames(std::move(sides));
+                }
                 return dstd::make_unique<FrameOpCursor>(
-                    std::move(in), own_sch(), o.in_fields, o.name, o.op, o.args,
-                    budget, elementwise);
+                    std::move(in), own_sch(), o.in_fields, o.name, o.op,
+                    std::move(args), budget, elementwise);
             },
             [&](const UniqueOp& o) -> CursorResult {
                 dstd::Vector<std::int64_t> key_idx;
@@ -5180,6 +5912,13 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
                     auto at = require_col(sch, name, "unique");
                     if (!at) return at.error();
                     key_idx.push_back(*at);
+                }
+                if (o.subset.empty() && !o.skip.empty()) {
+                    for (std::size_t i = 0; i < sch.size(); ++i)
+                        if (std::find(o.skip.begin(), o.skip.end(), sch[i]) ==
+                            o.skip.end())
+                            key_idx.push_back(static_cast<std::int64_t>(i));
+                    if (key_idx.size() == sch.size()) key_idx.clear();
                 }
                 return make_unique_rows(std::move(in), own_sch(),
                                         std::move(key_idx), budget);
@@ -5213,12 +5952,17 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
                                   o.on, o.values, o.agg, o.fields);
             },
             [&](const ToDummiesOp& o) -> CursorResult {
-                return dstd::make_unique<ToDummiesCursor>(std::move(in), budget,
-                                                          own_sch(), o.column);
+                return dstd::make_unique<ToDummiesCursor>(
+                    std::move(in), budget, own_sch(), o.column, o.fields);
             },
             [&](const DescribeOp&) -> CursorResult {
                 return dstd::make_unique<DescribeCursor>(std::move(in),
                                                          own_sch());
+            },
+            [&](const DeferredOp& o) -> CursorResult {
+                return common::make_error<
+                    "{}: a deferred op is run before the plan is lowered">(
+                    common::ErrorCode::Internal, o.label);
             },
             [&](const NodeOp& o) -> CursorResult {
                 auto declared = call_node_output_schema(o, sch);
@@ -5275,19 +6019,6 @@ namespace {
 dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf);
 }  // namespace
 
-namespace {
-// A lazy float sum adds in fixed chunks, which reads the rows on every thread
-// at once.
-dstd::Vector<GroupAgg> lazy_group_aggs(const GroupByOp& o) {
-    dstd::Vector<GroupAgg> aggs = o.aggs;
-    for (GroupAgg& a : aggs)
-        if (a.op == Agg::Sum || a.op == Agg::Mean)
-            a.sum_order = SumOrder::Chunked;
-    return aggs;
-}
-
-}  // namespace
-
 // Whole-column execution over a resident frame (map plans fuse via
 // try_fuse_map): an op with an eager form runs it; any other runs its own
 // cursor over the frame as one morsel, never spilling.
@@ -5318,42 +6049,6 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
         const auto& op = ops[at];
         const bool stopping = co_await coro::this_coro::stop_requested;
         if (stopping) co_await coro::stop_here();
-        // A filter that a group-by reads next: the fold skips the dropped
-        // rows by the mask's bits, so the kept rows are never copied.
-        if (const auto* f = std::get_if<FilterOp>(&op->node);
-            f && at + 1 < ops.size() && !df.row_index && !has_rest(df.names)) {
-            if (const auto* g = std::get_if<GroupByOp>(&ops[at + 1]->node);
-                g && g->dyn.empty()) {
-                const dstd::Vector<GroupAgg> aggs = lazy_group_aggs(*g);
-                // A column compare runs inside the fold, with no mask.
-                std::int32_t x = -1;
-                CmpOp cmp{};
-                Scalar rhs{};
-                if (expr_as_col_cmp_any(f->pred, &x, &cmp, &rhs)) {
-                    auto one = dataframe::group_by_where(df, g->keys, aggs, x,
-                                                         cmp, rhs);
-                    if (!one) co_return one.error();
-                    if (*one) {
-                        df = std::move(**one);
-                        ++at;
-                        continue;
-                    }
-                }
-                auto mask = admitted_mask(df, f->pred);
-                if (!mask) co_return mask.error();
-                auto kept = dataframe::group_by_kept(df, g->keys, aggs, *mask);
-                if (!kept) co_return kept.error();
-                if (*kept) {
-                    df = std::move(**kept);
-                    ++at;
-                    continue;
-                }
-                auto filtered = admitted_filter(df, *mask);
-                if (!filtered) co_return filtered.error();
-                df = std::move(*filtered);
-                continue;
-            }
-        }
         // A registry frame op takes the frame as it is: a morsel would first
         // flatten every column, also the ones the op does not read.
         if (const auto* f = std::get_if<FrameOp>(&op->node);
@@ -5391,7 +6086,9 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                     return admitted_filter(df, *mask);
                 },
                 [&](const WithColumnOp& o) -> dstd::Result<DataFrame> {
-                    auto column = eval(o.expr, column_ptrs(df.columns));
+                    auto column = df.columns.empty()
+                                      ? eval_no_columns(o.expr, df.num_rows())
+                                      : eval(o.expr, column_ptrs(df.columns));
                     if (!column) return column.error();
                     return df.with_column(o.name, *column);
                 },
@@ -5443,9 +6140,24 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                     return df.take(o.indices);
                 },
                 [&](const FilterMaskOp& o) -> dstd::Result<DataFrame> {
+                    if (o.mask.length() != df.num_rows())
+                        return invalid_argument<
+                            "Boolean index has wrong length: {} instead of "
+                            "{}">(o.mask.length(), df.num_rows());
                     return df.filter(o.mask);
                 },
-                [&](const UniqueOp& o) { return df.unique(o.subset); },
+                [&](const UniqueOp& o) {
+                    return df.unique(
+                        o.subset.empty() && !o.skip.empty()
+                            ? dropped_names(dstd::to_strings(df.names), o.skip)
+                            : o.subset);
+                },
+                [&](const FrontOp& o) {
+                    dstd::Vector<dstd::String> order =
+                        dstd::to_strings(df.names);
+                    move_front(order, o.names, string_name);
+                    return df.select(order);
+                },
                 [&](const SampleOp& o) -> dstd::Result<DataFrame> {
                     return df.sample(o.n, o.seed);
                 },
@@ -5463,8 +6175,7 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                                                o.aggs, o.origin, o.origin_min);
                 },
                 [&](const GroupByOp& o) -> dstd::Result<DataFrame> {
-                    if (o.dyn.empty())
-                        return df.group_by(o.keys, lazy_group_aggs(o));
+                    if (o.dyn.empty()) return df.group_by(o.keys, o.aggs);
                     // DataFrame::group_by drops the dyn side-channel; run the
                     // same AggState path the streaming cursor uses.
                     LoweredGroupAggs lowered = lower_group_aggs(o.aggs);
@@ -5550,10 +6261,24 @@ LazyFrame LazyFrame::scan_file(dstd::PathView path, dstd::PathView index_dir,
     return open(path, index_dir);
 }
 
+LazyFrame::LazyFrame(dstd::SharedPtr<const Source> source,
+                     dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
+                     std::uint64_t memory_budget,
+                     dstd::SharedPtr<const dstd::Error> error,
+                     dstd::SharedPtr<const detail::IndexDecl> index)
+    : source_(std::move(source)),
+      ops_(std::move(ops)),
+      memory_budget_(memory_budget),
+      error_(std::move(error)),
+      index_(std::move(index)),
+      flags_(fold_flags(*source_, ops_)) {}
+
 LazyFrame LazyFrame::with_op(LazyOp op) const {
+    const detail::PlanFlags flags = flags_after(flags_, op);
     auto ops = ops_;
     ops.push_back(dstd::make_shared<LazyOp>(std::move(op)));
-    return with_ops(std::move(ops));
+    return LazyFrame(source_, std::move(ops), memory_budget_, error_, index_,
+                     flags);
 }
 
 LazyFrame LazyFrame::select(dstd::Vector<dstd::String> names) const {
@@ -5569,6 +6294,19 @@ LazyFrame LazyFrame::with_column(dstd::String name, Expr expr) const {
 }
 
 LazyFrame LazyFrame::rename(dstd::Vector<dstd::String> names) const {
+    if (data_named(*this))
+        return failed(
+            invalid_argument<
+                "rename by a name list needs a known column list; pass a "
+                "dict">()
+                .error());
+    if (const auto known = schema(); !known.empty() &&
+                                     !has_undeclared_columns() &&
+                                     known.size() != names.size())
+        return failed(
+            invalid_argument<"rename: name count must match columns ({} names "
+                             "for {} columns)">(names.size(), known.size())
+                .error());
     return with_op(LazyOp{RenameOp{std::move(names)}});
 }
 
@@ -5624,6 +6362,11 @@ LazyFrame LazyFrame::take(dstd::Vector<std::int64_t> indices) const {
 }
 
 LazyFrame LazyFrame::filter_mask(Series mask) const {
+    if (mask.length() != 0 && mask.type() != TypeId::Bool)
+        return failed(
+            invalid_argument<"filter_mask: the mask must be a Bool Series, "
+                             "not {}">(type_name(mask.type()))
+                .error());
     return with_op(LazyOp{FilterMaskOp{std::move(mask)}});
 }
 
@@ -5817,11 +6560,18 @@ LazyFrame LazyFrame::unique(dstd::Vector<dstd::String> subset) const {
     if (!names.empty())
         if (auto bad = require_cols(names, subset, "unique"); !bad)
             return failed(bad.error());
-    return with_op(LazyOp{UniqueOp{std::move(subset)}});
+    return with_op(LazyOp{UniqueOp{std::move(subset), {}}});
 }
 
 LazyFrame LazyFrame::drop_duplicates(dstd::Vector<dstd::String> subset) const {
-    return unique(std::move(subset));
+    if (!subset.empty()) return unique(std::move(subset));
+    dstd::Vector<dstd::String> index = index_names();
+    if (index.empty()) return unique();
+    return with_op(LazyOp{UniqueOp{{}, std::move(index)}});
+}
+
+LazyFrame LazyFrame::to_front(dstd::Vector<dstd::String> names) const {
+    return with_op(LazyOp{FrontOp{std::move(names)}});
 }
 
 LazyFrame LazyFrame::sample(std::int64_t n, std::uint64_t seed) const {
@@ -5885,6 +6635,7 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
         return failed(
             invalid_argument<"join: left_on and right_on differ in length">()
                 .error());
+    other = detail::reads_within(std::move(other), memory_budget_);
     {
         const IndexList left_index = plan_index(*this);
         const IndexList right_index = plan_index(other);
@@ -5910,9 +6661,18 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
                 return failed(names.error());
     }
     dstd::Vector<Field> left_fields = output_schema().fields;
-    return with_op(LazyOp{JoinOp{std::move(other), std::move(left_on),
-                                 std::move(right_on), how, std::move(suffix),
-                                 std::move(left_fields), nulls_equal}});
+    JoinOp join{std::move(other),
+                std::move(left_on),
+                std::move(right_on),
+                how,
+                std::move(suffix),
+                std::move(left_fields),
+                nulls_equal,
+                {},
+                false,
+                false};
+    read_right(join);
+    return with_op(LazyOp{std::move(join)});
 }
 
 LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> on,
@@ -5923,8 +6683,13 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> on,
                 std::move(suffix), nulls_equal);
 }
 
-LazyFrame LazyFrame::unnest(dstd::String column, bool keep_empty) const {
-    const Schema in = output_schema();
+namespace {
+
+// The columns `unnest` of `column` gives over `in`: a known List<Struct>
+// flattens to its fields, any other List keeps the name. Empty when the
+// column's type is unknown.
+dstd::Result<dstd::Vector<dstd::String>> unnest_out_names(
+    const Schema& in, dstd::StringView column) {
     dstd::Vector<dstd::String> names;
     bool found = false;
     bool known = true;
@@ -5940,20 +6705,18 @@ LazyFrame LazyFrame::unnest(dstd::String column, bool keep_empty) const {
         if (f.type.id == TypeId::Unknown) {
             known = false;
         } else if (!is_list) {
-            return failed(
-                invalid_argument<"unnest: {} is not a List column">(column)
-                    .error());
+            return invalid_argument<"unnest: {} is not a List column">(column)
+                .error();
         } else if (!f.type.fields.empty() &&
                    f.type.fields.front().type.id == TypeId::Struct) {
             for (const Field& sf : f.type.fields.front().type.fields) {
                 // A column name is read back as a C string, which ends at a
                 // NUL.
                 if (std::memchr(sf.name.data(), 0, sf.name.size()) != nullptr)
-                    return failed(
-                        invalid_argument<
-                            "unnest: a field of {} holds a NUL byte in its "
-                            "name, which a column name cannot hold">(column)
-                            .error());
+                    return invalid_argument<
+                               "unnest: a field of {} holds a NUL byte in its "
+                               "name, which a column name cannot hold">(column)
+                        .error();
                 names.push_back(sf.name);
             }
         } else if (f.type.fields.empty()) {
@@ -5963,10 +6726,18 @@ LazyFrame LazyFrame::unnest(dstd::String column, bool keep_empty) const {
         }
     }
     if (!found && !in.fields.empty())
-        return failed(not_found<"unnest: no column named {}">(column).error());
+        return not_found<"unnest: no column named {}">(column).error();
     if (!known || in.fields.empty()) names.clear();
+    return names;
+}
+
+}  // namespace
+
+LazyFrame LazyFrame::unnest(dstd::String column, bool keep_empty) const {
+    auto names = unnest_out_names(output_schema(), column);
+    if (!names) return failed(names.error());
     return with_op(
-        LazyOp{UnnestOp{std::move(column), keep_empty, std::move(names)}});
+        LazyOp{UnnestOp{std::move(column), keep_empty, std::move(*names)}});
 }
 
 namespace {
@@ -6014,9 +6785,8 @@ constexpr dstd::StringView NATIVE_TWINS[] = {"drop_nulls",
 // The lazy op that does the work of frame op `name`, or null.
 const dftu_op_desc* native_twin(dstd::StringView name, const dftu_op_desc& op,
                                 std::size_t others) {
-    constexpr dstd::StringView PREFIX = "dftu.frame.";
-    if (!name.starts_with(PREFIX)) return nullptr;
-    const dstd::StringView base = dstd::StringView(name).substr(PREFIX.size());
+    const dstd::StringView base = frame_op_base(name);
+    if (base.empty()) return nullptr;
     if (std::find(std::begin(NATIVE_TWINS), std::end(NATIVE_TWINS), base) ==
         std::end(NATIVE_TWINS))
         return nullptr;
@@ -6047,9 +6817,11 @@ const dftu_op_desc* native_twin(dstd::StringView name, const dftu_op_desc& op,
 LazyFrame LazyFrame::frame_op(dstd::String name, OpArgs args,
                               dstd::Vector<LazyFrame> others,
                               dstd::Vector<dstd::String> out_names) const {
-    for (const LazyFrame& other : others)
+    for (LazyFrame& other : others) {
         if (auto other_status = other.status(); !other_status)
             return failed(other_status.error());
+        other = detail::reads_within(std::move(other), memory_budget_);
+    }
     auto found = find_op(name.c_str());
     if (!found)
         return failed(
@@ -6213,6 +6985,7 @@ dstd::Optional<LazyFrame> native_group_transform(
 LazyFrame LazyFrame::compare_agg(LazyFrame variant, std::int64_t n_key) const {
     if (auto variant_status = variant.status(); !variant_status)
         return failed(variant_status.error());
+    variant = detail::reads_within(std::move(variant), memory_budget_);
     if (!plan_index(*this).empty() || !plan_index(variant).empty())
         return without_hidden_index_columns(*this).compare_agg(
             without_hidden_index_columns(variant), n_key);
@@ -6248,6 +7021,7 @@ LazyFrame LazyFrame::asof(LazyFrame other, dstd::String on,
                           dstd::Optional<double> tolerance) const {
     if (auto other_status = other.status(); !other_status)
         return failed(other_status.error());
+    other = detail::reads_within(std::move(other), memory_budget_);
     auto composed =
         compose_asof(*this, std::move(other), on, by, direction, tolerance);
     if (!composed) return failed(composed.error());
@@ -6259,6 +7033,7 @@ LazyFrame LazyFrame::interval(LazyFrame other, dstd::String point,
                               dstd::Vector<dstd::String> by, bool outer) const {
     if (auto other_status = other.status(); !other_status)
         return failed(other_status.error());
+    other = detail::reads_within(std::move(other), memory_budget_);
     auto composed =
         compose_interval(*this, std::move(other), point, lo, hi, by, outer);
     if (!composed) return failed(composed.error());
@@ -6268,6 +7043,7 @@ LazyFrame LazyFrame::interval(LazyFrame other, dstd::String point,
 LazyFrame LazyFrame::concat(LazyFrame other) const {
     if (auto other_status = other.status(); !other_status)
         return failed(other_status.error());
+    other = detail::reads_within(std::move(other), memory_budget_);
     if (!index_same<dstd::String, dstd::String>(plan_index(*this),
                                                 plan_index(other))) {
         // The index is dropped, so a label column the other side lacks goes
@@ -6280,6 +7056,12 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
             bare_right.schema().size() != right_names.size())
             return bare_left.concat(bare_right);
     }
+    // A plan named by its data is joined by name when it runs, also one that
+    // holds a pivot, to_dummies or describe earlier than its last op: the run
+    // takes the union of the frames then too.
+    if (data_named(*this) || data_named(other) || flags_.names_columns ||
+        other.flags_.names_columns)
+        return with_op(LazyOp{make_concat(std::move(other))});
     const dstd::Vector<Field> lhs = output_schema().fields;
     const dstd::Vector<Field> rhs = other.output_schema().fields;
     if (lhs.size() != rhs.size())
@@ -6303,23 +7085,37 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
                               lhs[i].name)
                               .error());
     }
-    return with_op(LazyOp{ConcatOp{std::move(other)}});
+    return with_op(LazyOp{make_concat(std::move(other))});
 }
+
+namespace {
+
+// The index, on and values fields of a pivot over `in`, for typed output when
+// no row reaches the pivot; empty when one of them is not in the schema.
+dstd::Vector<Field> pivot_fields(const Schema& in, dstd::StringView index,
+                                 dstd::StringView on, dstd::StringView values) {
+    dstd::Vector<Field> fields;
+    for (const dstd::StringView name : {index, on, values})
+        if (const Field* f = find_field(in, name)) fields.push_back(*f);
+    if (fields.size() != 3) fields.clear();
+    return fields;
+}
+
+}  // namespace
 
 LazyFrame LazyFrame::pivot(dstd::String index, dstd::String on,
                            dstd::String values, dstd::String agg) const {
-    const Schema in = output_schema();
-    dstd::Vector<Field> fields;
-    for (const dstd::String* name : {&index, &on, &values})
-        if (const Field* f = find_field(in, *name)) fields.push_back(*f);
-    if (fields.size() != 3) fields.clear();
+    dstd::Vector<Field> fields =
+        pivot_fields(output_schema(), index, on, values);
     return with_op(
         LazyOp{PivotOp{std::move(index), std::move(on), std::move(values),
                        std::move(agg), std::move(fields)}});
 }
 
 LazyFrame LazyFrame::to_dummies(dstd::String column) const {
-    return with_op(LazyOp{ToDummiesOp{std::move(column)}});
+    dstd::Vector<Field> fields;
+    if (!has_undeclared_columns()) fields = output_schema().fields;
+    return with_op(LazyOp{ToDummiesOp{std::move(column), std::move(fields)}});
 }
 
 LazyFrame LazyFrame::describe() const {
@@ -6328,11 +7124,28 @@ LazyFrame LazyFrame::describe() const {
 
 Schema LazyFrame::output_schema() const {
     Schema s = source_->schema();
-    for (const auto& op : ops_) s = out_types(*op, std::move(s));
+    dstd::Vector<DataType> types;
+    for (const auto& op : ops_) s = out_types(*op, std::move(s), types);
     return s;
 }
 
-bool LazyFrame::has_undeclared_columns() const { return can_carry_rest(*this); }
+bool LazyFrame::has_undeclared_columns() const {
+    return can_carry_rest(*this) || data_named(*this);
+}
+
+bool LazyFrame::holds_packed_columns() const {
+    if (flags_.named) return true;
+    if (ops_.empty()) return false;
+    return flags_.rest || schema_is_empty(*this);
+}
+
+bool LazyFrame::holds_untyped_columns() const {
+    if (!flags_.names_columns) return false;
+    const Schema s = output_schema();
+    return std::any_of(s.fields.begin(), s.fields.end(), [](const Field& f) {
+        return f.type.id == TypeId::Unknown;
+    });
+}
 
 dstd::Vector<dstd::String> LazyFrame::schema() const {
     Schema s = output_schema();
@@ -6358,6 +7171,47 @@ struct PlannedScan {
     dstd::Vector<std::size_t> cand_pos;
 };
 
+// Whether a group-by the scan feeds through row-keeping ops reads a row by
+// its place, so the source must hand its rows out in order. First, last and
+// arg_max pick by the morsels' row ids in any order, unless a row index
+// numbers the rows as they arrive. A slice or a tail takes rows by the count
+// of the rows that reach it, so it needs the order too, through the ops that
+// keep the order of the rows they pass (a drop of nulls, a join, a concat).
+// With `slice_only`, only a slice or a tail asks for it.
+bool picks_rows_in_order(dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
+                         bool slice_only = false) {
+    bool row_index = false;
+    // No op that only a slice reads through has run yet: a group-by after one
+    // reads its rows by id, as it did before.
+    bool plain = true;
+    for (const auto& op : ops) {
+        if (holds_any<SliceOp, TailOp>(op->node)) return true;
+        if (const auto* g = std::get_if<GroupByOp>(&op->node)) {
+            if (slice_only || !plain) return false;
+            auto pick = row_index ? agg_picks_a_row : agg_needs_row_order;
+            return std::any_of(g->aggs.begin(), g->aggs.end(),
+                               [&](const GroupAgg& a) {
+                                   return pick(to_agg_op(a.op));
+                               }) ||
+                   std::any_of(g->dyn.begin(), g->dyn.end(),
+                               [&](const AggDynSpec& a) { return pick(a.op); });
+        }
+        row_index |= std::holds_alternative<WithRowIndexOp>(op->node);
+        // A column op keeps the rows it reads, in their order.
+        const auto* frame = std::get_if<FrameOp>(&op->node);
+        if (holds_any<DropNullsOp, DropNansOp, JoinOp, ConcatOp>(op->node) ||
+            (frame && frame->name == COLUMN_OP)) {
+            plain = false;
+            continue;
+        }
+        if (!holds_any<FilterOp, SelectOp, DropOp, WithColumnOp, RenameOp,
+                       RenameColumnsOp, FillNullOp, FillNanOp, WithRowIndexOp,
+                       FrontOp>(op->node))
+            return false;
+    }
+    return false;
+}
+
 PlannedScan plan_scan_request(
     dstd::Span<const dstd::SharedPtr<const LazyOp>> ops, std::uint64_t budget) {
     PlannedScan plan;
@@ -6380,6 +7234,7 @@ PlannedScan plan_scan_request(
         req.filters.push_back(f->pred);
         plan.cand_pos.push_back(i);
     }
+    req.ordered = picks_rows_in_order(ops.subspan(plan.first));
 
     // A slice reachable from the scan through row-preserving ops bounds how
     // many rows the source need produce. Only when NOTHING removes rows on the
@@ -6412,7 +7267,8 @@ PlannedScan plan_scan_request(
                 !std::holds_alternative<RenameOp>(n) &&
                 !std::holds_alternative<FillNullOp>(n) &&
                 !std::holds_alternative<FillNanOp>(n) &&
-                !std::holds_alternative<WithRowIndexOp>(n))
+                !std::holds_alternative<WithRowIndexOp>(n) &&
+                !std::holds_alternative<FrontOp>(n))
                 break;
         }
     }
@@ -6451,14 +7307,15 @@ dstd::String LazyFrame::explain() const {
 }
 
 LazyFrame LazyFrame::memory_budget(std::uint64_t bytes) const {
-    return LazyFrame(source_, ops_, bytes, error_, index_);
+    auto held = source_->with_memory_budget(bytes);
+    return LazyFrame(held ? std::move(held) : source_, ops_, bytes, error_,
+                     index_, flags_);
 }
 
 LazyFrame LazyFrame::auto_spill() const {
     // Same policy as the default (0) and as View: ~1/3 of available
     // memory.
-    return LazyFrame(source_, ops_, memory::resolve_spill_budget(0), error_,
-                     index_);
+    return memory_budget(memory::resolve_spill_budget(0));
 }
 
 dstd::Result<void> LazyFrame::status() const {
@@ -6490,19 +7347,21 @@ dstd::Result<LazyFrame> LazyFrame::with_index(
     }
     auto decl = dstd::make_shared<const detail::IndexDecl>(
         detail::IndexDecl{std::move(names), ops_.size()});
-    return LazyFrame(source_, ops_, memory_budget_, error_, std::move(decl));
+    return LazyFrame(source_, ops_, memory_budget_, error_, std::move(decl),
+                     flags_);
 }
 
 LazyFrame LazyFrame::failed(dstd::Error error) const {
     if (error_) return *this;
     return LazyFrame(source_, ops_, memory_budget_,
                      dstd::make_shared<const dstd::Error>(std::move(error)),
-                     index_);
+                     index_, flags_);
 }
 
 LazyFrame LazyFrame::with_error_of(const LazyFrame& other) const {
     if (error_ || !other.error_) return *this;
-    return LazyFrame(source_, ops_, memory_budget_, other.error_, index_);
+    return LazyFrame(source_, ops_, memory_budget_, other.error_, index_,
+                     flags_);
 }
 
 LazyFrame LazyFrame::op(dstd::String name, OpArgs args) const {
@@ -6536,6 +7395,12 @@ struct CursorChain {
     dstd::SharedPtr<const Source> source;
     dstd::UniquePtr<Cursor> cursor;
     dstd::Vector<dstd::String> schema;
+    // With a rest column, how many columns of `schema` come before its fields:
+    // the place they would have as named columns of the scan.
+    std::size_t rest_at = 0;
+    // The columns the plan named at a scan whose source does not type them,
+    // which join the rest's fields on output.
+    dstd::Vector<dstd::String> rest_named;
 };
 
 // A cursor a source handed out, which may end with an error from next(),
@@ -6667,20 +7532,107 @@ class StatsCursor final : public Cursor {
 // Lower `ops` onto `source`: push a leading projection and the contiguous run
 // of filters after it into the scan, then stack every op the source did not
 // apply exactly. This is the plan's lowering (b); the driver below runs it.
+
+// The names of every column plan `lf` returns, declared or not, when its
+// source and each op can list them before a scan, else none. A join adds the
+// right side's names, with the suffix on a name the plan already holds.
+dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(
+    const LazyFrame& lf) {
+    const Source& src = detail::PlanAccess::source(lf);
+    const std::uint64_t budget = detail::PlanAccess::memory_budget(lf);
+    dstd::Vector<dstd::String> out;
+    if (src.undeclared_columns()) {
+        auto held = src.held_names();
+        if (!held) return dstd::nullopt;
+        out = std::move(*held);
+    } else {
+        out = src.names();
+    }
+    const auto add = [&out](dstd::StringView name) {
+        for (const dstd::String& held : out)
+            if (dstd::StringView{held} == name) return;
+        out.push_back(dstd::String{name});
+    };
+    for (const auto& op : detail::PlanAccess::ops(lf)) {
+        if (const auto* c = std::get_if<ConcatOp>(&op->node)) {
+            auto other = plan_held_names(within_budget(c->other, budget));
+            if (!other) return dstd::nullopt;
+            for (const dstd::String& n : *other) add(n);
+        } else if (const auto* j = std::get_if<JoinOp>(&op->node)) {
+            if (j->how == JoinHow::Nest) return dstd::nullopt;
+            if (j->how == JoinHow::Semi || j->how == JoinHow::Anti) continue;
+            auto other = plan_held_names(within_budget(j->other, budget));
+            if (!other) return dstd::nullopt;
+            const dstd::String sfx = j->suffix.empty() ? "_right" : j->suffix;
+            const dstd::Vector<dstd::String> left = out;
+            for (const dstd::String& n : *other) {
+                if (std::find(j->right_on.begin(), j->right_on.end(), n) !=
+                    j->right_on.end())
+                    continue;
+                const bool held =
+                    std::find(left.begin(), left.end(), n) != left.end();
+                dstd::String put = n;
+                if (held) put += sfx;
+                add(put);
+            }
+        } else if (const auto* w = std::get_if<WithColumnOp>(&op->node)) {
+            add(w->name);
+        } else if (!holds_any<FilterOp, SortByOp, SortByMultiOp, SliceOp,
+                              TailOp, TopkOp, SampleOp, ReverseOp, TakeOp,
+                              FilterMaskOp, HeadByOp, UniqueOp, DropNullsOp,
+                              DropNansOp, FillNullOp, FillNanOp, TapOp>(
+                       op->node)) {
+            return dstd::nullopt;
+        }
+    }
+    return out;
+}
+
+// The columns the plan gives its output before `ops[at]`, typed.
+dstd::Vector<Field> typed_input(
+    const Source& source, dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
+    std::size_t at) {
+    Schema in = source.schema();
+    dstd::Vector<DataType> types;
+    for (std::size_t j = 0; j < at; ++j)
+        in = out_types(*ops[j], std::move(in), types);
+    return std::move(in.fields);
+}
+
 dstd::Result<CursorChain> lower_cursor_chain(
     dstd::SharedPtr<const Source> source_ptr,
-    dstd::Span<const dstd::SharedPtr<const LazyOp>> ops, std::uint64_t budget,
+    dstd::Vector<dstd::SharedPtr<const LazyOp>> plan_ops, std::uint64_t budget,
     const dstd::SharedPtr<RunCounters>& counters, AnalyzeRun* analyze = nullptr,
-    bool whole = false) {
+    bool whole = false, bool ordered = false) {
+    const dstd::Span<const dstd::SharedPtr<const LazyOp>> ops = plan_ops;
+    dstd::SharedPtr<const dstd::Vector<dstd::SharedPtr<const LazyOp>>>
+        shared_ops;
     const Source& source = *source_ptr;
     const dstd::Vector<dstd::String> names = source.names();
 
     PlannedScan planned = plan_scan_request(ops, budget);
     ScanRequest& req = planned.req;
+    req.ordered = req.ordered || ordered;
     req.counters = counters;
     req.whole = whole && ops.empty();
     const dstd::Vector<dstd::String> projection = req.projection;
     const dstd::Vector<std::size_t>& cand_pos = planned.cand_pos;
+
+    // A join whose right plan can return columns beyond its schema suffixes
+    // one of them only where the left side holds its name, as an indexed
+    // left side lists its columns. A source that can list them does so
+    // before it scans, so its index is whole when the scan starts.
+    const dstd::SharedPtr<const dstd::Vector<dstd::String>> none;
+    dstd::SharedPtr<const dstd::Vector<dstd::String>> listed;
+    if (source.undeclared_columns() &&
+        std::any_of(ops.begin(), ops.end(),
+                    [](const dstd::SharedPtr<const LazyOp>& op) {
+                        return rest_partner(*op) != nullptr &&
+                               std::holds_alternative<JoinOp>(op->node);
+                    }))
+        if (auto held = source.held_names())
+            listed = dstd::make_shared<const dstd::Vector<dstd::String>>(
+                std::move(*held));
 
     auto planned_scan = source.plan(req);
     if (!planned_scan) return planned_scan.error();
@@ -6716,10 +7668,23 @@ dstd::Result<CursorChain> lower_cursor_chain(
                                : Field{name, scalar(TypeId::Unknown), true});
         }
         const bool rest = projection.empty() && source.undeclared_columns();
+        if (rest)
+            for (const Field& f : fields)
+                if (f.type.id == TypeId::Unknown &&
+                    source.named_in_rest(f.name))
+                    chain.rest_named.push_back(f.name);
         chain.cursor = dstd::make_unique<AlignCursor>(std::move(chain.cursor),
                                                       std::move(fields), rest);
-        if (rest) chain.schema.emplace_back(REST_COLUMN);
+        if (rest) {
+            chain.rest_at = chain.schema.size();
+            chain.schema.emplace_back(REST_COLUMN);
+        }
     }
+    // The names the left rows of the next op can hold: the source's, then those
+    // each join or concat before it adds from its plan.
+    dstd::Optional<dstd::Vector<dstd::String>> held_now;
+    if (listed) held_now = *listed;
+    bool mask_below = false;
     for (std::size_t i = 0; i < ops.size(); ++i) {
         if (drop[i]) continue;
         const bool own_rest = has_rest(chain.schema);
@@ -6729,6 +7694,7 @@ dstd::Result<CursorChain> lower_cursor_chain(
                 fields.push_back(Field{name, scalar(TypeId::Unknown), true});
             chain.cursor = dstd::make_unique<AlignCursor>(
                 std::move(chain.cursor), std::move(fields), true);
+            chain.rest_at = chain.schema.size();
             chain.schema.emplace_back(REST_COLUMN);
         }
         const bool rest = has_rest(chain.schema);
@@ -6742,23 +7708,100 @@ dstd::Result<CursorChain> lower_cursor_chain(
                 std::move(chain.cursor), std::move(idx));
             chain.schema.pop_back();
         }
+        // A concat, and a join that returns right rows, read a plan whose rows
+        // must come in order when a slice after them, or this whole chain,
+        // takes rows by their place.
+        const auto* joined_op = std::get_if<JoinOp>(&ops[i]->node);
+        const bool reads_plan =
+            std::holds_alternative<ConcatOp>(ops[i]->node) ||
+            (joined_op && joined_op->how != JoinHow::Semi &&
+             joined_op->how != JoinHow::Anti);
+        const bool order_after =
+            reads_plan &&
+            (ordered || picks_rows_in_order(ops.subspan(i + 1), true));
+        const dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held =
+            own_rest && held_now
+                ? dstd::make_shared<const dstd::Vector<dstd::String>>(*held_now)
+                : none;
+        if (const LazyFrame* partner = rest_partner(*ops[i]);
+            partner && held_now) {
+            auto added = plan_held_names(within_budget(*partner, budget));
+            if (!added) {
+                held_now.reset();
+            } else if (const auto* j = std::get_if<JoinOp>(&ops[i]->node)) {
+                const dstd::String sfx =
+                    j->suffix.empty() ? "_right" : j->suffix;
+                const dstd::Vector<dstd::String> before = *held_now;
+                for (const dstd::String& n : *added) {
+                    if (std::find(j->right_on.begin(), j->right_on.end(), n) !=
+                        j->right_on.end())
+                        continue;
+                    dstd::String put = n;
+                    if (std::find(before.begin(), before.end(), n) !=
+                        before.end())
+                        put += sfx;
+                    if (std::find(held_now->begin(), held_now->end(), put) ==
+                        held_now->end())
+                        held_now->push_back(put);
+                }
+            } else {
+                for (const dstd::String& n : *added)
+                    if (std::find(held_now->begin(), held_now->end(), n) ==
+                        held_now->end())
+                        held_now->push_back(n);
+            }
+        }
+        // A group-by with no key makes its one group over no row too, and
+        // binds it to the types the plan gives the columns it reads. The types
+        // are made only then. The ops move into a shared owner once; their
+        // buffer stays where it is, so `ops` still reads it.
+        TypedInput typed;
+        if (group && group->keys.empty() && group->dyn.empty()) {
+            if (!shared_ops)
+                shared_ops = dstd::make_shared<
+                    const dstd::Vector<dstd::SharedPtr<const LazyOp>>>(
+                    std::move(plan_ops));
+            typed = [src = chain.source, shared_ops, i] {
+                return typed_input(*src, *shared_ops, i);
+            };
+        }
         auto made = make_cursor(*ops[i], std::move(chain.cursor), chain.schema,
-                                budget, own_rest, counters);
+                                budget, own_rest, counters, order_after,
+                                mask_below, left_held, std::move(typed));
         if (!made) return made.error();
+        mask_below = mask_below || has_mask_step(ops.subspan(i, 1));
         chain.cursor = std::move(*made);
         if (analyze)
             chain.cursor = dstd::make_unique<StatsCursor>(
                 std::move(chain.cursor),
                 analyze->add_stage(describe_op(*ops[i])));
-        chain.schema = has_rest(chain.schema)
-                           ? rest_out_schema(*ops[i], chain.schema)
-                           : out_schema(*ops[i], std::move(chain.schema));
+        if (const auto* front = std::get_if<FrontOp>(&ops[i]->node))
+            chain.rest_named.erase(
+                std::remove_if(chain.rest_named.begin(), chain.rest_named.end(),
+                               [&](dstd::StringView n) {
+                                   return std::find(front->names.begin(),
+                                                    front->names.end(),
+                                                    n) != front->names.end();
+                               }),
+                chain.rest_named.end());
+        if (has_rest(chain.schema)) {
+            dstd::Vector<dstd::String> out =
+                rest_out_schema(*ops[i], chain.schema);
+            chain.rest_at =
+                rest_place(*ops[i], chain.schema, chain.rest_at, out);
+            chain.schema = std::move(out);
+        } else {
+            chain.schema = out_schema(*ops[i], std::move(chain.schema));
+        }
     }
     return chain;
 }
 
-// Whether a frame op names and types every output column.
+// Whether a frame op names every output column and types it: by the types it
+// declares, or, for a column op, by the rule of its op (a column that no rule
+// types is Unknown, which the caller checks).
 bool frame_op_declares_output(const FrameOp& f) {
+    if (f.name == COLUMN_OP) return !f.out_names.empty();
     if (f.out_names.empty() || f.out_types.size() != f.out_names.size())
         return false;
     return std::none_of(
@@ -6771,14 +7814,31 @@ bool frame_op_declares_output(const FrameOp& f) {
 // it, an op computes columns it does not type (a frame op that does not declare
 // them, a plugin node), or a column has no type that can be rebuilt.
 dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf) {
-    if (lf.has_undeclared_columns()) return dstd::nullopt;
-    for (const auto& op : detail::PlanAccess::ops(lf)) {
+    const auto& ops = detail::PlanAccess::ops(lf);
+    // A to_dummies that gets no row gives no dummy column: the input's others.
+    const auto* dummies =
+        ops.empty() ? nullptr : std::get_if<ToDummiesOp>(&ops.back()->node);
+    if (!dummies && lf.has_undeclared_columns()) return dstd::nullopt;
+    for (const auto& op : ops) {
         if (std::holds_alternative<NodeOp>(op->node)) return dstd::nullopt;
         if (const auto* f = std::get_if<FrameOp>(&op->node);
             f && !frame_op_declares_output(*f))
             return dstd::nullopt;
     }
-    const Schema schema = lf.output_schema();
+    Schema schema;
+    if (dummies) {
+        bool dropped = false;
+        for (const Field& field : dummies->fields) {
+            if (!dropped && field.name == dummies->column) {
+                dropped = true;
+                continue;
+            }
+            schema.fields.push_back(field);
+        }
+        if (!dropped) schema.fields.clear();
+    } else {
+        schema = lf.output_schema();
+    }
     if (schema.fields.empty()) return dstd::nullopt;
     DataFrame frame;
     for (const Field& field : schema.fields) {
@@ -6791,6 +7851,13 @@ dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf) {
         frame.columns.push_back(std::move(*column));
     }
     return frame;
+}
+
+// The name before the rest column's fields in `chain`, empty when none.
+dstd::StringView rest_before(const CursorChain& chain) {
+    return chain.rest_at + 1 < chain.schema.size()
+               ? dstd::StringView(chain.schema[chain.rest_at])
+               : dstd::StringView{};
 }
 
 // The pull driver: demand up, data down, one morsel at a time. A stage that
@@ -6810,7 +7877,8 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> drive_cursor_chain(
         }
         if (!*m) break;
         auto out = frame_from_morsel(std::move(**m), cache, chain.schema,
-                                     chain.cursor->out_names());
+                                     chain.cursor->out_names(),
+                                     rest_before(chain), chain.rest_named);
         const bool failed = !out;
         any = true;
         co_yield std::move(out);
@@ -6826,33 +7894,632 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> drive_cursor_chain(
 
 namespace {
 
-coro::AsyncGenerator<dstd::Result<DataFrame>> stream_plan(
-    PlanParts plan, std::uint64_t memory_budget, std::int64_t batch_size,
-    const dstd::SharedPtr<RunCounters>& counters,
-    dstd::Optional<LazyFrame> empty = dstd::nullopt, bool whole = false) {
-    // 0 resolves to auto (~1/3 RAM), same policy as View.
-    const std::uint64_t budget = memory::resolve_spill_budget(memory_budget);
-    const std::int64_t eff_rows =
-        batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE;
-
-    // The run's pool is the scope while the chain is built and of every
-    // coroutine the driver makes. It has no limit, as the plan's budget stays
-    // with the fraction triggers and the governor answers to the process
-    // budget.
+// The chain of `plan` under a pool of its own, which the chain keeps. The pool
+// is the scope while the chain is built and of every coroutine the driver
+// makes. It has no limit, as the plan's budget stays with the fraction triggers
+// and the governor answers to the process budget.
+dstd::Result<CursorChain> open_pooled_chain(
+    PlanParts plan, std::uint64_t budget,
+    const dstd::SharedPtr<RunCounters>& counters, AnalyzeRun* analyzed,
+    bool whole, bool ordered) {
     memory::PoolHandle pool = memory::detail::Manager::get().root().child(
         "query", memory::PoolKind::Results);
     memory::detail::Scope scope{pool ? *pool : memory::detail::current_pool()};
-    auto lowered = lower_cursor_chain(std::move(plan.source), plan.ops, budget,
-                                      counters, nullptr, whole);
-    if (!lowered) return failed_stream(lowered.error());
+    auto lowered =
+        lower_cursor_chain(std::move(plan.source), std::move(plan.ops), budget,
+                           counters, analyzed, whole, ordered);
+    if (!lowered) return lowered.error();
     CursorChain chain = std::move(*lowered);
     chain.pool = std::move(pool);
+    return chain;
+}
+
+// The chain of `plan` as a run drives it, under the run's own pool. With
+// `rest_tail`, it receives the columns of the plan that stand after the fields
+// of its rest column.
+dstd::Result<CursorChain> open_run_chain(
+    PlanParts plan, std::uint64_t memory_budget,
+    const dstd::SharedPtr<RunCounters>& counters, bool whole, bool ordered,
+    dstd::Vector<dstd::String>* rest_tail, AnalyzeRun* analyzed = nullptr) {
+    // 0 resolves to auto (~1/3 RAM), same policy as View.
+    const std::uint64_t budget = memory::resolve_spill_budget(memory_budget);
+    auto opened = open_pooled_chain(std::move(plan), budget, counters, analyzed,
+                                    whole, ordered);
+    if (!opened) return opened;
+    CursorChain& chain = *opened;
+    memory::detail::Scope scope{chain.pool ? *chain.pool
+                                           : memory::detail::current_pool()};
+    if (rest_tail && has_rest(chain.schema))
+        rest_tail->assign(
+            chain.schema.begin() + static_cast<std::ptrdiff_t>(chain.rest_at),
+            chain.schema.end() - 1);
     chain.idle_budget.emplace(budget);
+    return opened;
+}
+
+// With `rest_tail`, it receives the columns of the plan that stand after the
+// fields of its rest column.
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_plan(
+    PlanParts plan, std::uint64_t memory_budget, std::int64_t batch_size,
+    const dstd::SharedPtr<RunCounters>& counters,
+    dstd::Optional<LazyFrame> empty = dstd::nullopt, bool whole = false,
+    dstd::Vector<dstd::String>* rest_tail = nullptr, bool ordered = false,
+    AnalyzeRun* analyzed = nullptr) {
+    const std::int64_t eff_rows =
+        batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE;
+    auto opened = open_run_chain(std::move(plan), memory_budget, counters,
+                                 whole, ordered, rest_tail, analyzed);
+    if (!opened) return failed_stream(opened.error());
+    CursorChain chain = std::move(*opened);
+    memory::detail::Scope scope{chain.pool ? *chain.pool
+                                           : memory::detail::current_pool()};
     // Returned, not re-yielded through: an extra coroutine layer around a
     // parallel drain has miscompiled frames before (project_coro_threadlocal_
     // parser_pitfall), and it would delay the chain's destruction past the
     // consumer's last pull, which is the scan early-out.
     return drive_cursor_chain(std::move(chain), eff_rows, std::move(empty));
+}
+
+}  // namespace
+
+namespace {
+
+// What the ops of a plan say about waiting, found in one pass over its ops.
+// A plan that several ops share is read once, however many paths reach it, so
+// a plan that concatenates itself level on level costs its size and not two
+// to the power of its depth.
+struct WaitFacts {
+    // A pivot, to_dummies or describe is in `lf` or in a plan it joins or
+    // concatenates: some columns of the plan are named by its data.
+    bool names_columns = false;
+    // The place of the first op that runs on a frame, not on a chain of
+    // cursors: a deferred op, a concat of a plan that has to be collected
+    // first or after a plan that names its columns by data, or any op but a
+    // filter after one that names its columns by data. Their count when there
+    // is none.
+    std::size_t first_waiting = 0;
+    // `lf` holds an op that waits for its input frame, or reads a plan that
+    // has to be collected first.
+    bool needs_run = false;
+
+    // Whether a plan that reads `lf` has to collect it first.
+    bool must_collect() const { return names_columns || needs_run; }
+};
+
+// The facts of each plan an op reads, by the place of the plan in its op: the
+// op is shared by every plan that holds it, so the place is the same on every
+// path to it.
+using WaitMemo = dstd::HashMap<const LazyFrame*, WaitFacts, dstd::PtrHash>;
+
+WaitFacts wait_facts(const LazyFrame& lf, WaitMemo& memo) {
+    const auto& ops = detail::PlanAccess::ops(lf);
+    WaitFacts facts;
+    facts.first_waiting = ops.size();
+    bool named = false;
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        const LazyOp& op = *ops[i];
+        // The test of LazyFrame::concat: a plan that holds a pivot,
+        // to_dummies or describe before this op, also in a plan a semi, anti
+        // or nest join reads, is joined by name here.
+        const bool named_before = facts.names_columns;
+        bool collects_operand = false;
+        bool first_operand_named = false;
+        bool first = true;
+        for (const LazyFrame* other : operands_of(op)) {
+            const auto known = memo.find(other);
+            const WaitFacts read =
+                known != memo.end() ? known->second : wait_facts(*other, memo);
+            memo.emplace(other, read);
+            facts.names_columns = facts.names_columns || read.names_columns;
+            collects_operand = collects_operand || read.must_collect();
+            if (first) first_operand_named = read.names_columns;
+            first = false;
+        }
+        facts.names_columns = facts.names_columns || names_by_data(op);
+        facts.needs_run = facts.needs_run || collects_operand;
+        if (facts.first_waiting == ops.size() &&
+            (std::holds_alternative<DeferredOp>(op.node) ||
+             (named && !std::holds_alternative<FilterOp>(op.node)) ||
+             (std::holds_alternative<ConcatOp>(op.node) &&
+              (collects_operand || named_before))))
+            facts.first_waiting = i;
+        named = named || names_by_data(op) ||
+                (added_plan(op) && first_operand_named);
+    }
+    facts.needs_run = facts.needs_run || facts.first_waiting < ops.size();
+    return facts;
+}
+
+WaitFacts wait_facts(const LazyFrame& lf) {
+    WaitMemo memo;
+    return wait_facts(lf, memo);
+}
+
+bool names_columns_by_data(const LazyFrame& lf) {
+    return detail::PlanAccess::flags(lf).names_columns;
+}
+
+// Whether the columns of the output of `op` are named by the data its plan
+// reads, when `named` says so of its input.
+bool names_after(bool named, const LazyOp& op) {
+    const LazyFrame* added = added_plan(op);
+    return named || names_by_data(op) ||
+           (added && names_columns_by_data(*added));
+}
+
+std::size_t first_waiting_op(const LazyFrame& lf) {
+    return wait_facts(lf).first_waiting;
+}
+
+// Whether the plan of an operand has to be collected before the plan that
+// reads it runs.
+bool must_collect_first(const LazyFrame& other) {
+    return wait_facts(other).must_collect();
+}
+
+bool needs_run_first(const LazyFrame& lf) { return wait_facts(lf).needs_run; }
+
+LazyFrame with_added_op(const LazyFrame& lf, dstd::SharedPtr<const LazyOp> op) {
+    using detail::PlanAccess;
+    auto ops = PlanAccess::ops(lf);
+    ops.push_back(std::move(op));
+    return PlanAccess::with_error_of(
+        PlanAccess::make(PlanAccess::source_ptr(lf), std::move(ops),
+                         PlanAccess::memory_budget(lf),
+                         PlanAccess::index_decl(lf)),
+        lf);
+}
+
+// `bytes` with its unit: "1 byte", "2 bytes".
+dstd::String byte_count(std::uint64_t bytes) {
+    return bytes == 1 ? dstd::String("1 byte") : dstd::fmt<"{} bytes">(bytes);
+}
+
+// The error for a frame that `op` needs whole when it is past the memory
+// budget of its plan; none when it fits or the plan has no budget.
+dstd::Optional<dstd::Error> past_budget(const DataFrame& frame,
+                                        std::uint64_t budget,
+                                        const LazyOp& op) {
+    if (budget == 0) return dstd::nullopt;
+    const std::uint64_t bytes = spill::columns_bytes(frame.columns);
+    const std::uint64_t room = memory::resolve_spill_budget(budget);
+    if (bytes <= room) return dstd::nullopt;
+    return invalid_argument<
+               "{}: its input is {}, past the memory budget of {}, and this "
+               "op needs the whole input; collect() first or raise the "
+               "budget">(describe_op(op), byte_count(bytes), byte_count(room))
+        .error();
+}
+
+// The frame a plan collects to under EXPLAIN ANALYZE, and the report of the
+// run that gave it: the plan runs once, and its stages are measured as it goes.
+struct AnalyzedFrame {
+    DataFrame frame;
+    dstd::String text;
+};
+
+coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(LazyFrame lf,
+                                                             std::int64_t rows);
+
+// `lf` with each plan its ops read that has to be collected first replaced by
+// the frame it collects to, each of which has to fit the budget of `lf`. With
+// `report`, each of those plans runs under analysis and adds its section.
+coro::CoroTask<dstd::Result<LazyFrame>> collect_others(
+    LazyFrame lf, std::int64_t rows, dstd::Vector<dstd::String>* report) {
+    using detail::PlanAccess;
+    dstd::Vector<dstd::SharedPtr<const LazyOp>> ops = PlanAccess::ops(lf);
+    bool changed = false;
+    for (auto& op : ops) {
+        // A concat of such a plan is run by run_first, as the union of frames.
+        if (std::holds_alternative<ConcatOp>(op->node)) continue;
+        const dstd::Vector<const LazyFrame*> operands = operands_of(*op);
+        dstd::Vector<LazyFrame> swapped;
+        bool any = false;
+        for (const LazyFrame* other : operands) {
+            if (!must_collect_first(*other)) {
+                swapped.push_back(*other);
+                continue;
+            }
+            const LazyFrame side =
+                within_budget(*other, PlanAccess::memory_budget(lf));
+            dstd::Optional<DataFrame> frame;
+            if (report) {
+                auto analyzing = collect_analyzed(side, rows);
+                auto analyzed = co_await std::move(analyzing);
+                if (!analyzed) co_return analyzed.error();
+                report->push_back(dstd::fmt<"side of {}:\n{}">(describe_op(*op),
+                                                               analyzed->text));
+                frame = std::move(analyzed->frame);
+            } else {
+                auto collecting = side.collect(rows);
+                auto collected = co_await std::move(collecting);
+                if (!collected) co_return collected.error();
+                frame = std::move(*collected);
+            }
+            if (auto over =
+                    past_budget(*frame, PlanAccess::memory_budget(lf), *op))
+                co_return *over;
+            swapped.push_back(lazy(std::move(*frame)));
+            any = true;
+        }
+        if (!any) continue;
+        if (const auto* j = std::get_if<JoinOp>(&op->node)) {
+            JoinOp next = *j;
+            // The collected side leaves out the columns of its index, as the
+            // builder leaves them out of a side that names its index.
+            set_right(next,
+                      without_index_columns(swapped.front(), j->right_on));
+            op = dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
+        } else {
+            FrameOp next = std::get<FrameOp>(op->node);
+            next.args = next.args->with_frames(std::move(swapped));
+            op = dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
+        }
+        changed = true;
+    }
+    if (!changed) co_return lf;
+    co_return PlanAccess::with_error_of(
+        PlanAccess::make(PlanAccess::source_ptr(lf), std::move(ops),
+                         PlanAccess::memory_budget(lf),
+                         PlanAccess::index_decl(lf)),
+        lf);
+}
+
+// The label of the op that holds the place of a describe run by run_first.
+constexpr const char* DESCRIBE_LABEL = "describe";
+
+// The place of column `name` in `schema`, or -1.
+int field_index(const Schema& schema, dstd::StringView name) {
+    for (std::size_t i = 0; i < schema.fields.size(); ++i)
+        if (schema.fields[i].name == name) return static_cast<int>(i);
+    return -1;
+}
+
+// Whether the columns of `was` come first in `now`, in the same order, so a
+// position in the one is the same column in the other.
+bool starts_with_columns(const Schema& now, const Schema& was) {
+    if (was.fields.size() > now.fields.size()) return false;
+    for (std::size_t i = 0; i < was.fields.size(); ++i)
+        if (was.fields[i].name != now.fields[i].name) return false;
+    return true;
+}
+
+// `e`, which reads the columns of `was` by position, as it reads `now`: each
+// column it names is the one that bears that name in `now`. A column of `was`
+// that `now` has not is an error when `e` reads it.
+dstd::Result<Expr> rebound_expr(const Expr& e, const Schema& was,
+                                const Schema& now, dstd::StringView op) {
+    if (was.fields.empty() || starts_with_columns(now, was)) return e;
+    dstd::Vector<std::int32_t> map(was.fields.size());
+    for (std::size_t c = 0; c < was.fields.size(); ++c) {
+        const int at = field_index(now, was.fields[c].name);
+        if (at < 0 && expr_references(e, static_cast<std::int32_t>(c)))
+            return invalid_argument<
+                       "{}: column {} is not in the frame its input "
+                       "collects to">(op, was.fields[c].name)
+                .error();
+        map[c] = at < 0 ? static_cast<std::int32_t>(c)
+                        : static_cast<std::int32_t>(at);
+    }
+    return expr_remap_cols(e, map);
+}
+
+// A frame op planned over `was`, which keeps those columns and appends its
+// own, as it runs over `now`: the columns it says it outputs, and the input
+// fields it types an empty input from, follow `now`. An op that does not keep
+// its input says its output only when it runs.
+FrameOp replayed_frame_op(const FrameOp& o, const Schema& was,
+                          const Schema& now) {
+    FrameOp next = o;
+    next.in_fields = now.fields;
+    if (starts_with_columns(now, was) && was.fields.size() == now.fields.size())
+        return next;
+    const std::size_t kept = was.fields.size();
+    bool keeps =
+        !was.fields.empty() && o.out_names.size() >= kept &&
+        (o.out_types.empty() || o.out_types.size() == o.out_names.size());
+    for (std::size_t i = 0; keeps && i < kept; ++i)
+        keeps = o.out_names[i] == was.fields[i].name;
+    next.out_names.clear();
+    next.out_types.clear();
+    if (!keeps) return next;
+    for (std::size_t i = 0; i < now.fields.size(); ++i) {
+        next.out_names.push_back(now.fields[i].name);
+        if (!o.out_types.empty()) next.out_types.push_back(now.fields[i].type);
+    }
+    for (std::size_t i = kept; i < o.out_names.size(); ++i) {
+        next.out_names.push_back(o.out_names[i]);
+        if (!o.out_types.empty()) next.out_types.push_back(o.out_types[i]);
+    }
+    return next;
+}
+
+// `op`, planned over the columns `was`, as it runs over the columns `now`.
+// What an op holds that depends on its input's columns is made again from
+// `now`:
+//   FilterOp, WithColumnOp   rebuilt: the expression reads columns by position
+//   JoinOp                   rebuilt: left_fields are the left input's fields
+//   PivotOp                  rebuilt: fields are the index, on and values
+//   ToDummiesOp              rebuilt: fields are the input's
+//   UnnestOp                 rebuilt: out_names come from the column's type
+//   FrameOp                  rebuilt: in_fields, out_names and out_types
+// Every other op names its columns, counts rows or holds a plan, a builder or
+// a mask of its own, so it holds no positions: SelectOp, RenameOp (a list of
+// the whole output), DropOp, RenameColumnsOp, SliceOp, TailOp, DropNullsOp,
+// FillNullOp, DropNansOp, FillNanOp, WithRowIndexOp, NullCountOp, ExplodeOp,
+// UnpivotOp, TopkOp, GroupByOp, SortByOp, UniqueOp, SampleOp, HeadByOp,
+// IsDupOp, GroupByDynamicOp, DescribeOp, ReverseOp, TakeOp,
+// FilterMaskOp, SortByMultiOp, ConcatOp, TapOp, NodeOp, DeferredOp and FrontOp.
+dstd::Result<dstd::SharedPtr<const LazyOp>> replayed_op(
+    const dstd::SharedPtr<const LazyOp>& op, const Schema& was,
+    const Schema& now) {
+    using Made = dstd::Result<dstd::SharedPtr<const LazyOp>>;
+    const auto made = [](auto node) -> Made {
+        return dstd::SharedPtr<const LazyOp>(
+            dstd::make_shared<LazyOp>(LazyOp{std::move(node)}));
+    };
+    return std::visit(
+        Overloaded{[&](const FilterOp& o) -> Made {
+                       auto pred = rebound_expr(o.pred, was, now, "filter");
+                       if (!pred) return pred.error();
+                       return made(FilterOp{std::move(*pred)});
+                   },
+                   [&](const WithColumnOp& o) -> Made {
+                       auto expr =
+                           rebound_expr(o.expr, was, now, "with_column");
+                       if (!expr) return expr.error();
+                       return made(WithColumnOp{o.name, std::move(*expr)});
+                   },
+                   [&](const JoinOp& o) -> Made {
+                       JoinOp next = o;
+                       next.left_fields = now.fields;
+                       return made(std::move(next));
+                   },
+                   [&](const PivotOp& o) -> Made {
+                       PivotOp next = o;
+                       next.fields = pivot_fields(now, o.index, o.on, o.values);
+                       return made(std::move(next));
+                   },
+                   [&](const ToDummiesOp& o) -> Made {
+                       ToDummiesOp next = o;
+                       next.fields = now.fields;
+                       return made(std::move(next));
+                   },
+                   [&](const UnnestOp& o) -> Made {
+                       auto names = unnest_out_names(now, o.column);
+                       if (!names) return names.error();
+                       UnnestOp next = o;
+                       next.out_names = std::move(*names);
+                       return made(std::move(next));
+                   },
+                   [&](const FrameOp& o) -> Made {
+                       return made(replayed_frame_op(o, was, now));
+                   },
+                   [&](const auto&) -> Made { return op; }},
+        op->node);
+}
+
+// `op` built over `in` again, for an op whose builder leaves out the columns of
+// the index of its input: a join, null_count or with_row_index. The plan
+// that held the op did not know its index, so the op does not leave them out
+// yet. None for another op, and when `in` has no index.
+dstd::Optional<LazyFrame> over_index(const LazyFrame& in, const LazyOp& op) {
+    if (plan_index(in).empty()) return dstd::nullopt;
+    return std::visit(
+        Overloaded{[&](const JoinOp& o) -> dstd::Optional<LazyFrame> {
+                       return in.join(o.other, o.left_on, o.right_on, o.how,
+                                      o.suffix, o.nulls_equal);
+                   },
+                   [&](const NullCountOp&) -> dstd::Optional<LazyFrame> {
+                       return in.null_count();
+                   },
+                   [&](const WithRowIndexOp& o) -> dstd::Optional<LazyFrame> {
+                       return in.with_row_index(o.name);
+                   },
+                   [&](const auto&) -> dstd::Optional<LazyFrame> {
+                       return dstd::nullopt;
+                   }},
+        op.node);
+}
+
+// `lf` with its waiting ops run: what comes before the first one is
+// collected to a frame, and the plan goes on from that frame, the op run on
+// it as the eager op runs. The frame has to fit the memory budget of the
+// plan, when it has one. With `report`, each plan that is collected is also
+// run for its counters, and its text is added to `report` with the op that
+// waits for it. The plan the first round gives is over a frame that is
+// resident, and its rounds collect it whole, as the rest of the plan does.
+coro::CoroTask<dstd::Result<LazyFrame>> run_first(
+    LazyFrame lf, std::int64_t rows,
+    dstd::Vector<dstd::String>* report = nullptr) {
+    using detail::PlanAccess;
+    std::int64_t head_rows = rows;
+    for (;;) {
+        const std::size_t at = first_waiting_op(lf);
+        if (at == PlanAccess::ops(lf).size()) {
+            auto collecting_others =
+                collect_others(std::move(lf), rows, report);
+            auto others = co_await std::move(collecting_others);
+            co_return others;
+        }
+        const auto& ops = PlanAccess::ops(lf);
+        const std::uint64_t budget = PlanAccess::memory_budget(lf);
+        // The index the plan declared: the frame of the ops before the waiting
+        // one carries it when it is declared among them, and the plan that
+        // replays the rest declares it again at the same place.
+        const dstd::SharedPtr<const detail::IndexDecl> decl =
+            PlanAccess::index_decl(lf);
+        const bool declared_in_head = decl && decl->op_count <= at;
+        dstd::Vector<dstd::SharedPtr<const LazyOp>> head(ops.begin(),
+                                                         ops.begin() + at);
+        LazyFrame before = PlanAccess::with_error_of(
+            PlanAccess::make(PlanAccess::source_ptr(lf), std::move(head),
+                             budget, declared_in_head ? decl : nullptr),
+            lf);
+        dstd::Optional<DataFrame> frame;
+        if (report) {
+            auto analyzing = collect_analyzed(std::move(before), head_rows);
+            auto analyzed = co_await std::move(analyzing);
+            if (!analyzed) co_return analyzed.error();
+            report->push_back(dstd::fmt<"head:\n{}\n{}">(
+                analyzed->text, describe_op(*ops[at])));
+            frame = std::move(analyzed->frame);
+        } else {
+            auto collecting = before.collect(head_rows);
+            auto collected = co_await std::move(collecting);
+            if (!collected) co_return collected.error();
+            frame = std::move(*collected);
+        }
+        head_rows = 0;
+        std::size_t from = at;
+        if (const auto* c = std::get_if<ConcatOp>(&ops[at]->node)) {
+            const LazyFrame side = within_budget(c->other, budget);
+            dstd::Optional<DataFrame> right;
+            if (report) {
+                auto analyzing = collect_analyzed(side, rows);
+                auto analyzed = co_await std::move(analyzing);
+                if (!analyzed) co_return analyzed.error();
+                report->push_back(dstd::fmt<"side of {}:\n{}">(
+                    describe_op(*ops[at]), analyzed->text));
+                right = std::move(analyzed->frame);
+            } else {
+                auto collecting_right = side.collect(rows);
+                auto collected = co_await std::move(collecting_right);
+                if (!collected) co_return collected.error();
+                right = std::move(*collected);
+            }
+            const DataFrame* const parts[] = {&*frame, &*right};
+            auto joined = concat(parts, ConcatHow::Diagonal);
+            if (!joined) co_return joined.error();
+            *frame = std::move(*joined);
+            from = at + 1;
+        }
+        if (auto over = past_budget(*frame, budget, *ops[at])) co_return *over;
+        // The streaming describe learns the numeric columns from its first
+        // morsel, which a frame with no rows never gives: eager describes it.
+        const auto* d = std::get_if<DeferredOp>(&ops[at]->node);
+        if (std::holds_alternative<DescribeOp>(ops[at]->node) ||
+            (d && d->label == DESCRIBE_LABEL)) {
+            if (!frame->index_names().empty())
+                *frame = without_index_columns(*frame, {});
+            *frame = frame->describe();
+            from = at + 1;
+            d = nullptr;
+        } else if (d && d->step) {
+            auto stepped = (*d->step)(std::move(*frame));
+            if (!stepped) co_return stepped.error();
+            frame = std::move(*stepped);
+            from = at + 1;
+            d = nullptr;
+        }
+        LazyFrame next = PlanAccess::make(
+            dstd::make_shared<InMemorySource>(std::move(*frame)), {}, budget);
+        if (d) {
+            auto built = (*d->build)(std::move(next));
+            if (!built) co_return built.error();
+            if (auto kept = built->status(); !kept) co_return kept.error();
+            next = std::move(*built);
+            from = at + 1;
+        }
+        // The columns each op after the waiting one was planned over, and the
+        // columns it runs over now that its input is a frame.
+        Schema was = PlanAccess::source(lf).schema();
+        for (std::size_t i = 0; i < from; ++i)
+            was = out_types(*ops[i], std::move(was));
+        Schema now = next.output_schema();
+        bool named = false;
+        for (std::size_t i = 0; i < from; ++i)
+            named = names_after(named, *ops[i]);
+        for (std::size_t i = from; i <= ops.size(); ++i) {
+            // The plan declares its index at the place it did, before the ops
+            // after it are built, as the ops that read the index need.
+            if (decl && !declared_in_head && decl->op_count == i) {
+                const std::size_t declared_at = PlanAccess::ops(next).size();
+                next = PlanAccess::with_index_decl(
+                    std::move(next),
+                    dstd::make_shared<const detail::IndexDecl>(
+                        detail::IndexDecl{decl->names, declared_at}));
+            }
+            if (i == ops.size()) break;
+            // A concat after columns that the data names is the union of
+            // frames, whatever its other side holds: its other side waits too.
+            if (const auto* c = std::get_if<ConcatOp>(&ops[i]->node);
+                named && c && !must_collect_first(c->other)) {
+                ConcatOp held = *c;
+                set_other(held,
+                          defer(c->other, "concat",
+                                [](LazyFrame in) -> dstd::Result<LazyFrame> {
+                                    return in;
+                                }));
+                next = with_added_op(
+                    next, dstd::make_shared<LazyOp>(LazyOp{std::move(held)}));
+                named = names_after(named, *ops[i]);
+                was = out_types(*ops[i], std::move(was));
+                continue;
+            }
+            // A describe of columns that the data names is the eager describe
+            // of the frame its input collects to, as a zero-row input needs.
+            if (named && std::holds_alternative<DescribeOp>(ops[i]->node)) {
+                next = with_added_op(
+                    next, dstd::make_shared<LazyOp>(LazyOp{DeferredOp{
+                              DESCRIBE_LABEL,
+                              dstd::make_shared<PlanBuilder>(
+                                  [](LazyFrame in) -> dstd::Result<LazyFrame> {
+                                      return in;
+                                  }),
+                              {}}}));
+                named = true;
+                was = Schema{};
+                now = Schema{};
+                continue;
+            }
+            named = names_after(named, *ops[i]);
+            // An op that waits for its input waits for the ops before it that
+            // still wait: they run in the next round.
+            const auto* later = std::get_if<DeferredOp>(&ops[i]->node);
+            if (later && later->label != DESCRIBE_LABEL && !later->step &&
+                !needs_run_first(next)) {
+                auto built = (*later->build)(std::move(next));
+                if (!built) co_return built.error();
+                if (auto kept = built->status(); !kept) co_return kept.error();
+                next = std::move(*built);
+                was = out_types(*ops[i], std::move(was));
+                now = next.output_schema();
+                continue;
+            }
+            if (auto again = over_index(next, *ops[i])) {
+                if (auto kept = again->status(); !kept) co_return kept.error();
+                next = std::move(*again);
+                was = out_types(*ops[i], std::move(was));
+                now = next.output_schema();
+                continue;
+            }
+            auto rebuilt = replayed_op(ops[i], was, now);
+            if (!rebuilt) co_return rebuilt.error();
+            next = with_added_op(next, *rebuilt);
+            was = out_types(*ops[i], std::move(was));
+            now = out_types(**rebuilt, std::move(now));
+        }
+        lf = PlanAccess::with_error_of(std::move(next), lf);
+        if (auto kept = lf.status(); !kept) co_return kept.error();
+    }
+}
+
+// The frames of `lf` once its waiting ops have run.
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_run_first(
+    LazyFrame lf, std::int64_t batch_size) {
+    auto running = run_first(std::move(lf), batch_size);
+    auto ran = co_await std::move(running);
+    if (!ran) {
+        co_yield dstd::Result<DataFrame>(ran.error());
+        co_return;
+    }
+    auto frames = ran->stream(batch_size);
+    for (;;) {
+        auto df = co_await frames.next();
+        if (!df) break;
+        co_yield std::move(*df);
+    }
 }
 
 }  // namespace
@@ -6882,40 +8549,22 @@ coro::CoroTask<dstd::Result<void>> drain_analyzed(CursorChain chain,
 // The chain of `plan`, measuring into `run`, under the pool of the run.
 dstd::Result<CursorChain> open_analyzed(PlanParts plan,
                                         std::uint64_t memory_budget,
-                                        AnalyzeRun& run) {
-    const std::uint64_t budget = memory::resolve_spill_budget(memory_budget);
-    memory::PoolHandle pool = memory::detail::Manager::get().root().child(
-        "query", memory::PoolKind::Results);
-    memory::detail::Scope scope{pool ? *pool : memory::detail::current_pool()};
-    auto lowered = lower_cursor_chain(std::move(plan.source), plan.ops, budget,
-                                      run.counters, &run);
-    if (!lowered) return lowered.error();
-    CursorChain chain = std::move(*lowered);
-    chain.pool = std::move(pool);
-    return chain;
+                                        AnalyzeRun& run, bool whole = false) {
+    return open_pooled_chain(std::move(plan),
+                             memory::resolve_spill_budget(memory_budget),
+                             run.counters, &run, whole, false);
 }
 
 dstd::String format_millis(std::uint64_t ns) {
     return dstd::fmt<"{}.{}">(ns / 1000000, (ns / 100000) % 10);
 }
 
-}  // namespace
-
-coro::CoroTask<dstd::Result<dstd::String>> LazyFrame::explain_analyze(
-    std::int64_t batch_size) const {
-    if (error_) co_return *error_;
-    PlanParts plan = optimize_parts(source_, ops_);
-    dstd::String text = plan_text(plan, memory_budget_);
-    AnalyzeRun run;
-    auto chain = open_analyzed(std::move(plan), memory_budget_, run);
-    if (!chain) co_return chain.error();
-    auto draining = drain_analyzed(
-        std::move(*chain), batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE);
-    auto ran = co_await std::move(draining);
-    if (!ran) co_return ran.error();
-
+// The lines of an EXPLAIN ANALYZE that follow the text of the plan: the votes
+// of the source, each stage of the chain and the counters. The chain of `run`
+// is gone, so the counts are complete.
+dstd::String analyze_lines(const AnalyzeRun& run) {
     const char* const vote_name[] = {"no", "inexact", "exact"};
-    text += "\nanalyze:";
+    dstd::String text = "\nanalyze:";
     for (std::size_t i = 0; i < run.votes.size(); ++i)
         text += dstd::fmt<"\n  pushed filter {}: {}">(
             i, vote_name[static_cast<std::size_t>(run.votes[i])]);
@@ -6937,25 +8586,69 @@ coro::CoroTask<dstd::Result<dstd::String>> LazyFrame::explain_analyze(
     }
     for (const CounterTotal& c : run.counters->totals())
         text += dstd::fmt<"\n  counter {}.{}: {}">(c.owner, c.name, c.value);
+    return text;
+}
+
+}  // namespace
+
+namespace {
+
+coro::CoroTask<dstd::Result<dstd::String>> analyze_tail(LazyFrame lf);
+
+}  // namespace
+
+coro::CoroTask<dstd::Result<dstd::String>> LazyFrame::explain_analyze(
+    std::int64_t batch_size) const {
+    if (error_) co_return *error_;
+    if (needs_run_first(*this)) {
+        dstd::Vector<dstd::String> report;
+        auto running = run_first(*this, batch_size, &report);
+        auto ran = co_await std::move(running);
+        if (!ran) co_return ran.error();
+        auto explaining = analyze_tail(std::move(*ran));
+        auto tail = co_await std::move(explaining);
+        if (!tail) co_return tail.error();
+        dstd::String joined;
+        for (const dstd::String& section : report) {
+            joined += section;
+            joined += "\n";
+        }
+        joined += "tail:\n";
+        joined += *tail;
+        co_return joined;
+    }
+    PlanParts plan = optimize_parts(source_, ops_);
+    dstd::String text = plan_text(plan, memory_budget_);
+    AnalyzeRun run;
+    auto chain = open_analyzed(std::move(plan), memory_budget_, run);
+    if (!chain) co_return chain.error();
+    auto draining = drain_analyzed(
+        std::move(*chain), batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE);
+    auto ran = co_await std::move(draining);
+    if (!ran) co_return ran.error();
+
+    text += analyze_lines(run);
     co_return text;
 }
 
 coro::AsyncGenerator<dstd::Result<DataFrame>> LazyFrame::stream(
     std::int64_t batch_size) const {
     if (error_) return failed_stream(*error_);
+    if (needs_run_first(*this)) return stream_run_first(*this, batch_size);
     return stream_plan(optimize_parts(source_, ops_), memory_budget_,
                        batch_size, run_counters_);
 }
 
 namespace {
 
-dstd::Result<CursorChain> open_chain(const LazyFrame& lf) {
+dstd::Result<CursorChain> open_chain(const LazyFrame& lf,
+                                     bool ordered = false) {
     PlanParts plan = optimize_parts(detail::PlanAccess::source_ptr(lf),
                                     detail::PlanAccess::ops(lf));
     return lower_cursor_chain(
-        std::move(plan.source), plan.ops,
+        std::move(plan.source), std::move(plan.ops),
         memory::resolve_spill_budget(detail::PlanAccess::memory_budget(lf)),
-        detail::PlanAccess::run_counters(lf));
+        detail::PlanAccess::run_counters(lf), nullptr, false, ordered);
 }
 
 CursorResult without_rest_column(CursorChain chain) {
@@ -6966,8 +8659,18 @@ CursorResult without_rest_column(CursorChain chain) {
                                            std::move(idx));
 }
 
-CursorResult concat_side(const LazyFrame& other, bool rest) {
-    auto opened = open_chain(other);
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_ordered(
+    const LazyFrame& other, std::int64_t rows) {
+    if (auto kept = other.status(); !kept) return failed_stream(kept.error());
+    return stream_plan(optimize_parts(detail::PlanAccess::source_ptr(other),
+                                      detail::PlanAccess::ops(other)),
+                       detail::PlanAccess::memory_budget(other), rows,
+                       detail::PlanAccess::run_counters(other), dstd::nullopt,
+                       false, nullptr, true);
+}
+
+CursorResult concat_side(const LazyFrame& other, bool rest, bool ordered) {
+    auto opened = open_chain(other, ordered);
     if (!opened) return opened.error();
     CursorChain chain = std::move(*opened);
     if (!rest) return without_rest_column(std::move(chain));
@@ -6980,6 +8683,11 @@ CursorResult concat_side(const LazyFrame& other, bool rest) {
 
 dstd::Result<dstd::UniquePtr<Cursor>> LazyFrame::open_cursor() const {
     if (error_) return *error_;
+    if (needs_run_first(*this))
+        return invalid_argument<
+                   "this plan has an op that runs on the frame its input "
+                   "collects to; collect() it first">()
+            .error();
     auto opened = open_chain(*this);
     if (!opened) return opened.error();
     return without_rest_column(std::move(*opened));
@@ -7069,30 +8777,53 @@ std::uint64_t read_bytes(const DataFrame& f,
     return bytes;
 }
 
+// The resident frame a plan runs over whole-column, matching eager, or null.
+// An op that can make more than it reads, a frame past half the automatic
+// budget (a sort or a group-by holds about its input again), an explicit
+// batch_size or an explicit memory_budget ask to stream and spill instead.
+const DataFrame* whole_frame_source(const PlanParts& plan,
+                                    std::int64_t batch_size,
+                                    std::uint64_t memory_budget) {
+    if (batch_size > 0 || memory_budget != 0 ||
+        std::any_of(plan.ops.begin(), plan.ops.end(),
+                    [](const auto& op) { return may_expand(*op); }))
+        return nullptr;
+    const DataFrame* f = plan.source->as_frame();
+    return f && read_bytes(*f, plan.ops) <=
+                       memory::resolve_spill_budget(0) / share::SPILL_STATE
+               ? f
+               : nullptr;
+}
+
+// The budget that a group by streams with when its whole-frame run was out of
+// memory: a share of the room left under the hard cap, which the automatic
+// budget ignores. Live bytes count, not the pages the failed run left cached.
+std::uint64_t spill_retry_budget(std::uint64_t memory_budget) {
+    const std::size_t cap = memory::explicit_hard_cap();
+    if (cap == 0) return memory_budget;
+    const std::size_t used = memory::detail::Manager::get().stats().live;
+    return std::max<std::uint64_t>(1, used < cap ? (cap - used) / 4 : 0);
+}
+
+bool ends_in_group_by(const PlanParts& plan) {
+    return !plan.ops.empty() &&
+           (std::holds_alternative<GroupByOp>(plan.ops.back()->node) ||
+            std::holds_alternative<GroupByDynamicOp>(plan.ops.back()->node));
+}
+
 std::atomic<std::uint64_t> group_by_streams_{0};
 
 coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
     PlanParts plan, std::uint64_t memory_budget, std::int64_t batch_size,
-    dstd::SharedPtr<RunCounters> counters, dstd::Optional<LazyFrame> empty) {
-    const bool ends_in_group =
-        !plan.ops.empty() &&
-        (std::holds_alternative<GroupByOp>(plan.ops.back()->node) ||
-         std::holds_alternative<GroupByDynamicOp>(plan.ops.back()->node));
-    // A resident source runs whole-column, matching eager, unless an op can
-    // make more than it reads or the frame is past half the automatic budget
-    // (a sort or a group-by holds about its input again). An explicit
-    // batch_size or memory_budget asks to stream/spill instead.
-    if (batch_size <= 0 && memory_budget == 0 &&
-        std::none_of(plan.ops.begin(), plan.ops.end(),
-                     [](const auto& op) { return may_expand(*op); })) {
-        if (const DataFrame* f = plan.source->as_frame();
-            f && read_bytes(*f, plan.ops) <=
-                     memory::resolve_spill_budget(0) / share::SPILL_STATE) {
+    dstd::SharedPtr<RunCounters> counters, dstd::Optional<LazyFrame> empty,
+    AnalyzeRun* analyzed = nullptr) {
+    const bool ends_in_group = ends_in_group_by(plan);
+    if (!analyzed)
+        if (const DataFrame* f =
+                whole_frame_source(plan, batch_size, memory_budget)) {
             // A plan that ends in a group by and is out of memory as one
             // whole frame streams instead. Any other plan's result is as large
-            // as what it streams, so it keeps the error. The stream's budget is
-            // a share of the room left under the hard cap, which the automatic
-            // one ignores.
+            // as what it streams, so it keeps the error.
             const bool spills = ends_in_group;
             auto running = detail::PlanAccess::run_in_memory(
                 share_frame(*f), spills ? plan.ops : std::move(plan.ops));
@@ -7100,25 +8831,154 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
             if (out || !spills ||
                 out.error().condition() != dstd::Condition::OutOfMemory)
                 co_return out;
-            if (const std::size_t cap = memory::config().hard_cap; cap != 0) {
-                // Live bytes, not the pages the failed run left cached.
-                const std::size_t used =
-                    memory::detail::Manager::get().stats().live;
-                memory_budget = std::max<std::uint64_t>(
-                    1, used < cap ? (cap - used) / 4 : 0);
-            }
+            memory_budget = spill_retry_budget(memory_budget);
         }
-    }
     if (ends_in_group)
         group_by_streams_.fetch_add(1, std::memory_order_relaxed);
     const std::uint64_t budget = memory::resolve_spill_budget(memory_budget);
     const memory::JobBudgetScope idle_budget(budget);
     const bool whole = batch_size <= 0;
-    auto draining =
-        drain_stream(stream_plan(std::move(plan), memory_budget, batch_size,
-                                 counters, std::move(empty), whole),
-                     budget);
-    co_return co_await std::move(draining);
+    // A later morsel can bring fields of the rest column that the parts
+    // before it lack; the merge puts them last, so the plan's columns after
+    // the fields move back behind them.
+    dstd::Vector<dstd::String> tail;
+    auto draining = drain_stream(
+        stream_plan(std::move(plan), memory_budget, batch_size, counters,
+                    std::move(empty), whole, &tail, false, analyzed),
+        budget);
+    auto out = co_await std::move(draining);
+    if (out && !tail.empty()) columns_to_back(*out, tail);
+    co_return out;
+}
+
+// Runs `ops` over `frame` whole-column, one op at a time, and records in `run`
+// what a streamed run records: the rows each op gives and the time since the
+// start. The result is the frame the ops give.
+coro::CoroTask<dstd::Result<DataFrame>> analyze_whole_frame(
+    DataFrame frame, dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
+    AnalyzeRun& run) {
+    StageStats* scan = run.add_stage("scan");
+    scan->rows.store(static_cast<std::uint64_t>(frame.num_rows()),
+                     std::memory_order_relaxed);
+    const std::uint64_t start = dstd::steady_now_ns();
+    for (const dstd::SharedPtr<const LazyOp>& op : ops) {
+        StageStats* stage = run.add_stage(describe_op(*op));
+        dstd::Vector<dstd::SharedPtr<const LazyOp>> one;
+        one.push_back(op);
+        auto running =
+            detail::PlanAccess::run_in_memory(std::move(frame), std::move(one));
+        auto ran = co_await std::move(running);
+        stage->ns.store(dstd::steady_now_ns() - start,
+                        std::memory_order_relaxed);
+        if (!ran) co_return ran.error();
+        frame = std::move(*ran);
+        stage->rows.store(static_cast<std::uint64_t>(frame.num_rows()),
+                          std::memory_order_relaxed);
+    }
+    co_return frame;
+}
+
+// The analysis of a plan once its waiting ops ran. Its frames are resident,
+// and collect runs the rest of it whole-frame, so the analysis does too: it
+// reports the rows that collect gives, also of a group by over no rows. The
+// frames of the plans before it are collected as collect collects them, by
+// @ref collect_analyzed.
+coro::CoroTask<dstd::Result<dstd::String>> analyze_tail(LazyFrame lf) {
+    using detail::PlanAccess;
+    dstd::String text;
+    if (needs_run_first(lf)) {
+        dstd::Vector<dstd::String> report;
+        auto running = run_first(lf, 0, &report);
+        auto ran = co_await std::move(running);
+        if (!ran) co_return ran.error();
+        for (const dstd::String& section : report) {
+            text += section;
+            text += "\n";
+        }
+        text += "tail:\n";
+        auto analyzing = analyze_tail(std::move(*ran));
+        auto tail = co_await std::move(analyzing);
+        if (!tail) co_return tail.error();
+        text += *tail;
+        co_return text;
+    }
+    PlanParts plan =
+        optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf));
+    std::uint64_t budget = PlanAccess::memory_budget(lf);
+    text = plan_text(plan, budget);
+    if (const DataFrame* f = whole_frame_source(plan, 0, budget)) {
+        AnalyzeRun whole;
+        auto timing = analyze_whole_frame(share_frame(*f), plan.ops, whole);
+        auto timed = co_await std::move(timing);
+        if (timed) {
+            text += analyze_lines(whole);
+            co_return text;
+        }
+        if (!ends_in_group_by(plan) ||
+            timed.error().condition() != dstd::Condition::OutOfMemory)
+            co_return timed.error();
+        budget = spill_retry_budget(budget);
+    }
+    AnalyzeRun run;
+    auto chain = open_analyzed(std::move(plan), budget, run, true);
+    if (!chain) co_return chain.error();
+    auto draining = drain_analyzed(std::move(*chain), DEFAULT_BATCH_SIZE);
+    auto drained = co_await std::move(draining);
+    if (!drained) co_return drained.error();
+    text += analyze_lines(run);
+    co_return text;
+}
+
+coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(
+    LazyFrame lf, std::int64_t rows) {
+    using detail::PlanAccess;
+    if (auto status = lf.status(); !status) co_return status.error();
+    dstd::String text;
+    // The rest of a plan whose waiting ops ran is collected whole, as collect
+    // does.
+    std::int64_t batch_size = rows;
+    if (needs_run_first(lf)) {
+        dstd::Vector<dstd::String> report;
+        auto running = run_first(lf, rows, &report);
+        auto ran = co_await std::move(running);
+        if (!ran) co_return ran.error();
+        for (const dstd::String& section : report) {
+            text += section;
+            text += "\n";
+        }
+        text += "tail:\n";
+        lf = std::move(*ran);
+        batch_size = 0;
+    }
+    PlanParts plan =
+        optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf));
+    std::uint64_t budget = PlanAccess::memory_budget(lf);
+    text += plan_text(plan, budget);
+    const IndexList index = plan_index(lf);
+    if (const DataFrame* f = whole_frame_source(plan, batch_size, budget)) {
+        AnalyzeRun whole;
+        auto timing = analyze_whole_frame(share_frame(*f), plan.ops, whole);
+        auto timed = co_await std::move(timing);
+        if (timed) {
+            apply_index_names(index, *timed);
+            text += analyze_lines(whole);
+            AnalyzedFrame out{std::move(*timed), std::move(text)};
+            co_return out;
+        }
+        if (!ends_in_group_by(plan) ||
+            timed.error().condition() != dstd::Condition::OutOfMemory)
+            co_return timed.error();
+        budget = spill_retry_budget(budget);
+    }
+    AnalyzeRun run;
+    auto collecting = collect_plan(std::move(plan), budget, batch_size,
+                                   run.counters, lf, &run);
+    auto collected = co_await std::move(collecting);
+    if (!collected) co_return collected.error();
+    apply_index_names(index, *collected);
+    text += analyze_lines(run);
+    AnalyzedFrame out{std::move(*collected), std::move(text)};
+    co_return out;
 }
 
 }  // namespace
@@ -7136,21 +8996,22 @@ struct PlannedTree {
 
 PlannedTree plan_tree(const LazyFrame& lf) {
     using detail::PlanAccess;
+    const std::uint64_t budget = PlanAccess::memory_budget(lf);
     PlannedTree t{
         optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf)),
-        PlanAccess::memory_budget(lf),
+        budget,
         {}};
     for (std::size_t i = 0; i < t.parts.ops.size(); ++i) {
         const LazyOp& op = *t.parts.ops[i];
         dstd::Vector<PlannedTree> kids;
         if (const auto* j = std::get_if<JoinOp>(&op.node)) {
-            kids.push_back(plan_tree(j->other));
+            kids.push_back(plan_tree(within_budget(j->other, budget)));
         } else if (const auto* c = std::get_if<ConcatOp>(&op.node)) {
-            kids.push_back(plan_tree(c->other));
+            kids.push_back(plan_tree(within_budget(c->other, budget)));
         } else if (const auto* f = std::get_if<FrameOp>(&op.node)) {
             if (f->args)
                 for (const LazyFrame& child : f->args->frames())
-                    kids.push_back(plan_tree(child));
+                    kids.push_back(plan_tree(within_budget(child, budget)));
         }
         if (!kids.empty()) t.children.emplace_back(i, std::move(kids));
     }
@@ -7263,6 +9124,31 @@ class CollectedSource final : public Source {
     dstd::Vector<std::uint32_t> ids_;
 };
 
+// Sets `op` to a copy of it that reads the plans `rebuilt`. Out of line, as
+// finish_tree recurses once per nested plan and a copy of an op in its frame
+// overflows the stack of a worker thread on a deep plan.
+DFTRACER_UTILS_NOINLINE void set_children(dstd::SharedPtr<const LazyOp>& op,
+                                          dstd::Vector<LazyFrame> rebuilt) {
+    const auto replace_op = [&op](auto next) {
+        op = dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
+    };
+    std::visit(Overloaded{[&](JoinOp next) {
+                              set_right(next, std::move(rebuilt.front()));
+                              replace_op(std::move(next));
+                          },
+                          [&](ConcatOp next) {
+                              set_other(next, std::move(rebuilt.front()));
+                              replace_op(std::move(next));
+                          },
+                          [&](FrameOp next) {
+                              next.args =
+                                  next.args->with_frames(std::move(rebuilt));
+                              replace_op(std::move(next));
+                          },
+                          [](const auto&) {}},
+               op->node);
+}
+
 // The tree's own parts with every child op pointing at its rebuilt child.
 PlanParts finish_tree(PlannedTree t) {
     for (auto& [idx, kids] : t.children) {
@@ -7274,23 +9160,7 @@ PlanParts finish_tree(PlannedTree t) {
             rebuilt.push_back(detail::PlanAccess::make(
                 std::move(p.source), std::move(p.ops), budget));
         }
-        const LazyOp& op = *t.parts.ops[idx];
-        if (const auto* j = std::get_if<JoinOp>(&op.node)) {
-            JoinOp next = *j;
-            next.other = std::move(rebuilt.front());
-            t.parts.ops[idx] =
-                dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
-        } else if (const auto* c = std::get_if<ConcatOp>(&op.node)) {
-            ConcatOp next = *c;
-            next.other = std::move(rebuilt.front());
-            t.parts.ops[idx] =
-                dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
-        } else if (const auto* f = std::get_if<FrameOp>(&op.node)) {
-            FrameOp next = *f;
-            next.args = f->args->with_frames(std::move(rebuilt));
-            t.parts.ops[idx] =
-                dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
-        }
+        set_children(t.parts.ops[idx], std::move(rebuilt));
     }
     return std::move(t.parts);
 }
@@ -7308,10 +9178,29 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
         dstd::String key;
         dstd::Vector<PlannedTree*> members;
     };
+    // Whether the leading projection of `m`, if any, names only declared
+    // columns: the source can read them itself.
+    auto declared_select = [](const PlannedTree* m) {
+        if (m->parts.ops.empty()) return true;
+        const auto* s = std::get_if<SelectOp>(&m->parts.ops.front()->node);
+        if (!s) return true;
+        const dstd::Vector<dstd::String> all = m->parts.source->names();
+        return std::all_of(
+            s->names.begin(), s->names.end(), [&](dstd::StringView n) {
+                return std::find(all.begin(), all.end(), n) != all.end();
+            });
+    };
     dstd::Vector<Group> groups;
     for (PlannedTree* leaf : leaves) {
         dstd::Optional<dstd::String> key = leaf->parts.source->batch_key();
         if (!key) continue;
+        // A shared read hands the rows of each member out as they come, so a
+        // leaf that a slice reads by place scans alone, in order.
+        if (picks_rows_in_order(leaf->parts.ops, true)) continue;
+        // A batch reads no projection, so a leaf whose projection names a
+        // column the source does not declare reads alone, with its
+        // projection, as collecting it alone would.
+        if (!declared_select(leaf)) continue;
         const Source& source = *leaf->parts.source;
         const std::type_index type(typeid(source));
         auto it = std::find_if(
@@ -7322,19 +9211,10 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
         else
             it->members.push_back(leaf);
     }
-    // A member streams when it is a root and its leading projection, if any,
-    // names only declared columns: the opened source projects them itself.
+    // A member streams when it is a root: the opened source projects its
+    // leading projection itself.
     auto streamable = [&](const PlannedTree* m) {
-        if (std::find(roots.begin(), roots.end(), m) == roots.end())
-            return false;
-        if (m->parts.ops.empty()) return true;
-        const auto* s = std::get_if<SelectOp>(&m->parts.ops.front()->node);
-        if (!s) return true;
-        const dstd::Vector<dstd::String> all = m->parts.source->names();
-        return std::all_of(
-            s->names.begin(), s->names.end(), [&](dstd::StringView n) {
-                return std::find(all.begin(), all.end(), n) != all.end();
-            });
+        return std::find(roots.begin(), roots.end(), m) != roots.end();
     };
     auto sources_of = [](dstd::Span<PlannedTree* const> members) {
         dstd::Vector<dstd::SharedPtr<const Source>> out;
@@ -7390,8 +9270,10 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
     }
     for (dstd::Vector<PlannedTree*>& members : to_open) {
         auto sources = sources_of(members);
-        const std::uint64_t budget =
-            memory::resolve_spill_budget(members.front()->memory_budget);
+        std::uint64_t budget = memory::NO_SPILL_BUDGET;
+        for (const PlannedTree* m : members)
+            budget = std::min(budget,
+                              memory::resolve_spill_budget(m->memory_budget));
         auto opened = sources.front()->open_batch(sources, budget);
         if (!opened) co_return opened.error();
         if (*opened) {
@@ -7420,6 +9302,18 @@ namespace {
 coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
                                                       std::uint64_t budget,
                                                       std::int64_t batch_size) {
+    if (needs_run_first(plan)) {
+        auto running = run_first(plan, batch_size);
+        auto ran = co_await std::move(running);
+        if (!ran) co_return ran.error();
+        // The rest of the plan runs over frames that are resident now: as
+        // whole frames, which is how the eager ops give a zero-row result.
+        // Its index is that of the replayed plan: a deferred op sets its own,
+        // which the index of the plan as it was planned cannot know.
+        auto collecting = collect_owned(std::move(*ran), budget, 0);
+        auto collected = co_await std::move(collecting);
+        co_return collected;
+    }
     const IndexList index = plan_index(plan);
     PlannedTree tree = plan_tree(plan);
     if (!tree.children.empty()) {
@@ -7477,6 +9371,13 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
     dstd::Vector<LazyFrame> plans) {
     for (const LazyFrame& lf : plans)
         if (auto status = lf.status(); !status) co_return status.error();
+    for (LazyFrame& lf : plans) {
+        if (!needs_run_first(lf)) continue;
+        auto running = run_first(lf, 0);
+        auto ran = co_await std::move(running);
+        if (!ran) co_return ran.error();
+        lf = std::move(*ran);
+    }
     dstd::Vector<PlannedTree> trees;
     trees.reserve(plans.size());
     dstd::Vector<IndexList> indexes;
@@ -7557,7 +9458,7 @@ dstd::Result<void> agg_accumulate_chunk(
     // Under a hard cap the Float64 copies of Decimal values, made before the
     // fold reads them, are admitted first.
     memory::Reservation cast_room;
-    if (memory::config().hard_cap != 0) {
+    if (memory::explicit_hard_cap() != 0) {
         const std::size_t need = spill::cast_bytes(state, vcols);
         if (need != 0) {
             cast_room = memory::detail::current_pool().try_reserve(need);
@@ -7571,14 +9472,16 @@ dstd::Result<void> agg_accumulate_chunk(
     // Pass the row count explicitly: an empty key list (a global reduce to one
     // group) carries no key column to infer the length from.
     if (dyn_prefix.empty())
-        return agg_accumulate(state, kcols, vcols, 0, frame.num_rows());
+        return agg_accumulate_exact(state, kcols, vcols,
+                                    dstd::Span<const AggDynInput>{},
+                                    frame.num_rows());
     dstd::Vector<AggDynInput> dcols;
     for (std::size_t i = 0; i < frame.names.size(); ++i)
         if (frame.names[i].view().rfind(dyn_prefix, 0) == 0)
             dcols.push_back(
                 {dstd::String{frame.names[i].view().substr(dyn_prefix.size())},
                  &frame.columns[i]});
-    return agg_accumulate(state, kcols, vcols, dcols, 0, frame.num_rows());
+    return agg_accumulate_exact(state, kcols, vcols, dcols, frame.num_rows());
 }
 
 coro::CoroTask<dstd::Result<AggStatePtr>> LazyFrame::collect_group_state(
@@ -7586,19 +9489,49 @@ coro::CoroTask<dstd::Result<AggStatePtr>> LazyFrame::collect_group_state(
     dstd::Vector<AggDynSpec> dyn, dstd::String dyn_prefix,
     std::int64_t batch_size) const {
     if (error_) co_return *error_;
+    if (needs_run_first(*this)) {
+        auto running = run_first(*this, batch_size);
+        auto ran = co_await std::move(running);
+        if (!ran) co_return ran.error();
+        auto grouping = ran->collect_group_state(
+            std::move(keys), std::move(aggs), std::move(dyn),
+            std::move(dyn_prefix), batch_size);
+        co_return co_await std::move(grouping);
+    }
     LoweredGroupAggs lowered = lower_group_aggs(aggs);
     AggStatePtr state = agg_new(lowered.specs, dyn);
-    auto gen = stream(batch_size);
+    PlanParts plan = optimize_parts(source_, ops_);
+    // The scan keeps the input order when the aggregate reads rows by their
+    // place, as it would for the same group-by in the plan.
+    dstd::Vector<dstd::SharedPtr<const LazyOp>> grouped(plan.ops.begin(),
+                                                        plan.ops.end());
+    grouped.push_back(dstd::make_shared<LazyOp>(
+        LazyOp{GroupByOp{keys, std::move(aggs), std::move(dyn), dyn_prefix}}));
+    const bool ordered = picks_rows_in_order(grouped);
+    const bool any_dyn = !std::get<GroupByOp>(grouped.back()->node).dyn.empty();
+    grouped.clear();
+    auto opened = open_run_chain(std::move(plan), memory_budget_, run_counters_,
+                                 false, ordered, nullptr);
+    if (!opened) co_return opened.error();
+    CursorChain chain = std::move(*opened);
+    const std::int64_t rows = batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE;
+    NameCache cache;
     std::int64_t rows_seen = 0;
     for (;;) {
-        auto df = co_await gen.next();
-        if (!df) break;
-        if (!*df) co_return df->error();
-        agg_set_row_base(*state, rows_seen);
-        rows_seen += (*df)->num_rows();
+        auto task = chain.cursor->next(rows);
+        auto m = co_await std::move(task);
+        if (!m) co_return m.error();
+        if (!*m) break;
+        // A numbered morsel keeps its place in the input in any arrival order.
+        agg_set_row_base(*state, (*m)->numbered ? (*m)->row_id() : rows_seen);
+        rows_seen += (*m)->rows;
+        auto df = frame_from_morsel(std::move(**m), cache, chain.schema,
+                                    chain.cursor->out_names(),
+                                    rest_before(chain), chain.rest_named);
+        if (!df) co_return df.error();
         auto accumulated =
-            agg_accumulate_chunk(*state, **df, keys, lowered.value_names,
-                                 dyn.empty() ? dstd::String() : dyn_prefix);
+            agg_accumulate_chunk(*state, *df, keys, lowered.value_names,
+                                 any_dyn ? dyn_prefix : dstd::String());
         if (!accumulated) co_return accumulated.error();
     }
     co_return std::move(state);
@@ -7610,6 +9543,23 @@ LazyFrame DataFrame::lazy() const {
 
 LazyFrame lazy(DataFrame frame) {
     return LazyFrame::scan(dstd::make_shared<InMemorySource>(std::move(frame)));
+}
+
+LazyFrame defer(const LazyFrame& plan, dstd::String label, PlanBuilder build,
+                dstd::Vector<dstd::String> names) {
+    return detail::PlanAccess::with_op(
+        plan,
+        LazyOp{DeferredOp{std::move(label),
+                          dstd::make_shared<PlanBuilder>(std::move(build)),
+                          std::move(names)}});
+}
+
+LazyFrame defer_frame(const LazyFrame& plan, dstd::String label, FrameStep step,
+                      dstd::Vector<dstd::String> names) {
+    return detail::PlanAccess::with_op(
+        plan,
+        LazyOp{DeferredOp{std::move(label), nullptr, std::move(names),
+                          dstd::make_shared<FrameStep>(std::move(step))}});
 }
 
 namespace detail {
@@ -7651,19 +9601,26 @@ LazyFrame optimize_plan(const LazyFrame& lf) {
 
 namespace {
 
+// Feeds each field in turn: a list of names, a name, or the bytes of a value.
+template <class... Ts>
+void feed(Fingerprint& fp, const Ts&... fields) {
+    const auto feed_one = [&fp](const auto& field) {
+        using T = std::remove_cvref_t<decltype(field)>;
+        if constexpr (std::is_same_v<T, dstd::Vector<dstd::String>>)
+            fp.strs(field);
+        else if constexpr (std::is_same_v<T, dstd::String>)
+            fp.str(field);
+        else
+            fp.pod(field);
+    };
+    (feed_one(fields), ...);
+}
+
 void fingerprint_group_aggs(Fingerprint& fp, dstd::Span<const GroupAgg> aggs) {
     fp.pod(static_cast<std::uint64_t>(aggs.size()));
-    for (const GroupAgg& a : aggs) {
-        fp.pod(a.op);
-        fp.str(a.column);
-        fp.str(a.out);
-        fp.pod(a.param);
-        fp.pod(a.interp);
-        fp.pod(a.form);
-        fp.str(a.by);
-        fp.str(a.fn);
-        fp.strs(a.args);
-    }
+    for (const GroupAgg& a : aggs)
+        feed(fp, a.op, a.column, a.out, a.param, a.interp, a.form, a.by, a.fn,
+             a.args);
 }
 
 void fingerprint_op(Fingerprint& fp, const LazyOp& op) {
@@ -7678,71 +9635,40 @@ void fingerprint_op(Fingerprint& fp, const LazyOp& op) {
             },
             [&](const RenameOp& o) { fp.strs(o.names); },
             [&](const DropOp& o) { fp.strs(o.names); },
-            [&](const RenameColumnsOp& o) {
-                fp.strs(o.from);
-                fp.strs(o.to);
-            },
-            [&](const SliceOp& o) {
-                fp.pod(o.offset);
-                fp.pod(o.len);
-            },
+            [&](const RenameColumnsOp& o) { feed(fp, o.from, o.to); },
+            [&](const SliceOp& o) { feed(fp, o.offset, o.len); },
             [&](const TailOp& o) { fp.pod(o.n); },
             [&](const DropNullsOp&) {},
             [&](const FillNullOp& o) { fp.scalar(o.value); },
             [&](const DropNansOp&) {},
             [&](const FillNanOp& o) { fp.scalar(o.value); },
             [&](const WithRowIndexOp& o) { fp.str(o.name); },
+            [&](const FrontOp& o) { fp.strs(o.names); },
             [&](const NullCountOp&) {},
             [&](const ExplodeOp& o) { fp.str(o.column); },
-            [&](const UnpivotOp& o) {
-                fp.strs(o.id_vars);
-                fp.strs(o.value_vars);
-            },
-            [&](const TopkOp& o) {
-                fp.str(o.name);
-                fp.pod(o.k);
-                fp.pod(o.largest);
-            },
+            [&](const UnpivotOp& o) { feed(fp, o.id_vars, o.value_vars); },
+            [&](const TopkOp& o) { feed(fp, o.name, o.k, o.largest); },
             [&](const GroupByOp& o) {
                 fp.strs(o.keys);
                 fingerprint_group_aggs(fp, o.aggs);
                 fp.pod(static_cast<std::uint64_t>(o.dyn.size()));
-                for (const AggDynSpec& d : o.dyn) {
-                    fp.pod(d.op);
-                    fp.pod(d.param);
-                    fp.str(d.out_prefix);
-                }
+                for (const AggDynSpec& d : o.dyn)
+                    feed(fp, d.op, d.param, d.out_prefix);
                 fp.str(o.dyn_prefix);
             },
             [&](const SortByOp& o) {
-                fp.str(o.name);
-                fp.pod(o.descending);
-                fp.pod(o.nulls_last);
+                feed(fp, o.name, o.descending, o.nulls_last);
             },
-            [&](const UniqueOp& o) { fp.strs(o.subset); },
-            [&](const SampleOp& o) {
-                fp.pod(o.n);
-                fp.pod(o.seed);
-            },
-            [&](const HeadByOp& o) {
-                fp.strs(o.keys);
-                fp.pod(o.n);
-            },
+            [&](const UniqueOp& o) { feed(fp, o.subset, o.skip); },
+            [&](const SampleOp& o) { feed(fp, o.n, o.seed); },
+            [&](const HeadByOp& o) { feed(fp, o.keys, o.n); },
             [&](const IsDupOp& o) { fp.pod(o.unique); },
             [&](const GroupByDynamicOp& o) {
-                fp.str(o.time_col);
-                fp.pod(o.every);
-                fp.pod(o.period);
+                feed(fp, o.time_col, o.every, o.period);
                 fingerprint_group_aggs(fp, o.aggs);
-                fp.pod(o.origin);
-                fp.pod(o.origin_min);
+                feed(fp, o.origin, o.origin_min);
             },
-            [&](const PivotOp& o) {
-                fp.str(o.index);
-                fp.str(o.on);
-                fp.str(o.values);
-                fp.str(o.agg);
-            },
+            [&](const PivotOp& o) { feed(fp, o.index, o.on, o.values, o.agg); },
             [&](const ToDummiesOp& o) { fp.str(o.column); },
             [&](const DescribeOp&) {},
             [&](const ReverseOp&) {},
@@ -7765,11 +9691,7 @@ void fingerprint_op(Fingerprint& fp, const LazyOp& op) {
             },
             [&](const JoinOp& o) {
                 fp.pod(plan_fingerprint(o.other));
-                fp.strs(o.left_on);
-                fp.strs(o.right_on);
-                fp.pod(o.how);
-                fp.str(o.suffix);
-                fp.pod(o.nulls_equal);
+                feed(fp, o.left_on, o.right_on, o.how, o.suffix, o.nulls_equal);
                 fp.pod(static_cast<std::uint64_t>(o.left_fields.size()));
                 for (const Field& f : o.left_fields) {
                     fp.str(f.name);
@@ -7781,9 +9703,7 @@ void fingerprint_op(Fingerprint& fp, const LazyOp& op) {
                 fp.pod(static_cast<const void*>(o.tap.get()));
             },
             [&](const UnnestOp& o) {
-                fp.str(o.column);
-                fp.pod(o.keep_empty);
-                fp.strs(o.out_names);
+                feed(fp, o.column, o.keep_empty, o.out_names);
             },
             [&](const FrameOp& o) {
                 fp.str(o.name);
@@ -7793,6 +9713,12 @@ void fingerprint_op(Fingerprint& fp, const LazyOp& op) {
                 if (o.args)
                     for (const LazyFrame& f : o.args->frames())
                         fp.pod(plan_fingerprint(f));
+            },
+            [&](const DeferredOp& o) {
+                fp.str(o.label);
+                fp.strs(o.names);
+                fp.pod(static_cast<const void*>(o.build.get()));
+                fp.pod(static_cast<const void*>(o.step.get()));
             },
             [&](const NodeOp& o) {
                 fp.str(o.name);
@@ -7836,6 +9762,12 @@ void visit_plan(const LazyFrame& lf,
     visit_plan_at(lf, f, 0);
 }
 
+LazyFrame reads_within(LazyFrame inner, std::uint64_t budget) {
+    if (PlanAccess::memory_budget(inner) != 0) return inner;
+    return PlanAccess::with_source_budget(
+        std::move(inner), budget == memory::NO_SPILL_BUDGET ? 0 : budget);
+}
+
 const dstd::SharedPtr<const Source>& plan_source(const LazyFrame& lf) {
     return PlanAccess::source_ptr(lf);
 }
@@ -7857,6 +9789,132 @@ LazyFrame fail_plan(const LazyFrame& lf, dstd::Error error) {
 LazyFrame rebase(const LazyFrame& lf, dstd::SharedPtr<const Source> source) {
     return PlanAccess::with_error_of(
         PlanAccess::make(std::move(source), PlanAccess::ops(lf),
+                         PlanAccess::memory_budget(lf),
+                         PlanAccess::index_decl(lf)),
+        lf);
+}
+
+dstd::Optional<dstd::String> join_suffixed_base(const LazyFrame& lf,
+                                                dstd::StringView name) {
+    const auto& ops = PlanAccess::ops(lf);
+    for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+        const auto* j = std::get_if<JoinOp>(&(*it)->node);
+        if (!j || j->how == JoinHow::Semi || j->how == JoinHow::Anti ||
+            j->how == JoinHow::Nest)
+            continue;
+        const dstd::StringView suffix = j->suffix.empty()
+                                            ? dstd::StringView("_right")
+                                            : dstd::StringView(j->suffix);
+        if (name.size() <= suffix.size() || !name.ends_with(suffix))
+            return dstd::nullopt;
+        const dstd::String base{name.substr(0, name.size() - suffix.size())};
+        if (col_index(j->right_on, base) >= 0) return dstd::nullopt;
+        return base;
+    }
+    return dstd::nullopt;
+}
+
+bool joins_right_columns(const LazyFrame& lf) {
+    for (const auto& op : PlanAccess::ops(lf))
+        if (const auto* j = std::get_if<JoinOp>(&op->node))
+            if (j->how != JoinHow::Semi && j->how != JoinHow::Anti &&
+                j->how != JoinHow::Nest)
+                return true;
+    return false;
+}
+
+bool carries_rest(const LazyFrame& lf) {
+    bool rest = PlanAccess::source(lf).undeclared_columns();
+    for (const auto& op : PlanAccess::ops(lf)) {
+        if (!rest && rest_partner(*op)) rest = true;
+        if (rest && rest_rule(*op, {}) == RestRule::Omits) rest = false;
+    }
+    return rest;
+}
+
+dstd::Optional<LazyFrame> rebase_wider(
+    const LazyFrame& lf, dstd::SharedPtr<const Source> source,
+    dstd::FunctionRef<dstd::Optional<LazyFrame>(const LazyFrame&)> widen_other,
+    dstd::FunctionRef<dstd::Optional<LazyFrame>(const LazyFrame&)> widen_join) {
+    const auto names_of = [](const Source& s) {
+        dstd::Vector<dstd::String> names;
+        for (const Field& f : s.schema().fields) names.push_back(f.name);
+        return names;
+    };
+    dstd::Vector<dstd::String> was = names_of(PlanAccess::source(lf));
+    dstd::Vector<dstd::String> now = names_of(*source);
+    const auto& ops = PlanAccess::ops(lf);
+    dstd::Vector<dstd::SharedPtr<const LazyOp>> out;
+    out.reserve(ops.size());
+    for (const auto& op : ops) {
+        // Past an op that names its output, such as a select, the two plans
+        // have the same columns and the ops stay as they are.
+        // A join still asks for its right plan to be widened.
+        if (was == now && !std::holds_alternative<JoinOp>(op->node)) {
+            out.push_back(op);
+            continue;
+        }
+        dstd::Vector<std::int32_t> map(was.size());
+        for (std::size_t c = 0; c < was.size(); ++c) {
+            map[c] = col_index(now, was[c]);
+            if (map[c] < 0) return dstd::nullopt;
+        }
+        const auto& node = op->node;
+        if (const auto* f = std::get_if<FilterOp>(&node)) {
+            out.push_back(dstd::make_shared<LazyOp>(
+                LazyOp{FilterOp{expr_remap_cols(f->pred, map)}}));
+        } else if (const auto* w = std::get_if<WithColumnOp>(&node)) {
+            // Over the wider source it would replace a column, not add one.
+            if (col_index(was, w->name) < 0 && col_index(now, w->name) >= 0)
+                return dstd::nullopt;
+            out.push_back(dstd::make_shared<LazyOp>(
+                LazyOp{WithColumnOp{w->name, expr_remap_cols(w->expr, map)}}));
+        } else if (const auto* g = std::get_if<GroupByOp>(&node)) {
+            if (!g->dyn.empty()) return dstd::nullopt;
+            out.push_back(op);
+        } else if (const auto* r = std::get_if<WithRowIndexOp>(&node)) {
+            if (col_index(was, r->name) < 0 && col_index(now, r->name) >= 0)
+                return dstd::nullopt;
+            out.push_back(op);
+        } else if (const auto* j = std::get_if<JoinOp>(&node)) {
+            // A new left column the right side also names would take the
+            // suffix, so the right one would change its name. A column that
+            // only the widened right side names is meant to take it.
+            const LazyFrame held =
+                reads_within(j->other, PlanAccess::memory_budget(lf));
+            const dstd::Vector<dstd::String> right = held.schema();
+            for (const dstd::String& name : now)
+                if (col_index(was, name) < 0 && col_index(right, name) >= 0)
+                    return dstd::nullopt;
+            dstd::Optional<LazyFrame> wider_right = widen_join(held);
+            if (!wider_right) return dstd::nullopt;
+            JoinOp next = *j;
+            set_right(next, std::move(*wider_right));
+            next.left_fields =
+                PlanAccess::make(source, out, PlanAccess::memory_budget(lf),
+                                 PlanAccess::index_decl(lf))
+                    .output_schema()
+                    .fields;
+            out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
+        } else if (const auto* c = std::get_if<ConcatOp>(&node)) {
+            dstd::Optional<LazyFrame> other = widen_other(
+                reads_within(c->other, PlanAccess::memory_budget(lf)));
+            if (!other || other->schema() != now) return dstd::nullopt;
+            out.push_back(dstd::make_shared<LazyOp>(
+                LazyOp{make_concat(std::move(*other))}));
+        } else if (holds_any<SelectOp, DropOp, RenameColumnsOp, SortByOp,
+                             SortByMultiOp, TopkOp, SliceOp, TailOp, SampleOp,
+                             ReverseOp, TakeOp, FilterMaskOp, HeadByOp,
+                             UniqueOp, FrontOp>(node)) {
+            out.push_back(op);
+        } else {
+            return dstd::nullopt;
+        }
+        was = out_schema(*op, std::move(was));
+        now = out_schema(*out.back(), std::move(now));
+    }
+    return PlanAccess::with_error_of(
+        PlanAccess::make(std::move(source), std::move(out),
                          PlanAccess::memory_budget(lf),
                          PlanAccess::index_decl(lf)),
         lf);

@@ -279,7 +279,13 @@ const dstd::Map<dstd::String, Recipe>& recipes() {
         {"select", [](const LazyFrame& b) { return b.select({"k", "v"}); }},
         {"drop", [](const LazyFrame& b) { return b.drop({"s"}); }},
         {"rename",
-         [](const LazyFrame& b) { return b.rename({"a", "b", "c", "d"}); }},
+         [](const LazyFrame& b) {
+             // One new name for each column of the source.
+             dstd::Vector<dstd::String> names;
+             for (std::size_t i = 0; i < b.schema().size(); ++i)
+                 names.push_back(dstd::fmt<"c{}">(i));
+             return b.rename(std::move(names));
+         }},
         {"head", [](const LazyFrame& b) { return b.head(ROWS / 2); }},
         {"slice", [](const LazyFrame& b) { return b.slice(10, ROWS / 2); }},
         {"tail", [](const LazyFrame& b) { return b.tail(1000); }},

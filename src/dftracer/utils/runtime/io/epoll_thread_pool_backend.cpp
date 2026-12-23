@@ -3,13 +3,13 @@
 
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/runtime/io/epoll_thread_pool_backend.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstring>
 
 namespace dftracer::utils::runtime::io {
 
@@ -25,14 +25,17 @@ dstd::Result<void> EpollThreadPoolBackend::start() {
 
     epoll_fd_.reset(::epoll_create1(EPOLL_CLOEXEC));
     if (!epoll_fd_.valid()) {
-        DFTRACER_UTILS_LOG_ERROR("epoll_create1 failed: {}",
-                                 std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR(
+            "{}", dstd::internal::errno_error(errno, "epoll_create1 failed")
+                      .message());
         return {};
     }
 
     event_fd_.reset(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
     if (!event_fd_.valid()) {
-        DFTRACER_UTILS_LOG_ERROR("eventfd failed: {}", std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR(
+            "{}",
+            dstd::internal::errno_error(errno, "eventfd failed").message());
         epoll_fd_.reset();
         return {};
     }
@@ -42,8 +45,9 @@ dstd::Result<void> EpollThreadPoolBackend::start() {
     ev.events = EPOLLIN;
     ev.data.fd = event_fd_.get();
     if (::epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, event_fd_.get(), &ev) < 0) {
-        DFTRACER_UTILS_LOG_ERROR("epoll_ctl(eventfd) failed: {}",
-                                 std::strerror(errno));
+        DFTRACER_UTILS_LOG_ERROR("{}", dstd::internal::errno_error(
+                                           errno, "epoll_ctl(eventfd) failed")
+                                           .message());
     }
 
     DFTRACER_UTILS_LOG_DEBUG(

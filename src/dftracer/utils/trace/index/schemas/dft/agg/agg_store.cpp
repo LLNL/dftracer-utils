@@ -9,6 +9,7 @@
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -17,7 +18,6 @@ namespace dftracer::utils::trace::index::schemas::dft::agg::tier {
 namespace {
 
 constexpr dstd::StringView CONFIG_NAME = "config";
-constexpr dstd::StringView TIME_BOUNDS_NAME = "time_bounds";
 constexpr std::size_t CONFIG_FIXED_BYTES = 37;
 constexpr char KEY_SEP = '\x1f';
 constexpr std::uint8_t FLAG_GROUP_BY_FILE = 1U << 0;
@@ -90,6 +90,13 @@ dstd::Optional<TimeBounds> decode_time_bounds(dstd::StringView value) {
     if (value.size() < 16) return dstd::nullopt;
     return TimeBounds{trace::index::store::layout::read_u64(value),
                       trace::index::store::layout::read_u64(value.substr(8))};
+}
+
+dstd::String encode_time_bounds(TimeBounds bounds) {
+    dstd::String value;
+    dstd::append_u64_be(value, bounds.min_bucket);
+    dstd::append_u64_be(value, bounds.max_bucket);
+    return value;
 }
 
 template <class To, class From>
@@ -186,11 +193,30 @@ dstd::Expected<dstd::Optional<TimeBounds>, dstd::Error> read_time_bounds(
                                  decode_time_bounds);
 }
 
+dstd::Expected<dstd::Optional<dstd::String>, dstd::Error> joined_time_bounds(
+    const Snapshot& a, const Snapshot& b) {
+    using Failure = dstd::Unexpected<dstd::Error>;
+    dstd::Optional<Config> configs[2];
+    dstd::Optional<TimeBounds> bounds[2];
+    const Snapshot* const views[2] = {&a, &b};
+    for (int i = 0; i < 2; ++i) {
+        auto config = read_config(*views[i]);
+        if (!config) return Failure(config.error());
+        configs[i] = std::move(*config);
+        auto read = read_time_bounds(*views[i]);
+        if (!read) return Failure(read.error());
+        bounds[i] = *read;
+    }
+    if (!bounds[0] || !bounds[1] || !configs[0] || !configs[1] ||
+        configs[0]->params_hash != configs[1]->params_hash)
+        return dstd::Optional<dstd::String>{};
+    return dstd::Optional<dstd::String>(encode_time_bounds(
+        {std::min(bounds[0]->min_bucket, bounds[1]->min_bucket),
+         std::max(bounds[0]->max_bucket, bounds[1]->max_bucket)}));
+}
+
 dstd::Result<void> write_time_bounds(const Index& index, TimeBounds bounds) {
-    dstd::String value;
-    dstd::append_u64_be(value, bounds.min_bucket);
-    dstd::append_u64_be(value, bounds.max_bucket);
-    return publish_meta(index, TIME_BOUNDS_NAME, value);
+    return publish_meta(index, TIME_BOUNDS_NAME, encode_time_bounds(bounds));
 }
 
 dstd::Result<void> clear_files(const Index& index,

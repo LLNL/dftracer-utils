@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/label_index.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/nan_rows.h>
@@ -87,31 +88,8 @@ bool same_levels(dstd::Span<const Level> a, dstd::Span<const Level> b) {
     return true;
 }
 
-bool is_integer(TypeId t) {
-    switch (t) {
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool is_signed_integer(TypeId t) {
-    return t == TypeId::Int8 || t == TypeId::Int16 || t == TypeId::Int32 ||
-           t == TypeId::Int64;
-}
-
-bool is_unsigned_integer(TypeId t) {
-    return t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
-           t == TypeId::Uint64;
+bool is_integer_number(TypeId t) {
+    return is_signed_int_id(t) || is_unsigned_int_id(t);
 }
 
 int integer_bits(TypeId t) {
@@ -151,23 +129,23 @@ TypeId common_label_type(TypeId a, TypeId b) {
     if (a == b) return a;
     const bool float_a = a == TypeId::Float32 || a == TypeId::Float64;
     const bool float_b = b == TypeId::Float32 || b == TypeId::Float64;
-    const bool num_a = float_a || (is_integer(a) && a != TypeId::Bool);
-    const bool num_b = float_b || (is_integer(b) && b != TypeId::Bool);
+    const bool num_a = float_a || is_integer_number(a);
+    const bool num_b = float_b || is_integer_number(b);
     if (!num_a || !num_b) return TypeId::Unknown;
     if (float_a || float_b) return TypeId::Float64;
-    const bool same_sign = is_signed_integer(a) == is_signed_integer(b);
+    const bool same_sign = is_signed_int_id(a) == is_signed_int_id(b);
     const int bits_a = integer_bits(a);
     const int bits_b = integer_bits(b);
     if (same_sign) {
         const int bits = bits_a > bits_b ? bits_a : bits_b;
-        return is_signed_integer(a) ? signed_of_bits(bits)
-                                    : (bits == 8    ? TypeId::Uint8
-                                       : bits == 16 ? TypeId::Uint16
-                                       : bits == 32 ? TypeId::Uint32
-                                                    : TypeId::Uint64);
+        return is_signed_int_id(a) ? signed_of_bits(bits)
+                                   : (bits == 8    ? TypeId::Uint8
+                                      : bits == 16 ? TypeId::Uint16
+                                      : bits == 32 ? TypeId::Uint32
+                                                   : TypeId::Uint64);
     }
-    const int signed_bits = is_signed_integer(a) ? bits_a : bits_b;
-    const int unsigned_bits = is_unsigned_integer(a) ? bits_a : bits_b;
+    const int signed_bits = is_signed_int_id(a) ? bits_a : bits_b;
+    const int unsigned_bits = is_unsigned_int_id(a) ? bits_a : bits_b;
     if (unsigned_bits < signed_bits) return signed_of_bits(signed_bits);
     if (unsigned_bits >= 64) return TypeId::Float64;
     return signed_of_bits(unsigned_bits * 2);
@@ -210,7 +188,8 @@ Series fill_missing(Series joined, const Series& original,
     if (original.type() == TypeId::Bool)
         return bool_column(joined.length(), false)
             .where(present.null_mask(), joined);
-    if (is_integer(original.type())) return cast(joined, TypeId::Float64);
+    if (is_integer_number(original.type()))
+        return cast(joined, TypeId::Float64);
     return joined;
 }
 
@@ -555,13 +534,11 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
 
 namespace {
 
-bool is_integer_number(TypeId t) { return is_integer(t) && t != TypeId::Bool; }
-
 // The range of an integer type: a signed one holds [lo, hi], an unsigned one
 // [0, hi].
 void integer_range(TypeId t, std::int64_t& lo, std::uint64_t& hi) {
     const int bits = integer_bits(t);
-    if (is_signed_integer(t)) {
+    if (is_signed_int_id(t)) {
         hi = bits == 64 ? static_cast<std::uint64_t>(INT64_MAX)
                         : (std::uint64_t{1} << (bits - 1)) - 1;
         lo = -static_cast<std::int64_t>(hi) - 1;

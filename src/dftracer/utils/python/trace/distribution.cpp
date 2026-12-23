@@ -2,6 +2,8 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/scratch.h>
+#include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -22,12 +24,11 @@
 #include <dftracer/utils/python/trace/distribution.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/trace/index/build/aggregation_run.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/build/file_partition.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_fold.h>
-#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_intern.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/table/table_source.h>
 #include <dftracer/utils/trace/views/sharded_view.h>
@@ -268,20 +269,12 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
 
     // The aggregation tier is built by every batch, the dataclass only
     // customizes it.
-    dftracer::utils::dstd::SharedPtr<
-        dftracer::utils::trace::index::schemas::dft::agg::AggregationConfig>
-        agg_config_ptr;
-    if (aggregation_config_obj && aggregation_config_obj != Py_None)
-        agg_config_ptr = dftracer::utils::dstd::make_shared<
-            dftracer::utils::trace::index::schemas::dft::agg::
-                AggregationConfig>(
-            dftracer::utils::python::frame::agg_config_from_py(
-                aggregation_config_obj));
-    else
-        agg_config_ptr = dftracer::utils::dstd::make_shared<
-            dftracer::utils::trace::index::schemas::dft::agg::
-                AggregationConfig>(dftracer::utils::trace::index::schemas::dft::
-                                       agg::standard_aggregation_config());
+    const dftracer::utils::trace::index::schemas::dft::agg::AggregationConfig
+        agg_config = aggregation_config_obj && aggregation_config_obj != Py_None
+                         ? dftracer::utils::python::frame::agg_config_from_py(
+                               aggregation_config_obj)
+                         : dftracer::utils::trace::index::schemas::dft::agg::
+                               standard_aggregation_config();
 
     // A fresh build of the whole root stages on node-local scratch when the
     // destination is a slow filesystem, then publishes the store across.
@@ -302,108 +295,147 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
         }
     }
 
-    auto batch_config =
-        dftracer::utils::dstd::make_shared<IndexBuildBatchConfig>();
-    batch_config->file_paths = std::move(files);
-    batch_config->index_dir = build_dir;
-    batch_config->build_bloom = build_bloom != 0;
-    batch_config->checkpoint_size = static_cast<std::size_t>(checkpoint_size);
-    batch_config->force_rebuild = force_rebuild != 0;
-    batch_config->bloom_dimensions = std::move(bloom_dims);
-    batch_config->parallelism =
-        parallelism > 0 ? static_cast<std::size_t>(parallelism)
-                        : (rt ? std::max<std::size_t>(rt->threads(), 1) : 1);
-
     // The build runs with the GIL released; re-acquire it per call. The
     // GIL-holding deleter drops the ref safely after the build.
+    dftracer::utils::dstd::SharedPtr<PyObject> progress_cb;
     if (progress_obj && progress_obj != Py_None) {
         Py_INCREF(progress_obj);
-        auto cb = dftracer::utils::dstd::adopt_shared_ptr(
+        progress_cb = dftracer::utils::dstd::adopt_shared_ptr(
             progress_obj, [](PyObject *p) {
                 PyGILState_STATE g = PyGILState_Ensure();
                 Py_DECREF(p);
                 PyGILState_Release(g);
             });
-        batch_config->progress = [cb](std::size_t done, std::size_t total) {
-            PyGILState_STATE g = PyGILState_Ensure();
-            PyObject *r = PyObject_CallFunction(cb.get(), "nn",
-                                                static_cast<Py_ssize_t>(done),
-                                                static_cast<Py_ssize_t>(total));
-            if (r) {
-                Py_DECREF(r);
-            } else {
-                // A failing progress callback must not abort the build.
-                PyErr_Clear();
-            }
-            PyGILState_Release(g);
-        };
     }
 
-    // Opening or closing a store waits for the pool, and a pool worker can wait
-    // for the GIL to report progress.
-    if (!run_blocking([&] {
-            const auto agg_index = dftracer::utils::python::core::py_unwrap(
-                dftracer::utils::trace::index::Index::open(
-                    dftracer::utils::trace::index::normalize_index_root(
-                        build_dir)));
-            auto agg_intern = dftracer::utils::trace::index::schemas::dft::agg::
-                intern_for_index(build_dir,
-                                 dftracer::utils::python::core::py_unwrap(
-                                     agg_index.generation()));
-            batch_config->agg_fold_factory =
-                [agg_config_ptr,
-                 agg_intern](dftracer::utils::dstd::StringIntern &build_intern)
-                -> dftracer::utils::dstd::UniquePtr<
-                    dftracer::utils::trace::index::schemas::dft::agg::
-                        AggregationFold> {
-                return dftracer::utils::dstd::make_unique<
-                    dftracer::utils::trace::index::schemas::dft::agg::
-                        AggregationFold>(build_intern, agg_intern,
-                                         *agg_config_ptr);
+    // Builds the batch into the index root `dir`; false with a Python error
+    // set when it fails. The pipeline takes its config, so each build gets
+    // one of its own.
+    const auto build_into = [&](const dftracer::utils::dstd::Path &dir,
+                                bool force) -> bool {
+        auto batch_config =
+            dftracer::utils::dstd::make_shared<IndexBuildBatchConfig>();
+        batch_config->file_paths = files;
+        batch_config->build_bloom = build_bloom != 0;
+        batch_config->checkpoint_size =
+            static_cast<std::size_t>(checkpoint_size);
+        batch_config->force_rebuild = force;
+        batch_config->bloom_dimensions = bloom_dims;
+        batch_config->parallelism =
+            parallelism > 0
+                ? static_cast<std::size_t>(parallelism)
+                : (rt ? std::max<std::size_t>(rt->threads(), 1) : 1);
+        if (progress_cb) {
+            batch_config->progress = [cb = progress_cb](std::size_t done,
+                                                        std::size_t total) {
+                dftracer::utils::coro::BlockingRegion block;
+                PyGILState_STATE g = PyGILState_Ensure();
+                PyObject *r = PyObject_CallFunction(
+                    cb.get(), "nn", static_cast<Py_ssize_t>(done),
+                    static_cast<Py_ssize_t>(total));
+                if (r) {
+                    Py_DECREF(r);
+                } else {
+                    // A failing progress callback must not abort the build.
+                    PyErr_Clear();
+                }
+                PyGILState_Release(g);
             };
-        }))
-        return NULL;
+        }
+        IndexBuildBatchResult result;
+        batch_config->index_dir = dir;
+        if (!run_blocking([&] {
+                auto agg_run = dftracer::utils::python::core::py_unwrap(
+                    dftracer::utils::trace::index::build::start_aggregation(
+                        dir, agg_config));
+                batch_config->agg_fold_factory = std::move(agg_run.factory);
+                dftracer::utils::python::core::py_unwrap(
+                    rt->submit(
+                          dftracer::utils::coro::with_scope(
+                              [cfg = batch_config,
+                               out = &result](dftracer::utils::coro::Scope &)
+                                  -> dftracer::utils::coro::CoroTask<void> {
+                                  *out = co_await BatchBuilder::process(cfg);
+                              }),
+                          "build-index-batch")
+                        .get());
+                dftracer::utils::python::core::py_unwrap(
+                    dftracer::utils::trace::index::build::finish_aggregation(
+                        agg_run, result));
+            })) {
+            return false;
+        }
 
-    IndexBuildBatchResult result;
-    if (!run_blocking([&] {
-            dftracer::utils::python::core::py_unwrap(
-                rt->submit(dftracer::utils::coro::with_scope(
-                               [cfg = batch_config,
-                                out = &result](dftracer::utils::coro::Scope &)
-                                   -> dftracer::utils::coro::CoroTask<void> {
-                                   *out = co_await BatchBuilder::process(cfg);
-                               }),
-                           "build-index-batch")
-                    .get());
-        })) {
-        return NULL;
-    }
-
-    // If any file failed, surface the first error.
-    if (result.failed > 0) {
-        for (const auto &r : result.results) {
-            if (!r.success) {
-                PyErr_SetString(dftracer::utils::python::core::g_dft_error,
-                                r.error_message.c_str());
-                return NULL;
+        // If any file failed, surface the first error.
+        if (result.failed > 0) {
+            for (const auto &r : result.results) {
+                if (!r.success) {
+                    PyErr_SetString(dftracer::utils::python::core::g_dft_error,
+                                    r.error_message.c_str());
+                    return false;
+                }
             }
+        }
+        return true;
+    };
+
+    if (!build_into(build_dir, force_rebuild != 0)) return NULL;
+
+    // Install once every handle to the staged store is closed, so a later
+    // open reads the destination. The install never replaces a store that
+    // another process put there first; this batch is then built into it.
+    if (scratch) {
+        bool installed = false;
+        if (!run_blocking_r(
+                [&] {
+                    const auto staged_root =
+                        dftracer::utils::trace::index::normalize_index_root(
+                            build_dir);
+                    dftracer::utils::trace::index::release_root(staged_root);
+                    dftracer::utils::trace::index::release_root(final_root);
+                    return dftracer::utils::python::core::py_unwrap(
+                        dftracer::utils::trace::index::install_store_dir(
+                            dftracer::utils::trace::index::store_dir(
+                                staged_root),
+                            dftracer::utils::trace::index::store_dir(
+                                final_root)));
+                },
+                installed))
+            return NULL;
+        if (!installed) {
+            if (!build_into(
+                    dftracer::utils::dstd::Path{
+                        dftracer::utils::dstd::StringView(index_dir)},
+                    false))
+                return NULL;
         }
     }
 
-    // Publish once every handle to the staged store is closed, so a later open
-    // reads the destination.
-    if (scratch && !run_blocking([&] {
-            const auto staged_root =
-                dftracer::utils::trace::index::normalize_index_root(build_dir);
-            dftracer::utils::trace::index::release_root(staged_root);
-            dftracer::utils::trace::index::release_root(final_root);
+    Py_RETURN_NONE;
+}
+
+static PyObject *index_root_fn(PyObject * /*self*/, PyObject *args) {
+    const char *path;
+    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+    const auto root = dftracer::utils::trace::index::normalize_index_root(path);
+    return PyUnicode_FromStringAndSize(
+        root.str().data(), static_cast<Py_ssize_t>(root.str().size()));
+}
+
+static PyObject *close_index_root_fn(PyObject * /*self*/, PyObject *args) {
+    const char *root;
+    if (!PyArg_ParseTuple(args, "s", &root)) return NULL;
+    Runtime *rt = dftracer::utils::python::runtime::get_default_runtime();
+    if (rt == nullptr) return NULL;
+    if (!run_blocking([&] {
             dftracer::utils::python::core::py_unwrap(
-                dftracer::utils::common::publish_path(
-                    dftracer::utils::trace::index::store_dir(staged_root),
-                    dftracer::utils::trace::index::store_dir(final_root)));
+                rt->block_on(dftracer::utils::coro::named(
+                    "index close",
+                    dftracer::utils::trace::index::close_root(
+                        dftracer::utils::trace::index::normalize_index_root(
+                            root)))));
         }))
         return NULL;
-
     Py_RETURN_NONE;
 }
 
@@ -427,24 +459,54 @@ static PyObject *write_shard_set_fn(PyObject * /*self*/, PyObject *args) {
 
 static PyObject *consolidate_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     const char *root;
-    if (!PyArg_ParseTuple(args, "s", &root)) return NULL;
+    PyObject *shard_dirs_obj = Py_None;
+    if (!PyArg_ParseTuple(args, "s|O", &root, &shard_dirs_obj)) return NULL;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> shard_dirs;
+    const bool has_dirs = shard_dirs_obj != Py_None;
+    if (has_dirs &&
+        !dftracer::utils::python::core::parse_path_seq(
+            shard_dirs_obj, "shard_dirs must be a sequence", shard_dirs))
+        return NULL;
     std::size_t files = 0;
     if (!run_blocking_r(
-            [&] {
+            [&]() -> std::size_t {
+                const auto normalized_root =
+                    dftracer::utils::trace::index::normalize_index_root(root);
                 return dftracer::utils::python::core::py_unwrap(
-                    dftracer::utils::trace::views::consolidate_shard_set(
-                        dftracer::utils::trace::index::normalize_index_root(
-                            root)));
+                    has_dirs
+                        ? dftracer::utils::trace::views::consolidate_shard_set(
+                              normalized_root, shard_dirs)
+                        : dftracer::utils::trace::views::consolidate_shard_set(
+                              normalized_root));
             },
             files))
         return NULL;
     return PyLong_FromSize_t(files);
 }
 
-static PyObject *enable_aggregation_deterministic_ids_fn(PyObject * /*self*/,
-                                                         PyObject * /*args*/) {
-    dftracer::utils::trace::index::schemas::dft::agg::
-        enable_deterministic_intern_ids();
+static PyObject *discard_shard_set_fn(PyObject * /*self*/, PyObject *args) {
+    const char *root;
+    if (!PyArg_ParseTuple(args, "s", &root)) return NULL;
+    if (!run_blocking([&] {
+            dftracer::utils::python::core::py_unwrap(
+                dftracer::utils::trace::views::discard_shard_set(
+                    dftracer::utils::trace::index::normalize_index_root(root)));
+        }))
+        return NULL;
+    Py_RETURN_NONE;
+}
+
+static PyObject *discard_shard_run_fn(PyObject * /*self*/, PyObject *args) {
+    const char *root;
+    const char *run_dir;
+    if (!PyArg_ParseTuple(args, "ss", &root, &run_dir)) return NULL;
+    if (!run_blocking([&] {
+            dftracer::utils::python::core::py_unwrap(
+                dftracer::utils::trace::views::discard_shard_run(
+                    dftracer::utils::trace::index::normalize_index_root(root),
+                    run_dir));
+        }))
+        return NULL;
     Py_RETURN_NONE;
 }
 
@@ -477,15 +539,15 @@ static PyMethodDef DistributionMethods[] = {
      "-> list[(path, size)]\n"
      "Parallel directory scan returning (path, size) tuples for regular "
      "files matching the patterns."},
-    {"enable_aggregation_deterministic_ids",
-     DFTRACER_UTILS_PYCFUNCTION(enable_aggregation_deterministic_ids_fn),
-     METH_NOARGS,
-     "enable_aggregation_deterministic_ids() -> None\n"
-     "Flip the global aggregation dftracer::utils::dstd::StringIntern into "
-     "deterministic-id "
-     "mode "
-     "so the same string maps to the same 32-bit id in every worker "
-     "process. Call once at worker startup BEFORE any aggregation work."},
+    {"index_root", DFTRACER_UTILS_PYCFUNCTION(index_root_fn), METH_VARARGS,
+     "index_root(index_dir) -> str\n"
+     "The `.dftindex` directory that an `index_dir` argument names."},
+    {"close_index_root", DFTRACER_UTILS_PYCFUNCTION(close_index_root_fn),
+     METH_VARARGS,
+     "close_index_root(index_dir) -> None\n"
+     "Close the store writer that this process holds for the index root, so "
+     "another process can merge it with `consolidate_shard_set`. A later "
+     "build of the root opens a new one."},
     {"write_shard_set", DFTRACER_UTILS_PYCFUNCTION(write_shard_set_fn),
      METH_VARARGS,
      "write_shard_set(index_dir, shard_dirs) -> None\n"
@@ -493,11 +555,25 @@ static PyMethodDef DistributionMethods[] = {
      "shards.json. A shard under the root is stored relative to it."},
     {"consolidate_shard_set",
      DFTRACER_UTILS_PYCFUNCTION(consolidate_shard_set_fn), METH_VARARGS,
-     "consolidate_shard_set(index_dir) -> int\n"
+     "consolidate_shard_set(index_dir, shard_dirs=None) -> int\n"
      "Merge the shards the root's shards.json names into the root's own "
      "store by moving their data files, then remove the manifest and the "
-     "shard directories. Returns the number of trace files the shards "
-     "indexed. A failed move keeps the manifest and the shards for a retry."},
+     "index of each shard. A shard replaces what the root held for the same "
+     "trace file. Each process that built a shard must have closed it. "
+     "Returns the number of trace files the shards indexed. A failed merge "
+     "keeps the manifest and the shards for a retry. With `shard_dirs`, "
+     "finish the merge of a manifest that is there, then catalog and merge "
+     "these shards, all under one lock. An empty list only finishes a merge."},
+    {"discard_shard_set", DFTRACER_UTILS_PYCFUNCTION(discard_shard_set_fn),
+     METH_VARARGS,
+     "discard_shard_set(index_dir) -> None\n"
+     "Remove the root's shards.json and the shards it names without a "
+     "merge. No set is no error."},
+    {"discard_shard_run", DFTRACER_UTILS_PYCFUNCTION(discard_shard_run_fn),
+     METH_VARARGS,
+     "discard_shard_run(index_dir, run_dir) -> None\n"
+     "Remove `run_dir`, the folder below the root's shards folder that holds "
+     "the shards of one build, unless shards.json names a shard in it."},
     {NULL, NULL, 0, NULL}};
 
 int dftracer::utils::python::trace::init_distribution(PyObject *m) {

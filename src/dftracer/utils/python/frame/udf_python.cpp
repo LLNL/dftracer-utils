@@ -18,6 +18,7 @@
 // or interrupted, since it reads the caller's columns; the run waits for it.
 
 #include <dftracer/utils/common/c_api.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/c_api_udf.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
@@ -306,6 +307,8 @@ class Lane {
         PyThreadState* saved =
             PyGILState_Check() ? PyEval_SaveThread() : nullptr;
         {
+            // The function that `job` calls can run a plan on this pool.
+            coro::BlockingRegion block;
             std::unique_lock<std::mutex> lock(mutex_);
             if (is_closed_ || !is_alive_ || is_stopping_) {
                 job.state = Job::State::Cancelled;

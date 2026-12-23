@@ -381,12 +381,12 @@ dstd::Result<dstd::Vector<dstd::String>> join_out_names(
     dstd::Span<const dstd::String> left_on,
     dstd::Span<const dstd::String> right_on, JoinHow how,
     dstd::StringView suffix) {
-    for (const dstd::String& k : left_on)
-        if (index_of(left_names, k) < 0)
-            return not_found<"join: no left column named {}">(k);
     for (const dstd::String& k : right_on)
         if (index_of(right_names, k) < 0)
             return not_found<"join: no right column named {}">(k);
+    for (const dstd::String& k : left_on)
+        if (index_of(left_names, k) < 0)
+            return not_found<"join: no left column named {}">(k);
     dstd::Vector<dstd::String> out(left_names.begin(), left_names.end());
     if (how == JoinHow::Nest) {
         if (suffix.empty())

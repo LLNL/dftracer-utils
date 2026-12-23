@@ -26,6 +26,7 @@
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
+#include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/store/shard_manifest.h>
@@ -944,7 +945,7 @@ coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_partial(
     auto shard = shard_files(files, world.rank(), world.size());
     // Each rank builds its own shard of the root, on node-local scratch when
     // the destination warrants it, and publishes it as <root>/shards/<rank>.
-    // Rank 0 merges the shards once every rank published its own.
+    // Rank 0 merges the shards once every rank closed its own.
     const dstd::Path idx_root =
         internal::determine_index_path(files.front(), index_dir);
     const dstd::Path rank_idx = dftracer::utils::trace::index::shard_root(
@@ -971,6 +972,12 @@ coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_partial(
                 : shard_view.aggregate_partial();
     auto collected = co_await partial_plan.collect();
     if (!collected) co_return collected.error();
+    if (!no_auto_index) {
+        // Rank 0 moves only the files of a closed store.
+        auto closed =
+            co_await dftracer::utils::trace::index::close_root(rank_idx);
+        if (!closed) co_return closed.error();
+    }
     co_return std::move(*collected);
 }
 
@@ -992,9 +999,10 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
     if (!gathered) co_return gathered.error();
     const auto& partials = *gathered;
     if (world.rank() == 0) {
-        // Every rank published its shard before the gather, so the set is
-        // complete: catalog it and merge the shards into the root's own store,
-        // leaving one index for a later query. A failed merge keeps the
+        // Every rank closed its shard before the gather, so the set is
+        // complete: merge the shards into the root's own store, after a set
+        // that an earlier run left, so a later query reads one index. A failed
+        // merge keeps the
         // manifest and the shards, so a later call retries it without a
         // rebuild.
         if (!no_auto_index) {
@@ -1008,18 +1016,12 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
                 if (*shard_exists) shard_dirs.push_back(std::move(d));
             }
             if (!shard_dirs.empty()) {
-                dstd::Optional<dstd::Error> merge_error;
-                auto written = write_shard_set(idx_root, shard_dirs);
-                if (!written) {
-                    merge_error = written.error();
-                } else {
-                    auto consolidated = consolidate_shard_set(idx_root);
-                    if (!consolidated) merge_error = consolidated.error();
-                }
-                if (merge_error) {
+                auto consolidated = consolidate_shard_set(idx_root, shard_dirs);
+                if (!consolidated) {
                     index_merge_failed = true;
                     DFTRACER_UTILS_LOG_ERROR("shards not merged into {}: {}",
-                                             idx_root, merge_error->c_str());
+                                             idx_root,
+                                             consolidated.error().c_str());
                 }
             }
         }

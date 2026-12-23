@@ -1071,15 +1071,17 @@ bool is_num_type(TypeId t) {
 }
 
 // Whether a number literal fits an integer column type, as polars asks of a
-// clip bound; an infinite bound (a missing one) and any other column pass.
+// clip bound; an infinite or NaN bound (a missing one) and any other column
+// pass.
 bool int_fits(dftu_scalar s, TypeId t) {
     const auto in = [&](std::int64_t lo, std::uint64_t hi) {
         if (s.kind == DFTU_SCALAR_TAG_F64) {
             // The bound truncates, as polars casts it; hi + 1 keeps 2**63 out
             // of Int64, where double(hi) is 2**63.
             const double d = std::trunc(s.value.d);
-            return std::isinf(s.value.d) || (d >= static_cast<double>(lo) &&
-                                             d < static_cast<double>(hi) + 1.0);
+            return !std::isfinite(s.value.d) ||
+                   (d >= static_cast<double>(lo) &&
+                    d < static_cast<double>(hi) + 1.0);
         }
         if (s.kind == DFTU_SCALAR_TAG_U64) return s.value.u <= hi;
         return s.value.i >= lo &&
@@ -1347,6 +1349,15 @@ class Compiler {
                         scalar(TypeId::Bool)};
             }
             case ExprKind::Cast: {
+                // A cast gives its type to a null literal and to a select
+                // whose arms are both null literals.
+                if (is_untyped_null(n->a.get()))
+                    return typed_null(static_cast<TypeId>(n->i));
+                if (is_null_select(n->a.get())) {
+                    Val c = select_cond(n->a->a.get());
+                    if (is_unknown(c)) return c;
+                    return typed_null(static_cast<TypeId>(n->i));
+                }
                 Val a = as_col(compile(n->a.get()), "cast");
                 return cast(a, static_cast<TypeId>(n->i));
             }
@@ -1468,13 +1479,12 @@ class Compiler {
                 s.value.i = n->i;
                 return broadcast(s, TypeId::Bool);
             }
-            case ExprKind::LitNull: {
-                const auto t = static_cast<TypeId>(n->i);
-                if (!is_num_type(t) && t != TypeId::Bool && t != TypeId::String)
-                    return fail(dstd::fmt<"expr: no null literal of type {}">(
-                        type_name(t)));
-                return col_val(emit(OpConstNull, -1, -1, n->i, {}), t);
-            }
+            case ExprKind::LitNull:
+                if (is_untyped_null(n))
+                    return fail(
+                        "expr: a null literal with no type needs a cast or a "
+                        "select arm with a type beside it");
+                return typed_null(static_cast<TypeId>(n->i));
             case ExprKind::Arith: {
                 Val a;
                 Val b;
@@ -2270,16 +2280,25 @@ class Compiler {
     // column of the promoted type. A string arm needs a string on the other
     // side too.
     Val compile_select(const ExprNode* n) {
-        Val c0 = compile(n->a.get());
-        Val a = compile(n->b.get());
-        Val b = compile(n->c.get());
-        if (is_unknown(c0) || is_unknown(a) || is_unknown(b))
-            return unknown_val();
-        Val c = as_col(c0, "select");
-        if (c.type != TypeId::Bool)
+        const bool null_a = is_untyped_null(n->b.get());
+        const bool null_b = is_untyped_null(n->c.get());
+        if (null_a && null_b)
             return fail(
-                dstd::fmt<"expr: select needs a Bool condition, got {}">(
-                    type_name(c.type)));
+                "expr: select needs an arm with a type beside a null literal");
+        Val c = select_cond(n->a.get());
+        Val a = null_a ? unknown_val() : compile(n->b.get());
+        Val b = null_b ? unknown_val() : compile(n->c.get());
+        if (is_unknown(c) || (!null_a && is_unknown(a)) ||
+            (!null_b && is_unknown(b)))
+            return unknown_val();
+        // An untyped null arm is a null column of the other arm's full type.
+        if (null_a) {
+            b = typed_col(b);
+            a = null_like(b);
+        } else if (null_b) {
+            a = typed_col(a);
+            b = null_like(a);
+        }
         if (keeps_half(a, b)) {
             // Both arms meet in Float32, where every peer is exact.
             for (Val* v : {&a, &b})
@@ -2367,6 +2386,55 @@ class Compiler {
             }
         }
         return select_val(c, a, b);
+    }
+
+    static bool is_untyped_null(const ExprNode* n) {
+        return n != nullptr && n->kind == ExprKind::LitNull &&
+               static_cast<TypeId>(n->i) == TypeId::Unknown;
+    }
+
+    static bool is_null_select(const ExprNode* n) {
+        return n != nullptr && n->kind == ExprKind::Select &&
+               is_untyped_null(n->b.get()) && is_untyped_null(n->c.get());
+    }
+
+    // The Bool column condition `n` of a select.
+    Val select_cond(const ExprNode* n) {
+        Val c0 = compile(n);
+        if (is_unknown(c0)) return c0;
+        Val c = as_col(c0, "select");
+        if (c.type != TypeId::Bool)
+            return fail(
+                dstd::fmt<"expr: select needs a Bool condition, got {}">(
+                    type_name(c.type)));
+        return c;
+    }
+
+    Val typed_null(TypeId t) {
+        if (!is_num_type(t) && t != TypeId::Bool && t != TypeId::String &&
+            t != TypeId::Binary)
+            return fail(
+                dstd::fmt<"expr: no null literal of type {}">(type_name(t)));
+        return col_val(
+            emit(OpConstNull, -1, -1, static_cast<std::int32_t>(t), {}), t);
+    }
+
+    // A scalar as the column of its literal type.
+    Val typed_col(const Val& v) {
+        if (!v.is_scalar) return v;
+        const TypeId t = v.scalar.kind == DFTU_SCALAR_TAG_F64 ? TypeId::Float64
+                         : v.scalar.kind == DFTU_SCALAR_TAG_U64 ? TypeId::Uint64
+                                                                : TypeId::Int64;
+        return broadcast(v.scalar, t);
+    }
+
+    // A null column of the full type of column `v`.
+    Val null_like(const Val& v) {
+        Val out = col_val(emit(OpConstNull, v.slot, -1,
+                               static_cast<std::int32_t>(v.type), {}),
+                          v.type);
+        out.full = v.full;
+        return out;
     }
 
     Val select_val(const Val& c, const Val& a, const Val& b) {
@@ -2614,13 +2682,16 @@ std::size_t rows_bytes(const Series& c, std::int64_t b, std::int64_t len) {
 // per eval call, shared by its workers; the first message is kept.
 struct EvalError {
     std::mutex mutex;
+    // Not read from the message: with no memory left an error has none.
+    bool failed = false;
     dstd::String message;
     dstd::Condition condition = dstd::Condition::InvalidArgument;
 
     void set(dstd::String text,
              dstd::Condition why = dstd::Condition::InvalidArgument) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (!message.empty()) return;
+        if (failed) return;
+        failed = true;
         message = std::move(text);
         condition = why;
     }
@@ -3754,7 +3825,7 @@ Series to_text_kernel(const dftu_series* a, bool json) {
         }
     } else if (is_text_type(a->type)) {
         const TextCol ta(a);
-        if (json && memory::config().hard_cap != 0) {
+        if (json && memory::explicit_hard_cap() != 0) {
             // Sized first under a cap: a doubling buffer holds three times
             // its text at the last growth, past what the op admits.
             std::size_t size = 0;
@@ -4444,23 +4515,30 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                                 std::int64_t offset, std::int64_t len,
                                 EvalError& error, bool admit = false) {
     dstd::Vector<Series> s(prog.size());
-    // Every slot lives to the end, so each op's room is held to the end too.
-    dstd::Vector<memory::Reservation> rooms;
-    if (admit) rooms.reserve(prog.size());
+    // A UDF asks for no room, so a window that calls one keeps the rooms of its
+    // other ops to the end, which holds back the windows beside it.
+    dstd::Vector<memory::Reservation> kept;
+    const bool keep =
+        admit && std::any_of(prog.begin(), prog.end(), [](const SlotOp& op) {
+            return op.opcode == OpUdf;
+        });
+    if (keep) kept.reserve(prog.size());
     for (std::size_t k = 0; k < prog.size(); ++k) {
         const SlotOp& op = prog[k];
+        // Held while the op runs: the heap counts what the op made from then
+        // on, and a room kept beside it would count the slot twice.
+        memory::Reservation room;
         if (admit) {
             const std::size_t need = op_room(op, s, inputs, offset, len);
             if (need != 0) {
-                memory::Reservation room =
-                    memory::detail::current_pool().try_reserve(need);
+                room = memory::detail::current_pool().try_reserve(need);
                 if (!room) {
                     error.set(dstd::fmt<"expr: no memory for {} bytes of a "
                                         "row window">(need),
                               dstd::Condition::OutOfMemory);
                     return {};
                 }
-                rooms.push_back(std::move(room));
+                if (keep) kept.push_back(std::move(room));
             }
         }
         auto A = [&]() { return s[static_cast<std::size_t>(op.a)].handle(); };
@@ -4717,7 +4795,9 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                     s[static_cast<std::size_t>(op.c)].handle(), A(), B())};
                 break;
             case OpConstNull:
-                s[k] = Series::nulls(static_cast<TypeId>(op.param), len);
+                s[k] = op.a >= 0
+                           ? null_column_like(SA(), len)
+                           : Series::nulls(static_cast<TypeId>(op.param), len);
                 break;
             case OpToI64:
                 s[k] = to_i64_kernel(SA());
@@ -4823,13 +4903,14 @@ dstd::Result<void> require_evaluated(dstd::Span<const Series> outs,
     if (outs.empty()) {
         dstd::String message;
         dstd::Condition condition;
+        bool failed;
         {
             std::lock_guard<std::mutex> lock(error.mutex);
             message.swap(error.message);
             condition = error.condition;
+            failed = error.failed;
         }
-        if (!message.empty())
-            return dstd::Unexpected(dstd::Error(condition, message));
+        if (failed) return dstd::Unexpected(dstd::Error(condition, message));
         return common::make_error(
             common::ErrorCode::InvalidArgument,
             "expr: an operation does not take its input column type");
@@ -4890,6 +4971,64 @@ dstd::Result<dstd::UniquePtr<Program>> compile_program(
 
 constexpr std::int64_t GRAIN = 1 << 16;
 
+// Windows that evaluate under a cap at once, and whether one runs alone.
+std::atomic<std::int64_t> ADMITTED_IN_FLIGHT{0};
+std::atomic<bool> ADMITTED_ALONE{false};
+// Set while this thread evaluates an admitted window, so a group a UDF runs
+// inside it skips the gate and cannot wait on its own window.
+thread_local bool ADMITTED_HERE = false;
+// How long a gate wait lasts before the window goes on anyway: work a UDF
+// hands to another thread (a submit, a Python lane) can wait on a window
+// that waits for it, and reservations still guard every allocation.
+constexpr std::uint64_t GATE_WAIT_NS = std::uint64_t{5} * 1000 * 1000 * 1000;
+
+// Polls `ready` until it holds or the gate wait ends; false when it ended.
+template <class Ready>
+bool gate_wait(Ready ready) {
+    if (ready()) return true;
+    const std::uint64_t end = dstd::steady_now_ns() + GATE_WAIT_NS;
+    while (!ready()) {
+        if (dstd::steady_now_ns() > end) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return true;
+}
+
+// A window refused while other windows hold room waits until they finish,
+// then runs once alone, so a refusal does not depend on thread timing. With
+// `retry` false it comes back at once, for a caller that tries again itself.
+// The enter and the take of the alone flag each write one atomic and read the
+// other, which needs sequential order.
+template <class Run>
+dstd::Result<dstd::Vector<Series>> run_admitted(Run run, bool retry = true) {
+    if (ADMITTED_HERE) return run();
+    ADMITTED_HERE = true;
+    for (;;) {
+        const bool clear = gate_wait(
+            [] { return !ADMITTED_ALONE.load(std::memory_order_acquire); });
+        ADMITTED_IN_FLIGHT.fetch_add(1, std::memory_order_seq_cst);
+        if (!clear || !ADMITTED_ALONE.load(std::memory_order_seq_cst)) break;
+        ADMITTED_IN_FLIGHT.fetch_sub(1, std::memory_order_seq_cst);
+    }
+    dstd::Result<dstd::Vector<Series>> outs = run();
+    ADMITTED_IN_FLIGHT.fetch_sub(1, std::memory_order_seq_cst);
+    if (retry && !outs &&
+        outs.error().condition() == dstd::Condition::OutOfMemory &&
+        gate_wait([] {
+            bool idle = false;
+            return ADMITTED_ALONE.compare_exchange_strong(
+                idle, true, std::memory_order_seq_cst);
+        })) {
+        gate_wait([] {
+            return ADMITTED_IN_FLIGHT.load(std::memory_order_seq_cst) == 0;
+        });
+        outs = run();
+        ADMITTED_ALONE.store(false, std::memory_order_release);
+    }
+    ADMITTED_HERE = false;
+    return outs;
+}
+
 }  // namespace
 
 dstd::Result<dstd::Vector<Series>> eval_many(
@@ -4934,6 +5073,44 @@ dstd::Result<dstd::Vector<Series>> eval_many(
     for (std::size_t i = 0; i < inputs.size(); ++i) used[i] = flat[i].valid();
     EvalError error;
 
+    // Under a hard cap each window reserves its temporaries before it makes
+    // them: a window runs on each thread, so together they can pass the cap.
+    // A column of all the rows is asked first too.
+    const bool capped = memory::explicit_hard_cap() != 0;
+    const auto column_room =
+        [&](std::size_t bytes) -> dstd::Result<memory::Reservation> {
+        if (!capped) return memory::Reservation{};
+        memory::Reservation room =
+            memory::detail::current_pool().try_reserve(bytes);
+        if (!room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<"expr: no memory for {} bytes of a "
+                                         "column">(dstd::Condition::OutOfMemory,
+                                                   bytes));
+        return room;
+    };
+    // No columns and no error: out of room, and `last_try` is false.
+    const auto eval_window = [&](std::int64_t lo, std::int64_t len,
+                                 bool last_try) {
+        if (!capped) return eval_chunk(program, flat, finals, lo, len, error);
+        dstd::Result<dstd::Vector<Series>> outs = run_admitted(
+            [&]() -> dstd::Result<dstd::Vector<Series>> {
+                EvalError own;
+                dstd::Vector<Series> made =
+                    eval_chunk(program, flat, finals, lo, len, own, true);
+                if (auto ok = require_evaluated(made, own); !ok)
+                    return ok.error();
+                return made;
+            },
+            last_try);
+        if (outs) return std::move(*outs);
+        if (last_try ||
+            outs.error().condition() != dstd::Condition::OutOfMemory)
+            error.set(dstd::String(outs.error().message()),
+                      outs.error().condition());
+        return dstd::Vector<Series>{};
+    };
+
     const std::int64_t n = inputs.front()->length();
     // Window starts: a CHUNKED input's own chunks when every chunked input
     // shares them (each window reads its chunk in place and the results stay
@@ -4955,8 +5132,7 @@ dstd::Result<dstd::Vector<Series>> eval_many(
     const bool by_chunk = !bounds.empty();
     if (!by_chunk) {
         if (n <= GRAIN) {
-            dstd::Vector<Series> outs =
-                eval_chunk(program, flat, finals, 0, n, error);
+            dstd::Vector<Series> outs = eval_window(0, n, true);
             if (auto ok = require_evaluated(outs, error); !ok)
                 return ok.error();
             return outs;
@@ -4971,7 +5147,7 @@ dstd::Result<dstd::Vector<Series>> eval_many(
     // the rows, and each window copies its part in and drops it at once. The
     // parts then never all live together, so their pages are reused, not
     // purged and faulted back on the next call.
-    parts[0] = eval_chunk(program, flat, finals, 0, bounds[1], error);
+    parts[0] = eval_window(0, bounds[1], true);
     if (auto ok = require_evaluated(parts[0], error); !ok) return ok.error();
     const std::size_t nout = finals.size();
     dstd::Vector<Series> whole(nout);
@@ -4984,6 +5160,9 @@ dstd::Result<dstd::Vector<Series>> eval_many(
                 p.encoding() != Encoding::Flat || !p.handle()->nested.empty() ||
                 p.length() != bounds[1])
                 continue;
+            const auto room = column_room(static_cast<std::size_t>(n) * *w +
+                                          static_cast<std::size_t>(n + 7) / 8);
+            if (!room) return room.error();
             auto* h = new dftu_series();
             h->type = p.type();
             h->params = p.handle()->params;
@@ -5041,7 +5220,7 @@ dstd::Result<dstd::Vector<Series>> eval_many(
             const std::int64_t lo = bounds[static_cast<std::size_t>(k)];
             const std::int64_t hi = bounds[static_cast<std::size_t>(k) + 1];
             parts[static_cast<std::size_t>(k)] =
-                eval_chunk(program, flat, finals, lo, hi - lo, error);
+                eval_window(lo, hi - lo, false);
             if (parts[static_cast<std::size_t>(k)].size() != nout) {
                 failed.store(true, std::memory_order_relaxed);
                 continue;
@@ -5050,9 +5229,20 @@ dstd::Result<dstd::Vector<Series>> eval_many(
         }
     });
     if (failed.load(std::memory_order_relaxed))
-        for (const dstd::Vector<Series>& part : parts)
+        for (std::int64_t k = 1; k < windows; ++k) {
+            dstd::Vector<Series>& part = parts[static_cast<std::size_t>(k)];
+            if (part.size() == nout) continue;
+            // A window refused while others held room runs again here, one at
+            // a time, so a refusal does not depend on the thread count.
+            if (capped && !error.failed) {
+                const std::int64_t lo = bounds[static_cast<std::size_t>(k)];
+                part = eval_window(
+                    lo, bounds[static_cast<std::size_t>(k) + 1] - lo, true);
+            }
             if (auto ok = require_evaluated(part, error); !ok)
                 return ok.error();
+            for (std::size_t j = 0; j < nout; ++j) place(k, j);
+        }
     dstd::Vector<Series> outs;
     outs.reserve(nout);
     for (std::size_t j = 0; j < nout; ++j) {
@@ -5088,10 +5278,14 @@ dstd::Result<dstd::Vector<Series>> eval_many(
         dstd::Vector<const Series*> ptrs;
         ptrs.reserve(parts.size());
         bool all_flat = true;
+        std::size_t bytes = 0;
         for (const dstd::Vector<Series>& part : parts) {
             ptrs.push_back(&part[j]);
             all_flat &= part[j].encoding() == Encoding::Flat;
+            if (capped) bytes += rows_bytes(part[j], 0, part[j].length());
         }
+        const auto room = column_room(bytes);
+        if (!room) return room.error();
         // Fresh flat parts join by a copy of their bytes; views would be
         // built row by row on one thread.
         dstd::Result<Series> joined =
@@ -5146,66 +5340,10 @@ dstd::Result<dstd::Vector<Series>> ExprWindows::eval(std::int64_t offset,
     return outs;
 }
 
-namespace {
-// Windows that evaluate under a cap at once, and whether one runs alone.
-std::atomic<std::int64_t> ADMITTED_IN_FLIGHT{0};
-std::atomic<bool> ADMITTED_ALONE{false};
-// Set while this thread evaluates an admitted window, so a group a UDF runs
-// inside it skips the gate and cannot wait on its own window.
-thread_local bool ADMITTED_HERE = false;
-// How long a gate wait lasts before the window goes on anyway: work a UDF
-// hands to another thread (a submit, a Python lane) can wait on a window
-// that waits for it, and reservations still guard every allocation.
-constexpr std::uint64_t GATE_WAIT_NS = std::uint64_t{5} * 1000 * 1000 * 1000;
-
-// Polls `ready` until it holds or the gate wait ends; false when it ended.
-template <class Ready>
-bool gate_wait(Ready ready) {
-    if (ready()) return true;
-    const std::uint64_t end = dstd::steady_now_ns() + GATE_WAIT_NS;
-    while (!ready()) {
-        if (dstd::steady_now_ns() > end) return false;
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    return true;
-}
-}  // namespace
-
-// A window refused while other windows hold room waits until they finish,
-// then runs once alone, so a refusal does not depend on thread timing.
-// Nested parallel loops and a UDF's work run serial on the window's thread,
-// so a waiting thread blocks no window; a wait that still lasts too long
-// gives up the order and keeps the clean refusal.
-// The enter and the take of the alone flag each write one atomic and read
-// the other, which needs sequential order.
 dstd::Result<dstd::Vector<Series>> ExprWindows::eval_admitted(
     std::int64_t offset, std::int64_t len) const {
-    if (memory::config().hard_cap == 0 || len <= 0) return eval(offset, len);
-    if (ADMITTED_HERE) return eval_room(offset, len);
-    ADMITTED_HERE = true;
-    for (;;) {
-        const bool clear = gate_wait(
-            [] { return !ADMITTED_ALONE.load(std::memory_order_acquire); });
-        ADMITTED_IN_FLIGHT.fetch_add(1, std::memory_order_seq_cst);
-        if (!clear || !ADMITTED_ALONE.load(std::memory_order_seq_cst)) break;
-        ADMITTED_IN_FLIGHT.fetch_sub(1, std::memory_order_seq_cst);
-    }
-    dstd::Result<dstd::Vector<Series>> outs = eval_room(offset, len);
-    ADMITTED_IN_FLIGHT.fetch_sub(1, std::memory_order_seq_cst);
-    if (!outs && outs.error().condition() == dstd::Condition::OutOfMemory &&
-        gate_wait([] {
-            bool idle = false;
-            return ADMITTED_ALONE.compare_exchange_strong(
-                idle, true, std::memory_order_seq_cst);
-        })) {
-        gate_wait([] {
-            return ADMITTED_IN_FLIGHT.load(std::memory_order_seq_cst) == 0;
-        });
-        outs = eval_room(offset, len);
-        ADMITTED_ALONE.store(false, std::memory_order_release);
-    }
-    ADMITTED_HERE = false;
-    return outs;
+    if (memory::explicit_hard_cap() == 0 || len <= 0) return eval(offset, len);
+    return run_admitted([&] { return eval_room(offset, len); });
 }
 
 dstd::Result<dstd::Vector<Series>> ExprWindows::eval_room(

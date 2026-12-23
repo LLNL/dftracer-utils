@@ -179,6 +179,8 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         bool carried) {
     Reads out;
     dstd::Vector<dstd::String> defined;
+    dstd::Vector<dstd::String> elsewhere;
+    dstd::Vector<dstd::String> aggregated;
     auto known = [](dstd::Span<const dstd::String> v, dstd::StringView n) {
         return std::find(v.begin(), v.end(), n) != v.end();
     };
@@ -188,6 +190,23 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
             return;
         if (!known(out.fields, base)) out.fields.emplace_back(base);
         if (array && !known(out.arrays, base)) out.arrays.emplace_back(base);
+        if (!known(elsewhere, base)) elsewhere.emplace_back(base);
+    };
+    // A whole field a group aggregate skips the lists of.
+    auto agg_field = [&](const duql::PipelineAgg& a) {
+        const duql::TField* f = a.fn != duql::AggFn::Udaf &&
+                                        a.fn != duql::AggFn::Plugin &&
+                                        a.fn != duql::AggFn::CountIf
+                                    ? whole_field(a.arg)
+                                    : nullptr;
+        if (!f) return false;
+        const dstd::StringView base = f->base;
+        if (known(defined, base) ||
+            known(defined, base.substr(0, base.find_first_of(".["))))
+            return true;
+        if (!known(out.fields, base)) out.fields.emplace_back(base);
+        if (!known(aggregated, base)) aggregated.emplace_back(base);
+        return true;
     };
     auto add = [&](const duql::TermRef& t) {
         if (!t) return;
@@ -232,6 +251,13 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                     }
                     duql::for_each_item_term(s.items, add);
                     define(s.items);
+                } else if constexpr (std::is_same_v<T, duql::PipelineGroup>) {
+                    duql::for_each_item_term(s.keys, add);
+                    for (const auto& a : s.aggs) {
+                        if (!agg_field(a)) add(a.arg);
+                        add(a.by);
+                        for (const auto& r : a.rest) add(r);
+                    }
                 } else {
                     duql::for_each_stage_term(s, add);
                 }
@@ -282,6 +308,8 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                 }
             },
             stage);
+    for (auto& f : aggregated)
+        if (!known(elsewhere, f)) out.scalars.push_back(std::move(f));
     return out;
 }
 
@@ -390,24 +418,38 @@ dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
     dstd::Vector<dstd::String> prefixes = {dotted(f) + "."};
     if (args_fallback) prefixes.push_back("args." + dotted(f) + ".");
     bool elements = false;
+    bool exact = false;
     dstd::Vector<dstd::String> leaves;
     for (const auto& leaf : tree)
-        for (const auto& p : prefixes)
+        for (const auto& p : prefixes) {
+            // Records may hold a value at `f` and a dotted key below it.
+            if (leaf.path.size() + 1 == p.size() &&
+                dstd::StringView(p).starts_with(leaf.path))
+                exact = true;
             if (leaf.path.size() > p.size() && leaf.path.starts_with(p)) {
                 const dstd::StringView rest =
                     dstd::StringView(leaf.path).substr(p.size());
-                if (digits(rest.substr(0, rest.find('.'))))
+                if (digits(rest.substr(0, rest.find('.')))) {
                     elements = true;
-                else
-                    leaves.push_back(leaf.path);
+                } else {
+                    dstd::String name;
+                    common::append_column_key(name, leaf.path);
+                    leaves.push_back(std::move(name));
+                }
                 break;
             }
-    if (array || (elements && leaves.empty())) {
+        }
+    // A path that also holds a value of its own reads as that value, as the
+    // scan's own column does, unless the query reads it as a list.
+    if (array || (elements && leaves.empty() && !exact)) {
         if (std::find(arrays.begin(), arrays.end(), f) == arrays.end())
             arrays.emplace_back(f);
         return {list_type(tree, f, args_fallback).first};
     }
-    if (!leaves.empty() && !elements) return leaves;
+    if (!leaves.empty() && !elements) {
+        if (exact) leaves.emplace_back(f);
+        return leaves;
+    }
     return {dstd::String(f)};
 }
 
