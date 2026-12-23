@@ -101,6 +101,8 @@ double agg_overlap(const AggState& into, const AggState& other) {
     if (!into.inited || !other.inited || groups == 0 || into.ngroups() == 0)
         return 0.0;
     if (into.nkeys == 0 || other.nkeys != into.nkeys) return 1.0;
+    // A key held as text in one state only has no cells to compare.
+    if (into.key_is_bytes != other.key_is_bytes) return 0.0;
     const std::int64_t step = std::max<std::int64_t>(1, groups / SAMPLE);
     std::int64_t seen = 0, held = 0;
     for (std::int64_t j = 0; j < groups; j += step, ++seen)
