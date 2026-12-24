@@ -8,57 +8,85 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-# atexit runs the last registered function first, so this one runs after the
-# exit hooks of the library, just before the interpreter finalizes.
+# atexit runs the last registered function first, so open_gate runs after the
+# exit hooks of the library, just before the interpreter finalizes. Until then
+# the task waits in native code: the open of a FIFO ends when a writer opens it.
+# The scan of the empty FIFO can then fail. The task drops its objects either way.
 _PRELUDE = """
 import atexit
-atexit.register(lambda: print("done" if handle.done() else "running", flush=True))
+import gzip
+import os
 import sys
+import time
+
+path = sys.argv[1]
+
+def open_gate():
+    print("done" if handle.done() else "running", flush=True)
+    # A task that takes the GIL to drop its objects cannot have it from here on,
+    # and the interpreter finalizes while the task waits for it.
+    sys.setswitchinterval(1000)
+    # Open to the end: a reader that wakes up after its writer left waits again.
+    gate = os.open(path, os.O_WRONLY)
+    os.replace(path + ".whole", path)
+    end = time.monotonic() + 5
+    while not handle.done() and time.monotonic() < end:
+        pass
+    end = time.monotonic() + 0.2
+    while time.monotonic() < end:
+        pass
+
+atexit.register(open_gate)
 import numpy as np
-from dftracer.utils import DataFrame, col, udf
-rows = int(sys.argv[1])
+from dftracer.utils import DataFrame, col, scan_file, udf
+
+with gzip.open(path, "wt") as f:
+    f.write('{"k":1,"b":2}\\n')
+
+def start(plan):
+    # The plan reads the types of the file now and its rows in the task.
+    plan = plan.join(scan_file(path, format="jsonl"), on="k", how="inner")
+    os.rename(path, path + ".whole")
+    os.mkfifo(path)
+    return plan.collect_async()
 """
 
 _NUMPY_FRAMES = """
-def start():
-    left = DataFrame({"k": np.arange(rows) % 1000, "l": np.arange(rows)})
-    right = DataFrame({"k": np.arange(rows) % 5000, "r": np.arange(rows)})
-    return left.lazy().join(right.lazy(), on="k", how="inner").sort("l").collect_async()
+def frames():
+    left = DataFrame({"k": np.arange(1000), "l": np.arange(1000)})
+    right = DataFrame({"k": np.arange(1000), "r": np.arange(1000)})
+    return left.lazy().join(right.lazy(), on="k", how="inner").sort("l")
 
-handle = start()
+handle = start(frames())
 """
 
 _BATCH_UDF = """
-def start():
+def with_udf():
     @udf(batch=True, returns=np.float64)
     def twice(x):
         return x * 2.0
 
-    frame = DataFrame.from_dict({"x": [float(i) for i in range(rows)]})
-    plan = frame.lazy().with_columns(r=twice(col("x"))).sort("x")
+    frame = DataFrame.from_dict({"k": list(range(1000))})
+    plan = frame.lazy().with_columns(r=twice(col("k")))
     twice.close()
-    return plan.collect_async()
+    return plan
 
-handle = start()
+handle = start(with_udf())
 """
 
 
 @pytest.mark.parametrize("threads", ["1", "4"])
 @pytest.mark.parametrize("script", [_NUMPY_FRAMES, _BATCH_UDF], ids=["numpy", "batch_udf"])
-def test_exit_with_a_running_task_that_drops_python_objects(script, threads, monkeypatch):
+def test_exit_with_a_running_task_that_drops_python_objects(script, threads, tmp_path, monkeypatch):
     monkeypatch.setenv("DFTRACER_UTILS_THREADS", threads)
-    seen = []
-    # The size moves the moment at which the task drops them.
-    for rows in (20_000, 60_000, 200_000):
-        r = subprocess.run(
-            [sys.executable, "-I", "-c", _PRELUDE + script, str(rows)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert r.returncode == 0, r.stderr
-        seen += r.stdout.split()
-    assert "running" in seen, seen
+    r = subprocess.run(
+        [sys.executable, "-I", "-c", _PRELUDE + script, str(tmp_path / "gate.pfw.gz")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split() == ["running"], r.stdout
 
 
 _SUB_INTERPRETER = """

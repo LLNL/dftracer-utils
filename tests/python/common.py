@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import dftracer.utils.dftracer_utils_ext as _dftracer_utils_ext
+from dftracer.utils import collect_all
 from dftracer.utils.dftracer_utils_ext import CheckpointIndexer as NativeIndexer
 
 _NATIVE_MAGIC = (
@@ -525,3 +526,11 @@ class Environment:
     def is_valid(self):
         """Check if test environment is valid"""
         return self.temp_dir and os.path.exists(self.temp_dir)
+
+
+def plan_runs(plan, snap, batches):
+    """What `snap` makes of each way to collect `plan`, with the name of the way."""
+    out = [(f"collect({b})", snap(lambda b=b: plan.collect(b))) for b in batches]
+    out.append(("async", snap(lambda: plan.collect_async().get())))
+    out.append(("collect_all", snap(lambda: collect_all([plan])[0])))
+    return out

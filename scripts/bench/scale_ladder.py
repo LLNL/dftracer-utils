@@ -101,11 +101,39 @@ FILES_FLAG = {"info", "stats", "view", "validate"}
 PATH_ARG = {"comparator", "replay"}
 
 COLUMNS = [
-    "commit", "host", "tool", "set", "input_bytes", "input_files", "threads",
-    "repeat", "rc", "wall_s", "user_s", "sys_s", "parallelism", "max_rss_mib",
-    "heap_peak_mib", "peak_mib", "rchar", "wchar", "read_bytes", "write_bytes",
-    "instructions", "cycles", "ipc", "cache_refs", "cache_misses", "miss_pct",
-    "minflt", "majflt", "nvcsw", "nivcsw", "speedup", "efficiency", "run_dir",
+    "commit",
+    "host",
+    "tool",
+    "set",
+    "input_bytes",
+    "input_files",
+    "threads",
+    "repeat",
+    "rc",
+    "wall_s",
+    "user_s",
+    "sys_s",
+    "parallelism",
+    "max_rss_mib",
+    "heap_peak_mib",
+    "peak_mib",
+    "rchar",
+    "wchar",
+    "read_bytes",
+    "write_bytes",
+    "instructions",
+    "cycles",
+    "ipc",
+    "cache_refs",
+    "cache_misses",
+    "miss_pct",
+    "minflt",
+    "majflt",
+    "nvcsw",
+    "nivcsw",
+    "speedup",
+    "efficiency",
+    "run_dir",
     "note",
 ]
 
@@ -221,9 +249,9 @@ def perf_usable(tmpdir):
     path = os.path.join(tmpdir, "perf_probe.csv")
     try:
         r = subprocess.run(
-            ["perf", "stat", "-x,", "-o", path, "-e", "instructions", "--",
-             "true"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ["perf", "stat", "-x,", "-o", path, "-e", "instructions", "--", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
     except OSError:
         return False
@@ -232,9 +260,16 @@ def perf_usable(tmpdir):
 
 def helper_cmd(stdout_log, stderr_log, env, cmd):
     return [
-        sys.executable, os.path.abspath(__file__), "--exec-measure",
-        "--stdout", stdout_log, "--stderr", stderr_log,
-        "--env-json", json.dumps(env), "--",
+        sys.executable,
+        os.path.abspath(__file__),
+        "--exec-measure",
+        "--stdout",
+        stdout_log,
+        "--stderr",
+        stderr_log,
+        "--env-json",
+        json.dumps(env),
+        "--",
     ] + cmd
 
 
@@ -244,10 +279,10 @@ def run_measured(run_dir, env, cmd, use_perf):
     full = helper_cmd(stdout_log, stderr_log, env, cmd)
     perf_csv = os.path.join(run_dir, "perf.csv")
     if use_perf:
-        full = ["perf", "stat", "-x,", "-o", perf_csv, "-e", PERF_EVENTS,
-                "--"] + full
-    proc = subprocess.run(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          universal_newlines=True)
+        full = ["perf", "stat", "-x,", "-o", perf_csv, "-e", PERF_EVENTS, "--"] + full
+    proc = subprocess.run(
+        full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True
+    )
     data = None
     for line in reversed(proc.stdout.splitlines()):
         try:
@@ -328,9 +363,12 @@ def git_commit(root):
     for exe in ("rgit", "git"):
         try:
             r = subprocess.run(
-                [exe, "rev-parse", "--short", "HEAD"], cwd=root,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                universal_newlines=True, timeout=30,
+                [exe, "rev-parse", "--short", "HEAD"],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                universal_newlines=True,
+                timeout=30,
             )
             m = re.search(r"\b[0-9a-f]{7,40}\b", r.stdout)
             if r.returncode == 0 and m:
@@ -450,9 +488,14 @@ def build_cmd(tool, binary, in_path, is_file, run_dir, threads, stage_dir):
         cmd += src
     elif tool == "comparator":
         cmd += [
-            "--baseline", in_path, "--variant", in_path,
-            "--baseline-index-dir", os.path.join(idx, "baseline"),
-            "--variant-index-dir", os.path.join(idx, "variant"),
+            "--baseline",
+            in_path,
+            "--variant",
+            in_path,
+            "--baseline-index-dir",
+            os.path.join(idx, "baseline"),
+            "--variant-index-dir",
+            os.path.join(idx, "variant"),
         ]
     elif tool == "replay":
         cmd += ["--dry-run", "--dftracer-mode", "--no-sleep", in_path]
@@ -488,8 +531,7 @@ def make_row(base, data, overhead):
     if "heap_peak" in data:
         row["heap_peak_mib"] = fmt(data["heap_peak"] / MIB, 1)
         row["peak_mib"] = fmt(data["peak"] / MIB, 1)
-    for k in ("rchar", "wchar", "read_bytes", "write_bytes", "minflt",
-              "majflt", "nvcsw", "nivcsw"):
+    for k in ("rchar", "wchar", "read_bytes", "write_bytes", "minflt", "majflt", "nvcsw", "nivcsw"):
         if k in data:
             row[k] = fmt(data[k])
     perf = data.get("perf") or {}
@@ -550,8 +592,7 @@ def read_known(path):
                 continue
             parts = line.split("\t")
             if len(parts) < 5 or not parts[4].strip():
-                raise ValueError("%s:%d: want tool, set, threads, rc, reason"
-                                 % (path, n))
+                raise ValueError("%s:%d: want tool, set, threads, rc, reason" % (path, n))
             known.append(tuple(parts[:4]))
     return known
 
@@ -573,8 +614,12 @@ def check(path, known_path=None):
         return 1
 
     def matches(entry, tool, setname, threads, rc):
-        return (entry[0] == tool and entry[1] == setname
-                and entry[2] in ("*", threads) and entry[3] == rc)
+        return (
+            entry[0] == tool
+            and entry[1] == setname
+            and entry[2] in ("*", threads)
+            and entry[3] == rc
+        )
 
     bad = accepted = 0
     used = set()
@@ -586,20 +631,16 @@ def check(path, known_path=None):
             if hit:
                 accepted += 1
                 used.update(hit)
-                print("KNOWN tool=%s set=%s threads=%s rc=%s"
-                      % (tool, setname, threads, rc))
+                print("KNOWN tool=%s set=%s threads=%s rc=%s" % (tool, setname, threads, rc))
                 continue
             bad += 1
-            print("FAIL tool=%s set=%s threads=%s rc=%s"
-                  % (tool, setname, threads, rc))
+            print("FAIL tool=%s set=%s threads=%s rc=%s" % (tool, setname, threads, rc))
     for k in known:
         runs = status.get((k[0], k[1]))
         if runs and k not in used:
             bad += 1
-            print("STALE known entry tool=%s set=%s threads=%s rc=%s: no run"
-                  " fails that way" % k)
-    print("check: %d pairs, %d failed runs, %d known"
-          % (len(status), bad, accepted))
+            print("STALE known entry tool=%s set=%s threads=%s rc=%s: no run fails that way" % k)
+    print("check: %d pairs, %d failed runs, %d known" % (len(status), bad, accepted))
     return 1 if bad else 0
 
 
@@ -615,8 +656,9 @@ def parse_args(argv):
     p.add_argument("--check", metavar="FILE.tsv")
     p.add_argument("--known", metavar="FILE.tsv")
     p.add_argument("--repeat", type=int, default=1)
-    p.add_argument("--no-warm", action="store_true",
-                   help="skip the untimed read of each set before its runs")
+    p.add_argument(
+        "--no-warm", action="store_true", help="skip the untimed read of each set before its runs"
+    )
     p.add_argument("--warm-threads", type=int, default=8)
     p.add_argument("--pgzip-max-mib", type=int, default=256)
     p.add_argument("--commit", help="commit column (default: git HEAD)")
@@ -639,8 +681,7 @@ def main(argv):
             print("error: --%s is required" % opt, file=sys.stderr)
             return 2
     if not args.set:
-        print("error: at least one --set NAME=PATH is required",
-              file=sys.stderr)
+        print("error: at least one --set NAME=PATH is required", file=sys.stderr)
         return 2
     sets = []
     for s in args.set:
@@ -658,8 +699,7 @@ def main(argv):
     for t in tools:
         b = find_binary(args.build, t)
         if not b:
-            print("error: dftracer_%s not found under %s" % (t, args.build),
-                  file=sys.stderr)
+            print("error: dftracer_%s not found under %s" % (t, args.build), file=sys.stderr)
             return 2
         binaries[t] = os.path.abspath(b)
     threads_list = [int(x) for x in args.threads.split(",") if x] or [0]
@@ -669,13 +709,13 @@ def main(argv):
     scratch = os.path.abspath(args.scratch)
     for name, path in sets:
         if is_inside(scratch, path):
-            print("error: scratch %s is inside set %s (%s)"
-                  % (scratch, name, path), file=sys.stderr)
+            print(
+                "error: scratch %s is inside set %s (%s)" % (scratch, name, path), file=sys.stderr
+            )
             return 2
     os.makedirs(scratch, exist_ok=True)
 
-    root = os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))))
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     commit = args.commit or git_commit(root)
     host = socket.gethostname()
     stamp = "%d_%d" % (int(time.time()), os.getpid())
@@ -684,8 +724,7 @@ def main(argv):
     use_perf = perf_usable(meta)
     overhead = measure_overhead(meta) if use_perf else {}
     if use_perf:
-        print("perf: on, helper overhead subtracted: %s" % overhead,
-              file=sys.stderr)
+        print("perf: on, helper overhead subtracted: %s" % overhead, file=sys.stderr)
     else:
         print("perf: off", file=sys.stderr)
 
@@ -696,38 +735,31 @@ def main(argv):
         warm_note = ""
         if not args.no_warm:
             secs, nbytes = warm_inputs(files, args.warm_threads)
-            warm_note = "warm read %d files, %d bytes, %.2f s" % (
-                len(files), nbytes, secs)
+            warm_note = "warm read %d files, %d bytes, %.2f s" % (len(files), nbytes, secs)
             print("%s: %s" % (name, warm_note), file=sys.stderr)
         for tool in tools:
-            if tool == "pgzip" and not any(
-                    f.endswith((".pfw", ".pfw.gz")) for f in files):
-                print("skip pgzip on %s: no .pfw or .pfw.gz file" % name,
-                      file=sys.stderr)
+            if tool == "pgzip" and not any(f.endswith((".pfw", ".pfw.gz")) for f in files):
+                print("skip pgzip on %s: no .pfw or .pfw.gz file" % name, file=sys.stderr)
                 continue
             rows = []
             for threads in threads_list:
                 for rep in range(1, args.repeat + 1):
                     run_dir = os.path.join(
-                        scratch, name, tool,
-                        "t%s_r%d_%s" % (threads or "default", rep, stamp))
+                        scratch, name, tool, "t%s_r%d_%s" % (threads or "default", rep, stamp)
+                    )
                     os.makedirs(run_dir)
                     note, warm_note = warm_note, ""
                     stage = os.path.join(run_dir, "pfw")
                     if tool == "pgzip":
-                        n, used = stage_pgzip(
-                            files, stage, args.pgzip_max_mib * 1024 * 1024)
-                        note = (note + " pgzip staged %d files, %d bytes"
-                                % (n, used)).strip()
-                    in_path = link_inputs(
-                        path, files, os.path.join(run_dir, "in"))
+                        n, used = stage_pgzip(files, stage, args.pgzip_max_mib * 1024 * 1024)
+                        note = (note + " pgzip staged %d files, %d bytes" % (n, used)).strip()
+                    in_path = link_inputs(path, files, os.path.join(run_dir, "in"))
                     cmd, idx, out = build_cmd(
-                        tool, binaries[tool], in_path, is_file, run_dir,
-                        threads, stage)
+                        tool, binaries[tool], in_path, is_file, run_dir, threads, stage
+                    )
                     for d in (scratch, run_dir, idx, out):
                         if is_inside(d, path):
-                            print("error: %s is inside set %s" % (d, path),
-                                  file=sys.stderr)
+                            print("error: %s is inside set %s" % (d, path), file=sys.stderr)
                             return 2
                     env = {"DFTRACER_UTILS_MEMORY_REPORT": "1"}
                     if threads:
@@ -735,43 +767,58 @@ def main(argv):
                     if args.dftracer:
                         tdir = os.path.join(run_dir, "dftracer")
                         os.makedirs(tdir)
-                        preload = ("DYLD_INSERT_LIBRARIES"
-                                   if sys.platform == "darwin"
-                                   else "LD_PRELOAD")
-                        env.update({
-                            preload: os.path.abspath(args.dftracer),
-                            "DFTRACER_ENABLE": "1",
-                            "DFTRACER_INIT": "PRELOAD",
-                            "DFTRACER_LOG_FILE": os.path.join(tdir, "trace"),
-                            "DFTRACER_DATA_DIR": "all",
-                            "DFTRACER_INC_METADATA": "1",
-                            "DFTRACER_UTILS_IO_BACKEND": "threadpool",
-                        })
+                        preload = (
+                            "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+                        )
+                        env.update(
+                            {
+                                preload: os.path.abspath(args.dftracer),
+                                "DFTRACER_ENABLE": "1",
+                                "DFTRACER_INIT": "PRELOAD",
+                                "DFTRACER_LOG_FILE": os.path.join(tdir, "trace"),
+                                "DFTRACER_DATA_DIR": "all",
+                                "DFTRACER_INC_METADATA": "1",
+                                "DFTRACER_UTILS_IO_BACKEND": "threadpool",
+                            }
+                        )
                     before = dir_times(path)
                     start = time.time()
                     data = run_measured(run_dir, env, cmd, use_perf)
                     wrote = owned_writes(path, before, start)
                     if wrote:
-                        print("error: %s wrote inside set %s: %s"
-                              % (tool, name, " ".join(wrote[:5])),
-                              file=sys.stderr)
+                        print(
+                            "error: %s wrote inside set %s: %s" % (tool, name, " ".join(wrote[:5])),
+                            file=sys.stderr,
+                        )
                         return 2
                     base = {
-                        "commit": commit, "host": host, "tool": tool,
-                        "set": name, "input_bytes": total,
+                        "commit": commit,
+                        "host": host,
+                        "tool": tool,
+                        "set": name,
+                        "input_bytes": total,
                         "input_files": len(files),
-                        "threads": threads or "default", "repeat": rep,
-                        "run_dir": run_dir, "note": note,
+                        "threads": threads or "default",
+                        "repeat": rep,
+                        "run_dir": run_dir,
+                        "note": note,
                     }
                     row = make_row(base, data, overhead)
                     if row["note"] != note:
                         row["note"] = (note + " " + row["note"]).strip()
                     if data.get("rc") != 0:
                         failed += 1
-                        print("FAIL %s %s threads=%s rc=%s (%s)"
-                              % (tool, name, row["threads"], data.get("rc"),
-                                 os.path.join(run_dir, "stderr.log")),
-                              file=sys.stderr)
+                        print(
+                            "FAIL %s %s threads=%s rc=%s (%s)"
+                            % (
+                                tool,
+                                name,
+                                row["threads"],
+                                data.get("rc"),
+                                os.path.join(run_dir, "stderr.log"),
+                            ),
+                            file=sys.stderr,
+                        )
                     rows.append(row)
             add_scaling(rows)
             append_rows(args.out, rows)

@@ -6,7 +6,9 @@ added: copies, never an object the caller can change."""
 
 import pytest
 
-from dftracer.utils import DataFrame, Series, collect_all
+from dftracer.utils import DataFrame, Series
+
+from .common import plan_runs
 
 RAW = {"k": [1, 1, 2, 3, 3], "on": ["a", "b", "a", "c", "a"], "w": [5, 6, 7, 8, 9]}
 PLAIN = {"k": [1, 2, 3], "g": [4, 5, 6], "x": [7, 8, 9]}
@@ -23,16 +25,9 @@ def _snap(thunk):
     return ("ok", list(out.columns), out.to_dicts(), list(out.index_names()))
 
 
-def _runs(plan, batches=BATCHES):
-    out = [(f"collect({b})", _snap(lambda b=b: plan.collect(b))) for b in batches]
-    out.append(("async", _snap(lambda: plan.collect_async().get())))
-    out.append(("collect_all", _snap(lambda: collect_all([plan])[0])))
-    return out
-
-
 def _same_as_eager(eager, plan):
     want = _snap(eager)
-    for how, got in _runs(plan):
+    for how, got in plan_runs(plan, _snap, BATCHES):
         assert got == want, (how, got, want)
     return want
 
@@ -124,7 +119,7 @@ def test_set_index_of_an_index_level_of_a_waiting_plan_is_the_error_eager_gives(
     want = _snap(lambda: eager.set_index("k").set_index("k", append=append))
     assert want[:2] == ("err", "KeyError")
     deferred = plan.set_index("k").set_index("k", append=append)
-    for how, got in _runs(deferred):
+    for how, got in plan_runs(deferred, _snap, BATCHES):
         assert got == want, (how, got, want)
 
 

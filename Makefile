@@ -147,7 +147,7 @@ valgrind-clean:
 lint:
 	@echo "Running ruff..."
 	@uvx ruff check python/ tests/python/
-	@uvx ruff format --check python/ tests/python/
+	@uvx ruff format --check benchmarks docs examples python scripts tests setup.py
 	@echo "Ruff passed!"
 
 # Python type checking

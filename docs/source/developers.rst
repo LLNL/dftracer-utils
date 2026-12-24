@@ -427,14 +427,14 @@ Both are run via ``uvx`` (no install needed):
 
    # Or directly
    uvx ruff check python/ tests/python/
-   uvx ruff format --check python/ tests/python/
+   uvx ruff format --check benchmarks docs examples python scripts tests setup.py
    uvx ty check python/
 
    # Auto-fix lint issues
    uvx ruff check --fix python/ tests/python/
 
    # Auto-format
-   uvx ruff format python/ tests/python/
+   uvx ruff format benchmarks docs examples python scripts tests setup.py
 
 Configuration is in ``pyproject.toml`` under ``[tool.ruff]``.
 

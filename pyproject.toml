@@ -153,9 +153,14 @@ test-requires = "pytest numpy pandas pyarrow pytz>=2024.1,<2026"
 MACOSX_DEPLOYMENT_TARGET = "11.3"
 
 [tool.ruff]
+force-exclude = true
 target-version = "py310"
 line-length = 100
 src = ["python", "tests"]
+
+[tool.ruff.format]
+# Written by scripts/gen_ext_stub.py.
+exclude = ["docs/source/_ext_stub.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "ANN"]

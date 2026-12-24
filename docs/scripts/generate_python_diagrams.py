@@ -57,9 +57,28 @@ PAGE_MODULE = {
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TYPING_NOISE = frozenset(
     {
-        "Optional", "Union", "List", "Dict", "Tuple", "Sequence", "Any", "Iterable",
-        "Iterator", "Mapping", "Set", "Callable", "Literal", "Type", "None", "bool",
-        "int", "float", "str", "bytes", "object", "self",
+        "Optional",
+        "Union",
+        "List",
+        "Dict",
+        "Tuple",
+        "Sequence",
+        "Any",
+        "Iterable",
+        "Iterator",
+        "Mapping",
+        "Set",
+        "Callable",
+        "Literal",
+        "Type",
+        "None",
+        "bool",
+        "int",
+        "float",
+        "str",
+        "bytes",
+        "object",
+        "self",
     }
 )
 
@@ -107,13 +126,9 @@ def sanitize(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", name)
 
 
-def build_diagram(
-    page: str, registry: dict[str, PyClass], max_members: int = 2
-) -> str | None:
+def build_diagram(page: str, registry: dict[str, PyClass], max_members: int = 2) -> str | None:
     modules = PAGE_MODULE[page]
-    documented = [
-        c for c in PAGE_CLASSES[page] if c in registry and registry[c].module in modules
-    ]
+    documented = [c for c in PAGE_CLASSES[page] if c in registry and registry[c].module in modules]
     if not documented:
         return None
     in_group = set(documented)

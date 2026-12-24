@@ -23,11 +23,12 @@ pa = pytest.importorskip("pyarrow")
 
 from dftracer.utils import DataFrame  # noqa: E402
 
-from .test_owned_arguments import _runs, _snap_frame  # noqa: E402
+from .test_owned_arguments import BATCHES, _runs, _snap_frame  # noqa: E402
 
 ROWS = 200_000
-# Each case runs a plan every way it can run, which takes minutes there.
 VALGRIND = bool(os.environ.get("DFTRACER_UTILS_VALGRIND"))
+# Batches of one row take minutes a case there, so only a short frame has them.
+SIZES = {ROWS: (0, 4096), 2_000: (1,)} if VALGRIND else {ROWS: BATCHES}
 BIG = 2**63 - 1
 
 KEYS = {
@@ -60,28 +61,24 @@ if VALGRIND:
     EXACT = EXACT[::5]
 
 
-def _values(rows: int = ROWS) -> list:
+def _values(rows: int) -> list:
     return [BIG, 11, -BIG] + [0] * (rows - 3)
 
 
-def _frame() -> DataFrame:
+@functools.cache
+def _frame(rows: int) -> DataFrame:
     rng = np.random.default_rng(5)
     return DataFrame.from_arrow(
         pa.table(
             {
-                "k": pa.array([0] * ROWS, pa.int64()),
-                "s": pa.array(["a"] * ROWS),
-                "i": pa.array(_values(), pa.int64()),
-                "j": pa.array(rng.integers(-5, 5, ROWS), pa.int64()),
-                "f": pa.array(rng.random(ROWS)),
+                "k": pa.array([0] * rows, pa.int64()),
+                "s": pa.array(["a"] * rows),
+                "i": pa.array(_values(rows), pa.int64()),
+                "j": pa.array(rng.integers(-5, 5, rows), pa.int64()),
+                "f": pa.array(rng.random(rows)),
             }
         )
     )
-
-
-@pytest.fixture(scope="module")
-def eager():
-    return _frame()
 
 
 def _mean_of(snap):
@@ -91,19 +88,19 @@ def _mean_of(snap):
     return rows[0]["mean_i"]
 
 
-def _run_all(eager, keys, specs):
+def _run_all(eager, keys, specs, batches):
     out = [("eager", _snap_frame(lambda: eager.group_by(keys, *specs)))]
     plan = eager.lazy().group_by(keys, *specs)
-    out.extend(_runs(plan))
+    out.extend(_runs(plan, batches))
     return out
 
 
 @pytest.mark.parametrize("key", sorted(KEYS))
 @pytest.mark.parametrize("specs", EXACT, ids=lambda s: ",".join(s))
-def test_an_integer_mean_is_exact_beside_any_spec(eager, key, specs):
-    want = 11 / ROWS
-    for how, got in _run_all(eager, KEYS[key], specs):
-        assert _mean_of(got) == want, (how, got)
+def test_an_integer_mean_is_exact_beside_any_spec(key, specs):
+    for rows, batches in SIZES.items():
+        for how, got in _run_all(_frame(rows), KEYS[key], specs, batches):
+            assert _mean_of(got) == 11 / rows, (how, got)
 
 
 WIDTHS = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"]
@@ -120,14 +117,14 @@ WIDTH_SHAPES = [
 
 
 @functools.cache
-def _wide_frame(width):
+def _wide_frame(width, rows):
     """Values over the whole range of the type, and the exact mean of each group."""
     rng = np.random.default_rng(len(width) + ord(width[0]))
     info = np.iinfo(width)
-    v = rng.integers(info.min, info.max, ROWS, dtype=width, endpoint=True)
-    nulls = rng.random(ROWS) < 0.05
-    k = rng.integers(0, 5, ROWS)
-    table = pa.table({"k": k, "v": pa.array(v, mask=nulls), "w": rng.random(ROWS)})
+    v = rng.integers(info.min, info.max, rows, dtype=width, endpoint=True)
+    nulls = rng.random(rows) < 0.05
+    k = rng.integers(0, 5, rows)
+    table = pa.table({"k": k, "v": pa.array(v, mask=nulls), "w": rng.random(rows)})
     want = {}
     for g in range(5):
         kept = [int(x) for x in v[(k == g) & ~nulls]]
@@ -138,10 +135,11 @@ def _wide_frame(width):
 @pytest.mark.parametrize("width", WIDTHS)
 @pytest.mark.parametrize("specs", WIDTH_SHAPES, ids=lambda s: ",".join(s))
 def test_an_integer_mean_of_each_width_beside_other_specs_is_exact(width, specs):
-    frame, want = _wide_frame(width)
-    for how, got in _run_all(frame, ["k"], specs):
-        assert got[0] == "ok", (how, got)
-        assert {r["k"]: r["mean_v"] for r in got[2]} == want, (how, width)
+    for rows, batches in SIZES.items():
+        frame, want = _wide_frame(width, rows)
+        for how, got in _run_all(frame, ["k"], specs, batches):
+            assert got[0] == "ok", (how, got)
+            assert {r["k"]: r["mean_v"] for r in got[2]} == want, (how, width)
 
 
 _THREADS = """

@@ -55,8 +55,7 @@ def get_span(base, timeout):
     return max(0, hi - lo)
 
 
-def worker(base, span, mix, zooms, hotspot, deadline, timeout, rng, out,
-           endpoints):
+def worker(base, span, mix, zooms, hotspot, deadline, timeout, rng, out, endpoints):
     band = max(1, int(span * hotspot))
     while time.perf_counter() < deadline:
         name = rng.choice(mix)
@@ -67,8 +66,7 @@ def worker(base, span, mix, zooms, hotspot, deadline, timeout, rng, out,
         hi = max(0, min(band, span - window))
         begin = rng.randint(0, hi) if hi > 0 else 0
         end = begin + window
-        ok, nbytes, dt = http_get(base, endpoints[name].format(b=begin, e=end),
-                                  timeout)
+        ok, nbytes, dt = http_get(base, endpoints[name].format(b=begin, e=end), timeout)
         out.append((name, ok, nbytes, dt))
 
 
@@ -88,17 +86,29 @@ def main():
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--seed", type=int, default=1234)
-    ap.add_argument("--mix", default="all",
-                    help="comma list of density,calltree,events,stats or 'all'")
-    ap.add_argument("--max-zoom", type=float, default=1.0,
-                    help="largest window as a fraction of span (e.g. 0.02 for "
-                         "a realistic zoomed-in dashboard; 1.0 = full span)")
-    ap.add_argument("--hotspot", type=float, default=1.0,
-                    help="restrict window starts to the first fraction of the "
-                         "span so concurrent queries overlap (1.0 = anywhere)")
-    ap.add_argument("--nofast", action="store_true",
-                    help="append &nofast=1 so /viz/stats forces the full live "
-                         "decode instead of the stored-aggregate fast path")
+    ap.add_argument(
+        "--mix", default="all", help="comma list of density,calltree,events,stats or 'all'"
+    )
+    ap.add_argument(
+        "--max-zoom",
+        type=float,
+        default=1.0,
+        help="largest window as a fraction of span (e.g. 0.02 for "
+        "a realistic zoomed-in dashboard; 1.0 = full span)",
+    )
+    ap.add_argument(
+        "--hotspot",
+        type=float,
+        default=1.0,
+        help="restrict window starts to the first fraction of the "
+        "span so concurrent queries overlap (1.0 = anywhere)",
+    )
+    ap.add_argument(
+        "--nofast",
+        action="store_true",
+        help="append &nofast=1 so /viz/stats forces the full live "
+        "decode instead of the stored-aggregate fast path",
+    )
     args = ap.parse_args()
 
     zooms = [z for z in ZOOMS if z <= args.max_zoom] or [args.max_zoom]
@@ -108,8 +118,11 @@ def main():
         endpoints["stats"] = endpoints["stats"] + "&nofast=1"
 
     base = f"http://{args.host}:{args.port}"
-    mix = (list(ENDPOINTS) if args.mix == "all"
-           else [m.strip() for m in args.mix.split(",") if m.strip()])
+    mix = (
+        list(ENDPOINTS)
+        if args.mix == "all"
+        else [m.strip() for m in args.mix.split(",") if m.strip()]
+    )
     for m in mix:
         if m not in ENDPOINTS:
             print(f"unknown endpoint: {m}", file=sys.stderr)
@@ -117,11 +130,9 @@ def main():
 
     span = get_span(base, args.timeout)
     if not span:
-        print("could not read /api/v1/info span; is the server up?",
-              file=sys.stderr)
+        print("could not read /api/v1/info span; is the server up?", file=sys.stderr)
         return 1
-    print(f"span={span} us  concurrency={args.concurrency}  "
-          f"duration={args.duration}s  mix={mix}")
+    print(f"span={span} us  concurrency={args.concurrency}  duration={args.duration}s  mix={mix}")
 
     results = []
     lock = threading.Lock()
@@ -132,10 +143,21 @@ def main():
         buf = []
         results.append(buf)
         rng = random.Random(args.seed + i)
-        t = threading.Thread(target=worker,
-                             args=(base, span, mix, zooms, args.hotspot,
-                                   deadline, args.timeout, rng, buf,
-                                   endpoints))
+        t = threading.Thread(
+            target=worker,
+            args=(
+                base,
+                span,
+                mix,
+                zooms,
+                args.hotspot,
+                deadline,
+                args.timeout,
+                rng,
+                buf,
+                endpoints,
+            ),
+        )
         t.start()
         threads.append(t)
     for t in threads:
@@ -145,21 +167,29 @@ def main():
     flat = [r for buf in results for r in buf]
     total = len(flat)
     errors = sum(1 for _, ok, _, _ in flat if not ok)
-    print(f"\ntotal={total} requests  errors={errors}  "
-          f"throughput={total / wall:.1f} req/s  wall={wall:.1f}s")
-    print(f"{'endpoint':<10} {'count':>7} {'p50 ms':>9} {'p95 ms':>9} "
-          f"{'p99 ms':>9} {'max ms':>9} {'errs':>6}")
+    print(
+        f"\ntotal={total} requests  errors={errors}  "
+        f"throughput={total / wall:.1f} req/s  wall={wall:.1f}s"
+    )
+    print(
+        f"{'endpoint':<10} {'count':>7} {'p50 ms':>9} {'p95 ms':>9} "
+        f"{'p99 ms':>9} {'max ms':>9} {'errs':>6}"
+    )
     for name in mix:
         lat = [dt * 1000 for n, ok, _, dt in flat if n == name and ok]
         errs = sum(1 for n, ok, _, _ in flat if n == name and not ok)
         cnt = sum(1 for n, _, _, _ in flat if n == name)
-        print(f"{name:<10} {cnt:>7} {pct(lat, 50):>9.1f} {pct(lat, 95):>9.1f} "
-              f"{pct(lat, 99):>9.1f} {(max(lat) if lat else 0):>9.1f} "
-              f"{errs:>6}")
+        print(
+            f"{name:<10} {cnt:>7} {pct(lat, 50):>9.1f} {pct(lat, 95):>9.1f} "
+            f"{pct(lat, 99):>9.1f} {(max(lat) if lat else 0):>9.1f} "
+            f"{errs:>6}"
+        )
     all_lat = [dt * 1000 for _, ok, _, dt in flat if ok]
-    print(f"{'ALL':<10} {total:>7} {pct(all_lat, 50):>9.1f} "
-          f"{pct(all_lat, 95):>9.1f} {pct(all_lat, 99):>9.1f} "
-          f"{(max(all_lat) if all_lat else 0):>9.1f} {errors:>6}")
+    print(
+        f"{'ALL':<10} {total:>7} {pct(all_lat, 50):>9.1f} "
+        f"{pct(all_lat, 95):>9.1f} {pct(all_lat, 99):>9.1f} "
+        f"{(max(all_lat) if all_lat else 0):>9.1f} {errors:>6}"
+    )
     return 0
 
 

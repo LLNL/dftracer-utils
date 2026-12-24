@@ -30,8 +30,10 @@ def area_of(rel):
 
 
 def main():
-    root = sys.argv[1] if len(sys.argv) > 1 else os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "..")
+    root = (
+        sys.argv[1]
+        if len(sys.argv) > 1
+        else os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     )
     files = []
     for tree in (os.path.join("include", UTILS), os.path.join("src", UTILS), "tests"):
@@ -58,9 +60,7 @@ def main():
     def is_header(rel):
         return os.path.splitext(rel)[1] in HEADER_EXTS
 
-    headers = sorted(
-        r for r in files if r.split(os.sep)[0] in ("include", "src") and is_header(r)
-    )
+    headers = sorted(r for r in files if r.split(os.sep)[0] in ("include", "src") and is_header(r))
     info = {}
     for rel in headers:
         own = area_of(rel)
@@ -119,7 +119,12 @@ def main():
         _, users, tests = info[rel]
         print(
             "header %s %s users=%s tests=%s"
-            % (klass[rel], rel.replace(os.sep, "/"), ",".join(sorted(users)), ",".join(sorted(tests)))
+            % (
+                klass[rel],
+                rel.replace(os.sep, "/"),
+                ",".join(sorted(users)),
+                ",".join(sorted(tests)),
+            )
         )
 
 

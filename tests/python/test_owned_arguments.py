@@ -59,12 +59,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from dftracer.utils import DataFrame, DType, Series, _expr, col, collect_all, lit
+from dftracer.utils import DataFrame, DType, Series, _expr, col, lit
 from dftracer.utils._apply import Row
 from dftracer.utils._expr import Expr
 from dftracer.utils._lazyframe import BoundColumn, LazyFrame
 from dftracer.utils._owned import _NODES, owned
 from dftracer.utils._series_index import levels_of, names_of, with_levels
+
+from .common import plan_runs
 
 BASE = {"k": [1, 2, 3], "g": ["a", "a", "a"], "v": [10, 20, 30]}
 BATCHES = (0, 1, 4096)
@@ -935,11 +937,9 @@ def _agree(got, want):
     return all(g is None or g == w for g, w in zip(got, want))
 
 
-def _runs(plan):
-    out = [(f"collect({b})", _snap_frame(lambda b=b: plan.collect(b))) for b in BATCHES]
-    out.append(("async", _snap_frame(lambda: plan.collect_async().get())))
-    out.append(("collect_all", _snap_frame(lambda: collect_all([plan])[0])))
-    out.extend((f"stream({b})", _stream_snap(plan, b)) for b in (1, 4096))
+def _runs(plan, batches=BATCHES):
+    out = plan_runs(plan, _snap_frame, batches)
+    out.extend((f"stream({b})", _stream_snap(plan, b)) for b in batches if b)
     return out
 
 

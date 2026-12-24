@@ -32,7 +32,7 @@ jobs:
             - 'CMakeLists.txt'
           python:
             - 'python/**'
-            - 'tests/python/**'
+            - '**/*.py'
             - 'pyproject.toml'
 
   cpp-format-check:
@@ -84,7 +84,7 @@ jobs:
       run: uvx ruff check python/ tests/python/
 
     - name: Ruff format check
-      run: uvx ruff format --check python/ tests/python/
+      run: uvx ruff format --check benchmarks docs examples python scripts tests setup.py
 
     - name: Type check
       run: |
