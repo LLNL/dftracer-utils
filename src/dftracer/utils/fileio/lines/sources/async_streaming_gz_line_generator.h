@@ -14,8 +14,6 @@
 #include <dftracer/utils/fileio/lines/line_types.h>
 #include <dftracer/utils/runtime/io/io.h>
 
-#include <cstring>
-
 namespace dftracer::utils::fileio::lines::sources {
 /**
  * @brief Async generator that yields lines from .gz files without an index.
@@ -60,8 +58,8 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_gz_lines(
     }
     const std::uint64_t file_size = st->size;
 
-    dstd::String line_buffer;
-    std::size_t current_line = 0;
+    dstd::String carry;
+    Line line;
 
     {
         auto bytes = compress::decode_gzip_members(
@@ -74,41 +72,21 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_gz_lines(
                 co_yield dstd::Result<Line>(chunk->error());
                 co_return;
             }
-            const char* data = (*chunk)->data();
-            const std::size_t remaining = (*chunk)->size();
-            std::size_t pos = 0;
-            while (pos < remaining) {
-                const void* nl = std::memchr(data + pos, '\n', remaining - pos);
-                if (nl) {
-                    const std::size_t nl_pos = static_cast<std::size_t>(
-                        static_cast<const char*>(nl) - data);
-                    // A line inside the member is yielded in place; only one
-                    // cut by a member boundary is put together in line_buffer.
-                    const dstd::StringView line = complete_line(
-                        line_buffer,
-                        dstd::StringView(data + pos, nl_pos - pos));
-                    current_line++;
-                    if (is_line_in_range(current_line, start_line, end_line)) {
-                        co_yield dstd::Result<Line>(Line(line, current_line));
-                    }
-                    if (end_line > 0 && current_line >= end_line) {
-                        owned.close().discard();
-                        co_return;
-                    }
-                    line_buffer.clear();
-                    pos = nl_pos + 1;
-                } else {
-                    line_buffer.append(data + pos, remaining - pos);
-                    break;
+            dstd::StringView rest((*chunk)->data(), (*chunk)->size());
+            while (take_line(rest, carry, line)) {
+                if (is_line_in_range(line.line_number, start_line, end_line)) {
+                    co_yield dstd::Result<Line>(line);
                 }
+                if (end_line > 0 && line.line_number >= end_line) {
+                    owned.close().discard();
+                    co_return;
+                }
+                carry.clear();
             }
         }
-        if (!line_buffer.empty()) {
-            current_line++;
-            if (is_line_in_range(current_line, start_line, end_line)) {
-                co_yield dstd::Result<Line>(
-                    Line(dstd::StringView(line_buffer), current_line));
-            }
+        if (!carry.empty() &&
+            is_line_in_range(line.line_number + 1, start_line, end_line)) {
+            co_yield dstd::Result<Line>(Line(carry, line.line_number + 1));
         }
     }
 }

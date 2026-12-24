@@ -154,8 +154,7 @@ static coro::CoroTask<dstd::Result<std::uint64_t>> count_outside(
 coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& req,
                                                const QueryParams& params,
                                                TraceIndex& index) {
-    const dstd::String cache_key =
-        dstd::fmt<"{}?{}">(req.path, params.canonical_key());
+    const dstd::String cache_key = viz_cache_key(req, params);
     if (auto hit = index.viz_cache().get(cache_key))
         co_return HttpResponse::ok(std::move(*hit));
     auto ts_norm_param = params.get("ts_normalize");
@@ -219,8 +218,7 @@ coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& req,
     }
     b.end_object();
     dstd::String body = json_string(b);
-    if (!req.cancel_token.cancelled()) index.viz_cache().put(cache_key, body);
-    co_return HttpResponse::ok(std::move(body));
+    co_return cached_ok(req, index, cache_key, std::move(body));
 }
 
 }  // namespace dftracer::utils::domains::server

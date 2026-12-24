@@ -134,6 +134,18 @@ std::size_t parse_lines(simdjson::dom::parser& parser, dstd::StringView buf,
     // A record longer than the whole chunk: carry it to the next.
     if (parse_size == 0) return len;
 
+    const auto parse_line = [&](std::size_t begin, std::size_t end) {
+        const std::size_t first = record_start(buf, begin, end);
+        const std::size_t last = record_end(buf, first, end);
+        if (last <= first) return;
+        auto r = parser.parse(base + first, last - first);
+        if (!r.error())
+            emit(r.value_unsafe(),
+                 dstd::StringView(base + first, last - first));
+        else if constexpr (HAS_REFUSED)
+            hand_over_refused(buf, begin, end, refused);
+    };
+
     parser.threaded = false;
     // `pos` is the start of the lines not yet delivered.
     std::size_t pos = 0;
@@ -177,16 +189,7 @@ std::size_t parse_lines(simdjson::dom::parser& parser, dstd::StringView buf,
         while (end < parse_size && base[end] != '\n') ++end;
         const bool long_line = end - start > PARSE_BATCH_BYTES / 2;
         if (long_line) {
-            const std::size_t first = record_start(buf, start, end);
-            const std::size_t last = record_end(buf, first, end);
-            if (last > first) {
-                auto r = parser.parse(base + first, last - first);
-                if (!r.error())
-                    emit(r.value_unsafe(),
-                         dstd::StringView(base + first, last - first));
-                else if constexpr (HAS_REFUSED)
-                    hand_over_refused(buf, start, end, refused);
-            }
+            parse_line(start, end);
             pos = end + 1;
             continue;
         }
@@ -195,16 +198,7 @@ std::size_t parse_lines(simdjson::dom::parser& parser, dstd::StringView buf,
         for (std::size_t at = start; at < parse_size;) {
             std::size_t stop = at;
             while (stop < parse_size && base[stop] != '\n') ++stop;
-            const std::size_t first = record_start(buf, at, stop);
-            const std::size_t last = record_end(buf, first, stop);
-            if (last > first) {
-                auto r = parser.parse(base + first, last - first);
-                if (!r.error())
-                    emit(r.value_unsafe(),
-                         dstd::StringView(base + first, last - first));
-                else if constexpr (HAS_REFUSED)
-                    hand_over_refused(buf, at, stop, refused);
-            }
+            parse_line(at, stop);
             at = stop + 1;
         }
         break;

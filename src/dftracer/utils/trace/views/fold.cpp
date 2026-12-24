@@ -2120,6 +2120,21 @@ class OnDemandReader {
         return true;
     }
 
+    // Reads the path of slot `i` after its first segment from `child` into
+    // `chunk`.
+    DFTRACER_UTILS_ALWAYS_INLINE Step take_slot(OnDemandValue& child,
+                                                Slot& slot, std::size_t i,
+                                                Chunk& chunk) {
+        OnDemandValue found;
+        const Step step = resolve(child, slot.path_after_segment(),
+                                  first_id_ + i, found, nullptr, nullptr, true);
+        // A longer dotted member may hold it.
+        if (step == Step::Missing) slot.merged = false;
+        if (step == Step::Found && !emit_chunk(found, slot, chunk))
+            return Step::Error;
+        return step;
+    }
+
     // The members of args, for the slots that need it. A slot that cannot
     // settle here is left to resolve alone.
     bool walk_args(OnDemandValue& args, Slot* slots, std::size_t n) {
@@ -2152,15 +2167,7 @@ class OnDemandReader {
                 if (is_seg(slot, key)) {
                     slot.args_done = true;
                     --open;
-                    OnDemandValue found;
-                    const Step step =
-                        resolve(child, slot.path_after_segment(), first_id_ + i,
-                                found, nullptr, nullptr, true);
-                    if (step == Step::Error) return false;
-                    // A longer dotted member may hold it.
-                    if (step == Step::Missing) slot.merged = false;
-                    if (step == Step::Found &&
-                        !emit_chunk(found, slot, slot.args))
+                    if (take_slot(child, slot, i, slot.args) == Step::Error)
                         return false;
                 } else if (dotted_candidate(slot, key)) {
                     slot.args_flat = true;
@@ -2241,17 +2248,9 @@ class OnDemandReader {
                     if (!slot.merged || slot.root_done) continue;
                     if (is_seg(slot, key)) {
                         slot.root_done = true;
-                        OnDemandValue found;
-                        const Step step = resolve(
-                            child, slot.path_after_segment(), first_id_ + i,
-                            found, nullptr, nullptr, true);
+                        const Step step = take_slot(child, slot, i, slot.root);
                         if (step == Step::Error) return false;
-                        if (step == Step::Missing) slot.merged = false;
-                        if (step == Step::Found) {
-                            slot.root_found = true;
-                            if (!emit_chunk(found, slot, slot.root))
-                                return false;
-                        }
+                        slot.root_found = step == Step::Found;
                     } else if (dotted_candidate(slot, key)) {
                         slot.root_flat = true;
                     }

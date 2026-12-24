@@ -40,8 +40,7 @@ coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
     int nbuckets = params.get_int("buckets", 40);
     nbuckets = std::clamp(nbuckets, 4, 200);
 
-    const dstd::String cache_key =
-        dstd::fmt<"{}?{}">(req.path, params.canonical_key());
+    const dstd::String cache_key = viz_cache_key(req, params);
     if (auto hit = index.viz_cache().get(cache_key))
         co_return HttpResponse::ok(std::move(*hit));
 
@@ -94,9 +93,7 @@ coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
         sb.append_key_value("truncated", truncated);
         sb.end_object();
         dstd::String body = json_string(sb);
-        if (!req.cancel_token.cancelled())
-            index.viz_cache().put(cache_key, body);
-        co_return HttpResponse::ok(std::move(body));
+        co_return cached_ok(req, index, cache_key, std::move(body));
     }
 
     std::size_t n = all.size();
@@ -143,8 +140,7 @@ coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
     sb.append_key_value("buckets", buckets);
     sb.end_object();
     dstd::String body = json_string(sb);
-    if (!req.cancel_token.cancelled()) index.viz_cache().put(cache_key, body);
-    co_return HttpResponse::ok(std::move(body));
+    co_return cached_ok(req, index, cache_key, std::move(body));
 }
 
 }  // namespace dftracer::utils::domains::server

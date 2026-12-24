@@ -10,7 +10,6 @@
 #include <dftracer/utils/fileio/lines/line_types.h>
 
 #include <cstddef>
-#include <cstring>
 
 namespace dftracer::utils::fileio::lines::sources {
 
@@ -31,8 +30,8 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_plain_lines(
     dstd::Path file_path, std::size_t start_line = 0, std::size_t end_line = 0,
     std::size_t chunk_size = std::size_t{1} << 20) {
     auto chunks = read_binary_file(file_path, chunk_size);
-    dstd::String line_buffer;
-    std::size_t current_line = 0;
+    dstd::String carry;
+    Line line;
 
     for (;;) {
         auto chunk = co_await chunks.next();
@@ -41,34 +40,18 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_plain_lines(
             co_yield dstd::Result<Line>(chunk->error());
             co_return;
         }
-        const char* data = (*chunk)->as<char>();
-        const std::size_t remaining = (*chunk)->size();
-        std::size_t pos = 0;
-        while (pos < remaining) {
-            const void* nl = std::memchr(data + pos, '\n', remaining - pos);
-            if (!nl) {
-                line_buffer.append(data + pos, remaining - pos);
-                break;
+        dstd::StringView rest((*chunk)->as<char>(), (*chunk)->size());
+        while (take_line(rest, carry, line)) {
+            if (is_line_in_range(line.line_number, start_line, end_line)) {
+                co_yield dstd::Result<Line>(line);
             }
-            const std::size_t nl_pos =
-                static_cast<std::size_t>(static_cast<const char*>(nl) - data);
-            const dstd::StringView line = complete_line(
-                line_buffer, dstd::StringView(data + pos, nl_pos - pos));
-            current_line++;
-            if (is_line_in_range(current_line, start_line, end_line)) {
-                co_yield dstd::Result<Line>(Line(line, current_line));
-            }
-            if (end_line > 0 && current_line >= end_line) co_return;
-            line_buffer.clear();
-            pos = nl_pos + 1;
+            if (end_line > 0 && line.line_number >= end_line) co_return;
+            carry.clear();
         }
     }
-    if (!line_buffer.empty()) {
-        current_line++;
-        if (is_line_in_range(current_line, start_line, end_line)) {
-            co_yield dstd::Result<Line>(
-                Line(dstd::StringView(line_buffer), current_line));
-        }
+    if (!carry.empty() &&
+        is_line_in_range(line.line_number + 1, start_line, end_line)) {
+        co_yield dstd::Result<Line>(Line(carry, line.line_number + 1));
     }
 }
 
