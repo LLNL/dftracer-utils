@@ -171,18 +171,28 @@ def _native_layout(text: str) -> str:
     )
 
 
-def is_complete(filenames: list[str]) -> bool:
-    """True when ``filenames`` has the sdist and a wheel for each platform."""
-    return any(name.endswith(".tar.gz") for name in filenames) and all(
-        any(re.search(rf"-{platform}\.whl$", name) for name in filenames) for platform in PLATFORMS
-    )
+def is_complete(filenames: list[str], linux_only: bool = False) -> bool:
+    """True when ``filenames`` has the sdist and a wheel for each platform.
+
+    A Linux-only version has no sdist, or pip would build it on macOS in place of
+    taking the last version with a macOS wheel.
+    """
+    sdist = any(name.endswith(".tar.gz") for name in filenames)
+    found = [
+        platform
+        for platform in PLATFORMS
+        if any(re.search(rf"-{platform}\.whl$", name) for name in filenames)
+    ]
+    if linux_only:
+        return not sdist and found == [p for p in PLATFORMS if p.startswith("manylinux")]
+    return sdist and found == list(PLATFORMS)
 
 
-def state(files: list[dict]) -> str:
+def state(files: list[dict], linux_only: bool = False) -> str:
     """``absent`` or ``complete`` from the PyPI file list; anything between is an error."""
     if not files:
         return "absent"
-    if is_complete([file["filename"] for file in files if not file["yanked"]]):
+    if is_complete([file["filename"] for file in files if not file["yanked"]], linux_only):
         return "complete"
     raise SystemExit(
         "packaging.py: PyPI has only a part of this native version, or a yanked file. "
@@ -192,12 +202,12 @@ def state(files: list[dict]) -> str:
     )
 
 
-def published(version: str) -> str:
+def published(version: str, linux_only: bool = False) -> str:
     try:
         with urllib.request.urlopen(
             f"https://pypi.org/pypi/{NATIVE}/{version}/json", timeout=60
         ) as reply:
-            return state(json.load(reply)["urls"])
+            return state(json.load(reply)["urls"], linux_only)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return "absent"
@@ -218,11 +228,13 @@ def _dependencies(path: Path) -> tuple[str, ...]:
     return tuple(sorted(line for line in _headers(text)[0] if line.startswith(keys)))
 
 
-def check(folder: Path) -> None:
+def check(folder: Path, linux_only: bool = False) -> None:
     """Fail unless ``folder`` holds every file of one version, all with the same dependencies."""
     files = sorted(folder.iterdir())
-    if not is_complete([file.name for file in files]):
-        raise SystemExit(f"packaging.py: a file is missing: {[file.name for file in files]}")
+    if not is_complete([file.name for file in files], linux_only):
+        raise SystemExit(
+            f"packaging.py: a file is missing or extra: {[file.name for file in files]}"
+        )
     found = {_dependencies(file): file.name for file in files}
     if len(found) != 1:
         raise SystemExit(f"packaging.py: the metadata differs between {sorted(found.values())}")
@@ -256,10 +268,12 @@ def main() -> int:
     command.add_argument("--native-version", required=True)
     command = commands.add_parser("check")
     command.add_argument("folder", type=Path)
+    command.add_argument("--linux-only", action="store_true")
     command = commands.add_parser("check-sdist")
     command.add_argument("sdist", type=Path)
     command = commands.add_parser("published")
     command.add_argument("version")
+    command.add_argument("--linux-only", action="store_true")
     args = parser.parse_args()
 
     if args.command == "split":
@@ -274,11 +288,11 @@ def main() -> int:
             else native_pyproject(text)
         )
     elif args.command == "check":
-        check(args.folder)
+        check(args.folder, args.linux_only)
     elif args.command == "check-sdist":
         check_sdist(args.sdist)
     else:
-        print(published(args.version))
+        print(published(args.version, args.linux_only))
     return 0
 
 
