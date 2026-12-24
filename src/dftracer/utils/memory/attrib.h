@@ -57,8 +57,9 @@ struct AttribCache {
     AttribEntry entries[ATTRIB_ENTRIES];
     std::atomic<AttribCache*> next{nullptr};
     std::uint16_t scope = GENERAL_POOL_ID;
-    // The generation of pool `tag_id`, valid while tag_id equals scope. A pool
-    // a scope names stays open, so the generation cannot change.
+    // The generation the pool of the scope had when it was read, set while
+    // tag_id equals scope. It is not read again, so it stays that of the
+    // scope's own pool when that one closes and a newer one takes the slot.
     std::uint16_t tag_id = 0xffff;
     std::uint32_t tag_generation = 0;
     void* user = nullptr;

@@ -62,6 +62,16 @@ PoolStats find(std::uint16_t id) {
 // General is id 1; blocks allocated with no scope are charged to it.
 std::size_t general_live() { return find(1).live; }
 
+// Closes the pool of @p old and opens a pool in the same slot.
+PoolHandle reuse_slot(PoolHandle& old) {
+    const std::uint16_t id = PoolAccess::id(*old);
+    old.close();
+    PoolHandle next = root().child("next");
+    REQUIRE(next);
+    REQUIRE(PoolAccess::id(*next) == id);
+    return next;
+}
+
 }  // namespace
 
 TEST_CASE("the root and general pools are open at the start") {
@@ -529,6 +539,53 @@ TEST_CASE("a tag follows the scope and goes stale when its slot is reused") {
           PoolAccess::id(Manager::get().general()));
     enter_pool(second);
     CHECK(PoolAccess::id(current_pool()) == PoolAccess::id(*b));
+}
+
+TEST_CASE("a stale tag leaves the slot the thread is in") {
+    PoolHandle old = root().child("old");
+    REQUIRE(old);
+    TaskTag stale;
+    {
+        Scope scope{*old};
+        stale = current_task();
+    }
+    PoolHandle next = reuse_slot(old);
+    const std::uint16_t general = PoolAccess::id(Manager::get().general());
+    {
+        Scope scope{*next};
+        enter_task(stale);
+        CHECK(PoolAccess::id(current_pool()) == general);
+        CHECK(current_pool_tag().id == general);
+    }
+    {
+        Scope scope{*next};
+        enter_pool(stale.pool);
+        CHECK(PoolAccess::id(current_pool()) == general);
+    }
+}
+
+TEST_CASE("a thread left in a reused slot takes the tag of the new pool") {
+    PoolHandle old = root().child("old");
+    REQUIRE(old);
+    Scope outer{Manager::get().general()};
+    PoolTag stale;
+    {
+        Scope scope{*old};
+        stale = current_pool_tag();
+    }
+    enter_pool(stale);
+    CHECK(current_pool_tag().generation == stale.generation);
+    PoolHandle next = reuse_slot(old);
+    PoolTag tag;
+    {
+        Scope scope{*next};
+        tag = current_pool_tag();
+        CHECK(tag.generation == PoolAccess::generation(*next));
+    }
+    // The scope ended, so the thread is the old pool's again.
+    CHECK(current_pool_tag().generation == stale.generation);
+    enter_pool(tag);
+    CHECK(current_pool_tag().generation == tag.generation);
 }
 
 TEST_CASE("root_pool is the manager root") {

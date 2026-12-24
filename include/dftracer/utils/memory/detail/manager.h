@@ -393,6 +393,8 @@ class Scope {
     AttribCache* cache_;
     void* previous_user_;
     std::uint16_t previous_;
+    std::uint16_t previous_tag_id_;
+    std::uint32_t previous_generation_;
 };
 
 /// The pool a Scope set on the calling thread, else the general pool.
@@ -429,8 +431,6 @@ TaskTag current_task() noexcept;
 /**
  * @brief Make the tagged pool and task pointer the calling thread's, as
  * enter_pool() does for the pool, without restoring them.
- *
- * Returns early when both already match.
  */
 void enter_task(TaskTag tag) noexcept;
 
