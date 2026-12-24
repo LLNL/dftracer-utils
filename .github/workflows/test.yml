@@ -102,11 +102,12 @@ jobs:
       # tar keeps file modes and symlinks, which the artifact zip drops.
       # Object files are not needed to run the tests; coverage keeps its .gcno
       # notes next to them. Static archives stay: the install tests need them,
-      # and so does .cpmsource, whose headers the install step copies.
+      # and so do .cpmsource and .deps, whose files the install step copies.
+      # The run of a fork has no secrets, so its shards cannot fetch .deps.
       - name: Pack the build
         run: |
           dir=build/${{ (inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest') && 'build-coverage' || 'build-tests' }}
-          tar --exclude='*.o' --exclude='*.gcda' --exclude='.git' -cf build.tar "$dir" .cpmsource
+          tar --exclude='*.o' --exclude='*.gcda' --exclude='.git' -cf build.tar "$dir" .cpmsource .deps
           ls -lh build.tar
 
       - uses: actions/upload-artifact@v7.0.2
@@ -166,9 +167,6 @@ jobs:
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Restore dependency installs
-        run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Install dependencies (Ubuntu)
         if: runner.os == 'Linux'

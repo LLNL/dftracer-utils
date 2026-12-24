@@ -258,9 +258,7 @@ def _is_null(c: Any) -> bool:
 
 
 def _plain_int(c: Any) -> bool:
-    return isinstance(c, (int, np.integer)) and not isinstance(
-        c, (bool, np.bool_, np.timedelta64)
-    )
+    return isinstance(c, (int, np.integer)) and not isinstance(c, (bool, np.bool_, np.timedelta64))
 
 
 def _column(v: np.ndarray) -> Tuple[str, np.ndarray, np.ndarray]:
@@ -300,8 +298,13 @@ def _as_text(v: np.ndarray, null: np.ndarray) -> np.ndarray:
 
 def _scaled(v: np.ndarray, unit: np.dtype) -> np.ndarray:
     """Times as Python ints in the finer `unit`, None for NaT."""
-    step = int(np.timedelta64(1, np.datetime_data(v.dtype)[0]) // np.timedelta64(1, np.datetime_data(unit)[0]))
-    return np.array([None if np.isnat(c) else int(c.astype(np.int64)) * step for c in v], dtype=object)
+    step = int(
+        np.timedelta64(1, np.datetime_data(v.dtype)[0])
+        // np.timedelta64(1, np.datetime_data(unit)[0])
+    )
+    return np.array(
+        [None if np.isnat(c) else int(c.astype(np.int64)) * step for c in v], dtype=object
+    )
 
 
 def _column_pair(x: np.ndarray, y: np.ndarray) -> Tuple[str, Tuple[np.ndarray, ...]]:
@@ -358,11 +361,16 @@ def _match_rows(r: np.ndarray, cols: List[Tuple[np.ndarray, ...]], rtol: float) 
     of more than MATCH_ROWS rows reports a difference."""
 
     def raw(side: int) -> np.ndarray:
-        keys = [c[2 * side][r] for c in reversed(cols)] + [c[2 * side + 1][r] for c in reversed(cols)]
+        keys = [c[2 * side][r] for c in reversed(cols)] + [
+            c[2 * side + 1][r] for c in reversed(cols)
+        ]
         return r[np.lexsort(tuple(keys))]
 
     rx, ry = raw(0), raw(1)
-    if all(((nx[rx] == ny[ry]) & (nx[rx] | _near(vx[rx], vy[ry], rtol))).all() for vx, nx, vy, ny in cols):
+    if all(
+        ((nx[rx] == ny[ry]) & (nx[rx] | _near(vx[rx], vy[ry], rtol))).all()
+        for vx, nx, vy, ny in cols
+    ):
         return True
     if len(r) > MATCH_ROWS:
         return False

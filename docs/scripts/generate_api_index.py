@@ -204,15 +204,9 @@ def parse_doxygen_xml(xml_dir: Path) -> list[APIItem]:
                     bodyend_attr = loc.get("bodyend")
                     line = int(line_attr) if line_attr and line_attr.isdigit() else None
                     bodystart = (
-                        int(bodystart_attr)
-                        if bodystart_attr and bodystart_attr.isdigit()
-                        else None
+                        int(bodystart_attr) if bodystart_attr and bodystart_attr.isdigit() else None
                     )
-                    bodyend = (
-                        int(bodyend_attr)
-                        if bodyend_attr and bodyend_attr.isdigit()
-                        else None
-                    )
+                    bodyend = int(bodyend_attr) if bodyend_attr and bodyend_attr.isdigit() else None
                 bd = droot.find(".//briefdescription/para")
                 if bd is not None and bd.text:
                     brief = bd.text.strip()
@@ -413,11 +407,7 @@ def discover_modules(items: list[APIItem]) -> list[Module]:
     merged: dict[str, list[APIItem]] = {}
     for ns_suffix in sorted(ns_items.keys(), key=lambda s: (-s.count("."), s)):
         items_list = ns_items[ns_suffix]
-        if (
-            len(items_list) < MIN_MODULE_SIZE
-            and ns_suffix
-            and ns_suffix not in KEEP_SMALL_MODULES
-        ):
+        if len(items_list) < MIN_MODULE_SIZE and ns_suffix and ns_suffix not in KEEP_SMALL_MODULES:
             # Find parent namespace
             parent = ns_suffix.rsplit(".", 1)[0] if "." in ns_suffix else ""
             ns_items[parent].extend(items_list)
@@ -556,7 +546,9 @@ def _line_count(path: Path) -> int:
         return 0
 
 
-def _validated_range(repo_root: Path, rel: str, start: int, end: int) -> tuple[str, int, int] | None:
+def _validated_range(
+    repo_root: Path, rel: str, start: int, end: int
+) -> tuple[str, int, int] | None:
     """Clamp/validate a line range against the file's real length.
 
     Doxygen XML can go stale relative to the working tree (line numbers past
@@ -581,7 +573,11 @@ def resolve_source_lines(repo_root: Path, item: APIItem) -> tuple[str, int, int]
     if item.bodyfile and item.bodystart:
         rel = _repo_rel(repo_root, item.bodyfile)
         if rel is not None:
-            end = item.bodyend if (item.bodyend and item.bodyend >= item.bodystart) else item.bodystart
+            end = (
+                item.bodyend
+                if (item.bodyend and item.bodyend >= item.bodystart)
+                else item.bodystart
+            )
             valid = _validated_range(repo_root, rel, item.bodystart, end)
             if valid is not None:
                 return valid
@@ -660,9 +656,7 @@ def generate_module_rst(
     lines.append(f"Namespace: ``{mod.full_ns}``")
     lines.append("")
 
-    top_level = [
-        i for i in mod.items if not i.is_inner and i.kind in ("class", "struct")
-    ]
+    top_level = [i for i in mod.items if not i.is_inner and i.kind in ("class", "struct")]
 
     for item in top_level:
         directive = "doxygenclass" if item.kind == "class" else "doxygenstruct"
@@ -674,9 +668,7 @@ def generate_module_rst(
             lines.append("   :undoc-members:")
         lines.append("")
 
-    functions = sorted(
-        (i for i in mod.items if i.kind == "function"), key=lambda x: x.name
-    )
+    functions = sorted((i for i in mod.items if i.kind == "function"), key=lambda x: x.name)
     if functions:
         lines.append("Free functions")
         lines.append("~" * len("Free functions"))
@@ -714,9 +706,7 @@ def generate(xml_dir: Path, output_dir: Path) -> None:
     # A deduction guide is listed as a function with the name of its class,
     # and the class entry already covers it.
     class_names = {i.name for i in items}
-    functions = [
-        f for f in parse_namespace_functions(xml_dir) if f.name not in class_names
-    ]
+    functions = [f for f in parse_namespace_functions(xml_dir) if f.name not in class_names]
     items.extend(functions)
     print(
         f"  Found {len(items)} public API items "

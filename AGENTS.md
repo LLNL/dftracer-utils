@@ -14,7 +14,7 @@ ctest --preset tests -R '<test-regex>' --output-on-failure
 python -m pip install -e ".[dev]"          # again after each C++ change, or pytest runs the old extension
 python -m pytest tests/python/<test_file>.py -q
 python -m pytest tests/python -q
-uvx ruff check python/ tests/python/ && uvx ruff format --check python/ tests/python/
+uvx ruff check python/ tests/python/ && uvx ruff format --check benchmarks docs examples python scripts tests setup.py
 uvx ty check python/
 # C and C++ format only (clang-format). Python uses the ruff lines above; web uses npm.
 make format            # apply

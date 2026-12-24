@@ -95,7 +95,7 @@ make typecheck   # ty type check
 Or directly:
 ```bash
 uvx ruff check python/ tests/python/
-uvx ruff format --check python/ tests/python/
+uvx ruff format --check benchmarks docs examples python scripts tests setup.py
 uvx ty check python/
 ```
 

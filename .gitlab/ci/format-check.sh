@@ -7,4 +7,4 @@ pip install --quiet --upgrade pip
 pip install --quiet "clang-format==19.*" ruff
 ./scripts/formatting/check-formatting.sh "$(command -v clang-format)"
 ruff check python/ tests/python/
-ruff format --check python/ tests/python/
+ruff format --check benchmarks docs examples python scripts tests setup.py

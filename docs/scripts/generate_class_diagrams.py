@@ -182,9 +182,23 @@ _INTERNAL_NAMES = frozenset(
     {"promise_type", "FinalAwaiter", "Awaiter", "Adopt", "iterator", "sentinel", "PromiseBase"}
 )
 _NS_SEGMENTS = {
-    "internal", "detail", "impl", "types", "sources", "reflect",
-    "store", "cf", "queries", "gzip", "extensions", "profiles", "dft", "agg",
-    "build", "plan", "cache",
+    "internal",
+    "detail",
+    "impl",
+    "types",
+    "sources",
+    "reflect",
+    "store",
+    "cf",
+    "queries",
+    "gzip",
+    "extensions",
+    "profiles",
+    "dft",
+    "agg",
+    "build",
+    "plan",
+    "cache",
 }
 
 
@@ -221,9 +235,7 @@ def in_group(name: str, prefixes: list[str]) -> bool:
 
 def collect_group(classes: dict[str, ClassInfo], prefixes: list[str]) -> list[ClassInfo]:
     return [
-        c
-        for c in classes.values()
-        if in_group(c.name, prefixes) and not _is_internal(c, prefixes)
+        c for c in classes.values() if in_group(c.name, prefixes) and not _is_internal(c, prefixes)
     ]
 
 
