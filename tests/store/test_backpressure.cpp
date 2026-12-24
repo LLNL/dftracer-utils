@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <dftracer/utils/common/query_budget.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
@@ -9,7 +8,6 @@
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -1312,61 +1310,52 @@ TEST_CASE("back pressure: a commit past the hard cap changes nothing") {
               .ok());
 }
 
-TEST_CASE(
-    "back pressure: two query budgets and a writer stay under their pool") {
+TEST_CASE("back pressure: two rooms and a writer stay under their pool") {
     constexpr std::uint64_t QUOTA = 8 * EXTENT_BYTES;
     constexpr std::size_t MIB = std::size_t{1} << 20;
-    constexpr std::size_t STEP = common::QUERY_ROOM_STEP;
+    constexpr std::size_t ROOM = 64 * MIB;
     constexpr std::size_t STATE = 40 * MIB;
-    // Each budget's first step and room for the writer, which the pool above
-    // counts in whole mebibytes.
-    constexpr std::size_t LIMIT = 2 * STEP + 4 * MIB;
+    constexpr std::size_t ROOMS = 2;
+    // Both rooms and space for the writer, which the pool above counts in
+    // whole mebibytes.
+    constexpr std::size_t LIMIT = ROOMS * ROOM + 4 * MIB;
 
     start_io_threads();
-    dftu_utils_test::ScopedTestDir dir("store_backpressure_budgets");
-    memory::PoolHandle parent = child_pool("budgets and writer", LIMIT);
+    dftu_utils_test::ScopedTestDir dir("store_backpressure_rooms");
+    memory::PoolHandle parent = child_pool("rooms and writer", LIMIT);
     REQUIRE(static_cast<bool>(parent));
     {
-        dstd::Optional<memory::detail::Scope> pool_scope;
-        pool_scope.emplace(*parent);
-        auto left = common::QueryBudget::open(0, 1);
-        auto right = common::QueryBudget::open(0, 1);
-        REQUIRE(left.has_value());
-        REQUIRE(right.has_value());
-        auto left_grant = (*left)->grant("left", nullptr);
-        auto right_grant = (*right)->grant("right", nullptr);
-        REQUIRE(left_grant.has_value());
-        REQUIRE(right_grant.has_value());
-        CHECK(parent->reserved() == 2 * STEP);
-
-        // State on real blocks: the budget rooms count it once and the
-        // blocks are not counted again.
-        dstd::Vector<common::Charge> charges;
-        dstd::Vector<void*> blocks;
-        for (common::Grant* g : {left_grant->get(), right_grant->get()}) {
-            auto charge = g->worker(0).try_grow(STATE);
-            REQUIRE(charge.has_value());
-            auto block = charge->allocate(64);
-            REQUIRE(block.has_value());
-            std::memset(*block, 1, STATE);
-            blocks.push_back(*block);
-            charges.push_back(std::move(*charge));
+        memory::PoolHandle pools[ROOMS];
+        memory::Reservation rooms[ROOMS];
+        void* blocks[ROOMS] = {};
+        for (std::size_t i = 0; i < ROOMS; ++i) {
+            pools[i] = parent->child("room");
+            REQUIRE(static_cast<bool>(pools[i]));
+            rooms[i] = pools[i]->try_reserve(ROOM);
+            REQUIRE(static_cast<bool>(rooms[i]));
         }
-        CHECK(parent->reserved() == 2 * STEP);
-        CHECK(parent->live() >= 2 * STATE);
-        // The writer keeps the pool it was made in; its commits run outside
-        // the scope, so blocks the store keeps for the process stay out.
-        pool_scope.reset();
+        CHECK(parent->reserved() == ROOMS * ROOM);
+
+        // State on real blocks: the rooms count it once and the blocks are
+        // not counted again.
+        for (std::size_t i = 0; i < ROOMS; ++i) {
+            blocks[i] =
+                memory::detail::try_allocate_at(STATE, 64, *pools[i], nullptr);
+            REQUIRE(blocks[i] != nullptr);
+            std::memset(blocks[i], 1, STATE);
+        }
+        CHECK(parent->reserved() == ROOMS * ROOM);
+        CHECK(parent->live() >= ROOMS * STATE);
 
         auto writer = make_pooled_writer(dir, parent, QUOTA);
         const engine::NamespaceId space =
-            require_ns(*writer, put_spec("budgets", 0));
+            require_ns(*writer, put_spec("rooms", 0));
         const ScopeKey scope = file_scope(scope_path(0));
         const auto key_of = [](std::size_t k) {
-            return dstd::fmt<"budgets-k{}">(k);
+            return dstd::fmt<"rooms-k{}">(k);
         };
         const auto value_of = [](std::size_t k) {
-            return dstd::fmt<"budgets-{}">(k);
+            return dstd::fmt<"rooms-{}">(k);
         };
         auto taken =
             writer->commit(raw_batch(*writer, space, scope, RAW_KEYS,
@@ -1375,23 +1364,19 @@ TEST_CASE(
         // The writer holds its extents beside both rooms, all under the
         // limit.
         CHECK(engine::WriterTestHook::extents(*writer).held > 0);
-        CHECK(parent->reserved() > 2 * STEP);
+        CHECK(parent->reserved() > ROOMS * ROOM);
         CHECK(parent->reserved() <= LIMIT);
 
-        // A second step for either budget does not fit beside the others.
-        auto more = (*left_grant)->worker(0).try_grow(STEP);
-        REQUIRE_FALSE(more.has_value());
-        CHECK(more.error() == common::Refusal::PoolFailure);
-        CHECK((*left)->total() == STATE);
+        // More room for a child does not fit beside the others.
+        const memory::Reservation more = pools[0]->try_reserve(ROOM);
+        CHECK_FALSE(static_cast<bool>(more));
+        CHECK(more.status() == memory::Status::OverBudget);
+        CHECK(pools[0]->reserved() == ROOM);
         CHECK(parent->reserved() <= LIMIT);
 
         REQUIRE(flush_writer(*writer).has_value());
         close_ok(*writer);
-        for (std::size_t i = 0; i < blocks.size(); ++i)
-            memory::detail::deallocate(blocks[i], STATE);
-        charges.clear();
-        CHECK((*left)->total() == 0);
-        CHECK((*right)->total() == 0);
+        for (void* block : blocks) memory::detail::deallocate(block, STATE);
     }
     CHECK(parent->reserved() == 0);
 }

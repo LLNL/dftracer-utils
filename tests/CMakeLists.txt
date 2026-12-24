@@ -616,7 +616,6 @@ set(TEST_CPP_SOURCES
     dstd/test_std_extras.cpp
     common/test_filesystem_info.cpp
     common/test_memory_budget.cpp
-    common/test_query_budget.cpp
     common/test_memory_config.cpp
     common/test_memory_report.cpp
     runtime/test_async_semaphore.cpp

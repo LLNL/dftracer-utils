@@ -142,7 +142,6 @@ set(DFTRACER_UTILS_COMMON_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/input_stat.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/scratch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/memory_budget.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/query_budget.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/memory_config.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/spill_dir.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/spill_file.cpp
