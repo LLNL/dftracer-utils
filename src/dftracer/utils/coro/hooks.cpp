@@ -21,15 +21,12 @@ namespace {
 
 constinit thread_local int t_worker_index = -1;
 
-struct Chunk {
-    dstd::Vector<CoroutineEvent> events;
-    std::size_t count = 0;
-};
-
-// The owning worker fills chunks[published % size]. Chunks in
-// [consumed, published) belong to the reader.
+// A ring that counts in events. Those in [consumed, published) belong to the
+// reader, and only the owning worker touches the two plain counters.
 struct WorkerLog {
-    dstd::Vector<Chunk> chunks;
+    dstd::Vector<CoroutineEvent> events;
+    std::uint64_t written = 0;
+    std::uint64_t known_consumed = 0;
     std::atomic<std::uint64_t> published{0};
     std::atomic<std::uint64_t> consumed{0};
     std::atomic<std::uint64_t> dropped{0};
@@ -75,10 +72,7 @@ struct CoroutineEventLog::Impl {
 
     WorkerLog& bind() {
         auto owned = dstd::make_unique<WorkerLog>();
-        owned->chunks.resize(options.chunks_per_worker);
-        for (Chunk& chunk : owned->chunks) {
-            chunk.events.resize(options.chunk_events);
-        }
+        owned->events.resize(options.chunk_events * options.chunks_per_worker);
         WorkerLog* worker = owned.get();
         std::lock_guard<std::mutex> lock(mutex);
         workers.push_back(std::move(owned));
@@ -99,34 +93,29 @@ struct CoroutineEventLog::Impl {
         WorkerLog& log = t_binding.log == this && t_binding.run == run
                              ? *t_binding.worker
                              : bind();
-        const std::uint64_t published =
-            log.published.load(std::memory_order_relaxed);
-        const std::size_t slots = log.chunks.size();
-        if (published - log.consumed.load(std::memory_order_acquire) >= slots) {
-            log.dropped.store(log.dropped.load(std::memory_order_relaxed) + 1,
-                              std::memory_order_relaxed);
-            return;
+        const std::size_t room = log.events.size();
+        if (log.written - log.known_consumed >= room) {
+            log.known_consumed = log.consumed.load(std::memory_order_acquire);
+            if (log.written - log.known_consumed >= room) {
+                log.dropped.store(
+                    log.dropped.load(std::memory_order_relaxed) + 1,
+                    std::memory_order_relaxed);
+                return;
+            }
         }
-        Chunk& chunk = log.chunks[published % slots];
-        chunk.events[chunk.count++] = event;
-        if (chunk.count == chunk.events.size()) {
-            log.published.store(published + 1, std::memory_order_release);
+        log.events[log.written % room] = event;
+        ++log.written;
+        if (log.written - log.published.load(std::memory_order_relaxed) >=
+            options.chunk_events) {
+            log.published.store(log.written, std::memory_order_release);
         }
     }
 
-    // A partial chunk goes to the reader, so an idle worker holds back nothing.
+    // An idle worker holds back nothing.
     void flush() {
         if (t_binding.log != this || t_binding.run != run) return;
         WorkerLog& log = *t_binding.worker;
-        const std::uint64_t published =
-            log.published.load(std::memory_order_relaxed);
-        if (published - log.consumed.load(std::memory_order_acquire) >=
-            log.chunks.size()) {
-            return;
-        }
-        if (log.chunks[published % log.chunks.size()].count != 0) {
-            log.published.store(published + 1, std::memory_order_release);
-        }
+        log.published.store(log.written, std::memory_order_release);
     }
 };
 
@@ -190,12 +179,17 @@ std::size_t CoroutineEventLog::drain(
         const std::uint64_t published =
             log->published.load(std::memory_order_acquire);
         std::uint64_t consumed = log->consumed.load(std::memory_order_relaxed);
-        for (; consumed < published; ++consumed) {
-            Chunk& chunk = log->chunks[consumed % log->chunks.size()];
-            for (std::size_t i = 0; i < chunk.count; ++i) fn(chunk.events[i]);
-            total += chunk.count;
-            chunk.count = 0;
-            log->consumed.store(consumed + 1, std::memory_order_release);
+        total += published - consumed;
+        while (consumed < published) {
+            // Free the room in steps, so a slow reader costs fewer events.
+            const std::size_t slot = consumed % log->events.size();
+            const std::size_t count = std::min<std::size_t>(
+                {impl_->options.chunk_events, log->events.size() - slot,
+                 published - consumed});
+            const CoroutineEvent* first = log->events.data() + slot;
+            for (std::size_t i = 0; i < count; ++i) fn(first[i]);
+            consumed += count;
+            log->consumed.store(consumed, std::memory_order_release);
         }
     }
     return total;
