@@ -93,8 +93,7 @@ coro::CoroTask<HttpResponse> handle_viz_calltree(const HttpRequest& req,
     const std::int64_t cap =
         limit > 0 ? limit : std::numeric_limits<std::int64_t>::max();
 
-    const dstd::String cache_key =
-        dstd::fmt<"{}?{}">(req.path, params.canonical_key());
+    const dstd::String cache_key = viz_cache_key(req, params);
     if (auto hit = index.viz_cache().get(cache_key))
         co_return HttpResponse::ok(std::move(*hit));
 

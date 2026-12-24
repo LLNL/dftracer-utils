@@ -166,8 +166,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
 
     GroupBy group = parse_group_by(params.get("group"));
 
-    const dstd::String cache_key =
-        dstd::fmt<"{}?{}">(req.path, params.canonical_key());
+    const dstd::String cache_key = viz_cache_key(req, params);
     if (auto hit = index.viz_cache().get(cache_key))
         co_return HttpResponse::ok(std::move(*hit));
 
@@ -401,8 +400,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     scale_stat_durations(rows, total_dur, index.time_metric());
     dstd::String body = serialize_stats_body(
         total_count, total_dur, original_end - original_begin, false, rows);
-    if (!req.cancel_token.cancelled()) index.viz_cache().put(cache_key, body);
-    co_return HttpResponse::ok(std::move(body));
+    co_return cached_ok(req, index, cache_key, std::move(body));
 }
 
 }  // namespace dftracer::utils::domains::server

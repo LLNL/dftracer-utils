@@ -105,8 +105,7 @@ coro::CoroTask<HttpResponse> handle_viz_counters(const HttpRequest& req,
     double bucket_us = (end - begin) / static_cast<double>(buckets);
     if (bucket_us <= 0) bucket_us = 1;
 
-    const dstd::String cache_key =
-        dstd::fmt<"{}?{}">(req.path, params.canonical_key());
+    const dstd::String cache_key = viz_cache_key(req, params);
     if (auto hit = index.viz_cache().get(cache_key))
         co_return HttpResponse::ok(std::move(*hit));
 
@@ -168,8 +167,7 @@ coro::CoroTask<HttpResponse> handle_viz_counters(const HttpRequest& req,
         bucket_us *
             dftracer::utils::trace::time_metric_us_scale(index.time_metric()),
         truncated);
-    if (!req.cancel_token.cancelled()) index.viz_cache().put(cache_key, body);
-    co_return HttpResponse::ok(std::move(body));
+    co_return cached_ok(req, index, cache_key, std::move(body));
 }
 
 }  // namespace dftracer::utils::domains::server

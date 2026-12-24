@@ -87,57 +87,50 @@ void ViewSession::propose_base_prune(Query q) {
     detail::propose_base_prune(*state_, std::move(q));
 }
 
+Deferred<dataframe::DataFrame> ViewSession::add_collect(
+    detail::AggBranch branch, std::size_t key_count) {
+    auto out = dstd::make_shared<dataframe::DataFrame>();
+    key_counts_.emplace_back(out.get(), static_cast<std::int64_t>(key_count));
+    branch.out = out;
+    detail::BranchHooks h;
+    h.agg = std::move(branch);
+    detail::add_branch(*state_, std::move(h));
+    return {out, executed_};
+}
+
 Deferred<dataframe::DataFrame> ViewSession::collect(
     Query predicate, dstd::Vector<GroupKey> group_by,
     dstd::Vector<AggSpec> agg) {
-    auto out = dstd::make_shared<dataframe::DataFrame>();
-    key_counts_.emplace_back(out.get(),
-                             static_cast<std::int64_t>(group_by.size()));
+    const std::size_t key_count = group_by.size();
     // A predicated collect runs as an engine agg branch that filters per event
     // (apply_query), overlaying the predicate onto the base plan on the shared
     // scan; no per-branch predicate, so it does not also join the raw driver.
-    detail::BranchHooks h;
-    h.agg = detail::AggBranch{std::move(group_by),
-                              std::move(agg),
-                              out,
-                              nullptr,
-                              /*apply_query=*/true,
-                              nullptr,
-                              std::move(predicate)};
-    detail::add_branch(*state_, std::move(h));
-    return {out, executed_};
+    return add_collect({.group_by = std::move(group_by),
+                        .agg = std::move(agg),
+                        .apply_query = true,
+                        .query = std::move(predicate)},
+                       key_count);
 }
 
 Deferred<dataframe::DataFrame> ViewSession::collect(
     dstd::Vector<GroupKey> group_by, dstd::Vector<AggSpec> agg) {
-    auto out = dstd::make_shared<dataframe::DataFrame>();
-    key_counts_.emplace_back(out.get(),
-                             static_cast<std::int64_t>(group_by.size()));
+    const std::size_t key_count = group_by.size();
     // No predicate: match all scanned events. The descriptor lets execute()
     // serve this branch from a rollup or the tier instead of scanning.
-    detail::BranchHooks h;
-    h.agg = detail::AggBranch{
-        std::move(group_by), std::move(agg), out, nullptr, false, nullptr,
-        dstd::nullopt};
-    detail::add_branch(*state_, std::move(h));
-    return {out, executed_};
+    return add_collect({.group_by = std::move(group_by), .agg = std::move(agg)},
+                       key_count);
 }
 
 Deferred<dataframe::DataFrame> ViewSession::collect(
     const dstd::SharedPtr<const detail::ViewPlan>& branch) {
-    auto out = dstd::make_shared<dataframe::DataFrame>();
-    const auto& bp = *branch;
     // Output key columns are [time_bucket?, group_by...], so a bucketed branch
     // has one more leading key column than its group_by (matches join layout).
-    key_counts_.emplace_back(out.get(),
-                             static_cast<std::int64_t>(bp.group_by.size()) +
-                                 (bp.time_bucket_us > 0 ? 1 : 0));
-    detail::BranchHooks h;
-    h.agg =
-        detail::AggBranch{bp.group_by,          bp.agg,  out,          branch,
-                          bp.query.has_value(), nullptr, dstd::nullopt};
-    detail::add_branch(*state_, std::move(h));
-    return {out, executed_};
+    return add_collect(
+        {.group_by = branch->group_by,
+         .agg = branch->agg,
+         .plan = branch,
+         .apply_query = branch->query.has_value()},
+        branch->group_by.size() + (branch->time_bucket_us > 0 ? 1 : 0));
 }
 
 std::int64_t ViewSession::key_count_of(const void* out) const {

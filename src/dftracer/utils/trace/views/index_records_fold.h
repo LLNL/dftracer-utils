@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_VIEWS_INDEX_RECORDS_FOLD_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -12,6 +13,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -121,54 +123,32 @@ class IndexRecordsFold : public UnitlessFold {
             // An empty column takes the copy path instead: from_borrowed does
             // not release its owner for a zero-byte buffer, so borrowing would
             // leak.
-            auto column = [](auto&& v, dataframe::TypeId type) {
+            auto column = [](auto&& v, dataframe::TypeId type,
+                             const std::uint8_t* valid = nullptr) {
                 if (v.empty()) return dataframe::Series::flat(type, nullptr, 0);
                 const void* p = v.data();
                 return dataframe::Series::from_borrowed(type, p, v.size(),
-                                                        std::move(v));
+                                                        std::move(v), valid);
             };
             // A record without a numeric dur has no duration (null row), as
             // a row-frame dur column reports it.
-            auto dur_cell_validity = [](dstd::Span<const std::uint8_t> has) {
-                dstd::Vector<std::uint8_t> v((has.size() + 7) / 8, 0);
-                bool any_missing = false;
-                for (std::size_t r = 0; r < has.size(); ++r) {
-                    if (has[r] != 0)
-                        v[r >> 3] |= static_cast<std::uint8_t>(1u << (r & 7));
-                    else
-                        any_missing = true;
-                }
-                if (!any_missing) v.clear();
-                return v;
-            };
+            dstd::Vector<std::uint8_t> bits;
+            if (std::find(has_dur.begin(), has_dur.end(), 0) != has_dur.end())
+                bits = dataframe::bitmap_of(has_dur);
             dataframe::DataFrame out;
-            out.names.emplace_back("name");
-            out.columns.push_back(interned_column(name_id, intern));
-            out.names.emplace_back("cat");
-            out.columns.push_back(interned_column(cat_id, intern));
-            out.names.emplace_back("pid");
-            out.columns.push_back(
-                column(std::move(pid), dataframe::TypeId::Uint64));
-            out.names.emplace_back("tid");
-            out.columns.push_back(
-                column(std::move(tid), dataframe::TypeId::Uint64));
-            out.names.emplace_back("ts");
-            out.columns.push_back(
-                column(std::move(ts), dataframe::TypeId::Uint64));
-            out.names.emplace_back("dur");
-            dstd::Vector<std::uint8_t> bits = dur_cell_validity(has_dur);
-            if (dur.empty()) {
-                out.columns.push_back(dataframe::Series::flat(
-                    dataframe::TypeId::Uint64, nullptr, 0));
-            } else {
-                const void* p = dur.data();
-                out.columns.push_back(dataframe::Series::from_borrowed(
-                    dataframe::TypeId::Uint64, p, dur.size(), std::move(dur),
-                    bits.empty() ? nullptr : bits.data()));
-            }
-            out.names.emplace_back("ph");
-            out.columns.push_back(
-                column(std::move(ph), dataframe::TypeId::Int64));
+            const auto add = [&](dstd::StringView name,
+                                 dataframe::Series series) {
+                out.names.emplace_back(name);
+                out.columns.push_back(std::move(series));
+            };
+            add("name", interned_column(name_id, intern));
+            add("cat", interned_column(cat_id, intern));
+            add("pid", column(std::move(pid), dataframe::TypeId::Uint64));
+            add("tid", column(std::move(tid), dataframe::TypeId::Uint64));
+            add("ts", column(std::move(ts), dataframe::TypeId::Uint64));
+            add("dur", column(std::move(dur), dataframe::TypeId::Uint64,
+                              bits.empty() ? nullptr : bits.data()));
+            add("ph", column(std::move(ph), dataframe::TypeId::Int64));
             return out;
         }
     };

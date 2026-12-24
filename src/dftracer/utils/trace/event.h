@@ -628,65 +628,17 @@ struct DFTracerEvent {
         out_has_args = false;
         if (!json.is_object()) return false;
 
-        bool has_ph = false;
         std::uint32_t seen = 0;
         json.for_each_member([&](dstd::StringView key, JsonValue v) {
-            switch (key.size()) {
-                case 2:
-                    if (key == "ph") {
-                        if (!detail::first_member(seen, detail::TopPh)) return;
-                        out.phase = read_phase(v);
-                        has_ph = true;
-                    } else if (key == "id") {
-                        if (!detail::first_member(seen, detail::TopId)) return;
-                        out.id = v.get<std::uint64_t>();
-                    } else if (key == "ts") {
-                        if (!detail::first_member(seen, detail::TopTs)) return;
-                        read_axis(v, out.ts, out.loose, LooseAxis::Ts);
-                    }
-                    break;
-                case 3:
-                    if (key == "pid") {
-                        if (!detail::first_member(seen, detail::TopPid)) return;
-                        read_axis(v, out.pid, out.loose, LooseAxis::Pid);
-                    } else if (key == "tid") {
-                        if (!detail::first_member(seen, detail::TopTid)) return;
-                        read_axis(v, out.tid, out.loose, LooseAxis::Tid);
-                    } else if (key == "cat") {
-                        if (!detail::first_member(seen, detail::TopCat)) return;
-                        out.cat = v.get<dstd::StringView>();
-                    } else if (key == "dur") {
-                        if (!detail::first_member(seen, detail::TopDur)) return;
-                        read_axis(v, out.dur, out.loose, LooseAxis::Dur);
-                        out.has_dur = !is_loose(out.loose, LooseAxis::Dur);
-                    }
-                    break;
-                case 4:
-                    if (key == "name") {
-                        if (!detail::first_member(seen, detail::TopName))
-                            return;
-                        out.name = v.get<dstd::StringView>();
-                    } else if (key == "type") {
-                        if (!detail::first_member(seen, detail::TopType))
-                            return;
-                        out.type = read_event_type(v);
-                    } else if (key == "args") {
-                        if (!detail::first_member(seen, detail::TopArgs))
-                            return;
-                        if (v.is_object()) {
-                            detail::read_args(v, out.args);
-                            out_args = v.raw();
-                            out_has_args = true;
-                        }
-                    }
-                    break;
-                default:
-                    break;
-            }
+            read_top_member(key, v, {}, seen, out, [&] {
+                if (!v.is_object()) return;
+                detail::read_args(v, out.args);
+                out_args = v.raw();
+                out_has_args = true;
+            });
         });
-
         out.members = seen;
-        return has_ph;
+        return (seen & detail::TopPh) != 0;
     }
 
     /// `line`, when given, is the text `root` was parsed from, so a fixed
@@ -697,199 +649,137 @@ struct DFTracerEvent {
         out_has_args = false;
         if (!root.is_object()) return false;
 
-        bool has_ph = false;
         simdjson::dom::object members;
         if (root.get_object().get(members)) return false;
         std::uint32_t seen = 0;
         for (auto field : members) {
-            dstd::StringView key = field.key;
             simdjson::dom::element val = field.value;
-            switch (key.size()) {
-                case 2:
-                    if (key == "ph") {
-                        if (!detail::first_member(seen, detail::TopPh))
-                            continue;
-                        out.phase = read_phase(val);
-                        has_ph = true;
-                    } else if (key == "id") {
-                        if (!detail::first_member(seen, detail::TopId))
-                            continue;
-                        if (val.is_uint64())
-                            out.id = val.get_uint64().value_unsafe();
-                    } else if (key == "ts") {
-                        if (!detail::first_member(seen, detail::TopTs))
-                            continue;
-                        if (val.is_uint64())
-                            out.ts = val.get_uint64().value_unsafe();
-                        else if (!whole_unsigned(val, out.ts, line, key))
-                            mark_loose(out.loose, LooseAxis::Ts);
-                    }
-                    break;
-                case 3:
-                    if (key == "pid") {
-                        if (!detail::first_member(seen, detail::TopPid))
-                            continue;
-                        if (val.is_uint64())
-                            out.pid = val.get_uint64().value_unsafe();
-                        else if (!whole_unsigned(val, out.pid, line, key))
-                            mark_loose(out.loose, LooseAxis::Pid);
-                    } else if (key == "tid") {
-                        if (!detail::first_member(seen, detail::TopTid))
-                            continue;
-                        if (val.is_uint64())
-                            out.tid = val.get_uint64().value_unsafe();
-                        else if (!whole_unsigned(val, out.tid, line, key))
-                            mark_loose(out.loose, LooseAxis::Tid);
-                    } else if (key == "cat") {
-                        if (!detail::first_member(seen, detail::TopCat))
-                            continue;
-                        if (val.is_string())
-                            out.cat = val.get_string().value_unsafe();
-                    } else if (key == "dur") {
-                        if (!detail::first_member(seen, detail::TopDur))
-                            continue;
-                        if (val.is_uint64()) {
-                            out.dur = val.get_uint64().value_unsafe();
-                            out.has_dur = true;
-                        } else if (whole_unsigned(val, out.dur, line, key)) {
-                            out.has_dur = true;
-                        } else {
-                            mark_loose(out.loose, LooseAxis::Dur);
-                        }
-                    }
-                    break;
-                case 4:
-                    if (key == "name") {
-                        if (!detail::first_member(seen, detail::TopName))
-                            continue;
-                        if (val.is_string())
-                            out.name = val.get_string().value_unsafe();
-                    } else if (key == "type") {
-                        if (!detail::first_member(seen, detail::TopType))
-                            continue;
-                        out.type = read_event_type(val);
-                    } else if (key == "args") {
-                        if (!detail::first_member(seen, detail::TopArgs))
-                            continue;
-                        if (val.is_object()) {
-                            out_args = val;
-                            out_has_args = true;
-                        }
-                    }
-                    break;
-                default:
-                    break;
-            }
+            read_top_member(field.key, val, line, seen, out, [&] {
+                if (!val.is_object()) return;
+                out_args = val;
+                out_has_args = true;
+            });
         }
         out.members = seen;
-        return has_ph;
-    }
-
-    static void read_uint64(simdjson::ondemand::value& val,
-                            std::uint64_t& out) {
-        auto r = val.get_uint64();
-        if (!r.error()) out = r.value_unsafe();
-    }
-
-    static void read_axis(simdjson::ondemand::value& val, std::uint64_t& out,
-                          std::uint8_t& loose, LooseAxis axis) {
-        auto r = val.get_uint64();
-        if (!r.error())
-            out = r.value_unsafe();
-        else if (!whole_unsigned(val, out))
-            mark_loose(loose, axis);
-    }
-
-    static void read_axis(const JsonValue& v, std::uint64_t& out,
-                          std::uint8_t& loose, LooseAxis axis) {
-        if (const auto u = v.get_optional<std::uint64_t>()) {
-            out = *u;
-            return;
-        }
-        out = 0;
-        const auto d = v.get_optional<double>();
-        if (!d || !whole_unsigned(*d, out)) mark_loose(loose, axis);
-    }
-
-    template <class Text>
-    static void read_string(simdjson::ondemand::value& val, Text& out) {
-        auto r = val.get_string();
-        if (!r.error()) out = r.value_unsafe();
+        return (seen & detail::TopPh) != 0;
     }
 
     static bool parse_ondemand(json::JsonParser& parser, DFTracerEvent& out) {
-        bool has_ph = false;
         std::uint32_t seen = 0;
         parser.for_each_field(
             [&](dstd::StringView key, simdjson::ondemand::value val) {
-                switch (key.size()) {
-                    case 2:
-                        if (key == "ph") {
-                            if (!detail::first_member(seen, detail::TopPh))
-                                return;
-                            out.phase = read_phase(val);
-                            has_ph = true;
-                        } else if (key == "id") {
-                            if (!detail::first_member(seen, detail::TopId))
-                                return;
-                            read_uint64(val, out.id);
-                        } else if (key == "ts") {
-                            if (!detail::first_member(seen, detail::TopTs))
-                                return;
-                            read_axis(val, out.ts, out.loose, LooseAxis::Ts);
-                        }
-                        break;
-                    case 3:
-                        if (key == "pid") {
-                            if (!detail::first_member(seen, detail::TopPid))
-                                return;
-                            read_axis(val, out.pid, out.loose, LooseAxis::Pid);
-                        } else if (key == "tid") {
-                            if (!detail::first_member(seen, detail::TopTid))
-                                return;
-                            read_axis(val, out.tid, out.loose, LooseAxis::Tid);
-                        } else if (key == "cat") {
-                            if (!detail::first_member(seen, detail::TopCat))
-                                return;
-                            read_string(val, out.cat);
-                        } else if (key == "dur") {
-                            if (!detail::first_member(seen, detail::TopDur))
-                                return;
-                            auto r = val.get_uint64();
-                            if (!r.error()) {
-                                out.dur = r.value_unsafe();
-                                out.has_dur = true;
-                            } else if (whole_unsigned(val, out.dur)) {
-                                out.has_dur = true;
-                            } else {
-                                mark_loose(out.loose, LooseAxis::Dur);
-                            }
-                        }
-                        break;
-                    case 4:
-                        if (key == "name") {
-                            if (!detail::first_member(seen, detail::TopName))
-                                return;
-                            read_string(val, out.name);
-                        } else if (key == "type") {
-                            if (!detail::first_member(seen, detail::TopType))
-                                return;
-                            out.type = read_event_type(val);
-                        } else if (key == "args") {
-                            if (!detail::first_member(seen, detail::TopArgs))
-                                return;
-                            read_args_ondemand(val, out.args);
-                        }
-                        break;
-                    default:
-                        break;
-                }
+                read_top_member(key, val, {}, seen, out,
+                                [&] { read_args_ondemand(val, out.args); });
             });
         out.members = seen;
-        return has_ph;
+        return (seen & detail::TopPh) != 0;
     }
 
    private:
+    static void read_uint64(const JsonValue& v, std::uint64_t& out) {
+        out = v.get<std::uint64_t>();
+    }
+
+    static void read_uint64(simdjson::dom::element v, std::uint64_t& out) {
+        if (v.is_uint64()) out = v.get_uint64().value_unsafe();
+    }
+
+    static void read_uint64(simdjson::ondemand::value& v, std::uint64_t& out) {
+        auto r = v.get_uint64();
+        if (!r.error()) out = r.value_unsafe();
+    }
+
+    static void read_string(const JsonValue& v, dstd::StringView& out) {
+        out = v.get<dstd::StringView>();
+    }
+
+    static void read_string(simdjson::dom::element v, dstd::StringView& out) {
+        if (v.is_string()) out = v.get_string().value_unsafe();
+    }
+
+    static void read_string(simdjson::ondemand::value& v,
+                            dstd::StringView& out) {
+        auto r = v.get_string();
+        if (!r.error()) out = r.value_unsafe();
+    }
+
+    // Each read_axis is false for a loose value (LooseAxis).
+    static bool read_axis(const JsonValue& v, std::uint64_t& out,
+                          dstd::StringView, dstd::StringView) {
+        if (const auto u = v.get_optional<std::uint64_t>()) {
+            out = *u;
+            return true;
+        }
+        out = 0;
+        const auto d = v.get_optional<double>();
+        return d && whole_unsigned(*d, out);
+    }
+
+    static bool read_axis(simdjson::dom::element v, std::uint64_t& out,
+                          dstd::StringView line, dstd::StringView key) {
+        if (!v.is_uint64()) return whole_unsigned(v, out, line, key);
+        out = v.get_uint64().value_unsafe();
+        return true;
+    }
+
+    static bool read_axis(simdjson::ondemand::value& v, std::uint64_t& out,
+                          dstd::StringView, dstd::StringView) {
+        auto r = v.get_uint64();
+        if (r.error()) return whole_unsigned(v, out);
+        out = r.value_unsafe();
+        return true;
+    }
+
+    // Reads the member `key` into its fixed field of `out`, or calls `args` for
+    // the args member. `line` is as for parse_scalars.
+    template <class Value, class ReadArgs>
+    DFTRACER_UTILS_ALWAYS_INLINE static void read_top_member(
+        dstd::StringView key, Value& val, dstd::StringView line,
+        std::uint32_t& seen, DFTracerEvent& out, ReadArgs&& args) {
+        const auto first = [&](detail::TopMember member) {
+            return detail::first_member(seen, member);
+        };
+        const auto axis = [&](std::uint64_t& field, LooseAxis which) {
+            const bool whole = read_axis(val, field, line, key);
+            if (!whole) mark_loose(out.loose, which);
+            return whole;
+        };
+        switch (key.size()) {
+            case 2:
+                if (key == "ph") {
+                    if (first(detail::TopPh)) out.phase = read_phase(val);
+                } else if (key == "id") {
+                    if (first(detail::TopId)) read_uint64(val, out.id);
+                } else if (key == "ts") {
+                    if (first(detail::TopTs)) axis(out.ts, LooseAxis::Ts);
+                }
+                break;
+            case 3:
+                if (key == "pid") {
+                    if (first(detail::TopPid)) axis(out.pid, LooseAxis::Pid);
+                } else if (key == "tid") {
+                    if (first(detail::TopTid)) axis(out.tid, LooseAxis::Tid);
+                } else if (key == "cat") {
+                    if (first(detail::TopCat)) read_string(val, out.cat);
+                } else if (key == "dur") {
+                    if (first(detail::TopDur))
+                        out.has_dur = axis(out.dur, LooseAxis::Dur);
+                }
+                break;
+            case 4:
+                if (key == "name") {
+                    if (first(detail::TopName)) read_string(val, out.name);
+                } else if (key == "type") {
+                    if (first(detail::TopType)) out.type = read_event_type(val);
+                } else if (key == "args") {
+                    if (first(detail::TopArgs)) args();
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
     static void read_args_ondemand(simdjson::ondemand::value& val,
                                    ArgsMap& args) {
         auto obj = val.get_object();

@@ -343,6 +343,7 @@ struct ViewPlan;
 using ScanPlan = dstd::SharedPtr<const ViewPlan>;
 class Fold;
 class DynamicPrune;
+struct AggBranch;
 struct ViewSessionState;
 
 /// Phase 1 of the scan -> dataframe engine aggregation convergence
@@ -597,6 +598,9 @@ class ViewSession {
         dstd::Function<dstd::Result<void>()> finalize);
     /// `predicate` as a duql query, or the error it is kept as and nullopt.
     dstd::Optional<Query> pushable(const FieldExpr& predicate);
+    /// Add an aggregation branch whose output leads with `key_count` keys.
+    Deferred<dftracer::utils::dataframe::DataFrame> add_collect(
+        detail::AggBranch branch, std::size_t key_count);
     /// Look up the leading key-column count recorded for a collect branch's
     /// output, or -1 if that output was not a collect() of this session.
     std::int64_t key_count_of(const void* out) const;

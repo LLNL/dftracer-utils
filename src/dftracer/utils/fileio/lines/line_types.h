@@ -41,13 +41,21 @@ inline bool is_line_in_range(std::size_t number, std::size_t first,
     return (first == 0 || number >= first) && (last == 0 || number <= last);
 }
 
-/// The line that ends at `tail`: `tail` itself, or joined onto `carry`, the
-/// text before a chunk boundary, when `carry` holds any.
-inline dstd::StringView complete_line(dstd::String& carry,
-                                      dstd::StringView tail) {
-    if (carry.empty()) return tail;
-    carry.append(tail);
-    return carry;
+/// Takes the next line off `rest`, a chunk of the text, into `line` and counts
+/// it. `carry` holds the text before the chunk; the caller clears it once done
+/// with the line, a view into the chunk or into `carry`. False when no newline
+/// is left: `carry` then holds the start of the next line.
+inline bool take_line(dstd::StringView& rest, dstd::String& carry, Line& line) {
+    const std::size_t end = rest.find('\n');
+    if (end == dstd::StringView::npos) {
+        carry.append(rest);
+        return false;
+    }
+    line.content = rest.substr(0, end);
+    if (!carry.empty()) line.content = carry.append(line.content);
+    ++line.line_number;
+    rest.remove_prefix(end + 1);
+    return true;
 }
 
 }  // namespace dftracer::utils::fileio::lines

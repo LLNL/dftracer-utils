@@ -225,6 +225,21 @@ require_viz_window(const QueryParams& params, TraceIndex& index,
     return parse_viz_window(params, index, endpoint);
 }
 
+/// The key of a response in the viz result cache.
+inline dstd::String viz_cache_key(const HttpRequest& req,
+                                  const QueryParams& params) {
+    return dstd::fmt<"{}?{}">(req.path, params.canonical_key());
+}
+
+/// `body` as the response. It is cached unless the request was cancelled, which
+/// can leave it incomplete.
+inline HttpResponse cached_ok(const HttpRequest& req, TraceIndex& index,
+                              dstd::StringView key, dstd::String body) {
+    if (!req.cancel_token.cancelled())
+        index.viz_cache().put(dstd::String(key), body);
+    return HttpResponse::ok(std::move(body));
+}
+
 /// A process and thread, as a hash key.
 struct PidTid {
     std::int64_t pid;

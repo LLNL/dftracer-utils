@@ -940,6 +940,25 @@ dataframe::Series group_key_str_column(
     return text_view_column(data, ends, present, json);
 }
 
+// A column of the number `read` gives for each event, null where it gives none.
+template <class T, class Read>
+dataframe::Series nullable_column(EventRows evs, dataframe::TypeId type,
+                                  Read read) {
+    dstd::Vector<T> vals;
+    dstd::Vector<std::uint8_t> present;
+    vals.reserve(evs.size());
+    present.reserve(evs.size());
+    for (const auto& ev : evs) {
+        const dstd::Optional<T> num = read(ev);
+        vals.push_back(num.value_or(T{}));
+        present.push_back(num.has_value());
+    }
+    auto vbits = validity_of(present);
+    return dataframe::Series::flat(type, vals.data(),
+                                   static_cast<std::int64_t>(evs.size()),
+                                   vbits.empty() ? nullptr : vbits.data());
+}
+
 // One auto-discovered numeric arg as a Float64 value column for the agg
 // engine's dyn path: the arg's numeric value where the event carries it as a
 // number (int64 or double), null otherwise. Matches the engine agg path's
@@ -954,34 +973,21 @@ dataframe::Series num_arg_column(
     const std::uint32_t keyid =
         const_cast<dftracer::utils::dstd::StringIntern&>(intern).get_or_insert(
             name);
-    const std::int64_t n = static_cast<std::int64_t>(evs.size());
-    dstd::Vector<double> vals;
-    dstd::Vector<std::uint8_t> present;
-    vals.reserve(evs.size());
-    present.reserve(evs.size());
-    for (const auto& ev : evs) {
-        dstd::Optional<double> num;
-        if (is_size) {
-            PodSource src(ev, intern);
-            num = derived_size_t(src);
-        }
-        if (!num) {
-            if (const auto* v = find_arg(ev, keyid)) {
-                if (!std::holds_alternative<std::uint32_t>(*v))
-                    num = arg_double(*v);
+    return nullable_column<double>(
+        evs, dataframe::TypeId::Float64, [&](const FoldEvent& ev) {
+            dstd::Optional<double> num;
+            if (is_size) {
+                PodSource src(ev, intern);
+                num = derived_size_t(src);
             }
-        }
-        if (num) {
-            vals.push_back(*num);
-            present.push_back(true);
-        } else {
-            vals.push_back(0.0);
-            present.push_back(false);
-        }
-    }
-    auto vbits = validity_of(present);
-    return dataframe::Series::flat(dataframe::TypeId::Float64, vals.data(), n,
-                                   vbits.empty() ? nullptr : vbits.data());
+            if (!num) {
+                if (const auto* v = find_arg(ev, keyid)) {
+                    if (!std::holds_alternative<std::uint32_t>(*v))
+                        num = arg_double(*v);
+                }
+            }
+            return num;
+        });
 }
 
 // One fold-derived field as a Uint64 value column for the agg engine's value
@@ -994,31 +1000,18 @@ dataframe::Series derived_agg_column(
     EventRows evs, dstd::StringView name,
     const dftracer::utils::dstd::StringIntern& intern) {
     const bool is_size = name == "size";
-    const std::int64_t n = static_cast<std::int64_t>(evs.size());
-    dstd::Vector<std::uint64_t> vals;
-    dstd::Vector<std::uint8_t> present;
-    vals.reserve(evs.size());
-    present.reserve(evs.size());
-    for (const auto& ev : evs) {
-        dstd::Optional<std::uint64_t> num;
-        if (is_size) {
-            PodSource src(ev, intern);
-            if (auto s = derived_size_t(src))
-                num = static_cast<std::uint64_t>(*s);
-        } else if (ev.has_dur) {
-            num = ev.ts + ev.dur;
-        }
-        if (num) {
-            vals.push_back(*num);
-            present.push_back(true);
-        } else {
-            vals.push_back(0);
-            present.push_back(false);
-        }
-    }
-    auto vbits = validity_of(present);
-    return dataframe::Series::flat(dataframe::TypeId::Uint64, vals.data(), n,
-                                   vbits.empty() ? nullptr : vbits.data());
+    return nullable_column<std::uint64_t>(
+        evs, dataframe::TypeId::Uint64, [&](const FoldEvent& ev) {
+            dstd::Optional<std::uint64_t> num;
+            if (is_size) {
+                PodSource src(ev, intern);
+                if (auto s = derived_size_t(src))
+                    num = static_cast<std::uint64_t>(*s);
+            } else if (ev.has_dur) {
+                num = ev.ts + ev.dur;
+            }
+            return num;
+        });
 }
 
 // An agg-engine token, built the same way for every record_schema.
