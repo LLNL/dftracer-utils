@@ -119,3 +119,41 @@ TEST_CASE("every method and direction equals ranking the present rows") {
                 }
     }
 }
+
+TEST_CASE("integers that round to one double keep their own ranks") {
+    constexpr std::int64_t T = 1700000000000000000;
+    const std::int64_t times[] = {T + 2, T + 1, T + 2, T + 3};
+    // The largest uint64 minus 2, 1, 2 and 0.
+    const std::uint64_t counts[] = {~std::uint64_t{2}, ~std::uint64_t{1},
+                                    ~std::uint64_t{2}, ~std::uint64_t{0}};
+    const Series by_time = Series::flat_i64(times, 4);
+    const Series by_stamp = Series::flat(TypeId::Timestamp, times, 4);
+    const Series by_count = Series::flat(TypeId::Uint64, counts, 4);
+    struct Case {
+        RankMethod method;
+        double up[4], down[4];
+    };
+    const Case cases[] = {
+        {RankMethod::Average, {2.5, 1, 2.5, 4}, {2.5, 4, 2.5, 1}},
+        {RankMethod::Min, {2, 1, 2, 4}, {2, 4, 2, 1}},
+        {RankMethod::Max, {3, 1, 3, 4}, {3, 4, 3, 1}},
+        {RankMethod::Dense, {2, 1, 2, 3}, {2, 3, 2, 1}},
+        {RankMethod::Ordinal, {2, 1, 3, 4}, {2, 4, 3, 1}},
+    };
+    for (const Case& c : cases) {
+        CAPTURE(static_cast<int>(c.method));
+        for (const bool descending : {false, true}) {
+            const double* want = descending ? c.down : c.up;
+            const Series ranked = by_time.rank(c.method, descending, false);
+            const Series stamped = by_stamp.rank(c.method, descending, false);
+            for (std::size_t i = 0; i < 4; ++i) {
+                CHECK(ranked.data<double>()[i] == want[i]);
+                CHECK(stamped.data<double>()[i] == want[i]);
+            }
+        }
+    }
+    const Series ranked = by_count.rank(RankMethod::Average, false, false);
+    const double want[] = {1.5, 3, 1.5, 4};
+    for (std::size_t i = 0; i < 4; ++i)
+        CHECK(ranked.data<double>()[i] == want[i]);
+}

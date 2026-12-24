@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
@@ -151,29 +150,7 @@ std::int64_t Series::arg_min() const { return dftu_series_arg_min(handle_); }
 std::int64_t Series::arg_max() const { return dftu_series_arg_max(handle_); }
 std::int64_t Series::count() const { return dftu_series_count(handle_); }
 dstd::Result<double> Series::mean() const {
-    // sum() first: a column type that has no sum (a string) is refused even
-    // when it has no valid value.
-    const dstd::Result<Scalar> total_sum = sum();
-    if (!total_sum) return total_sum.error();
-    const std::int64_t n = count();
-    if (n == 0) return std::nan("");
-    // An integer sum divides as it is, so the mean is rounded once.
-    if (total_sum->tag() == DFTU_SCALAR_TAG_I64)
-        return rounded_mean(static_cast<dstd::int128_t>(total_sum->i64()),
-                            static_cast<std::uint64_t>(n));
-    if (total_sum->tag() == DFTU_SCALAR_TAG_U64)
-        return rounded_mean(static_cast<dstd::int128_t>(total_sum->u64()),
-                            static_cast<std::uint64_t>(n));
-    double total = scalar_as<double>(*total_sum);
-    // pandas divides a float32 sum by a float32 count. A float32 sum that
-    // passed the largest float is added again in doubles, so a mean that fits
-    // a float is not inf.
-    if (type() == TypeId::Float32) {
-        if (!std::isfinite(total)) total = float32_wide_sum(*this);
-        return static_cast<double>(
-            float32_mean(total, static_cast<std::uint64_t>(n)));
-    }
-    return total / static_cast<double>(n);
+    return mean_or(*this, std::nan(""));
 }
 double Series::variance(bool sample) const {
     return dftu_series_variance(handle_, sample ? 1 : 0);

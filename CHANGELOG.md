@@ -92,6 +92,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a float group sum or mean that gave `inf` when a partial sum passed the largest double and the full sum does not, in every group-by, `group_by_dynamic`, query and plugin fold.
 - Fix a `Float32` mean that was `inf` where the mean fits a `Float32`, and keep the sum, mean, min, max, first and last of a `Float32` column `Float32`.
 - Fix the mean of an integer column whose sum passes `2**53`, which was rounded twice.
+- Fix `Series.mean` of an `Int64`, `UInt64` or `Duration` column, and the group mean of an `Int64` or `UInt64` column in `dftu_series_group_by`, whose sum passes 64 bits, which was the mean of the wrapped sum.
+- Fix the `std`, `var`, `sem`, `skew`, `kurt` and `product` of a Bool `Series`, which gave 0 or NaN; true counts as 1, as in pandas.
+- Fix `Series.rank` of integers past `2**53`, such as times in nanoseconds, which gave different values the same rank.
+- Fix `cummax` and `cummin` of a float column, which gave the largest finite value for a leading infinity or NaN.
 - Fix a group minimum or maximum of `-0.0` and `+0.0`, or of NaNs, that changed with the order of the rows; the minimum is now `-0.0` and the maximum `+0.0`.
 - Fix `set_union` over a chunked list column, which raised, and a merge of typed and untyped `set_union` partials, which mixed values with their text and now raises.
 - Fix lazy plans over `pivot`, `to_dummies` and `describe`, whose columns are known only when the plan runs: `loc`, `iloc`, `join`, `concat`, `rename`, `set_index`, `reset_index`, `drop_duplicates`, `group_by`, `rolling`, `resample`, `agg`, `asof`, `interval` and `compare_agg` after them now give the rows, index, types and errors of the eager frame.

@@ -11,6 +11,7 @@
 #include <dftracer/utils/dataframe/kernels/group_by.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -355,19 +356,6 @@ Groups build_groups(const dftu_series* k) {
     return g;
 }
 
-// A group sum wraps in two's complement, so a partial that passes the range
-// of W where the serial order does not still merges to the serial value.
-template <class W>
-inline W add_wrapping(W a, W b) {
-    if constexpr (std::is_floating_point_v<W>) {
-        return a + b;
-    } else {
-        W sum;
-        dftracer::utils::dstd::bits::add_overflow(a, b, &sum);
-        return sum;
-    }
-}
-
 // Folds `x` into the running min (or max) `best`. A float folds as Series.min
 // and max do (fold_min, fold_max), so the bits do not depend on the row order.
 template <class T>
@@ -389,12 +377,37 @@ struct GroupAgg {
     dftracer::utils::dstd::Vector<std::int64_t> cnts;
     dftracer::utils::dstd::Vector<T> mins;
     dftracer::utils::dstd::Vector<T> maxs;
+    // Net wraps of each integer sum. Empty until a sum wraps, and without
+    // `for_mean`, as only the mean needs them.
+    dftracer::utils::dstd::Vector<std::int64_t> wraps;
+    bool for_mean = false;
+
+    void add_sum(std::size_t g, W x) {
+        if constexpr (std::is_floating_point_v<W>) {
+            sums[g] += x;
+        } else if (dftracer::utils::dstd::bits::add_overflow(
+                       sums[g], x, &sums[g])) [[unlikely]] {
+            if (for_mean) add_wraps(g, x > W{0} ? 1 : -1);
+        }
+    }
+
+    void add_wraps(std::size_t g, std::int64_t n) {
+        if (wraps.empty()) wraps.assign(sums.size(), 0);
+        wraps[g] += n;
+    }
+
+    dftracer::utils::dstd::int128_t exact_sum(std::size_t g) const {
+        using dftracer::utils::dstd::int128_t;
+        const int128_t past = wraps.empty() ? 0 : wraps[g];
+        return static_cast<int128_t>(sums[g]) + past * (int128_t{1} << 64);
+    }
 
     void reset(std::size_t ng) {
         sums.assign(ng, W{});
         cnts.assign(ng, 0);
         mins.assign(ng, T{});
         maxs.assign(ng, T{});
+        wraps.clear();
     }
 
     void add(std::size_t g, T x) {
@@ -404,7 +417,7 @@ struct GroupAgg {
             fold_into(mins[g], x, true);
             fold_into(maxs[g], x, false);
         }
-        sums[g] = add_wrapping<W>(sums[g], static_cast<W>(x));
+        add_sum(g, static_cast<W>(x));
         cnts[g]++;
     }
 };
@@ -451,6 +464,7 @@ bool fold_rows_blocks(const dftu_series& v,
             return false;
         GroupAgg<T, W> identity;
         identity.reset(g_count);
+        identity.for_mean = acc.for_mean;
         acc = each_block<T>(
             block, 0, v.length, std::move(identity),
             [&](GroupAgg<T, W>& part, std::int64_t from, std::int64_t count,
@@ -473,7 +487,8 @@ bool fold_rows_blocks(const dftu_series& v,
                         fold_into(a.mins[g], b.mins[g], true);
                         fold_into(a.maxs[g], b.maxs[g], false);
                     }
-                    a.sums[g] = add_wrapping<W>(a.sums[g], b.sums[g]);
+                    a.add_sum(g, b.sums[g]);
+                    if (!b.wraps.empty()) a.add_wraps(g, b.wraps[g]);
                     a.cnts[g] += b.cnts[g];
                 }
                 return a;
@@ -495,6 +510,7 @@ void aggregate(const dftu_series& v,
     std::size_t g_count = static_cast<std::size_t>(ng);
     GroupAgg<T, W> agg;
     agg.reset(g_count);
+    agg.for_mean = (op_mask & DFTU_REDUCE_MEAN) != 0;
     const dftracer::utils::dataframe::ColumnCells<T> cells(v);
     // A non-FLAT values column reads through the layers, so its ranges are
     // folded in parallel; a FLAT one keeps the serial scan it always had.
@@ -521,8 +537,7 @@ void aggregate(const dftu_series& v,
             // An integer sum divides as it is, so the mean is rounded once.
             if constexpr (std::is_integral_v<W>)
                 means[g] = dftracer::utils::dataframe::rounded_mean(
-                    static_cast<dftracer::utils::dstd::int128_t>(sums[g]),
-                    static_cast<std::uint64_t>(cnts[g]));
+                    agg.exact_sum(g), static_cast<std::uint64_t>(cnts[g]));
             else
                 means[g] =
                     static_cast<double>(sums[g]) / static_cast<double>(cnts[g]);

@@ -487,14 +487,38 @@ void CumScanImpl(const void* av, void* ov, std::size_t n) {
             IsProduct ? wrap_mul(carry, in[i]) : wrap_add(carry, in[i]);
 }
 
+// The value that no cell can beat: an infinity for a float, whose cells may
+// lie past the largest finite value.
+template <class T, bool IsMax>
+constexpr T extreme_identity() {
+    using Limits = std::numeric_limits<T>;
+    if constexpr (Limits::has_infinity)
+        return IsMax ? -Limits::infinity() : Limits::infinity();
+    else
+        return IsMax ? Limits::lowest() : Limits::max();
+}
+
+// The running extreme before the first number: NaN for a float.
+template <class T, bool IsMax>
+constexpr T no_extreme() {
+    if constexpr (std::is_floating_point_v<T>)
+        return std::numeric_limits<T>::quiet_NaN();
+    else
+        return extreme_identity<T, IsMax>();
+}
+
+// A NaN before the first number stays NaN; a later one repeats the extreme.
 template <class T, bool IsMax>
 void CumExtremeImpl(const void* av, void* ov, std::size_t n) {
     DFTRACER_UTILS_SCAN_PROLOGUE();
-    const T ident = IsMax ? std::numeric_limits<T>::lowest()
-                          : std::numeric_limits<T>::max();
-    if (lanes < SCAN_SIMD_MIN_LANES) {
+    const T ident = extreme_identity<T, IsMax>();
+    // No float has this many lanes, so the vector scan below meets no NaN.
+    if (std::is_floating_point_v<T> || lanes < SCAN_SIMD_MIN_LANES) {
         T carry = ident;
-        for (std::size_t i = 0; i < n; ++i) {
+        std::size_t i = 0;
+        if constexpr (std::is_floating_point_v<T>)
+            for (; i < n && std::isnan(in[i]); ++i) out[i] = in[i];
+        for (; i < n; ++i) {
             carry = IsMax ? (in[i] > carry ? in[i] : carry)
                           : (in[i] < carry ? in[i] : carry);
             out[i] = carry;
@@ -522,14 +546,6 @@ void CumExtremeImpl(const void* av, void* ov, std::size_t n) {
                       : (in[i] < carry ? in[i] : carry);
         out[i] = carry;
     }
-}
-template <class T>
-void CumMaxImpl(const void* av, void* ov, std::size_t n) {
-    CumExtremeImpl<T, true>(av, ov, n);
-}
-template <class T>
-void CumMinImpl(const void* av, void* ov, std::size_t n) {
-    CumExtremeImpl<T, false>(av, ov, n);
 }
 
 // Chunk size for the two-pass parallel prefix scan below; small enough to
@@ -582,13 +598,15 @@ void CumProdParallel(const void* av, void* ov, std::size_t n) {
 template <class T, bool IsMax>
 void CumExtremeParallel(const void* av, void* ov, std::size_t n) {
     CumParallel<T>(
-        av, ov, n,
-        IsMax ? std::numeric_limits<T>::lowest()
-              : std::numeric_limits<T>::max(),
+        av, ov, n, no_extreme<T, IsMax>(),
         [](const T* in, T* out, std::size_t len) {
             CumExtremeImpl<T, IsMax>(in, out, len);
         },
-        [](T a, T b) { return IsMax ? (a > b ? a : b) : (a < b ? a : b); });
+        [](T a, T b) {
+            if constexpr (std::is_floating_point_v<T>)
+                if (std::isnan(b)) return a;
+            return IsMax ? (a > b ? a : b) : (a < b ? a : b);
+        });
 }
 template <class T>
 void CumMaxParallel(const void* av, void* ov, std::size_t n) {
@@ -736,6 +754,7 @@ void cumsum_one(const dftu_series& a, void* ov) {
 
 // Running max/min: seed from the first valid value; a null row's slot holds
 // the carried acc (the output keeps the input's validity, so it reads null).
+// A NaN seeds only until the first number.
 template <class T, bool IsMax>
 void cumextreme_one(const dftu_series& a, void* ov) {
     T* out = static_cast<T*>(ov);
@@ -747,6 +766,8 @@ void cumextreme_one(const dftu_series& a, void* ov) {
             if (!seen) {
                 acc = in[i];
                 seen = true;
+                if constexpr (std::is_floating_point_v<T>)
+                    seen = !std::isnan(acc);
             } else if (IsMax) {
                 if (in[i] > acc) acc = in[i];
             } else if (in[i] < acc) {
@@ -921,7 +942,7 @@ void cumextreme_half_one(const dftu_series& a, void* ov) {
             const std::uint16_t v = in[i];
             if (!seen) {
                 acc = v;
-                seen = true;
+                seen = !std::isnan(half_to_float(v));
             } else if (IsMax ? half_to_float(v) > half_to_float(acc)
                              : half_to_float(v) < half_to_float(acc)) {
                 acc = v;

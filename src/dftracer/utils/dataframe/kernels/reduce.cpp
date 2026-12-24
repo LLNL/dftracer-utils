@@ -17,6 +17,7 @@
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -38,11 +39,105 @@ dstd::Result<dftu_scalar> max(const Series& v) {
 }
 std::int64_t count(const Series& v) { return dftu_series_count(v.handle()); }
 
-dstd::Result<double> mean(const Series& v) {
+namespace {
+
+// The exact sum of `n` cells. The high 32 bits add apart and cannot wrap within
+// a block. What they leave of the sum is below 2^62, so its low 64 bits give
+// it. Two halves of a block add side by side, which reads memory faster than
+// one.
+template <class T, class At, class Valid>
+dstd::int128_t split_sum(At at, Valid valid, std::int64_t n) {
+    constexpr std::int64_t BLOCK = std::int64_t{1} << 30;
+    dstd::int128_t total = 0;
+    for (std::int64_t b = 0; b < n; b += BLOCK) {
+        const std::int64_t e = std::min(n, b + BLOCK);
+        const std::int64_t half = (e - b) / 2;
+        std::uint64_t wrapped[2] = {0, 0};
+        T high[2] = {0, 0};
+        const auto add = [&](int side, std::int64_t i) {
+            const T x = valid(i) ? at(i) : T{0};
+            wrapped[side] += static_cast<std::uint64_t>(x);
+            high[side] += x >> 32;
+        };
+        for (std::int64_t i = b; i < b + half; ++i) {
+            add(0, i);
+            add(1, i + half);
+        }
+        if (b + 2 * half < e) add(0, e - 1);
+        const T upper = high[0] + high[1];
+        const std::uint64_t rest =
+            wrapped[0] + wrapped[1] - (static_cast<std::uint64_t>(upper) << 32);
+        total +=
+            static_cast<dstd::int128_t>(upper) * (dstd::int128_t{1} << 32) +
+            static_cast<dstd::int128_t>(rest);
+    }
+    return total;
+}
+
+// The exact sum of the valid cells of a column stored as `T`, a 64-bit integer.
+template <class T>
+dstd::int128_t exact_sum(const dftu_series& v) {
+    if (v.is_chunked()) {
+        dstd::int128_t total = 0;
+        for (const auto& chunk : v.nested)
+            if (chunk.series) total += exact_sum<T>(*chunk.series);
+        return total;
+    }
+    const auto add = [](dstd::int128_t a, dstd::int128_t b) { return a + b; };
+    if (v.encoding != Encoding::Flat) {
+        const RowBlock<T> block(v);
+        if (block.usable())
+            return each_block<T>(
+                block, 0, v.length, dstd::int128_t{0},
+                [](dstd::int128_t& acc, std::int64_t, std::int64_t count,
+                   const T* buf, const std::uint8_t* valid, std::int64_t) {
+                    acc += split_sum<T>(
+                        [&](std::int64_t i) { return buf[i]; },
+                        [&](std::int64_t i) {
+                            return ((valid[i >> 3] >> (i & 7)) & 1) != 0;
+                        },
+                        count);
+                },
+                add);
+    }
+    const ColumnCells<T> rows(v);
+    const bool has_null = rows.maybe_null();
+    return rows.read([&](auto at) {
+        return parallel_reduce<dstd::int128_t>(
+            v.length, std::int64_t{1} << 16, 0,
+            [&](std::int64_t b, std::int64_t e) {
+                const auto cell = [&](std::int64_t i) { return at(b + i); };
+                if (!has_null)
+                    return split_sum<T>(
+                        cell, [](std::int64_t) { return true; }, e - b);
+                return split_sum<T>(
+                    cell, [&](std::int64_t i) { return rows.valid(b + i); },
+                    e - b);
+            },
+            add);
+    });
+}
+
+}  // namespace
+
+dstd::Result<double> mean_or(const Series& v, double empty) {
+    // A 64-bit sum can wrap, so these columns add in 128 bits.
+    const TypeId type = v.type();
+    if (type == TypeId::Int64 || type == TypeId::Uint64 ||
+        type == TypeId::Duration) {
+        const std::int64_t n = count(v);
+        if (n == 0) return empty;
+        return rounded_mean(type == TypeId::Uint64
+                                ? exact_sum<std::uint64_t>(*v.handle())
+                                : exact_sum<std::int64_t>(*v.handle()),
+                            static_cast<std::uint64_t>(n));
+    }
+    // sum() first: a column type that has no sum (a string) is refused even
+    // when it has no valid value.
     const dstd::Result<dftu_scalar> total_sum = sum(v);
     if (!total_sum) return total_sum.error();
     const std::int64_t n = count(v);
-    if (n == 0) return 0.0;
+    if (n == 0) return empty;
     // An integer sum divides as it is, so the mean is rounded once.
     if (total_sum->kind == DFTU_SCALAR_TAG_I64)
         return rounded_mean(static_cast<dstd::int128_t>(total_sum->value.i),
@@ -61,6 +156,7 @@ dstd::Result<double> mean(const Series& v) {
     }
     return total / static_cast<double>(n);
 }
+dstd::Result<double> mean(const Series& v) { return mean_or(v, 0.0); }
 
 dftu_scalar product(const Series& v) { return dftu_series_product(v.handle()); }
 bool all(const Series& v) { return dftu_series_all(v.handle()) != 0; }
@@ -1103,6 +1199,11 @@ dftu_scalar dftu_series_product(const dftu_series* v) {
     if (is_temporal_type(v->type)) {
         DFTRACER_UTILS_LOG_ERROR("product: not defined for temporal type '{}'",
                                  type_name(v->type));
+        return out;
+    }
+    // True counts as 1, as in sum: the product is 1 unless a cell is false.
+    if (v->type == dftracer::utils::dataframe::TypeId::Bool) {
+        out.value.i = dftu_series_all(v);
         return out;
     }
     if (!is_arithmetic_type(v->type)) {

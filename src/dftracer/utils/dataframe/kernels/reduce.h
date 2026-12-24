@@ -23,8 +23,11 @@ dstd::Result<dftu_scalar> max(const Series& v);
 std::int64_t count(const Series& v);
 
 /// Arithmetic mean of the non-null values, as a double (0 when empty); the
-/// error of sum() for a type with no sum.
+/// error of sum() for a type with no sum. An integer mean is exact and rounded
+/// once, also where sum() wraps.
 dstd::Result<double> mean(const Series& v);
+/// @ref mean with `empty` as the mean of no value.
+dstd::Result<double> mean_or(const Series& v, double empty);
 
 /// The sum of the non-null cells of a Float32 column added in doubles, each
 /// cell read in place: no column is built, whatever the layout. `v` is Float32.

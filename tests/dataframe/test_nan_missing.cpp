@@ -730,3 +730,89 @@ TEST_CASE("dftu_series_group_by min and max skip a leading NaN") {
     CHECK(std::isnan(lo.data<double>()[1]));
     CHECK(std::isnan(hi.data<double>()[1]));
 }
+
+namespace {
+
+// The running max (or min) of `x`: NaN until the first number, and a later NaN
+// repeats the extreme.
+dstd::Vector<double> running_extreme(dstd::Span<const double> x, bool is_max) {
+    dstd::Vector<double> out;
+    double best = NAN_V;
+    for (const double v : x) {
+        if (!std::isnan(v) &&
+            (std::isnan(best) || (is_max ? v > best : v < best)))
+            best = v;
+        out.push_back(best);
+    }
+    return out;
+}
+
+void check_running_extremes(const Series& in, dstd::Span<const double> x) {
+    for (const bool is_max : {true, false}) {
+        CAPTURE(is_max);
+        const Series raw = is_max ? in.cummax() : in.cummin();
+        REQUIRE(raw.valid());
+        CHECK(raw.type() == in.type());
+        const Series got = raw.cast(TypeId::Float64);
+        const dstd::Vector<double> want = running_extreme(x, is_max);
+        std::size_t wrong = 0;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            const double g = got.data<double>()[i];
+            wrong += std::isnan(want[i]) ? !std::isnan(g) : g != want[i];
+        }
+        CHECK(wrong == 0);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("cummax and cummin keep an infinity and a leading NaN") {
+    const double inf = std::numeric_limits<double>::infinity();
+    for (const dstd::Vector<double>& x :
+         {dstd::Vector<double>{-inf, -inf, 1.0, 2.0},
+          dstd::Vector<double>{inf, inf, 2.0, 1.0}, dstd::Vector<double>{-inf},
+          dstd::Vector<double>{inf}, dstd::Vector<double>{NAN_V, 1.0, 2.0, 1.0},
+          dstd::Vector<double>{NAN_V, -inf, 1.0},
+          dstd::Vector<double>{1.0, NAN_V, 3.0, NAN_V, 2.0, NAN_V},
+          dstd::Vector<double>{NAN_V, NAN_V}}) {
+        const auto n = static_cast<std::int64_t>(x.size());
+        const Series flat = Series::flat_f64(x.data(), n);
+        for (const TypeId t :
+             {TypeId::Float64, TypeId::Float32, TypeId::Float16}) {
+            CAPTURE(static_cast<int>(t));
+            check_running_extremes(flat.cast(t), x);
+        }
+    }
+
+    // A null row takes the scalar scan.
+    const double cells[] = {NAN_V, 0.0, -inf, NAN_V, 3.0};
+    const std::uint8_t valid = 0b11101;
+    const Series hi = Series::flat_f64(cells, 5, &valid).cummax();
+    CHECK(std::isnan(hi.data<double>()[0]));
+    CHECK(hi.is_null(1));
+    CHECK(hi.data<double>()[2] == -inf);
+    CHECK(hi.data<double>()[3] == -inf);
+    CHECK(hi.data<double>()[4] == 3.0);
+}
+
+TEST_CASE("a parallel cummax carries over a chunk that ends in NaN") {
+    struct Backend {
+        Backend() { install_runtime_parallel_backend(); }
+        ~Backend() { set_parallel_backend(nullptr, nullptr); }
+    } backend;
+    REQUIRE(parallel_backend_installed());
+    // Three chunks of the parallel scan: one that ends in NaN, one of only NaN
+    // and one whose values lie on both sides of the carried extreme.
+    constexpr std::size_t CHUNK = std::size_t{1} << 20;
+    dstd::Vector<double> x(3 * CHUNK, NAN_V);
+    x[0] = -std::numeric_limits<double>::infinity();
+    x[5] = 7.0;
+    for (std::size_t i = 2 * CHUNK; i < x.size(); ++i)
+        x[i] = static_cast<double>(i % 11);
+    check_running_extremes(
+        Series::flat_f64(x.data(), static_cast<std::int64_t>(x.size())), x);
+    // No number comes before the third chunk.
+    x[0] = x[5] = NAN_V;
+    check_running_extremes(
+        Series::flat_f64(x.data(), static_cast<std::int64_t>(x.size())), x);
+}

@@ -186,8 +186,16 @@ auto present_rows(const Series& v) {
     };
 }
 
-bool equal_at(const Series& v, std::int64_t a, std::int64_t b) {
+// Whether a type's cells are whole numbers. Two of 64 bits can round to one
+// double, so they compare as integers.
+bool has_whole_cells(TypeId t) {
+    return value_domain(t) == ValueDomain::Numeric && !is_double_decoded(t);
+}
+
+// `whole` is has_whole_cells() of the type of `v`, taken once per column.
+bool equal_at(const Series& v, bool whole, std::int64_t a, std::int64_t b) {
     const dftu_series* h = v.handle();
+    if (whole) return cell_u64(h, a) == cell_u64(h, b);
     switch (value_domain(v.type())) {
         case ValueDomain::Bytes:
             return cell_bytes(h, a) == cell_bytes(h, b);
@@ -818,6 +826,7 @@ Series rank(const Series& v, RankMethod method, bool descending, bool pct) {
     dstd::Vector<double> ranks(static_cast<std::size_t>(n), std::nan(""));
     const Series order = argsort(v, descending);  // nulls sort last
     const std::int64_t* idx = order.data<std::int64_t>();
+    const bool whole = has_whole_cells(v.type());
     std::int64_t k = 0, dense = 0;
     while (k < n) {
         std::int64_t i = idx[k];
@@ -826,7 +835,7 @@ Series rank(const Series& v, RankMethod method, bool descending, bool pct) {
         while (j < n) {
             std::int64_t ij = idx[j];
             if (has_nulls && cell_is_null(h, ij)) break;
-            if (!equal_at(v, i, ij)) break;
+            if (!equal_at(v, whole, i, ij)) break;
             ++j;
         }
         ++dense;
