@@ -1295,13 +1295,12 @@ std::ptrdiff_t pool_charged(const Pool& pool) noexcept {
 }
 #endif
 
-/// Bit 63 of a non-root pool's reserved_ is its lock; the pool's charge in
-/// its parent changes only under it. The root takes no lock. Lock order:
-/// QueryBudget::room_mutex_, the grant protocol (granting_, again_), a pool,
-/// its parent. Under a pool lock nothing wakes or grants waiters, trims
-/// pages, meets the cap, posts reclaim requests, runs resume callbacks or
-/// reads the budget. Only reservations, releases and the reuse of a closed
-/// slot take it, never an allocation.
+/// Bit 63 of a non-root pool's reserved_ is its lock; the pool's charge in its
+/// parent changes only under it. The root takes no lock. Lock order: the grant
+/// protocol (granting_, again_), a pool, its parent. Under a pool lock nothing
+/// wakes or grants waiters, trims pages, meets the cap, posts reclaim requests,
+/// runs resume callbacks or reads the budget. Only reservations, releases and
+/// the reuse of a closed slot take it, never an allocation.
 std::size_t PoolInternals::lock(Pool& p) noexcept {
     std::size_t cur = p.reserved_.load(std::memory_order_relaxed);
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
