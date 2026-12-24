@@ -9,8 +9,8 @@ namespace dftracer::utils::dstd {
 /// @brief Ends the process on a broken invariant.
 ///
 /// Prints `what`, then `detail` when it is not empty, then a stack trace to
-/// stderr, and aborts. Every fatal path goes through here, so one breakpoint
-/// stops on all of them.
+/// memory::detail::fatal_fd(), and aborts. Every fatal path goes through here,
+/// so one breakpoint stops on all of them.
 [[noreturn]] void fatal(StringView what, StringView detail = {}) noexcept;
 
 }  // namespace dftracer::utils::dstd

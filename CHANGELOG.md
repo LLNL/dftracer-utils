@@ -123,6 +123,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a lazy `clip` with a NaN bound on an integer column, which was refused; a NaN bound is a missing bound.
 - Join on an integer key when the right side holds both 0 and -1, or 0 and the largest unsigned value, which ended the process.
 - Fix lost events in `CoroutineEventLog` when a worker goes idle often and nobody reads the log in between.
+- Print the reason and a stack trace when misuse of a coroutine ends the process, also when the log level hides errors.
 
 ## [0.1.0] - 2026-12-22
 

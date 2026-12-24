@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/detail/channel_queue.h>
 #include <dftracer/utils/coro/detail/resumption_helper.h>
@@ -11,7 +10,6 @@
 #include <array>
 #include <coroutine>
 #include <cstddef>
-#include <cstdlib>
 
 namespace dftracer::utils::coro {
 
@@ -78,9 +76,7 @@ void post_resumption(Executor* executor, std::coroutine_handle<> handle) {
     }
     // Every task carries an executor, so reaching here is a bug. Dropping
     // the resume would strand the coroutine as a hang far from the cause.
-    DFTRACER_UTILS_LOG_ERROR(
-        "{}", "Coroutine resumption has no executor to resume through");
-    std::abort();
+    dstd::fatal("coro: a resumption has no executor to resume through");
 }
 
 namespace {
@@ -202,9 +198,7 @@ ParkOwnerScope::~ParkOwnerScope() {
 }
 
 void abort_zero_channel_capacity() {
-    DFTRACER_UTILS_LOG_ERROR(
-        "{}", "Channel capacity must be at least 1; use UnboundedChannel");
-    std::abort();
+    dstd::fatal("Channel capacity must be at least 1; use UnboundedChannel");
 }
 
 bool runs_on(Executor* home) noexcept {

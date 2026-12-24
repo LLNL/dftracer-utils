@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 
@@ -29,11 +28,6 @@ Table& table() {
     return *value;
 }
 
-[[noreturn]] void abort_with(StringView text) {
-    std::fwrite(text.data(), 1, text.size(), stderr);
-    std::abort();
-}
-
 void shutdown_noexcept() noexcept { shutdown(); }
 
 }  // namespace
@@ -48,14 +42,14 @@ void add_shutdown_hook(ShutdownStage stage, void (*hook)() noexcept) {
         // first whichever `atexit` order the process ends with.
         memory::detail::add_exit_hook(&shutdown_noexcept);
         if (std::atexit(&shutdown_noexcept) != 0) {
-            abort_with("dftracer-utils shutdown: cannot register at exit\n");
+            fatal("shutdown: cannot register at exit");
         }
         t.armed = true;
     }
     const std::size_t index = static_cast<std::size_t>(stage);
     const std::size_t slot = t.count[index]++;
     if (slot >= HOOK_SLOTS) {
-        abort_with("dftracer-utils shutdown: too many shutdown hooks\n");
+        fatal("shutdown: too many shutdown hooks");
     }
     t.hooks[index][slot] = hook;
 }
