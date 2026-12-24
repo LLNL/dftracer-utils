@@ -169,3 +169,12 @@ def test_a_native_version_is_complete_only_with_every_platform_and_the_sdist():
     assert packaging.is_complete(files)
     for missing in files:
         assert not packaging.is_complete([name for name in files if name != missing])
+
+
+def test_a_linux_only_version_has_both_linux_wheels_and_nothing_else():
+    linux = ["n-1-py3-none-manylinux_2_28_x86_64.whl", "n-1-py3-none-manylinux_2_28_aarch64.whl"]
+    assert packaging.is_complete(linux, linux_only=True)
+    assert not packaging.is_complete(linux)
+    assert not packaging.is_complete(linux[:1], linux_only=True)
+    for extra in ("n-1.tar.gz", "n-1-py3-none-macosx_11_0_arm64.whl"):
+        assert not packaging.is_complete([*linux, extra], linux_only=True)
