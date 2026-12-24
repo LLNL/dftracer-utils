@@ -4859,6 +4859,18 @@ coro::CoroTask<void> for_slices(dstd::Vector<dstd::UniquePtr<Fold>>& slices,
     }
 }
 
+// Tells the caller of `plan` that the scan read a producer aggregate.
+void note_call_totals(const ViewPlan& plan,
+                      dstd::Span<const FoldEvent> events) {
+    if (!plan.saw_call_totals ||
+        plan.saw_call_totals->load(std::memory_order_relaxed))
+        return;
+    if (std::any_of(events.begin(), events.end(), [](const FoldEvent& ev) {
+            return ev.phase == RecordPhase::Aggregated;
+        }))
+        plan.saw_call_totals->store(true, std::memory_order_relaxed);
+}
+
 // One fuse worker: drains the shared unit queue, decodes each unit, and pushes
 // its batches into worker w's fold slices. Named (not a capturing-lambda
 // coroutine) to avoid the GCC 12/13 coroutine-frame miscompile on non-trivial
@@ -4956,6 +4968,7 @@ coro::CoroTask<dstd::Result<void>> fuse_worker(FuseWorkerCtx ctx,
             FoldBatch fb{dstd::Span<const FoldEvent>(b->fold_events),
                          ctx.units[i],
                          dstd::Span<const dstd::StringView>(b->events)};
+            note_call_totals(ctx.plan, fb.events);
             bus.clear();
             for (auto& s : slices) {
                 if (auto stepped = s->step(fb); !stepped) {

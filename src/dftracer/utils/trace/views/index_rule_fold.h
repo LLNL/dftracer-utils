@@ -19,13 +19,8 @@ namespace dftracer::utils::trace::views::detail {
 class IndexRuleFold : public UnitlessFold {
    public:
     /// Folds every event of `plan` by the rules of the index fold, in the ids
-    /// of `scan_intern`. nullptr when the plan stays on the frame path; the
-    /// error is that of an index that cannot be read.
-    static dstd::Result<dstd::UniquePtr<IndexRuleFold>> make(
-        const ViewPlan& plan, dftracer::utils::dstd::StringIntern& scan_intern,
-        bool apply_query);
-
-    /// As above, with the query `trace_fold_query(plan)` returned.
+    /// of `scan_intern`. `query` is what @ref trace_fold_query or @ref
+    /// scan_rules returned for the plan.
     static dstd::Result<dstd::UniquePtr<IndexRuleFold>> make(
         const ViewPlan& plan, AggQuery query,
         dftracer::utils::dstd::StringIntern& scan_intern, bool apply_query);
@@ -80,6 +75,11 @@ class IndexRuleFold : public UnitlessFold {
     duql::ValueMap qmap_;
     dstd::String qkeys_;
 };
+
+/// Scans the events that the filter and the time range of `plan` keep and folds
+/// them by `query`, the index rules that @ref scan_rules returned.
+coro::CoroTask<dstd::Result<dftracer::utils::dataframe::AggStatePtr>>
+rule_scan_collect(const ViewPlan& plan, AggQuery query);
 
 }  // namespace dftracer::utils::trace::views::detail
 

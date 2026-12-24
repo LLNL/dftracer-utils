@@ -74,7 +74,7 @@ An index record scan groups, buckets, aggregates, and collects data in a single 
              .agg(...)                 # the metrics to compute
              .collect_index_records()  # -> IndexRecords of frames, Arrow-ready
    )
-   frame = records.aggregated.to_pandas()
+   frame = records.regular.to_pandas()  # complete calls and producer aggregates
 
 Because results are already columnar and Arrow-compatible, converting to pandas copies no data.
 In C++, the same execution path returns a ``dataframe::DataFrame``, and ``dataframe::to_arrow`` exports it.

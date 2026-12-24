@@ -46,6 +46,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Count the calls of DFTracer's `ph=3` aggregate records and take their durations, sizes and offsets from the stored totals.
+  The index and scans with a filter, a time range or a time bucket give the same answer.
+  Index rollups combine these records with complete events and keep profile counters separate.
+  Metrics that need each value, such as `std` and percentiles, are null for a group with such totals.
+  An aggregation or a rollup built by an earlier version is not used, and `ensure()` rebuilds the aggregation.
+- Fix a crash in `merge_partials` when one partial came from an index or a rollup and another from a scan with a number as a group key.
+- Keep the value of a kept group key that is a number, such as `AggregationConfig(group_keys=["epoch"])`, where the index gave one group with an empty key.
 - Put all source files in the source package, so pip can build it on a platform with no wheel.
   Earlier source packages lack some of them.
 - Fix a hang when one Python thread opens, merges or drops an index or a store, or runs `explain analyze`, while an index build on another thread reports progress.

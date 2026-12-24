@@ -31,6 +31,7 @@ constexpr std::uint8_t KNOWN_FLAGS = 31;
 
 constexpr std::uint8_t STAT_DOMAIN_MASK = 3;
 constexpr std::uint8_t STAT_MOMENTS = 4;
+constexpr std::uint8_t STAT_NO_SPREAD = 8;
 
 // Every element takes at least one byte, so a count above the bytes left is
 // malformed. Checking it first keeps a reserve small.
@@ -61,7 +62,8 @@ void put_stat(dstd::Vector<std::uint8_t>& buf, const FieldStat& s) {
     const bool moments = s.shift != 0.0 || s.cmean != 0.0 || s.cm2 != 0.0 ||
                          s.cm3 != 0.0 || s.cm4 != 0.0;
     buf.push_back(static_cast<std::uint8_t>(
-        static_cast<std::uint8_t>(s.domain) | (moments ? STAT_MOMENTS : 0)));
+        static_cast<std::uint8_t>(s.domain) | (moments ? STAT_MOMENTS : 0) |
+        (s.no_spread ? STAT_NO_SPREAD : 0)));
     dstd::append_varint(buf, s.n);
     dstd::append_f64_le(buf, s.sum);
     if (s.domain == FieldStatDomain::F64) {
@@ -85,13 +87,15 @@ void put_stat(dstd::Vector<std::uint8_t>& buf, const FieldStat& s) {
 
 bool get_stat(dstd::LeReader& r, FieldStat& s) {
     std::uint8_t b = 0;
-    if (!r.u8(b) || (b & ~(STAT_DOMAIN_MASK | STAT_MOMENTS)) != 0) {
+    if (!r.u8(b) ||
+        (b & ~(STAT_DOMAIN_MASK | STAT_MOMENTS | STAT_NO_SPREAD)) != 0) {
         return false;
     }
     const std::uint8_t domain = b & STAT_DOMAIN_MASK;
     if (domain > static_cast<std::uint8_t>(FieldStatDomain::F64)) return false;
     s = FieldStat{};
     s.domain = static_cast<FieldStatDomain>(domain);
+    s.no_spread = (b & STAT_NO_SPREAD) != 0;
     if (!dstd::read_varint(r, s.n) || !r.f64(s.sum)) return false;
     if (s.domain == FieldStatDomain::F64) {
         if (!r.f64(s.min) || !r.f64(s.max)) return false;

@@ -5,6 +5,7 @@ raw scan, and name, percentile, skew and group-key resolution."""
 
 import dataclasses
 import gzip
+import itertools
 import subprocess
 import sys
 
@@ -239,8 +240,341 @@ def test_collect_index_records_one_pass_returns_all_record_families(tmp_path):
         isinstance(frame, dftu_utils.DataFrame)
         for frame in (res.regular, res.aggregated, res.counters)
     )
+    assert not res.has_producer_aggregates
     with pytest.raises(dataclasses.FrozenInstanceError):
         res.regular = res.counters  # type: ignore[misc]
+
+
+def test_index_rollup_combines_complete_and_aggregated_calls(tmp_path):
+    from dftracer.utils.index import AggregationConfig, Indexer
+    from dftracer.utils.trace import TraceViewer
+
+    trace = str(tmp_path / "mixed.pfw.gz")
+    with gzip.open(trace, "wt") as output:
+        output.write(
+            '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,"args":{"ret":3}}\n'
+            '{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,'
+            '"args":{"dft_cnt":2,"dur_sum":30,"dur_min":10,"dur_max":20,'
+            '"ret_sum":14,"ret_min":6,"ret_max":8}}\n'
+            '{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,'
+            '"args":{"dft_cnt":1,"dur":7,"ret":4,"count":99}}\n'
+            '{"ph":2,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,'
+            '"args":{"dftu_cnt":40,"dur_sum":300,"ret_sum":140}}\n'
+        )
+    index = str(tmp_path / "idx")
+    with Indexer(
+        files=[trace], index_dir=index, aggregation_config=AggregationConfig(time_interval_ms=1)
+    ) as ix:
+        ix.ensure()
+
+    viewer = TraceViewer(trace, index_dir=index)
+    records = (
+        viewer.group_by("name")
+        .time_bucket(1000)
+        .agg("count", "sum:dur", "sum:size", "min:size", "max:size")
+        .collect_index_records()
+    )
+    assert records.regular["count"].to_list() == [4]
+    assert records.has_producer_aggregates
+    assert records.regular["sum_dur"].to_list() == [42]
+    assert records.regular["sum_size"].to_list() == [21]
+    assert records.regular["min_size"].to_list() == [3]
+    assert records.regular["max_size"].to_list() == [8]
+    assert records.aggregated["count"].to_list() == [40]
+    assert records.aggregated["sum_size"].to_list() == [140]
+
+    raw = viewer.phase("aggregated").collect_index_records()
+    assert raw.has_producer_aggregates
+    assert raw.aggregated.num_rows == 2
+
+
+_MIXED_READS = (
+    # One complete call, an aggregate of two calls and an aggregate of one call.
+    '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,"args":{"ret":3}}\n'
+    '{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,'
+    '"args":{"dft_cnt":2,"dur_sum":30,"dur_min":10,"dur_max":20,'
+    '"ret_sum":14,"ret_min":6,"ret_max":8}}\n'
+    '{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,'
+    '"args":{"dft_cnt":1,"dur":7,"ret":4}}\n'
+)
+
+
+def _mixed_viewer(tmp_path, text=_MIXED_READS, *, indexed=True):
+    from dftracer.utils.index import AggregationConfig, Indexer
+    from dftracer.utils.trace import TraceViewer
+
+    trace = str(tmp_path / "mixed.pfw.gz")
+    with gzip.open(trace, "wt") as output:
+        output.write(text)
+    index = str(tmp_path / "idx")
+    if indexed:
+        config = AggregationConfig(time_interval_ms=1)
+        with Indexer(files=[trace], index_dir=index, aggregation_config=config) as ix:
+            ix.ensure()
+    return TraceViewer(trace, index_dir=index)
+
+
+_NARROWED = {
+    "all": lambda v: v,
+    "ts_filter": lambda v: v.filter("ts >= 0"),
+    "ts_and_cat_filter": lambda v: v.filter('ts >= 0 and cat == "POSIX"'),
+    "arg_filter": lambda v: v.filter("ts >= 0 or args.nope == 1"),
+    "time_range": lambda v: v.time_range(0, 5000),
+    "time_bucket": lambda v: v.time_bucket(1000),
+    "time_bucket_filter": lambda v: v.filter("ts >= 0").time_bucket(1000),
+}
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "first_touch"])
+@pytest.mark.parametrize("narrow", _NARROWED.values(), ids=_NARROWED.keys())
+def test_producer_aggregates_count_the_same_on_every_path(tmp_path, narrow, indexed):
+    """The index, a filtered scan, a window and a bucket give one answer."""
+    viewer = narrow(_mixed_viewer(tmp_path, indexed=indexed).group_by("name"))
+    frame = viewer.agg("count", "sum:dur", "sum:size", "min:dur", "max:dur", "mean:size").collect()
+    assert frame["count"].to_list() == [4]
+    assert frame["sum_dur"].to_list() == [42]
+    assert frame["sum_size"].to_list() == [21]
+    assert frame["min_dur"].to_list() == [5]
+    assert frame["max_dur"].to_list() == [20]
+    assert frame["mean_size"].to_list() == [21 / 4]
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "first_touch"])
+@pytest.mark.parametrize("narrow", _NARROWED.values(), ids=_NARROWED.keys())
+def test_events_phase_leaves_producer_aggregates_out(tmp_path, narrow, indexed):
+    viewer = _mixed_viewer(tmp_path, indexed=indexed).phase("events").group_by("name")
+    frame = narrow(viewer).agg("count", "sum:dur", "std:dur", "p50:dur").collect()
+    assert frame["count"].to_list() == [1]
+    assert frame["sum_dur"].to_list() == [5]
+    assert frame["p50_dur"].to_list() == pytest.approx([5], rel=0.02)
+
+
+def test_filtered_scan_drops_the_producer_aggregates_it_should(tmp_path):
+    late = _MIXED_READS.replace('"ts":1000', '"ts":9000')
+    viewer = _mixed_viewer(tmp_path, _MIXED_READS + late).group_by("name").agg("count", "sum:dur")
+    assert viewer.filter("ts < 5000").collect()["count"].to_list() == [4]
+    assert viewer.time_range(5000, 10000).collect()["sum_dur"].to_list() == [42]
+    buckets = viewer.time_bucket(1000).sort("time_bucket").collect()
+    assert buckets["time_bucket"].to_list() == ["1000", "9000"]
+    assert buckets["count"].to_list() == [4, 4]
+
+
+def test_plain_metric_of_a_producer_aggregate_is_one_value(tmp_path):
+    """DFTracer writes `ret`, not `ret_sum`, when one call of the record had it."""
+    viewer = _mixed_viewer(
+        tmp_path,
+        '{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,'
+        '"args":{"dft_cnt":4,"dur_sum":9,"ret":8,"offset":9007199254740993}}\n',
+    )
+    frame = viewer.group_by("name").agg("count", "mean:size", "max:offset").collect()
+    assert frame["count"].to_list() == [4]
+    assert frame["mean_size"].to_list() == [8]
+    # 2**53 + 1, which a double rounds.
+    assert frame["max_offset"].to_list() == [9007199254740993]
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "first_touch"])
+@pytest.mark.parametrize("narrow", _NARROWED.values(), ids=_NARROWED.keys())
+def test_spread_of_producer_aggregates_is_null(tmp_path, narrow, indexed):
+    """Totals hold no single values, so a group with one has no spread. A group
+    of complete calls keeps its own."""
+    calls = "".join(
+        '{"ph":1,"name":"write","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":%d,"args":{"ret":3}}\n'
+        % dur
+        for dur in (5, 10, 20, 7)
+    )
+    metrics = ("std:dur", "var:dur", "sumsq:dur", "skew:dur", "kurt:dur", "p50:dur", "hist:dur")
+    viewer = _mixed_viewer(tmp_path, _MIXED_READS + calls, indexed=indexed)
+    frame = narrow(viewer.group_by("name")).agg("mean:dur", *metrics).collect()
+    rows = {row["name"]: row for row in frame.to_arrow().to_pylist()}
+    spread = [k for k in rows["read"] if k not in ("name", "mean_dur", "time_bucket")]
+    assert len(spread) == len(metrics)
+    assert rows["read"]["mean_dur"] == 42 / 4
+    assert [rows["read"][k] for k in spread] == [None] * len(spread)
+    assert rows["write"]["std_dur"] == pytest.approx(6.658328, abs=1e-6)
+    assert all(rows["write"][k] is not None for k in spread)
+
+
+def test_partials_of_calls_and_of_producer_aggregates_merge(tmp_path):
+    """A shard of complete calls folds frames and one with totals folds by the
+    index rules, so the merge meets both forms of the group keys."""
+    calls, totals = tmp_path / "calls", tmp_path / "totals"
+    calls.mkdir()
+    totals.mkdir()
+    complete = '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5}\n'
+
+    def query(viewer):
+        viewer = viewer.filter("ts >= 0").group_by("name", "pid").time_bucket(1000)
+        return viewer.agg("count", "sum:dur", "std:dur")
+
+    shards = [query(_mixed_viewer(calls, complete)), query(_mixed_viewer(totals))]
+    blobs = [shard.aggregate_partial().collect() for shard in shards]
+    for order in (blobs, blobs[::-1]):
+        merged = shards[0].merge_partials(order)
+        assert merged["time_bucket"].to_list() == ["1000"]
+        assert merged["pid"].to_list() == ["1"]
+        assert merged["count"].to_list() == [5]
+        assert merged["sum_dur"].to_list() == [47]
+        assert merged["std_dur"].to_list() == [None]
+
+
+def _shards(tmp_path, texts):
+    viewers = []
+    for i, text in enumerate(texts):
+        (tmp_path / str(i)).mkdir()
+        viewers.append(_mixed_viewer(tmp_path / str(i), text))
+    return viewers
+
+
+def test_three_partials_of_calls_and_totals_merge_in_any_order(tmp_path):
+    """The key stays plain text after the first merge."""
+    call = '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5}\n'
+    totals = _MIXED_READS.splitlines(keepends=True)[1]
+    shards = [
+        v.filter("ts >= 0").group_by("name", "pid").time_bucket(1000).agg("count", "sum:dur")
+        for v in _shards(tmp_path, [totals, call, call])
+    ]
+    blobs = [shard.aggregate_partial().collect() for shard in shards]
+    for order in itertools.permutations(range(3)):
+        merged = shards[0].merge_partials([blobs[i] for i in order])
+        assert merged["time_bucket"].to_list() == ["1000"], order
+        assert merged["pid"].to_list() == ["1"], order
+        assert merged["count"].to_list() == [4], order
+        assert merged["sum_dur"].to_list() == [40], order
+
+
+def test_lost_spread_survives_a_group_with_no_value(tmp_path):
+    """An open has no size, which turns the size column into floats."""
+    totals = _MIXED_READS.splitlines(keepends=True)[1]
+    calls = (
+        '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,"args":{"ret":8}}\n'
+        '{"ph":1,"name":"open","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5}\n'
+    )
+    shards = [
+        v.group_by("name").agg("mean:size", "std:size", "skew:size", "p50:size", "hist:size")
+        for v in _shards(tmp_path, [totals, calls])
+    ]
+    blobs = [shard.aggregate_partial().collect() for shard in shards]
+    for order in (blobs, blobs[::-1]):
+        merged = shards[0].merge_partials(order).to_arrow().to_pylist()
+        read = next(row for row in merged if row["name"] == "read")
+        assert read["mean_size"] == pytest.approx(22 / 3)
+        spread = [k for k in read if k not in ("name", "mean_size")]
+        assert len(spread) == 4
+        assert [read[k] for k in spread] == [None] * 4
+
+
+def test_lost_spread_survives_a_counter_in_the_group(tmp_path):
+    counter = (
+        '{"ph":"C","name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,'
+        '"args":{"count":2,"dur_sum":10,"dur_min":4,"dur_max":6}}\n'
+    )
+    viewer = _mixed_viewer(tmp_path, _MIXED_READS + counter).group_by("name")
+    frame = viewer.agg("mean:dur", "std:dur", "p50:dur", "hist:dur").collect()
+    row = frame.to_arrow().to_pylist()[0]
+    assert row["mean_dur"] == pytest.approx(52 / 6)
+    assert [v for k, v in row.items() if k not in ("name", "mean_dur")] == [None] * 3
+
+
+@pytest.mark.parametrize("narrow", ["ts_filter", "time_range"])
+def test_calls_with_no_index_keep_their_frame_values(tmp_path, narrow):
+    """Only a scan that meets a producer aggregate folds by the index rules,
+    which read a failed call as size 0."""
+    calls = "".join(
+        '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,'
+        '"args":{"ret":%d,"offset":%d}}\n' % values
+        for values in ((-1, -4), (8, 16))
+    )
+    viewer = _mixed_viewer(tmp_path, calls, indexed=False).group_by("name")
+    query = _NARROWED[narrow](viewer).agg("count", "mean:size", "min:offset")
+    with viewer.session() as session:
+        in_session = session.collect(query)
+    for frame in (query.collect(), in_session.result()):
+        assert frame["count"].to_list() == [2]
+        assert frame["mean_size"].to_list() == [8]
+        assert frame["min_offset"].to_list() == [-4]
+
+
+def test_session_queries_decide_on_the_records_they_keep(tmp_path):
+    """A producer aggregate that one query of a session drops does not change
+    its answer."""
+    text = (
+        '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,"args":{"ret":-1}}\n'
+        '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,"args":{"ret":8}}\n'
+        '{"ph":3,"name":"write","cat":"POSIX","pid":1,"tid":1,"ts":1000,'
+        '"args":{"dft_cnt":2,"dur_sum":30,"ret_sum":14}}\n'
+    )
+    viewer = _mixed_viewer(tmp_path, text, indexed=False).time_range(0, 5000)
+    queries = {
+        name: viewer.filter(f'name == "{name}"').group_by("name").agg("count", "mean:size")
+        for name in ("read", "write")
+    }
+    queries["both"] = viewer.group_by("cat").agg("count", "mean:size")
+    with viewer.session() as session:
+        together = {name: session.collect(query) for name, query in queries.items()}
+    for name, want in (("read", (2, 8)), ("write", (2, 7)), ("both", (4, 5.5))):
+        for frame in (together[name].result(), queries[name].collect()):
+            assert (frame["count"].to_list(), frame["mean_size"].to_list()) == (
+                [want[0]],
+                [want[1]],
+            )
+
+
+@pytest.mark.parametrize("narrow", ["ts_filter", "time_range", "time_bucket_filter"])
+def test_totals_with_no_index_count_in_a_session_and_a_rollup(tmp_path, narrow):
+    viewer = _NARROWED[narrow](_mixed_viewer(tmp_path, indexed=False).group_by("name"))
+    query = viewer.agg("count", "sum:dur")
+    with viewer.session() as session:
+        in_session = session.collect(query)
+    query.materialize()
+    for frame in (in_session.result(), query.collect()):
+        assert frame["count"].to_list() == [4]
+        assert frame["sum_dur"].to_list() == [42]
+
+
+@pytest.mark.parametrize("narrow", ["all", "ts_filter", "time_range"])
+def test_kept_number_key_keeps_its_value(tmp_path, narrow):
+    from dftracer.utils.index import AggregationConfig, Indexer
+
+    text = "".join(
+        '{"ph":%d,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,'
+        '"args":{"epoch":%s,"dft_cnt":%d,"dur_sum":%d}}\n' % row
+        for row in ((3, "1", 2, 30), (3, "2", 3, 50), (3, "2.5", 1, 7), (3, '"x"', 4, 9))
+    )
+    viewer = _mixed_viewer(tmp_path, text, indexed=False)
+    config = AggregationConfig(time_interval_ms=1, group_keys=["epoch"])
+    with Indexer(
+        files=[str(tmp_path / "mixed.pfw.gz")],
+        index_dir=str(tmp_path / "idx"),
+        aggregation_config=config,
+    ) as ix:
+        ix.ensure()
+    frame = _NARROWED[narrow](viewer).group_by("arg:epoch").agg("count", "sum:dur").collect()
+    rows = {row[0]: row[1:] for row in zip(*(frame[c].to_list() for c in frame.columns))}
+    assert rows == {"1": (2, 30), "2": (3, 50), "2.5": (1, 7), "x": (4, 9)}
+
+
+@pytest.mark.parametrize(
+    "metric", ["count:dur", "mean:ts", "p50:offset", "sum:args.dur_sum", "argmax:name:dur"]
+)
+def test_a_metric_of_frames_puts_the_whole_query_on_frames(tmp_path, metric):
+    """docs/source/guides/analysis/aggregation-rules.rst lists these."""
+    totals = _MIXED_READS.splitlines(keepends=True)[1]
+    viewer = _mixed_viewer(tmp_path, totals).group_by("name")
+    alone = viewer.agg("count", "sum:dur").collect()
+    assert (alone["count"].to_list(), alone["sum_dur"].to_list()) == ([2], [30])
+    beside = viewer.agg("sum:dur", metric).collect()
+    assert beside["sum_dur"].to_list() == [0]
+
+
+def test_rollup_of_producer_aggregates_serves_a_coarser_bucket(tmp_path):
+    later = _MIXED_READS.replace('"ts":1000', '"ts":1500')
+    viewer = _mixed_viewer(tmp_path, _MIXED_READS + later).group_by("name").agg("count", "sum:dur")
+    viewer.time_bucket(500).materialize()
+    coarse = viewer.time_bucket(1000).collect()
+    assert coarse["time_bucket"].to_list() == ["1000"]
+    assert coarse["count"].to_list() == [8]
+    assert coarse["sum_dur"].to_list() == [84]
 
 
 def test_collect_index_records_cat_filter_matches_collect(tmp_path):

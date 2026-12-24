@@ -126,8 +126,7 @@ dataframe::DataFrame tier_only(const views::detail::scan::ScanPlan& p) {
 
 // Whether the chunk partials answer the events and profiles of `p`.
 bool index_records_serve(const views::detail::scan::ScanPlan& p,
-                         dataframe::DataFrame& regular,
-                         dataframe::DataFrame& profiles) {
+                         IndexRecords& records) {
     views::detail::ensure_schema(*p);
     Runtime rt;
     bool served = false;
@@ -136,7 +135,7 @@ bool index_records_serve(const views::detail::scan::ScanPlan& p,
         coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
             served = dftu_utils_test::ok(
                 co_await views::detail::partials_collect_index_records(
-                    *p, regular, profiles));
+                    *p, records));
         }))));
     return served;
 }
@@ -725,15 +724,15 @@ fields:
         // re-read of the traces can split, and a path plan reads none.
         const auto bucketed =
             views::detail::scan::time_bucket(plan(b, keys, aggs), 1000000);
-        dataframe::DataFrame regular, profiles;
-        REQUIRE(index_records_serve(bucketed, regular, profiles));
-        CHECK(regular.num_rows() == 16);
-        same_frame(regular, full_scan_frame(bucketed),
+        IndexRecords records;
+        REQUIRE(index_records_serve(bucketed, records));
+        CHECK(records.regular.num_rows() == 16);
+        CHECK_FALSE(records.has_producer_aggregates);
+        same_frame(records.regular, full_scan_frame(bucketed),
                    {"time_bucket", "name", "pid", "tid"});
-        dataframe::DataFrame cut_regular, cut_profiles;
+        IndexRecords cut;
         CHECK_FALSE(index_records_serve(
-            views::detail::scan::time_bucket(plan(b, keys, aggs), 2000),
-            cut_regular, cut_profiles));
+            views::detail::scan::time_bucket(plan(b, keys, aggs), 2000), cut));
 
         // A field with no exact tier copy scans: cat is no role, the loose
         // schema's duration is a float and its entity optional.

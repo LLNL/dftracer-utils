@@ -1,4 +1,4 @@
-:description: The rules behind trace aggregation: field name lookup, rank lookup, distinct values, wildcard reductions, pre-aggregated records, occupancy clipping and many groups.
+:description: The rules behind trace aggregation: field name lookup, rank lookup, distinct values, wildcard reductions, producer aggregates, pre-aggregated records, occupancy clipping and many groups.
 
 Aggregation rules and edge cases
 ================================
@@ -115,6 +115,43 @@ Percentiles per arg come from ``agg_numeric_args("p90")`` or ``pct:<field>:<q>``
 They also collect one sketch per arg.
 ``argmax`` and ``hist`` need a named field.
 
+Producer aggregates
+-------------------
+
+DFTracer can write one ``ph: 3`` record for several calls.
+Its ``dft_cnt`` arg is the number of calls.
+A trace aggregation counts the record as that many calls and takes the duration, size and offset statistics from its args.
+
+* ``dur_sum``, ``dur_min`` and ``dur_max`` are the totals of all the calls. The same holds for ``ret`` and ``offset``.
+* A plain ``dur``, ``ret`` or ``offset`` is the value of the one call that had it. So a record with ``dft_cnt`` 4 and ``ret`` 8 has one size, and its mean size is 8.
+
+The totals do not hold the value of each call.
+So ``std``, ``var``, ``sumsq``, ``skew``, ``kurt``, percentiles and ``hist`` are null for a group with a record of totals.
+``count``, ``sum``, ``mean``, ``min`` and ``max`` stay exact.
+
+The answer is the same from the index, from a scan with a filter or a time range, and with a time bucket.
+These aggregations run on frames, where a producer aggregate is one row and only its plain args have a value:
+
+* A time bucket with an origin or a time scale.
+* A time scale with no bucket, when a metric reads ``ts``, ``dur`` or ``te``.
+* ``count:<field>``, such as ``count:dur``.
+* Any metric of ``ts`` except ``min`` and ``max``, such as ``mean:ts``, and any metric of ``te`` except ``max``.
+* A percentile, ``hist``, ``skew`` or ``kurt`` of a field other than ``dur`` and ``size``, such as ``p50:offset``.
+* A metric of another arg, such as ``sum:args.<name>``.
+* ``argmax``, set unions, occupancy metrics, computed columns and aggregations over all numeric args.
+* A group key that the index build did not keep.
+
+One such metric puts the whole query on frames, so the other metrics of the query change too.
+For one record with ``dft_cnt`` 2 and ``dur_sum`` 30, ``sum:dur`` alone is 30.
+Next to ``count:dur`` it is 0, because the row has no plain ``dur``.
+Run such a metric in a query of its own.
+
+An index takes the size of a failed call, whose ``ret`` is negative, and a negative ``offset`` as 0.
+A frame leaves that size out and keeps the offset.
+So a merge of shards can differ from one scan of all the files when only some shards hold producer aggregates and others hold failed calls.
+
+``phase("events")`` selects only the complete calls and ``phase("aggregated")`` only the producer aggregates, one row each.
+
 Pre-aggregated counter records
 ------------------------------
 
@@ -128,7 +165,7 @@ These trace aggregations still run on frames, so a pre-aggregated record is one 
 
 * Percentiles and histograms.
 * A plan that decodes its records by path.
-* A time bucket on a plan with no schema.
+* A time bucket with an origin or a time scale.
 * A group key on an arg that the index build did not keep.
 
 Each other aggregation with no filter gives the same answer in each of these cases.

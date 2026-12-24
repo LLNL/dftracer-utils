@@ -293,6 +293,12 @@ void agg_seed_begin(AggState& st, std::size_t nkeys) {
     st.key_is_bytes.assign(nkeys, 1);
     st.key_domain.assign(nkeys, FieldStatDomain::I64);
     st.key_type.assign(nkeys, TypeId::Int64);
+    st.key_json.assign(nkeys, 0);
+    st.key_time_unit.assign(nkeys, TimeUnit::Micro);
+    st.key_timezone.assign(nkeys, dstd::String());
+    st.key_byte_width.assign(nkeys, 0);
+    st.key_decimal_precision.assign(nkeys, 0);
+    st.key_decimal_scale.assign(nkeys, 0);
     st.clear_keys();
     st.field_domain.assign(st.nf, FieldStatDomain::F64);
     st.field_is_str.assign(st.nf, 0);

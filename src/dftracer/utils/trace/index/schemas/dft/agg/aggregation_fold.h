@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
+#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/event.h>
@@ -84,6 +85,26 @@ class PodAccessor {
             if (const auto* id = std::get_if<std::uint32_t>(v))
                 return resolve(*id);
         return {};
+    }
+
+    /// Appends the value of arg `k` as a group key shows it: a text as it is
+    /// and a number as its text. Nothing when the event has no such arg.
+    void append_arg(dstd::StringView k, dstd::String& out) const {
+        if (k == "hhash" || k == "fhash") {
+            out.append(arg_string(k));
+            return;
+        }
+        const auto* v = find(k);
+        if (v == nullptr) return;
+        if (const auto* id = std::get_if<std::uint32_t>(v)) {
+            out.append(resolve(*id));
+        } else if (const auto* d = std::get_if<double>(v)) {
+            out.append(dstd::double_text(*d));
+        } else if (const auto* i = std::get_if<std::int64_t>(v)) {
+            out.append(dstd::to_string(*i));
+        } else {
+            out.append(dstd::to_string(std::get<std::uint64_t>(*v)));
+        }
     }
 
     void metric_args(MetricArgs& m) const {

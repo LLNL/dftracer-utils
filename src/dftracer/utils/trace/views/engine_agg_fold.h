@@ -98,8 +98,12 @@ class EngineAggFold : public UnitlessFold {
                 if (phase_target_ != RecordPhase::Unknown &&
                     ev.phase != phase_target_)
                     return false;
-                return !apply_query_ ||
-                       pod_matches(*plan_->query, ev, *intern_, qmap_, qkeys_);
+                if (apply_query_ &&
+                    !pod_matches(*plan_->query, ev, *intern_, qmap_, qkeys_))
+                    return false;
+                if (ev.phase == RecordPhase::Aggregated)
+                    saw_call_totals_ = true;
+                return true;
             });
         if (keep.empty()) return {};
         auto f = build_agg_input_frame(keep, *intern_, spec_, resolver_.get());
@@ -115,6 +119,7 @@ class EngineAggFold : public UnitlessFold {
 
     dstd::Result<void> merge(Fold& other) override {
         auto& o = static_cast<EngineAggFold&>(other);
+        saw_call_totals_ = saw_call_totals_ || o.saw_call_totals_;
         if (!ordered_) {
             dftracer::utils::dataframe::agg_merge(*state_, *o.state_);
             return {};
@@ -129,6 +134,9 @@ class EngineAggFold : public UnitlessFold {
         settle();
         co_return true;
     }
+
+    /// Whether the fold took a producer aggregate (ph 3) as one row.
+    bool saw_call_totals() const { return saw_call_totals_; }
 
     /// The merged partial; the caller finalizes, serializes, or merges it.
     dftracer::utils::dataframe::AggState& state() {
@@ -212,6 +220,7 @@ class EngineAggFold : public UnitlessFold {
     RecordPhase phase_target_;
     bool keep_metadata_;
     bool apply_query_ = false;
+    bool saw_call_totals_ = false;
     dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
         resolver_;
     bool numbered_ = false;

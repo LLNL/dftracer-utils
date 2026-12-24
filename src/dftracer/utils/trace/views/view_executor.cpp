@@ -1191,15 +1191,23 @@ coro::CoroTask<dstd::Result<bool>> try_collect_bootstrap(
             }
         }
     }
+    // The rescan reads the metadata of the files, which waits for the lock.
+    stores.building.clear();
     // The index now carries the row sets; a normal engine scan resolves
     // the transformed key correctly. Reset the resolver the per-file folds
     // cached before they existed so the re-scan rebuilds it from the fresh
     // index.
-    if (resolved_transform) {
-        // The rescan reads the metadata of the files, which waits for the lock.
-        stores.building.clear();
-        ViewPlan rescan = plan;
-        rescan.resolver.reset();
+    ViewPlan rescan = plan;
+    rescan.resolver.reset();
+    bool needs_rescan = resolved_transform;
+    if (!needs_rescan && !run.rule_query) {
+        // The pass folded frames and the index now lists the args, so it
+        // tells whether the files hold records of several calls.
+        const auto rules = scan_rules(rescan);
+        if (!rules) co_return rules.error();
+        needs_rescan = rules->query.has_value();
+    }
+    if (needs_rescan) {
         auto rebuilt = co_await build_engine_agg_state(rescan);
         if (!rebuilt) co_return rebuilt.error();
         merged = std::move(*rebuilt);
@@ -1439,8 +1447,7 @@ coro::CoroTask<dstd::Result<IndexRecords>> run_collect_index_records(
     IndexRecords out;
     dstd::String why;
     const auto from_partials = co_await partials_collect_index_records(
-        plan, out.regular, out.aggregated, shard_begin, shard_end, progress,
-        &why);
+        plan, out, shard_begin, shard_end, progress, &why);
     if (!from_partials.has_value()) co_return from_partials.error();
     if (*from_partials) {
         const auto from_columns = system_collect(
@@ -1470,6 +1477,7 @@ coro::CoroTask<dstd::Result<IndexRecords>> run_collect_index_records(
     out.regular = fold.build_regular();
     out.aggregated = fold.build_aggregated();
     out.counters = fold.build_counters();
+    out.has_producer_aggregates = out.aggregated.num_rows() != 0;
     co_return out;
 }
 
@@ -2424,12 +2432,22 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
 
     dstd::Vector<dstd::UniquePtr<EngineAggFold>> aggs(agg_b.size());
     dstd::Vector<dstd::UniquePtr<IndexRuleFold>> rule_aggs(agg_b.size());
+    // The rules of a branch that folds frames unless it meets a record of
+    // several calls.
+    dstd::Vector<dstd::Optional<AggQuery>> undecided(agg_b.size());
     for (std::size_t i = 0; i < agg_b.size(); ++i) {
-        auto rule = IndexRuleFold::make(*agg_b[i]->agg_plan, intern,
-                                        agg_b[i]->apply_query);
-        if (!rule) co_return rule.error();
-        rule_aggs[i] = std::move(*rule);
-        if (rule_aggs[i]) continue;
+        auto rules = scan_rules(*agg_b[i]->agg_plan);
+        if (!rules) co_return rules.error();
+        if (rules->undecided) {
+            undecided[i] = std::move(rules->query);
+        } else if (rules->query) {
+            auto rule = IndexRuleFold::make(*agg_b[i]->agg_plan,
+                                            std::move(*rules->query), intern,
+                                            agg_b[i]->apply_query);
+            if (!rule) co_return rule.error();
+            rule_aggs[i] = std::move(*rule);
+            continue;
+        }
         auto spec = make_agg_input_spec(*agg_b[i]->agg_plan);
         if (!spec) co_return spec.error();
         aggs[i] = dstd::make_unique<EngineAggFold>(*agg_b[i]->agg_plan, intern,
@@ -2481,6 +2499,24 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     ExportStats stats = *fused_stats;
 
     if (raw_fold && raw_fold->failure()) co_return *raw_fold->failure();
+    // One more scan answers every branch that met such a record.
+    dstd::Vector<Fold*> reread;
+    for (std::size_t i = 0; i < agg_b.size(); ++i) {
+        if (!undecided[i] || !aggs[i]->saw_call_totals()) continue;
+        auto rule =
+            IndexRuleFold::make(*agg_b[i]->agg_plan, std::move(*undecided[i]),
+                                intern, agg_b[i]->apply_query);
+        if (!rule) co_return rule.error();
+        rule_aggs[i] = std::move(*rule);
+        aggs[i].reset();
+        reread.push_back(rule_aggs[i].get());
+    }
+    if (!reread.empty()) {
+        auto again =
+            execute(lower_fused_folds(scan_plan, avdef, reread), intern);
+        auto again_stats = co_await std::move(again);
+        if (!again_stats) co_return again_stats.error();
+    }
     for (std::size_t i = 0; i < agg_b.size(); ++i) {
         dataframe::AggState& branch_state =
             rule_aggs[i] ? rule_aggs[i]->state() : aggs[i]->state();

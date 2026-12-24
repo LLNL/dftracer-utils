@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_metrics.h>
 #include <doctest/doctest.h>
@@ -22,6 +23,7 @@ namespace agg_events {
 
 struct Ev {
     bool counter = false;
+    bool aggregated = false;
     dftracer::utils::dstd::String cat;
     dftracer::utils::dstd::String name;
     std::uint64_t pid = 0;
@@ -42,6 +44,7 @@ class Acc {
     bool has_phase() const { return true; }
     bool is_metadata() const { return false; }
     bool is_counter() const { return e_.counter; }
+    bool is_aggregated() const { return e_.aggregated; }
     bool is_profile() const { return e_.counter && e_.cat != "sys"; }
     bool is_system() const { return e_.counter && e_.cat == "sys"; }
     dftracer::utils::dstd::StringView name() const { return e_.name; }
@@ -59,6 +62,13 @@ class Acc {
         dftracer::utils::dstd::StringView k) const {
         return k == "fhash" ? dftracer::utils::dstd::StringView(e_.fhash)
                             : dftracer::utils::dstd::StringView{};
+    }
+    void append_arg(dftracer::utils::dstd::StringView k,
+                    dftracer::utils::dstd::String& out) const {
+        if (const auto* v = k == "fhash" ? nullptr : find(k))
+            out.append(dftracer::utils::dstd::to_string(*v));
+        else
+            out.append(arg_string(k));
     }
     void metric_args(
         dftracer::utils::trace::index::schemas::dft::agg::MetricArgs& m) const {

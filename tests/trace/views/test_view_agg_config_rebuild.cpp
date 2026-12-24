@@ -256,6 +256,41 @@ TEST_SUITE("ViewAggConfigRebuild") {
         unreadable_config_clears_nothing(stored);
     }
 
+    TEST_CASE("partials of other aggregation rules are not read") {
+        TestEnvironment env{10};
+        REQUIRE(env.is_valid());
+        const dstd::Vector<dstd::Path> gz = write_two_dirs(env);
+        trace::index::IndexerOptions o;
+        o.index_dir = env.dir() / "idx";
+        o.checkpoint_size = MEMBER_BYTES;
+        const dstd::Path root = index_two_dirs(gz, o);
+        const View view =
+            View::from_files(dstd::Vector<ViewFile>{{gz[0], root}})
+                .group_by({GroupKey::name()})
+                .agg({{AggOp::Count, "", "n"}});
+        const auto records = [&] {
+            return default_runtime().submit(view.collect_index_records()).get();
+        };
+        CHECK(dftu_utils_test::ok(records()).regular.num_rows() == 2);
+
+        // The files and the record agree on a hash that the settings do not
+        // give now, which is how an index of an earlier version looks.
+        {
+            auto index = dftu_utils_test::ok(trace::index::Index::open(root));
+            auto stored = trace::index::schemas::dft::agg::tier::make_config(
+                trace::index::schemas::dft::agg::standard_aggregation_config());
+            stored.compute_percentiles = !stored.compute_percentiles;
+            dftu_utils_test::ok(
+                trace::index::schemas::dft::agg::tier::write_config(index,
+                                                                    stored));
+        }
+        const auto refused = records();
+        REQUIRE(!refused.has_value());
+        CHECK(refused.error().message().find("other aggregation rules") !=
+              dstd::String::npos);
+        CHECK(counts_of({{gz[0], root}}) == expect(60, 20));
+    }
+
     TEST_CASE("an extra group key the record cannot hold is refused") {
         TestEnvironment env{10};
         REQUIRE(env.is_valid());

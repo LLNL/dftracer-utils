@@ -19,6 +19,7 @@
 #include <dftracer/utils/trace/index/cache/plan_inputs.h>
 #include <dftracer/utils/trace/index/cache/rollup_store.h>
 #include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
 #include <dftracer/utils/trace/views/view_plan.h>
@@ -159,6 +160,7 @@ void add_rest_fields(dstd::String& sig,
     // On-disk rollup format tag: a persisted rollup of another layout lands
     // under a different signature and is recomputed, never misread.
     add("accumfmt3");
+    add(trace::index::schemas::dft::agg::METRIC_RULES);
     for (const auto& s : plan.select) add(s);
 }
 

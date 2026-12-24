@@ -19,6 +19,7 @@
 #include <dftracer/utils/trace/index/store/types.h>
 #include <dftracer/utils/trace/views/view.h>
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -248,6 +249,10 @@ struct ViewPlan {
     /// Cooperative cancellation, polled by every terminal at its loop
     /// boundaries; empty = never cancelled.
     dstd::SharedPtr<dstd::Function<bool()>> cancelled;
+
+    /// Set by a scan that reads a producer aggregate (ph 3), which a frame
+    /// takes as one row. Null when the caller does not ask.
+    dstd::SharedPtr<std::atomic<bool>> saw_call_totals;
 
     /// Memoized fold schema (ensure_schema builds it once before the parallel
     /// fold; workers read it race-free). Mutable so a const plan can cache it;
