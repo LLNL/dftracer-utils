@@ -129,6 +129,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix lost events in `CoroutineEventLog` when a worker goes idle often and nobody reads the log in between.
 - Print the reason and a stack trace when misuse of a coroutine ends the process, also when the log level hides errors.
 - Fix a cancel that was lost when it came as a task began to wait, so the task waited its full time.
+- Fix `value_counts`, which took 8 bytes of extra memory per row when one value repeats a lot.
 
 ## [0.1.0] - 2026-12-22
 

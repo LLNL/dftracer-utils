@@ -34,6 +34,7 @@
 #include <dftracer/utils/dstd/hash/xxh3.h>        // string cell hashing
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -2786,21 +2787,41 @@ dstd::Result<DataFrame> value_counts(const Series& v) {
         }
     counts = std::move(kept);
     // Most frequent first, ties by first appearance: a stable counting sort
-    // of the distinct values by count, descending.
+    // of the distinct values by count, descending. The counts from `top` up
+    // share one bucket, so the buckets follow the distinct values, not the
+    // rows.
     const std::size_t distinct = counts.size();
     std::int64_t most = 0;
     for (std::int64_t c : counts) most = c > most ? c : most;
-    dstd::Vector<std::int64_t> start(static_cast<std::size_t>(most) + 2, 0);
+    const std::int64_t top =
+        std::min(most, 4 * static_cast<std::int64_t>(distinct));
+    dstd::Vector<std::int64_t> start(static_cast<std::size_t>(top) + 2, 0);
     for (std::int64_t c : counts)
-        ++start[static_cast<std::size_t>(most - c) + 1];
+        ++start[static_cast<std::size_t>(top - std::min(c, top)) + 1];
     for (std::size_t c = 1; c < start.size(); ++c) start[c] += start[c - 1];
     dstd::Vector<std::int64_t> ordered_first(distinct);
     dstd::Vector<std::int64_t> ordered_counts(distinct);
     for (std::size_t j = 0; j < distinct; ++j) {
         const auto at = static_cast<std::size_t>(
-            start[static_cast<std::size_t>(most - counts[j])]++);
+            start[static_cast<std::size_t>(top - std::min(counts[j], top))]++);
         ordered_first[at] = first_index[j];
         ordered_counts[at] = counts[j];
+    }
+    if (most > top) {
+        // start[0] is now the end of the shared bucket, which holds at most
+        // rows / top values.
+        dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> head(
+            static_cast<std::size_t>(start[0]));
+        for (std::size_t j = 0; j < head.size(); ++j)
+            head[j] = {ordered_counts[j], ordered_first[j]};
+        // The first row breaks a tie, so no sort that needs a buffer.
+        dstd::sort(head.begin(), head.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        for (std::size_t j = 0; j < head.size(); ++j) {
+            ordered_counts[j] = head[j].first;
+            ordered_first[j] = head[j].second;
+        }
     }
     DataFrame df;
     df.names.push_back(dstd::SharedString{"value"});
