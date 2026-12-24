@@ -58,7 +58,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      contents: read
       actions: read
+      checks: read
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -67,8 +69,14 @@ jobs:
       TITLE: Full CI fails on develop
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      - uses: actions/checkout@v7.0.1
       - name: Open, update or close the issue
         run: |
+          state=$(python3 scripts/ci/run_state.py "$GITHUB_RUN_ID" || echo unknown)
+          if [ "$RESULT" != success ] && [ "$state" = restart ]; then
+            echo "Some jobs got no machine, and restart.yml restarts them."
+            exit 0
+          fi
           issue=$(gh issue list --state open --limit 200 --json number,title \
             --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
           if [ "$RESULT" = success ]; then
@@ -82,6 +90,7 @@ jobs:
           {
             echo "Commit $GITHUB_SHA, result $RESULT: $RUN_URL"
             echo "Last green commit: $green"
+            if [ "$state" = linux-only ]; then echo "Only macOS jobs got no machine, so nothing ran on them."; fi
             echo
             gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
               --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "- [\(.name)](\(.html_url)): \(.conclusion)"'

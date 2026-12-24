@@ -1,4 +1,4 @@
-name: Upload Python Package
+name: Packages
 
 on:
   release:
@@ -10,6 +10,11 @@ on:
     branches: [develop]
   # From develop it publishes; from another branch it only builds.
   workflow_dispatch:
+    inputs:
+      linux-only:
+        description: Leave out macOS and the sdist, after a night that got no macOS machine.
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -26,6 +31,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
     outputs:
       publish: ${{ steps.check.outputs.publish }}
       version: ${{ steps.check.outputs.version }}
@@ -38,19 +44,29 @@ jobs:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          LINUX_ONLY: ${{ inputs.linux-only || false }}
         run: |
           publish=true
-          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
-            last=$(git describe --tags --abbrev=0 --match 'nightly-*' 2>/dev/null || true)
+          tags=(--match 'nightly-*')
+          linux_only=()
+          if [ "$LINUX_ONLY" = true ]; then
+            tags+=(--match 'linux-nightly-*')
+            linux_only=(--linux-only)
+          fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ] || [ "$LINUX_ONLY $GITHUB_REF" = "true refs/heads/develop" ]; then
+            last=$(git describe --tags --abbrev=0 "${tags[@]}" 2>/dev/null || true)
             if git describe --tags --exact-match --match 'v*' >/dev/null 2>&1; then
               echo "This commit is a release."
               publish=false
             elif [ -n "$last" ] && git diff --quiet "$last" HEAD -- CMakeLists.txt pyproject.toml cmake src include python web VERSION README.md LICENSE NOTICE THIRD-PARTY-NOTICES.md scripts/ci .github/actions/wheel-build; then
               echo "No shipped file changed since $last."
               publish=false
-            elif ! scripts/ci/full_ci_green.sh; then
-              echo "develop moved after the green run; the next night publishes it."
+            elif ! scripts/ci/full_ci_green.sh "${linux_only[@]}"; then
+              echo "No full CI run allows this commit, such as when develop moved; the next night publishes it."
               publish=false
+            elif [ -n "$(git tag --list "*nightly-$(scripts/ci/version.sh)")" ]; then
+              echo "::error::Another commit has this version."
+              exit 1
             fi
           elif [ "$GITHUB_EVENT_NAME" = release ] || [ "$GITHUB_REF" = refs/heads/develop ]; then
             if ! scripts/ci/full_ci_green.sh; then
@@ -62,8 +78,12 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          native=$(scripts/ci/version.sh native)
+          native=$(LINUX_ONLY=false scripts/ci/version.sh native)
           state=$(python3 scripts/ci/packaging.py published "$native")
+          if [ "$LINUX_ONLY" = true ] && [ "$state" = absent ]; then
+            native=$(scripts/ci/version.sh native)
+            state=$(python3 scripts/ci/packaging.py published "$native" --linux-only)
+          fi
           {
             echo "publish=$publish"
             echo "version=$(scripts/ci/version.sh)"
@@ -129,7 +149,7 @@ jobs:
 
   wheel-macos:
     needs: [check, web]
-    if: needs.check.outputs.publish == 'true'
+    if: ${{ needs.check.outputs.publish == 'true' && !inputs.linux-only }}
     permissions:
       contents: read
     uses: ./.github/workflows/wheel.yml
@@ -168,7 +188,7 @@ jobs:
 
   package-macos:
     needs: [check, web]
-    if: needs.check.outputs.publish == 'true'
+    if: ${{ needs.check.outputs.publish == 'true' && !inputs.linux-only }}
     permissions:
       contents: read
     uses: ./.github/workflows/package.yml
@@ -181,7 +201,7 @@ jobs:
   sdist:
     name: Source distribution (${{ matrix.project }})
     needs: [check, web]
-    if: needs.check.outputs.publish == 'true'
+    if: ${{ needs.check.outputs.publish == 'true' && !inputs.linux-only }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -213,7 +233,9 @@ jobs:
   # Every file is attested before any upload, so the PyPI and GitHub copies verify.
   attest:
     name: Check and attest the files
-    needs: [check, wheel-linux, wheel-linux-arm, wheel-macos, sdist, package-linux, package-linux-arm, package-macos]
+    needs: [check, web, wheel-linux, wheel-linux-arm, wheel-macos, sdist, package-linux, package-linux-arm, package-macos]
+    # The macOS and sdist jobs of a Linux-only build are skipped, and success() is false after a skip.
+    if: ${{ !cancelled() && needs.check.outputs.publish == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (inputs.linux-only || !contains(needs.*.result, 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -239,7 +261,7 @@ jobs:
           path: dist/package
           merge-multiple: true
       - name: Check that each package is complete
-        run: for folder in dist/main dist/native; do [ ! -d "$folder" ] || python3 scripts/ci/packaging.py check "$folder"; done
+        run: for folder in dist/main dist/native; do [ ! -d "$folder" ] || python3 scripts/ci/packaging.py check "$folder" ${{ inputs.linux-only && '--linux-only' || '' }}; done
       - uses: actions/attest@v4.2.2
         if: github.event_name == 'release' || github.ref == 'refs/heads/develop'
         with:
@@ -249,7 +271,7 @@ jobs:
   deploy-native:
     name: Publish dftracer-utils-native to PyPI
     needs: [check, attest]
-    if: needs.check.outputs.native-published != 'true' && (github.event_name == 'release' || github.ref == 'refs/heads/develop')
+    if: ${{ !cancelled() && needs.attest.result == 'success' && needs.check.outputs.native-published != 'true' && (github.event_name == 'release' || github.ref == 'refs/heads/develop') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -295,6 +317,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.check.outputs.version }}
       NATIVE_VERSION: ${{ needs.check.outputs.native-version }}
+      TAG: ${{ inputs.linux-only && 'linux-nightly' || 'nightly' }}-${{ needs.check.outputs.version }}
+      NOTE: ${{ inputs.linux-only && 'Linux only, because GitHub had no free macOS machine. ' || '' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -315,12 +339,14 @@ jobs:
       - name: Create the pre-release
         run: |
           (cd package && sha256sum -- *.tar.gz > SHA256SUMS)
-          gh release create "nightly-$VERSION" dist/* package/* \
+          gh release create "$TAG" dist/* package/* \
             --target "$GITHUB_SHA" --prerelease \
             --title "$VERSION (${GITHUB_SHA::8})" \
-            --notes "Built from $GITHUB_SHA on develop. PyPI: dftracer-utils $VERSION with dftracer-utils-native $NATIVE_VERSION. Verify a file: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
+            --notes "Built from $GITHUB_SHA on develop. ${NOTE}PyPI: dftracer-utils $VERSION with dftracer-utils-native $NATIVE_VERSION. Verify a file: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
 
+      # A Linux-only build would take the macOS files away.
       - name: Move develop-latest to this commit
+        if: ${{ !inputs.linux-only }}
         run: |
           gh release delete develop-latest --cleanup-tag --yes || true
           gh release create develop-latest dist/* package/* \
@@ -331,7 +357,7 @@ jobs:
       - name: Delete pre-releases beyond the ten newest
         run: |
           gh release list --limit 200 --json tagName,isPrerelease,createdAt \
-            --jq '[.[] | select(.isPrerelease and (.tagName | test("^(nightly|pre)-")))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+            --jq '[.[] | select(.isPrerelease and (.tagName | test("^((linux-)?nightly|pre)-")))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
             while read -r old; do gh release delete "$old" --cleanup-tag --yes; done
 
   pypi-cleanup:
