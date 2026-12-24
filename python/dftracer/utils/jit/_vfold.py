@@ -18,7 +18,7 @@ from ._compiler import unwrap_index
 from ._emit import emit_name_lists, quantile_name
 from ._maps import AnyMap, EachBatch, Map
 from ._monoids import Counter, Monoid, Quantiles
-from ._plugin import JitPlugin
+from ._plugin import C_IDLE_HOOKS, JitPlugin
 from ._types import C
 
 if TYPE_CHECKING:
@@ -283,27 +283,7 @@ def _emit_vfold(
         "    return DFTU_OK;",
         "}",
         "",
-        "static dftu_status merge(dftu_ctx* ctx, void* into, void* other) {",
-        "    (void)ctx;",
-        "    (void)into;",
-        "    (void)other;",
-        "    return DFTU_OK;",
-        "}",
-        "",
-        "static dftu_status on_finalize(dftu_ctx* ctx, void* slice,",
-        "                               const dftu_plugin_host* host, dftu_task** pending) {",
-        "    (void)ctx;",
-        "    (void)slice;",
-        "    (void)host;",
-        "    *pending = NULL;",
-        "    return DFTU_OK;",
-        "}",
-        "",
-        "static void destroy_slice(void* slice) { free(slice); }",
-        "static void destroy(void* self) { (void)self; }",
-        "",
-        "static dftu_plugin g_plugin;",
-        "",
+        *C_IDLE_HOOKS,
         'DFTU_PLUGIN_INFO("dftracer.jit", NULL)',
         "",
         "DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx, dftu_plugin_host* h,",

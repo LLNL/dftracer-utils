@@ -75,21 +75,13 @@ inline bool parse_seq(PyObject* obj, const char* msg,
 inline bool parse_string_seq(
     PyObject* obj, const char* msg,
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& out) {
-    PyObject* seq = PySequence_Fast(obj, msg);
-    if (!seq) return false;
-    const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
-    out.reserve(out.size() + static_cast<std::size_t>(n));
-    for (Py_ssize_t i = 0; i < n; ++i) {
+    return parse_seq(obj, msg, out, [](PyObject* item, auto& strings) {
         Py_ssize_t len = 0;
-        const char* s = utf8_name(PySequence_Fast_GET_ITEM(seq, i), &len);
-        if (!s) {
-            Py_DECREF(seq);
-            return false;
-        }
-        out.emplace_back(s, static_cast<std::size_t>(len));
-    }
-    Py_DECREF(seq);
-    return true;
+        const char* s = utf8_name(item, &len);
+        if (!s) return false;
+        strings.emplace_back(s, static_cast<std::size_t>(len));
+        return true;
+    });
 }
 
 // Append the UTF-8 strings of a Python sequence to `out` as paths. Errors as

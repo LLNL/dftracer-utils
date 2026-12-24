@@ -5,9 +5,12 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_native.h>
 #include <dftracer/utils/dataframe/internal/reshape.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/list_helpers.h>
+#include <dftracer/utils/python/core/seq_helpers.h>
 #include <dftracer/utils/python/frame/frame_op_helpers.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 
@@ -30,6 +33,26 @@ bool series_pair(PyObject* a_obj, PyObject* b_obj, Series*& a, Series*& b,
     if (a && b) return true;
     PyErr_SetString(PyExc_TypeError, message);
     return false;
+}
+
+// Shares of the Series of `obj`; a TypeError with `not_seq` when it is no
+// sequence and with `not_series` when an item is no Series.
+bool series_keys(PyObject* obj, const char* not_seq, const char* not_series,
+                 dftracer::utils::dstd::Vector<Series>& keys) {
+    return core::parse_seq(obj, not_seq, keys, [&](PyObject* item, auto& out) {
+        Series* k = as_native_or_null<Series>(item);
+        if (!k) {
+            PyErr_SetString(PyExc_TypeError, not_series);
+            return false;
+        }
+        out.push_back(k->share());
+        return true;
+    });
+}
+
+PyObject* series_list(dftracer::utils::dstd::Span<Series> columns) {
+    return list_from(columns,
+                     [](Series& s) { return make_series(std::move(s)); });
 }
 
 }  // namespace
@@ -126,17 +149,8 @@ PyObject* Series_dictionary_parts(PyObject* self, PyObject*) {
                         "no values");
         return nullptr;
     }
-    PyObject* codes_obj = make_series(std::move(codes));
-    if (!codes_obj) return nullptr;
-    PyObject* values_obj = make_series(std::move(values));
-    if (!values_obj) {
-        Py_DECREF(codes_obj);
-        return nullptr;
-    }
-    PyObject* pair = PyTuple_Pack(2, codes_obj, values_obj);
-    Py_DECREF(codes_obj);
-    Py_DECREF(values_obj);
-    return pair;
+    return pair_steal(make_series(std::move(codes)),
+                      [&] { return make_series(std::move(values)); });
 }
 
 // _series_from_dictionary(codes, values): see dataframe::dictionary_of.
@@ -452,20 +466,10 @@ PyObject* number_rows(PyObject*, PyObject* args) {
     PyObject* keys_obj = nullptr;
     int sorted = 0;
     if (!PyArg_ParseTuple(args, "Op", &keys_obj, &sorted)) return nullptr;
-    PyObject* seq =
-        PySequence_Fast(keys_obj, "_number_rows: keys must be a list");
-    if (!seq) return nullptr;
     dftracer::utils::dstd::Vector<Series> keys;
-    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(seq); ++i) {
-        Series* k = as_native_or_null<Series>(PySequence_Fast_GET_ITEM(seq, i));
-        if (!k) {
-            Py_DECREF(seq);
-            PyErr_SetString(PyExc_TypeError, "_number_rows: expected Series");
-            return nullptr;
-        }
-        keys.push_back(k->share());
-    }
-    Py_DECREF(seq);
+    if (!series_keys(keys_obj, "_number_rows: keys must be a list",
+                     "_number_rows: expected Series", keys))
+        return nullptr;
     auto out = without_gil(keys.empty() ? 0 : keys.front().length(), [&] {
         return dataframe::number_rows(keys, sorted != 0);
     });
@@ -473,17 +477,8 @@ PyObject* number_rows(PyObject*, PyObject* args) {
         core::set_py_error(out.error());
         return nullptr;
     }
-    PyObject* ids = make_series(std::move(out->ids));
-    PyObject* first = make_series(std::move(out->first));
-    if (!ids || !first) {
-        Py_XDECREF(ids);
-        Py_XDECREF(first);
-        return nullptr;
-    }
-    PyObject* pair = PyTuple_Pack(2, ids, first);
-    Py_DECREF(ids);
-    Py_DECREF(first);
-    return pair;
+    return pair_steal(make_series(std::move(out->ids)),
+                      [&] { return make_series(std::move(out->first)); });
 }
 
 // _group_distinct(keys, value) -> (keys, count) | None: see
@@ -492,21 +487,10 @@ PyObject* group_distinct(PyObject*, PyObject* args) {
     PyObject* keys_obj = nullptr;
     PyObject* value_obj = nullptr;
     if (!PyArg_ParseTuple(args, "OO", &keys_obj, &value_obj)) return nullptr;
-    PyObject* seq =
-        PySequence_Fast(keys_obj, "_group_distinct: keys must be a list");
-    if (!seq) return nullptr;
     dftracer::utils::dstd::Vector<Series> keys;
-    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(seq); ++i) {
-        Series* k = as_native_or_null<Series>(PySequence_Fast_GET_ITEM(seq, i));
-        if (!k) {
-            Py_DECREF(seq);
-            PyErr_SetString(PyExc_TypeError,
-                            "_group_distinct: expected Series");
-            return nullptr;
-        }
-        keys.push_back(k->share());
-    }
-    Py_DECREF(seq);
+    if (!series_keys(keys_obj, "_group_distinct: keys must be a list",
+                     "_group_distinct: expected Series", keys))
+        return nullptr;
     Series* v = as_native_or_null<Series>(value_obj);
     if (!v) {
         PyErr_SetString(PyExc_TypeError, "_group_distinct: expected Series");
@@ -517,25 +501,8 @@ PyObject* group_distinct(PyObject*, PyObject* args) {
         return dataframe::group_distinct_counts(keys, value);
     });
     if (!out) Py_RETURN_NONE;
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(out->keys.size()));
-    if (!list) return nullptr;
-    for (std::size_t k = 0; k < out->keys.size(); ++k) {
-        PyObject* key = make_series(std::move(out->keys[k]));
-        if (!key) {
-            Py_DECREF(list);
-            return nullptr;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(k), key);
-    }
-    PyObject* count = make_series(std::move(out->count));
-    if (!count) {
-        Py_DECREF(list);
-        return nullptr;
-    }
-    PyObject* pair = PyTuple_Pack(2, list, count);
-    Py_DECREF(list);
-    Py_DECREF(count);
-    return pair;
+    return pair_steal(series_list(out->keys),
+                      [&] { return make_series(std::move(out->count)); });
 }
 
 // _unstack_positions(rows, cols, row_count, col_count) -> Series: see
@@ -585,17 +552,7 @@ PyObject* unstack_columns(PyObject*, PyObject* args) {
         core::set_py_error(out.error());
         return nullptr;
     }
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(out->size()));
-    if (!list) return nullptr;
-    for (std::size_t i = 0; i < out->size(); ++i) {
-        PyObject* item = make_series(std::move((*out)[i]));
-        if (!item) {
-            Py_DECREF(list);
-            return nullptr;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
+    return series_list(*out);
 }
 
 PyObject* series_from_bytes(PyObject*, PyObject* obj) {

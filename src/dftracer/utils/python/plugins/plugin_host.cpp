@@ -21,6 +21,7 @@
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/dict_helpers.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
@@ -369,10 +370,13 @@ PyObject* ph_run(PluginHostObject* self, PyObject* args, PyObject* kwds) {
 
     PyObject* stats_dict = PyDict_New();
     if (!stats_dict) return nullptr;
-    dict_set_i64(stats_dict, "events_scanned",
-                 (long long)run.stats.events_scanned);
-    dict_set_i64(stats_dict, "events_matched",
-                 (long long)run.stats.events_matched);
+    if (dict_set_i64(stats_dict, "events_scanned",
+                     (long long)run.stats.events_scanned) < 0 ||
+        dict_set_i64(stats_dict, "events_matched",
+                     (long long)run.stats.events_matched) < 0) {
+        Py_DECREF(stats_dict);
+        return nullptr;
+    }
 
     PluginHostState* st = state_of(self);
     st->results = std::move(run.results);
@@ -381,10 +385,7 @@ PyObject* ph_run(PluginHostObject* self, PyObject* args, PyObject* kwds) {
         Py_DECREF(stats_dict);
         return nullptr;
     }
-    PyObject* out = PyTuple_Pack(2, results_dict, stats_dict);
-    Py_DECREF(results_dict);
-    Py_DECREF(stats_dict);
-    return out;
+    return Py_BuildValue("NN", results_dict, stats_dict);
 }
 
 // Set dict[key] to a new Python list of `items`; false with the Python error
@@ -392,23 +393,7 @@ PyObject* ph_run(PluginHostObject* self, PyObject* args, PyObject* kwds) {
 bool dict_set_list(
     PyObject* d, const char* key,
     dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> items) {
-    PyObject* list = PyList_New(0);
-    if (!list) return false;
-    for (const auto& s : items) {
-        PyObject* item = PyUnicode_FromStringAndSize(
-            s.data(), static_cast<Py_ssize_t>(s.size()));
-        if (!item) {
-            Py_DECREF(list);
-            return false;
-        }
-        const int rc = PyList_Append(list, item);
-        Py_DECREF(item);
-        if (rc < 0) {
-            Py_DECREF(list);
-            return false;
-        }
-    }
-    return dict_set_steal(d, key, list) == 0;
+    return dict_set_steal(d, key, str_list_from(items)) == 0;
 }
 
 struct ListField {

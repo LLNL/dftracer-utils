@@ -52,10 +52,7 @@ static PyObject *ArrowBatchCapsule_arrow_c_array(ArrowBatchCapsuleObject *self,
         return NULL;
     }
 
-    PyObject *tuple = PyTuple_Pack(2, schema_capsule, array_capsule);
-    Py_DECREF(schema_capsule);
-    Py_DECREF(array_capsule);
-    return tuple;
+    return Py_BuildValue("NN", schema_capsule, array_capsule);
 }
 
 static PyObject *ArrowBatchCapsule_get_num_rows(ArrowBatchCapsuleObject *self,

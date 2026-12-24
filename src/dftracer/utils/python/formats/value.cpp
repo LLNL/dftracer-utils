@@ -316,9 +316,8 @@ PyObject *Value_items(PyObject *self, PyObject *) {
         if (!pair || PyList_Append(list, pair) < 0) failed = true;
         Py_XDECREF(pair);
     });
-    PyObject *it = failed ? nullptr : PyObject_GetIter(list);
-    Py_DECREF(list);
-    return it;
+    if (failed) Py_CLEAR(list);
+    return iter_steal(list);
 }
 
 template <class F>
@@ -338,9 +337,8 @@ PyObject *Value_iter(PyObject *self) {
         if (!item || PyList_Append(list, item) < 0) failed = true;
         Py_XDECREF(item);
     });
-    PyObject *it = failed ? nullptr : PyObject_GetIter(list);
-    Py_DECREF(list);
-    return it;
+    if (failed) Py_CLEAR(list);
+    return iter_steal(list);
 }
 
 template <class F, PyObject *(*Read)(const typename F::Val &)>

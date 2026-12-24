@@ -6,6 +6,7 @@
 #include <dftracer/utils/python/core/arrow_batch_capsule.h>
 #include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 
 namespace dftracer::utils::python::core {
 
@@ -81,15 +82,7 @@ PyObject *array_capsules(dstd::Result<Batch> batch) {
         if (array->release != nullptr) array->release(array.get());
         return nullptr;
     }
-    PyObject *acap = capsule_of(std::move(array));
-    if (acap == nullptr) {
-        Py_DECREF(scap);
-        return nullptr;
-    }
-    PyObject *result = PyTuple_Pack(2, scap, acap);
-    Py_DECREF(scap);
-    Py_DECREF(acap);
-    return result;
+    return pair_steal(scap, [&] { return capsule_of(std::move(array)); });
 }
 
 }  // namespace dftracer::utils::python::core

@@ -178,7 +178,8 @@ jobs:
       contents: read
       actions: write
     runs-on: ubuntu-22.04
-    timeout-minutes: 150
+    # The run of a fork has no compile cache: the build alone takes 90 minutes.
+    timeout-minutes: 240
     env:
       CMAKE_POLICY_VERSION_MINIMUM: 3.5
       CMAKE_C_COMPILER_LAUNCHER: sccache
