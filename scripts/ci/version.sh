@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Print the version of HEAD: X.Y.Z on a release tag, else <next patch>.dev<UTC commit time>.
 # `version.sh native` prints the version of the newest commit that changed the native package.
+# LINUX_ONLY=true takes 1 from the dev number, so a later build for all platforms gets its own version.
 # RELEASE_VERSION and RELEASE_NATIVE_VERSION win, so a tag pushed during a run changes nothing.
 set -euo pipefail
 
@@ -34,5 +35,6 @@ if git describe --tags --exact-match --match "$tag" "$commit" >/dev/null 2>&1; t
   echo "${tag#v}"
 else
   time=$(TZ=UTC git log -1 --format=%cd --date=format-local:%y%m%d%H%M "$commit")
+  if [[ "${LINUX_ONLY:-}" == true ]]; then time=$((time - 1)); fi
   echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1)).dev$time"
 fi

@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Ship the libraries, tools and headers of the wheels in a second package, `dftracer-utils-native`, which pip installs with `dftracer-utils`.
   They are in `dftracer_utils_native/` and no longer in `dftracer/`, and each library ships once.
 - Name development builds after the next version, such as `0.1.1.dev2612230700`, and publish one after a night in which all tests pass.
+  A night with no free macOS machine publishes for Linux only, and pip on macOS keeps the last build that has a macOS wheel.
 - Leave the example programs and plugins out of the wheels and the C++ packages, and build them only with the tests.
 - Make a hard memory cap the default: this library's heap now stops at 90 per cent of the process limit (the cgroup limit, else the memory of the machine), also when nothing calls `memory::configure()`.
   Set `DFTRACER_UTILS_MEM_HARD_LIMIT` or `hard_cap` to choose the cap, and `hard_cap` to `memory::NO_HARD_CAP` to turn it off.
