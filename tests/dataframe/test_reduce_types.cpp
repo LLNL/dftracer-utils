@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/selection_over.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/reduce_simd.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -18,6 +21,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <utility>
 
 using namespace dftracer::utils;
 
@@ -219,6 +223,155 @@ TEST_CASE("the finite peak of a float column leaves out infinities and NaN") {
                     CHECK(dataframe::finite_abs_max(cells.data(), n) == 1e300);
                 }
             }
+        }
+    }
+}
+
+namespace {
+
+using dataframe::Series;
+
+constexpr std::int64_t I64_MAX = std::numeric_limits<std::int64_t>::max();
+constexpr std::int64_t I64_MIN = std::numeric_limits<std::int64_t>::min();
+constexpr std::uint64_t U64_MAX = std::numeric_limits<std::uint64_t>::max();
+
+Series u64(dstd::Vector<std::uint64_t> v) {
+    return Series::flat(dataframe::TypeId::Uint64, v.data(),
+                        static_cast<std::int64_t>(v.size()));
+}
+
+// `s` twice, as the two chunks of a chunked column.
+Series twice(const Series& s) {
+    dstd::Vector<Series> parts;
+    parts.push_back(s.share());
+    parts.push_back(s.share());
+    return dftu_utils_test::ok(dataframe::chunked_column(std::move(parts)));
+}
+
+// The rows of `s` in reverse, as a selection over its buffers.
+Series reversed(const Series& s) {
+    dstd::Vector<std::int64_t> at;
+    for (std::int64_t i = s.length(); i-- > 0;) at.push_back(i);
+    return selection_over(s, at);
+}
+
+double mean_of(const Series& s) { return dftu_utils_test::ok(s.mean()); }
+
+}  // namespace
+
+TEST_CASE("the mean of a 64-bit integer column does not wrap") {
+    constexpr std::int64_t T = 1700000000000000000;
+    const Series high = i64({I64_MAX, I64_MAX, I64_MAX});
+    const Series low = i64({I64_MIN, I64_MIN});
+    const Series times = i64(dstd::Vector<std::int64_t>(20, T));
+    const Series wide = u64({U64_MAX, U64_MAX - 2});
+    for (const Series& s : {high.share(), twice(high), reversed(high)})
+        CHECK(mean_of(s) == 0x1p63);
+    for (const Series& s : {low.share(), twice(low), reversed(low)})
+        CHECK(mean_of(s) == -0x1p63);
+    for (const Series& s : {times.share(), twice(times), reversed(times)})
+        CHECK(mean_of(s) == static_cast<double>(T));
+    for (const Series& s : {wide.share(), twice(wide), reversed(wide)})
+        CHECK(mean_of(s) == 0x1p64);
+    CHECK(mean_of(i64({I64_MIN, I64_MAX})) == -0.5);
+
+    const std::int64_t cells[] = {I64_MAX, 7, I64_MAX};
+    const std::uint8_t valid = 0b101;
+    CHECK(mean_of(Series::flat_i64(cells, 3, &valid)) == 0x1p63);
+    CHECK(mean_of(Series::flat(dataframe::TypeId::Duration, cells, 3,
+                               &valid)) == 0x1p63);
+}
+
+TEST_CASE("a group mean of 64-bit integers does not wrap") {
+    const Series keys = i64({1, 2, 1, 2, 1});
+    const Series values = i64({I64_MAX, I64_MIN, I64_MAX, I64_MIN, I64_MAX});
+    dftu_series* out_keys = nullptr;
+    dftu_series* out[1] = {};
+    REQUIRE(dftu_series_group_by(keys.handle(), values.handle(),
+                                 DFTU_REDUCE_MEAN, &out_keys, out, 1) == 1);
+    const Series owned{out_keys};
+    const Series means{out[0]};
+    CHECK(means.data<double>()[0] == 0x1p63);
+    CHECK(means.data<double>()[1] == -0x1p63);
+}
+
+TEST_CASE("a group mean of a long integer column does not wrap") {
+    struct Backend {
+        Backend() { dataframe::install_runtime_parallel_backend(); }
+        ~Backend() { dataframe::set_parallel_backend(nullptr, nullptr); }
+    } backend;
+    // Long enough that a layered column is folded in ranges and merged.
+    constexpr std::size_t ROWS = std::size_t{1} << 17;
+    dstd::Vector<std::int64_t> key(ROWS);
+    for (std::size_t i = 0; i < ROWS; ++i)
+        key[i] = static_cast<std::int64_t>(i % 3);
+    const Series keys = i64(key);
+    const auto check = [&](const Series& values, double mean) {
+        CAPTURE(mean);
+        for (const Series& s : {values.share(), reversed(values)}) {
+            dftu_series* out_keys = nullptr;
+            dftu_series* out[2] = {};
+            REQUIRE(dftu_series_group_by(keys.handle(), s.handle(),
+                                         DFTU_REDUCE_COUNT | DFTU_REDUCE_MEAN,
+                                         &out_keys, out, 2) == 2);
+            const Series owned{out_keys};
+            const Series counts{out[0]};
+            const Series means{out[1]};
+            for (std::size_t g = 0; g < 3; ++g)
+                CHECK(means.data<double>()[g] == mean);
+            CHECK(counts.data<std::int64_t>()[0] +
+                      counts.data<std::int64_t>()[1] +
+                      counts.data<std::int64_t>()[2] ==
+                  static_cast<std::int64_t>(ROWS));
+        }
+    };
+    check(i64(dstd::Vector<std::int64_t>(ROWS, I64_MIN)), -0x1p63);
+    check(i64(dstd::Vector<std::int64_t>(ROWS, I64_MAX)), 0x1p63);
+    check(u64(dstd::Vector<std::uint64_t>(ROWS, U64_MAX)), 0x1p64);
+}
+
+TEST_CASE("the spread and the product of a bool column count true as 1") {
+    const Series flag = bools({true, false, true});
+    for (const Series& s : {flag.share(), reversed(flag)}) {
+        CHECK(s.variance() == doctest::Approx(1.0 / 3.0));
+        CHECK(s.stddev() == doctest::Approx(std::sqrt(1.0 / 3.0)));
+        CHECK(s.variance(false) == doctest::Approx(2.0 / 9.0));
+        CHECK(s.skewness_unbiased() == doctest::Approx(-std::sqrt(3.0)));
+        CHECK(s.product().i64() == 0);
+    }
+    CHECK(twice(flag).variance() == doctest::Approx(4.0 / 15.0));
+    // pandas: Series([1, 0, 0, 0, 1]).kurt()
+    CHECK(bools({true, false, false, false, true}).kurtosis_unbiased() ==
+          doctest::Approx(-10.0 / 3.0));
+
+    const Series set = bools({true, true});
+    for (const Series& s : {set.share(), twice(set), reversed(set)}) {
+        CHECK(s.variance() == 0.0);
+        CHECK(s.product().i64() == 1);
+    }
+    CHECK(twice(flag).product().i64() == 0);
+
+    // A null is left out, and the product of nothing is 1.
+    CHECK(bools({true, false}, {true, false}).product().i64() == 1);
+    CHECK(bools({}).product().i64() == 1);
+    CHECK(std::isnan(bools({true}).variance()));
+}
+
+TEST_CASE("a quantile of large integers stays between the extremes") {
+    for (const Series& s :
+         {i64({I64_MAX, I64_MAX - 1, I64_MAX - 5000}),
+          i64({I64_MIN, I64_MIN + 1, I64_MIN + 5000}),
+          i64({I64_MIN, I64_MAX, 0}), u64({U64_MAX, U64_MAX - 9000, 3})}) {
+        const Series sorted = s.sort(false).cast(dataframe::TypeId::Float64);
+        const double* at = sorted.data<double>();
+        CHECK(s.quantile(0.0) == at[0]);
+        CHECK(s.quantile(0.5) == at[1]);
+        CHECK(s.median() == at[1]);
+        CHECK(s.quantile(1.0) == at[2]);
+        for (int k = 0; k <= 100; ++k) {
+            const double q = s.quantile(k / 100.0);
+            CHECK(q >= at[0]);
+            CHECK(q <= at[2]);
         }
     }
 }
