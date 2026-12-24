@@ -337,7 +337,8 @@ class ThreadPoolExecutor final : public TaskExecutor {
         park_registry_.unpark(n);
     }
     void wake_cancelled() noexcept override {
-        park_registry_.cancel_requested_waiters();
+        if (park_registry_.cancel_requested_waiters())
+            coro::detail::sweep_later(this);
     }
     dstd::SharedPtr<std::atomic<bool>> shutdown_token() const override {
         return shutdown_token_;

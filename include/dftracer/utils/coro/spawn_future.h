@@ -211,14 +211,17 @@ class SpawnFuture {
         return false;
     }
 
-    void cancel_parked() noexcept {
+    bool cancel_parked() noexcept {
         auto expected = reinterpret_cast<std::uintptr_t>(handle_.address());
         if (state_->flag.compare_exchange_strong(
                 expected, SharedState<T>::CANCELLED, std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
             cancelled_ = true;
             detail::stop_or_resume(executor_, state_->waiter_park, handle_);
+            return false;
         }
+        // Registered, and await_suspend() publishes the waiter next.
+        return expected == SharedState<T>::EMPTY;
     }
 
     T await_resume() {

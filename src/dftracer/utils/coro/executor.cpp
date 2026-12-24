@@ -10,6 +10,7 @@
 #include <array>
 #include <coroutine>
 #include <cstddef>
+#include <thread>
 
 namespace dftracer::utils::coro {
 
@@ -88,8 +89,8 @@ thread_local ParkThreadState t_park;
 }  // namespace
 
 namespace {
-// A frame that runs once and frees itself, so a cancel callback can hand the
-// stop of a waiter to the executor and not run it under the registry lock.
+// A frame that runs once and frees itself, so a cancel can hand work to the
+// executor and not run it under the registry lock or wait for a busy waiter.
 struct StopJob {
     struct promise_type {
         StopJob get_return_object() noexcept {
@@ -110,6 +111,12 @@ StopJob run_stop(Executor* executor, ParkNode* node, ParkOwner owner) {
     if (!owner.ops->stop(owner.promise)) {
         cancelled_unstoppable("a wait in a task that holds a scope");
     }
+    co_return;
+}
+
+StopJob run_sweep(Executor* executor) {
+    std::this_thread::yield();
+    executor->wake_cancelled();
     co_return;
 }
 
@@ -171,6 +178,10 @@ void stop_or_resume(Executor* executor, ParkNode*& park,
     if (stop_parked(executor, node)) return;
     park = node;
     post_resumption(executor, handle);
+}
+
+void sweep_later(Executor* executor) noexcept {
+    executor->post(run_sweep(executor).handle);
 }
 
 void cancelled_unstoppable(dstd::StringView what) noexcept {

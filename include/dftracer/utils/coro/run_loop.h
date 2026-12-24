@@ -70,7 +70,7 @@ class RunLoop final : public Executor {
     }
     void unpark(detail::ParkNode* n) noexcept override { parked_.unpark(n); }
     void wake_cancelled() noexcept override {
-        parked_.cancel_requested_waiters();
+        if (parked_.cancel_requested_waiters()) detail::sweep_later(this);
     }
 
    private:

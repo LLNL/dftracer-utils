@@ -48,7 +48,7 @@ class AsyncEvent {
         friend class AsyncEvent;
 
         bool suspend(std::coroutine_handle<> h, Executor* executor);
-        static void cancel_thunk(void* self) noexcept;
+        static bool cancel_thunk(void* self) noexcept;
 
         AsyncEvent& event_;
         std::coroutine_handle<> handle_;

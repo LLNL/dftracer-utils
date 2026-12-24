@@ -14,7 +14,7 @@ namespace dftracer::utils::coro {
 
 namespace detail {
 struct ParkNode;
-using ParkCancelFn = void (*)(void*) noexcept;
+using ParkCancelFn = bool (*)(void*) noexcept;
 }  // namespace detail
 
 /// Executor - where coroutines get resumed.
