@@ -109,6 +109,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix lazy plans of nested `concat` and `join` calls, whose time doubled with each level.
 - Fix `explain(analyze=True)` of a plan that waits for its data, which gave other row counts than `collect()` or raised.
 - Fix a Python process that did not exit when `collect_async()` or `stream()` was started and not read to the end.
+- Fix a hang or a crash at the exit of a Python process while a task that reads numpy arrays or a batch UDF still runs.
+- Fix a crash of a query with numpy arrays or a batch UDF in a Python process that has made a sub-interpreter.
 - Fix a failed `collect_async()` or `build_async()` handle, which lost its Python exception after the first `get()` or kept the caller's frame alive.
 - Fix a join of a plain plan with a lazy `pivot`, which ignored the memory budget.
 - Fix the first read of the columns of a trace with an index but no list of its fields, which ignored the memory budget of the plan.
