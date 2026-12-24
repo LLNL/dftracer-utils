@@ -308,10 +308,7 @@ PyObject *Mutable_items(PyObject *py_self, PyObject *) {
         Py_XDECREF(pair);
     }
     Py_DECREF(keys);
-    if (!list) return nullptr;
-    PyObject *it = PyObject_GetIter(list);
-    Py_DECREF(list);
-    return it;
+    return iter_steal(list);
 }
 
 template <class F>
@@ -333,10 +330,7 @@ PyObject *Mutable_iter(PyObject *py_self) {
         }
         Py_XDECREF(item);
     }
-    if (!list) return nullptr;
-    PyObject *it = PyObject_GetIter(list);
-    Py_DECREF(list);
-    return it;
+    return iter_steal(list);
 }
 
 template <class F>

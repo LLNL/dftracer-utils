@@ -11,6 +11,7 @@
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/error_exception.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
@@ -172,19 +173,8 @@ PyObject *sink_output_py(PyObject *, PyObject *args) {
                 return trace::writer::index_output(summary, options);
             return {};
         }));
-        PyObject *files =
-            PyList_New(static_cast<Py_ssize_t>(summary.files.size()));
+        PyObject *files = str_list_from(summary.files);
         if (!files) return nullptr;
-        for (std::size_t i = 0; i < summary.files.size(); ++i) {
-            PyObject *name = PyUnicode_FromStringAndSize(
-                summary.files[i].str().data(),
-                static_cast<Py_ssize_t>(summary.files[i].str().size()));
-            if (!name) {
-                Py_DECREF(files);
-                return nullptr;
-            }
-            PyList_SET_ITEM(files, static_cast<Py_ssize_t>(i), name);
-        }
         PyObject *result =
             Py_BuildValue("(s#KN)", summary.root.str().data(),
                           static_cast<Py_ssize_t>(summary.root.str().size()),

@@ -1145,3 +1145,10 @@ def test_status_reports_truncated_trace(tmp_path):
 
     assert sorted(status.ready) == sorted([str(full), str(cut)])
     assert status.truncated == [str(cut)]
+
+
+def test_status_of_a_path_with_a_nul_reads_up_to_it():
+    with Environment(lines=10) as env:
+        trace = env.create_test_gzip_file()
+        status = dftu_utils.index.Indexer(files=[trace, trace + "\0x"]).status()
+        assert set(status.needs_work) == {trace}

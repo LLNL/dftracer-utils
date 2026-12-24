@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
 
 #include <cmath>
@@ -120,17 +121,7 @@ inline PyObject* agg_spec_tuple(const dftracer::utils::dataframe::GroupAgg& a) {
 inline PyObject* reduce_spec_tuples(
     dftracer::utils::dstd::Span<const dftracer::utils::dataframe::GroupAgg>
         aggs) {
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(aggs.size()));
-    if (!list) return nullptr;
-    for (std::size_t i = 0; i < aggs.size(); ++i) {
-        PyObject* t = agg_spec_tuple(aggs[i]);
-        if (!t) {
-            Py_DECREF(list);
-            return nullptr;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), t);
-    }
-    return list;
+    return list_from(aggs, agg_spec_tuple);
 }
 
 // Parse a spec tuple (op, column, out, by, param, interp, form), as

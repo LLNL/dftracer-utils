@@ -76,4 +76,18 @@ inline PyObject *str_list_from(const Items &items) {
     });
 }
 
+// New tuple of `first` and of what `second` makes. It takes both references.
+// NULL with the error set when either is NULL, and `second` does not run when
+// `first` is NULL.
+template <class Second>
+inline PyObject *pair_steal(PyObject *first, Second second) {
+    if (!first) return nullptr;
+    PyObject *made = second();
+    if (!made) {
+        Py_DECREF(first);
+        return nullptr;
+    }
+    return Py_BuildValue("NN", first, made);
+}
+
 #endif  // DFTRACER_UTILS_PYTHON_CORE_LIST_HELPERS_H

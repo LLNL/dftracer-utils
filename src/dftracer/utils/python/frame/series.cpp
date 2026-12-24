@@ -1193,22 +1193,15 @@ dftracer::utils::dataframe::Series column_from_arrow(PyObject* arrow_array) {
 
 bool series_list_from_py(PyObject* seq, const char* what,
                          dstd::Vector<dataframe::Series>& out) {
-    PyObject* fast = PySequence_Fast(seq, what);
-    if (!fast) return false;
-    const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
-    out.reserve(static_cast<std::size_t>(n));
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        const dataframe::Series* s =
-            unwrap_vec_column(PySequence_Fast_GET_ITEM(fast, i));
+    return core::parse_seq(seq, what, out, [&](PyObject* item, auto& columns) {
+        const dataframe::Series* s = unwrap_vec_column(item);
         if (!s) {
             PyErr_SetString(PyExc_TypeError, what);
-            Py_DECREF(fast);
             return false;
         }
-        out.push_back(s->share());
-    }
-    Py_DECREF(fast);
-    return true;
+        columns.push_back(s->share());
+        return true;
+    });
 }
 
 bool row_indices_from_py(PyObject* obj, const char* what,

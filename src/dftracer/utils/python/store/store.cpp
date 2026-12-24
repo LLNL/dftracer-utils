@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
@@ -711,23 +712,9 @@ PyObject *Snapshot_multi_get(SnapshotObject *self, PyObject *args,
             found)) {
         return NULL;
     }
-    PyObject *list = PyList_New(static_cast<Py_ssize_t>(found.size()));
-    if (!list) return NULL;
-    for (std::size_t i = 0; i < found.size(); ++i) {
-        PyObject *item = NULL;
-        if (found[i]) {
-            item = bytes_of(found[i]->bytes());
-            if (!item) {
-                Py_DECREF(list);
-                return NULL;
-            }
-        } else {
-            Py_INCREF(Py_None);
-            item = Py_None;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
+    return list_from(found, [](const dstd::Optional<Value> &value) {
+        return value ? bytes_of(value->bytes()) : Py_NewRef(Py_None);
+    });
 }
 
 PyObject *Snapshot_scan(SnapshotObject *self, PyObject *args, PyObject *kwds) {
@@ -766,20 +753,13 @@ PyObject *Snapshot_copy_info(SnapshotObject *self, PyObject *args,
                         info)) {
         return NULL;
     }
-    PyObject *sources =
-        PyList_New(static_cast<Py_ssize_t>(info.sources.size()));
+    PyObject *sources = list_from(info.sources, [](const SourceStat &source) {
+        return Py_BuildValue("(KKK)",
+                             static_cast<unsigned long long>(source.mtime),
+                             static_cast<unsigned long long>(source.size),
+                             static_cast<unsigned long long>(source.hash));
+    });
     if (!sources) return NULL;
-    for (std::size_t i = 0; i < info.sources.size(); ++i) {
-        PyObject *item = Py_BuildValue(
-            "(KKK)", static_cast<unsigned long long>(info.sources[i].mtime),
-            static_cast<unsigned long long>(info.sources[i].size),
-            static_cast<unsigned long long>(info.sources[i].hash));
-        if (!item) {
-            Py_DECREF(sources);
-            return NULL;
-        }
-        PyList_SET_ITEM(sources, static_cast<Py_ssize_t>(i), item);
-    }
     PyObject *result = Py_BuildValue(
         "(iKKN)", static_cast<int>(info.state),
         static_cast<unsigned long long>(info.generation),

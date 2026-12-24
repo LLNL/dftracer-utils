@@ -46,6 +46,24 @@ if TYPE_CHECKING:
     from ._package import JitPackage
     from .ops import _Result as Result
 
+# The hooks of a plugin whose slice holds no state, and its global.
+C_IDLE_HOOKS = (
+    "static dftu_status merge(dftu_ctx* ctx, void* into, void* other) {",
+    "    (void)ctx; (void)into; (void)other;",
+    "    return DFTU_OK;",
+    "}",
+    "static dftu_status on_finalize(dftu_ctx* ctx, void* slice, const dftu_plugin_host* host,",
+    "                               dftu_task** pending) {",
+    "    (void)ctx; (void)slice; (void)host; (void)pending;",
+    "    return DFTU_OK;",
+    "}",
+    "static void destroy_slice(void* slice) { free(slice); }",
+    "static void destroy(void* self) { (void)self; }",
+    "",
+    "static dftu_plugin g_plugin;",
+    "",
+)
+
 
 class JitPlugin:
     __slots__ = ("name", "source", "renames", "result_names", "shippable", "lowering")

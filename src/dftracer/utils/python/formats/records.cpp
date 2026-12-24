@@ -5,6 +5,7 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/formats/format.h>
@@ -655,21 +656,11 @@ PyObject *Batch_item(PyObject *self, Py_ssize_t i) {
 
 template <class F>
 PyObject *Batch_iter(PyObject *self) {
-    auto &vals = batch_data<F>(self).vals;
-    PyObject *list = PyList_New(static_cast<Py_ssize_t>(vals.size()));
-    if (!list) return nullptr;
-    for (std::size_t i = 0; i < vals.size(); ++i) {
-        PyObject *item =
-            make_value<F>(self, vals[i], batch_data<F>(self).raw_at(i));
-        if (!item) {
-            Py_DECREF(list);
-            return nullptr;
-        }
-        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    PyObject *it = PyObject_GetIter(list);
-    Py_DECREF(list);
-    return it;
+    const auto &data = batch_data<F>(self);
+    std::size_t i = 0;
+    return iter_steal(list_from(data.vals, [&](const typename F::Val &value) {
+        return make_value<F>(self, value, data.raw_at(i++));
+    }));
 }
 
 template <class F>

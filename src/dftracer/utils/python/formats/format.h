@@ -128,6 +128,14 @@ inline PyObject *make_str(dstd::StringView text) {
                                 static_cast<Py_ssize_t>(text.size()), nullptr);
 }
 
+/// The iterator of @p list, whose reference it takes; null for a null list.
+inline PyObject *iter_steal(PyObject *list) {
+    if (!list) return nullptr;
+    PyObject *it = PyObject_GetIter(list);
+    Py_DECREF(list);
+    return it;
+}
+
 }  // namespace dftracer::utils::python::formats
 
 #endif  // DFTRACER_UTILS_PYTHON_FORMATS_FORMAT_H

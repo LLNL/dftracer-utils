@@ -259,13 +259,11 @@ static int Indexer_init(IndexerObject* self, PyObject* args, PyObject* kwds) {
     self->checkpoint_size = static_cast<std::size_t>(checkpoint_size);
     self->parallelism = static_cast<std::size_t>(parallelism);
 
-    self->files = PyList_New(static_cast<Py_ssize_t>(input_paths.size()));
+    // A path ends at its first NUL, as it does for the file system.
+    self->files = list_from(input_paths, [](const auto& path) {
+        return PyUnicode_FromString(path.c_str());
+    });
     if (!self->files) return -1;
-    for (std::size_t i = 0; i < input_paths.size(); ++i) {
-        PyObject* item = PyUnicode_FromString(input_paths[i].c_str());
-        if (!item) return -1;
-        PyList_SET_ITEM(self->files, static_cast<Py_ssize_t>(i), item);
-    }
 
     // Store group_keys
     if (group_keys_obj && group_keys_obj != Py_None) {
@@ -973,24 +971,26 @@ PyObject* schema_register_fn(PyObject*, PyObject* args) {
         });
 }
 
-template <class Fn>
-PyObject* schema_of_path(PyObject* args, Fn fn) {
+// The text of what `read` gives for the path argument.
+template <class Read, class Text>
+PyObject* schema_of_path(PyObject* args, Read read, Text text) {
     const char* path = nullptr;
     if (!PyArg_ParseTuple(args, "s", &path)) return nullptr;
     return schema_str(
         [&]() -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
-            return fn(path);
+            const auto out = read(path);
+            if (!out) return out.error();
+            return text(out);
         });
 }
 
 PyObject* schema_load_fn(PyObject*, PyObject* args) {
     return schema_of_path(
         args,
-        [](const char* path)
-            -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
-            const auto loaded =
-                dftracer::utils::trace::index::load_schemas(path);
-            if (!loaded) return loaded.error();
+        [](const char* path) {
+            return dftracer::utils::trace::index::load_schemas(path);
+        },
+        [](const auto&) {
             return dftracer::utils::trace::index::schemas_json();
         });
 }
@@ -1005,23 +1005,19 @@ PyObject* schema_list_fn(PyObject*, PyObject*) {
 PyObject* schema_detect_fn(PyObject*, PyObject* args) {
     return schema_of_path(
         args,
-        [](const char* path)
-            -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
-            const auto detected =
-                dftracer::utils::trace::index::detect_file_schema(path);
-            if (!detected) return detected.error();
-            return (*detected)->id;
-        });
+        [](const char* path) {
+            return dftracer::utils::trace::index::detect_file_schema(path);
+        },
+        [](const auto& detected) { return (*detected)->id; });
 }
 
 PyObject* schema_explain_fn(PyObject*, PyObject* args) {
     return schema_of_path(
         args,
-        [](const char* path)
-            -> dftracer::utils::dstd::Result<dftracer::utils::dstd::String> {
-            const auto explained =
-                dftracer::utils::trace::index::explain_file_schema(path);
-            if (!explained) return explained.error();
+        [](const char* path) {
+            return dftracer::utils::trace::index::explain_file_schema(path);
+        },
+        [](const auto& explained) {
             return dftracer::utils::trace::index::to_json(*explained);
         });
 }

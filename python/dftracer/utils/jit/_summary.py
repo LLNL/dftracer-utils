@@ -53,7 +53,7 @@ from typing import Callable, Sequence, TypeVar, cast
 from .._jit_errors import JitError, Source, class_error
 from ._maps import own_annotations
 from ._package import DEFAULT_PACKAGE
-from ._plugin import JitPlugin
+from ._plugin import C_IDLE_HOOKS, JitPlugin
 
 C = TypeVar("C", bound=type)
 
@@ -488,20 +488,7 @@ def _emit(
         "    (void)ctx; (void)slice; (void)df; (void)host;",
         "    return DFTU_OK;",
         "}",
-        "static dftu_status merge(dftu_ctx* ctx, void* into, void* other) {",
-        "    (void)ctx; (void)into; (void)other;",
-        "    return DFTU_OK;",
-        "}",
-        "static dftu_status on_finalize(dftu_ctx* ctx, void* slice, const dftu_plugin_host* host,",
-        "                               dftu_task** pending) {",
-        "    (void)ctx; (void)slice; (void)host; (void)pending;",
-        "    return DFTU_OK;",
-        "}",
-        "static void destroy_slice(void* slice) { free(slice); }",
-        "static void destroy(void* self) { (void)self; }",
-        "",
-        "static dftu_plugin g_plugin;",
-        "",
+        *C_IDLE_HOOKS,
         f'DFTU_PLUGIN_INFO("{plugin}", "1.0")',
         "",
         "DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx, dftu_plugin_host* h,",
