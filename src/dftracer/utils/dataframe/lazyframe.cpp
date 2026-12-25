@@ -6277,7 +6277,7 @@ CursorResult make_cursor(
             [&](const GroupByDynamicOp& o) -> CursorResult {
                 return make_group_by_dynamic(
                     std::move(in), own_sch(), o.time_col, o.every, o.period,
-                    o.aggs, o.origin, o.origin_min, budget);
+                    o.aggs, o.origin, o.origin_min, budget, std::move(typed));
             },
             [&](const PivotOp& o) -> CursorResult {
                 return make_pivot(std::move(in), budget, own_sch(), o.index,
@@ -8179,12 +8179,13 @@ dstd::Result<CursorChain> lower_cursor_chain(
                         held_now->push_back(n);
             }
         }
-        // A group-by with no key makes its one group over no row too, and
-        // binds it to the types the plan gives the columns it reads. The types
+        // A group-by with no key makes its one group over no row too, and one
+        // over windows gives its columns: both bind to the plan's types, which
         // are made only then. The ops move into a shared owner once; their
         // buffer stays where it is, so `ops` still reads it.
         TypedInput typed;
-        if (group && group->keys.empty() && group->dyn.empty()) {
+        if ((group && group->keys.empty() && group->dyn.empty()) ||
+            std::holds_alternative<GroupByDynamicOp>(ops[i]->node)) {
             if (!shared_ops)
                 shared_ops = dstd::make_shared<
                     const dstd::Vector<dstd::SharedPtr<const LazyOp>>>(

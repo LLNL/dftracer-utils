@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <limits>
 #include <utility>
@@ -150,16 +151,26 @@ dstd::Result<void> GroupByOp::spill_state(const AggState& state) {
         if (!dir) return dir.error();
         dir_ = std::move(*dir);
         spilled_ = true;
+        if (in_.range.step != 0) {
+            const dstd::Vector<std::int64_t>& keys = state.ikey_cols.front();
+            const auto [least, most] =
+                std::minmax_element(keys.begin(), keys.end());
+            range_.first = *least;
+            range_.last =
+                std::max({range_.last, *most,
+                          dstd::bits::add_sat(range_.first, in_.range.width)});
+        }
         group_by_spills_.fetch_add(1, std::memory_order_relaxed);
         coro::BlockingRegion blocking;
         for (std::size_t p = 0; p < GROUP_SPILL_PARTS; ++p) {
             part_paths_.push_back(dir_->run_path(dir_->next_run()));
             part_out_.push_back(open_part(part_paths_.back()));
             part_bytes_.push_back(0);
+            part_spans_.emplace_back();
         }
     }
     agg_dyn_layout_add(layout_, state);
-    return write_split(state, part_out_, part_bytes_, 0);
+    return write_split(state, part_out_, part_bytes_, part_spans_, 0, range_);
 }
 
 // Closes the parts after the last write and lists the ones that hold groups.
@@ -168,15 +179,46 @@ dstd::Result<void> GroupByOp::close_parts() {
     for (std::size_t p = 0; p < part_out_.size(); ++p) {
         if (!close_part(part_out_[p])) return part_write_error();
         if (part_bytes_[p])
-            todo_.push_back({part_paths_[p], part_bytes_[p], 0});
+            todo_.push_back(
+                {part_paths_[p], part_bytes_[p], 0, part_spans_[p]});
     }
+    // The last one is merged first.
+    if (in_.range.step != 0) std::reverse(todo_.begin(), todo_.end());
     return {};
+}
+
+// The groups of each part: by a salted hash of the key, or with a KeyRange by
+// the place of the key in `span`. The span of a part is that of the keys it
+// holds, so a gap between them, however wide, leaves no split with one part.
+dstd::Vector<dstd::Vector<std::int64_t>> GroupByOp::split_groups(
+    const AggState& state, std::size_t parts, int salt,
+    const KeySpan& span) const {
+    if (in_.range.step == 0) return agg_split_groups(state, parts, salt);
+    constexpr int LEVEL_BITS = std::countr_zero(GROUP_SPILL_PARTS);
+    // Unsigned, as the distance of two keys can pass INT64_MAX.
+    const auto place_of = [&](std::int64_t key) {
+        return (static_cast<std::uint64_t>(key) -
+                static_cast<std::uint64_t>(span.first)) /
+               static_cast<std::uint64_t>(in_.range.step);
+    };
+    const std::uint64_t count = place_of(span.last);
+    const int shift =
+        std::max(static_cast<int>(std::bit_width(count)) - LEVEL_BITS, 0);
+    dstd::Vector<dstd::Vector<std::int64_t>> out(parts);
+    const dstd::Vector<std::int64_t>& keys = state.ikey_cols.front();
+    for (std::size_t g = 0; g < keys.size(); ++g) {
+        const std::uint64_t place =
+            keys[g] <= span.first ? 0 : std::min(place_of(keys[g]), count);
+        out[place >> shift].push_back(static_cast<std::int64_t>(g));
+    }
+    return out;
 }
 
 dstd::Result<void> GroupByOp::write_split(const AggState& state,
                                           dstd::Vector<dstd::File>& out,
                                           dstd::Vector<std::uint64_t>& bytes,
-                                          int salt) const {
+                                          dstd::Vector<KeySpan>& spans,
+                                          int salt, const KeySpan& span) const {
     if (auto merged = agg_check(state); !merged) return merged;
 #if DFTRACER_UTILS_TEST_PROBES
     const WriteCount counted;
@@ -218,7 +260,7 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
     memory::Reservation room;
     bool each = false;
     if (capped) {
-        // The first piece makes each cell of the state its full size.
+        // A cell can take its full size in a piece.
         const std::size_t need = dstd::bits::mul_sat<std::size_t>(
             2, std::max(state_bytes,
                         dstd::bits::add_sat(dstd::bits::mul_sat(fixed, groups),
@@ -244,7 +286,18 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
                                  agg_udaf_group_bytes(state.specs), groups)));
         }
     }
-    auto split = agg_split_groups(state, out.size(), salt);
+    const std::size_t group_bytes =
+        fixed + state.nkeys * (sizeof(std::int64_t) + sizeof(std::uint8_t));
+    auto split = split_groups(state, out.size(), salt, span);
+    if (in_.range.step != 0) {
+        const dstd::Vector<std::int64_t>& keys = state.ikey_cols.front();
+        for (std::size_t p = 0; p < split.size(); ++p)
+            for (const std::int64_t g : split[p]) {
+                const std::int64_t key = keys[static_cast<std::size_t>(g)];
+                spans[p].first = std::min(spans[p].first, key);
+                spans[p].last = std::max(spans[p].last, key);
+            }
+    }
     dstd::Vector<dstd::Vector<std::int64_t>> sliced(
         large.empty() ? 0 : split.size());
     for (std::size_t p = 0; p < sliced.size(); ++p) {
@@ -255,14 +308,42 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
         sliced[p].assign(at, split[p].end());
         split[p].erase(at, split[p].end());
     }
-    dstd::Vector<dstd::String> blobs(split.size());
-    dstd::Vector<dstd::Optional<dstd::Error>> failed(split.size());
+    // A part can get most of the groups when their keys are close, so they are
+    // cut into pieces that each read back within a batch.
+    struct Piece {
+        std::size_t part;
+        dstd::Span<const std::int64_t> groups;
+        // What its texts and lists hold, with `each`.
+        std::size_t own = 0;
+    };
+    const auto most = static_cast<std::size_t>(
+        std::max<std::uint64_t>(batch_bytes() / group_bytes, 1));
+    dstd::Vector<Piece> pieces;
+    pieces.reserve(split.size() + groups / most);
+    for (std::size_t p = 0; p < split.size(); ++p) {
+        const dstd::Span<const std::int64_t> all(split[p]);
+        for (std::size_t at = 0; at < all.size(); at += most)
+            pieces.push_back(
+                {p, all.subspan(at, std::min(most, all.size() - at))});
+    }
+    if (each) {
+        std::size_t owned = 0;
+        for (Piece& piece : pieces) {
+            piece.own = agg_text_bytes(state, piece.groups);
+            for (const std::int64_t g : piece.groups)
+                piece.own += list_bytes(static_cast<std::size_t>(g));
+            owned += piece.own;
+        }
+        owned += agg_text_bytes(state, large);
+        heavy -= std::min(heavy, owned);
+    }
+    dstd::Vector<dstd::String> blobs(pieces.size());
+    dstd::Vector<dstd::Optional<dstd::Error>> failed(pieces.size());
 #if DFTRACER_UTILS_TEST_PROBES
     std::atomic<std::uint64_t> made{0};
 #endif
     auto make_blob = [&](std::size_t p) {
-        if (split[p].empty()) return;
-        const AggStatePtr piece = agg_extract_groups(state, split[p]);
+        const AggStatePtr piece = agg_extract_groups(state, pieces[p].groups);
         blobs[p] = agg_serialize(*piece, true);
 #if DFTRACER_UTILS_TEST_PROBES
         made.fetch_add(agg_approx_bytes(*piece) + blobs[p].capacity());
@@ -270,47 +351,32 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
         if (dstd::Result<void> checked = agg_check(*piece); !checked)
             failed[p] = checked.error();
     };
-    // With `each`, what the texts and lists of each part hold.
-    dstd::Vector<std::size_t> own(each ? split.size() : 0);
-    if (each) {
-        std::size_t owned = agg_text_bytes(state, large);
-        for (std::size_t p = 0; p < own.size(); ++p) {
-            own[p] = agg_text_bytes(state, split[p]);
-            for (const std::int64_t g : split[p])
-                own[p] += list_bytes(static_cast<std::size_t>(g));
-            owned += own[p];
-        }
-        heavy -= std::min(heavy, owned);
-    }
     // Light cells and integer keys are of one size, so the bytes of a piece
-    // follow from its groups, and several can be made at once. The threads that
-    // copy the groups must not settle the state.
+    // follow from its groups, and several can be made at once.
     const bool together =
         !capped && state.light_on &&
         std::none_of(state.key_is_bytes.begin(), state.key_is_bytes.end(),
                      [](char text) { return text != 0; });
-    const std::size_t group_bytes =
-        fixed + state.nkeys * (sizeof(std::int64_t) + sizeof(std::uint8_t));
-    if (together) settled(state);
     std::size_t end = 0;
-    for (std::size_t at = 0; at < split.size(); at = end) {
+    for (std::size_t at = 0; at < pieces.size(); at = end) {
         // Pieces are made at once while they and their blobs stay within a
         // small share of the budget.
         std::size_t held = 0;
         do {
-            held += split[end++].size();
-        } while (together && end < split.size() &&
-                 2 * group_bytes * (held + split[end].size()) <=
+            held += pieces[end++].groups.size();
+        } while (together && end < pieces.size() &&
+                 2 * group_bytes * (held + pieces[end].groups.size()) <=
                      budget_ / share::SMALL);
         memory::Reservation piece_room;
-        if (each && held > 0) {
-            // A piece holds its groups' fixed slots and, at most, every
-            // byte that is its own or no group's.
+        if (each) {
+            // A piece holds what is its groups' own and, at most, every other
+            // byte the state holds past its slots, such as one group's sketch.
             const std::size_t slots =
                 fixed + GROUP_KEY_BYTES + KEY_CELL_BYTES * state.nkeys;
             const std::size_t need = dstd::bits::mul_sat<std::size_t>(
-                2, dstd::bits::add_sat(
-                       dstd::bits::mul_sat(slots, held) + own[at], heavy));
+                2,
+                dstd::bits::add_sat(
+                    dstd::bits::mul_sat(slots, held) + pieces[at].own, heavy));
             piece_room = memory::detail::current_pool().try_reserve(need);
             if (!piece_room) return merge_out_of_memory(need);
         }
@@ -328,12 +394,12 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
                 std::max(probe.most_piece_bytes.load(), bytes_made);
         }
 #endif
-        for (std::size_t p = at; p < end; ++p) {
-            if (failed[p]) return *failed[p];
-            if (split[p].empty()) continue;
-            const dstd::String blob = std::move(blobs[p]);
+        for (std::size_t z = at; z < end; ++z) {
+            if (failed[z]) return *failed[z];
+            const std::size_t p = pieces[z].part;
+            const dstd::String blob = std::move(blobs[z]);
             auto wrote = append_blob(out[p], bytes[p], dir_->charge(), blob,
-                                     split[p].size());
+                                     pieces[z].groups.size());
             if (!wrote) return wrote;
         }
     }
@@ -448,7 +514,7 @@ dstd::Result<void> GroupByOp::read_batches(const Part& part,
     // An empty state that holds the bindings of the first blob, so the
     // other blobs do not bind again.
     AggStatePtr bound;
-    const std::size_t group_bytes = capped ? agg_group_bytes(specs_) : 0;
+    const std::size_t group_bytes = agg_group_bytes(specs_);
     // Each blob reads back into a state of its own.
     const std::size_t state_bytes = capped ? agg_empty_bytes(specs_) : 0;
     // A dyn stat cell grows more than a dyn sketch cell when read back.
@@ -602,7 +668,13 @@ dstd::Result<void> GroupByOp::read_batches(const Part& part,
                     "group_by spill: truncated part file">(
                     common::ErrorCode::Io);
         }
-        have += blob.size();
+        // The groups of a range are many and light, and take several times
+        // their blob's bytes when they are read back.
+        have += in_.range.step == 0
+                    ? blob.size()
+                    : std::max<std::size_t>(blob.size(),
+                                            dstd::bits::mul_sat<std::size_t>(
+                                                head[1], group_bytes));
 #if DFTRACER_UTILS_TEST_PROBES
         GroupByProbe& probe = group_by_probe();
         probe.longest_blob =
@@ -739,6 +811,7 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
                                               dstd::Vector<dstd::Path>& paths,
                                               dstd::Vector<dstd::File>& out) {
     dstd::Vector<std::uint64_t> bytes(GROUP_SPILL_PARTS, 0);
+    dstd::Vector<KeySpan> spans(GROUP_SPILL_PARTS);
     for (std::size_t p = 0; p < GROUP_SPILL_PARTS; ++p) {
         paths.push_back(dir_->run_path(dir_->next_run()));
         out.push_back(open_part(paths.back()));
@@ -747,7 +820,8 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
     auto write_acc = [&]() -> dstd::Result<void> {
         // As in spill(), the write needs the room the governor holds.
         if (memory::explicit_hard_cap() != 0) gov_.spilled(0);
-        auto split = write_split(*acc, out, bytes, part.depth + 1);
+        auto split =
+            write_split(*acc, out, bytes, spans, part.depth + 1, part.span);
         if (!split) return split;
         acc = agg_new(specs_, in_.dyn);
         gov_.spilled(0);
@@ -784,8 +858,8 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
                 }
                 if (!admit_merge(room, batch_held, batch_growth)) {
                     for (const AggStatePtr& st : batch) {
-                        auto split =
-                            write_split(*st, out, bytes, part.depth + 1);
+                        auto split = write_split(*st, out, bytes, spans,
+                                                 part.depth + 1, part.span);
                         if (!split) {
                             write_failed = split.error();
                             return false;
@@ -814,10 +888,13 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
     if (agg_group_count(*acc) > 0)
         if (auto split = write_acc(); !split) return split;
     coro::BlockingRegion blocking;
+    const auto before = static_cast<std::ptrdiff_t>(todo_.size());
     for (std::size_t p = 0; p < out.size(); ++p) {
         if (!close_part(out[p])) return part_write_error();
-        if (bytes[p]) todo_.push_back({paths[p], bytes[p], part.depth + 1});
+        if (bytes[p])
+            todo_.push_back({paths[p], bytes[p], part.depth + 1, spans[p]});
     }
+    if (in_.range.step != 0) std::reverse(todo_.begin() + before, todo_.end());
     dir_->remove_run(part.path);
     return {};
 }

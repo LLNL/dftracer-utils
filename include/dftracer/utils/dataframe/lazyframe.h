@@ -701,8 +701,9 @@ class LazyFrame {
     LazyFrame is_unique() const;
     /// Tumbling/sliding time-window aggregation over an ascending Int64 time
     /// column, as DataFrame::group_by_dynamic. Streaming: a window leaves once
-    /// a time past its end is seen, so it holds only the open windows. The
-    /// collect returns an InvalidArgument error when the time goes back.
+    /// a time past its end is seen, so it holds only the open windows, on disk
+    /// past the memory budget. The collect returns an InvalidArgument error
+    /// when the time goes back.
     LazyFrame group_by_dynamic(dstd::String time_col, std::int64_t every,
                                std::int64_t period, dstd::Vector<GroupAgg> aggs,
                                std::int64_t origin = 0,

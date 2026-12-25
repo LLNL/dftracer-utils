@@ -33,6 +33,10 @@ class SinkOp {
         dstd::Span<const Morsel> batch,
         dstd::Span<const std::int64_t> row_base) = 0;
 
+    /// Called after each sink(), once the room of that fold is let go. What the
+    /// operator does here asks for room of its own.
+    virtual dstd::Result<void> after_fold() { return {}; }
+
     /// Asked after each morsel of a batch, with the morsels in hand: true ends
     /// the batch. Asked after a fold with none in hand: true
     /// sends the state to disk.

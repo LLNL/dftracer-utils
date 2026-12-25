@@ -119,6 +119,12 @@ AggStatePtr agg_in_first_seen_order(AggStatePtr st);
 /// itself.
 DataFrame agg_finalize_values(const AggState& st);
 
+/// Moves the first `n` groups of `st` out to a state of their own, which is
+/// for a finalize or a serialize and not for a fold. The other groups stay
+/// where they are and are numbered from 0 in the order they had; no cell of
+/// them is copied but a UDAF state, which can only be combined into a new one.
+AggStatePtr agg_take_front(AggState& st, std::size_t n);
+
 /// A state of the one group `g` of `st` that holds only the values [begin, end)
 /// that the exact-quantile `slot` keeps, for a group too large to copy whole.
 /// With `rest` it also holds all the group has but its kept values, of any

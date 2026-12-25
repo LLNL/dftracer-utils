@@ -189,6 +189,7 @@ A ``topk`` is cut from the spilling sort when its ``k`` rows, at the width of th
 ``group_by_dynamic`` needs an ascending time column, as the eager op does.
 A window is final once a time past its end has been seen.
 So the window leaves then, and the op holds only the open windows (about ``period / every`` of them).
+Open windows that pass half of the memory budget go to disk and come back in time order.
 A time below the one before is an ``InvalidArgument`` error (``ValueError`` in Python) in both the lazy and the eager op.
 Before, such a row went into a wrong window or was dropped.
 

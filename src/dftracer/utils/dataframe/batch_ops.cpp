@@ -3438,12 +3438,11 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
 
     // The window grid is `origin + k*every`; the first non-null time picks the
     // first window (origin defaults to 0 = the classic ts-floored grid).
-    std::int64_t start0 = 0;
+    WindowGrid grid;
     bool have_anchor = false;
     for (std::int64_t i = 0; i < n; ++i)
         if (!tcol.is_null(i)) {
-            start0 = wrap_add(origin,
-                              floor_to_multiple(wrap_sub(t[i], origin), every));
+            grid = WindowGrid(t[i], origin, every, period);
             have_anchor = true;
             break;
         }
@@ -3451,16 +3450,14 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     // Tumbling windows over a null-free time column: every row is in
     // exactly one window, so the window start is a key column computed in
     // parallel and the value columns are the frame's own, no pair list and
-    // no gather.
-    if (have_anchor && period == every && tcol.null_count() == 0) {
+    // no gather. Two windows of a grid that wraps can have one start, which
+    // makes them one group.
+    if (have_anchor && !grid.wraps && period == every &&
+        tcol.null_count() == 0) {
         // The window number, dense from 0, folds in fixed lanes by value;
-        // the window starts are put back on the few output rows. Unsigned:
-        // t[i] - start0 can pass INT64_MAX.
+        // the window starts are put back on the few output rows.
         Series keyc{dftu_int64_column(n, [&](std::int64_t i) {
-            return static_cast<std::int64_t>(
-                (static_cast<std::uint64_t>(t[i]) -
-                 static_cast<std::uint64_t>(start0)) /
-                static_cast<std::uint64_t>(every));
+            return static_cast<std::int64_t>(grid.number_of(t[i]));
         })};
         dstd::Vector<const Series*> values;
         auto specs = lower_group_aggs_with(
@@ -3485,31 +3482,24 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
         const std::int64_t* w = wflat.data<std::int64_t>();
         dstd::Vector<std::int64_t> starts(static_cast<std::size_t>(windows));
         for (std::int64_t i = 0; i < windows; ++i)
-            starts[static_cast<std::size_t>(i)] = static_cast<std::int64_t>(
-                static_cast<std::uint64_t>(start0) +
-                static_cast<std::uint64_t>(w[i]) *
-                    static_cast<std::uint64_t>(every));
+            starts[static_cast<std::size_t>(i)] =
+                grid.start_of(static_cast<std::uint64_t>(w[i]));
         wcol = Series::flat_i64(starts.data(), windows);
         return sort_by(*res, time_col, false);
     }
 
     // (window start, source row) pairs: a row belongs to every window whose
-    // start S = start0 + k*every satisfies S <= t < S + period. Under a hard
-    // cap the pairs are counted, then admitted before they are listed, and
+    // start S = grid.start + k*every satisfies S <= t < S + period. Under a
+    // hard cap the pairs are counted, then admitted before they are listed, and
     // each value column before it is gathered; with no room the caller gets
     // OutOfMemory, and a lazy plan streams the windows instead.
     const bool capped = memory::explicit_hard_cap() != 0;
     const auto for_each_pair = [&](auto&& emit) {
         for (std::int64_t i = 0; i < n; ++i) {
             if (tcol.is_null(i)) continue;
-            const std::int64_t ts = t[i];
-            std::int64_t k = wrap_sub(ts, start0) / every;  // largest S <= ts
-            for (; k >= 0; --k) {
-                std::int64_t s = wrap_add(start0, wrap_mul(k, every));
-                if (s <= wrap_sub(ts, period))
-                    break;  // smaller k only makes s smaller
-                emit(s, i);
-            }
+            const TimeWindows w = grid.windows_at(t[i]);
+            for (std::uint64_t k = w.count; k-- > 0;)
+                emit(grid.start_of(w.first + k), i);
         }
     };
     std::size_t pair_count = 0;

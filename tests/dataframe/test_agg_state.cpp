@@ -1140,6 +1140,54 @@ TEST_CASE("a null group stays null across serialize, merge and the spill cut") {
     check_null_group(dataframe::agg_finalize(*whole, "k"));
 }
 
+TEST_CASE("a cut copies the light cells of its groups and no others") {
+    constexpr std::int64_t BIG = std::numeric_limits<std::int64_t>::max();
+    // The sum of key 1 wraps, and that of key 2 is past 2^63.
+    const dstd::Vector<std::int64_t> k{0, 1, 2, 1, 1, 2, 3};
+    const dstd::Vector<std::int64_t> i{5, BIG, -7, BIG, BIG, 3, 0};
+    const dstd::Vector<std::uint64_t> u{1, 2, ~std::uint64_t{0}, 4, 5, 0, 7};
+    const dstd::Vector<double> d{0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5};
+    const auto rows = static_cast<std::int64_t>(k.size());
+    const Series key = Series::flat_i64(k.data(), rows);
+    const Series ints = Series::flat_i64(i.data(), rows);
+    const Series uints = Series::flat(TypeId::Uint64, u.data(), rows);
+    const Series floats = Series::flat_f64(d.data(), rows);
+    const dstd::Vector<const Series*> keys{&key};
+    const dstd::Vector<const Series*> values{&ints, &uints, &floats};
+    const dstd::Vector<AggSpec> specs{{AggOp::Sum, 0, "isum"},
+                                      {AggOp::Mean, 0, "imean"},
+                                      {AggOp::Max, 1, "umax"},
+                                      {AggOp::Sum, 1, "usum"},
+                                      {AggOp::Std, 2, "dstd"}};
+    const auto folded = [&] {
+        auto st = dataframe::agg_new(specs);
+        dftu_utils_test::ok(
+            dataframe::agg_accumulate(*st, keys, values, 0, rows));
+        return st;
+    };
+    const AggStatePtr st = folded();
+    REQUIRE(st->light_on);
+    AggStatePtr whole = dataframe::agg_new(specs);
+    for (const dstd::Vector<std::int64_t>& part :
+         {dstd::Vector<std::int64_t>{3, 1}, dstd::Vector<std::int64_t>{2, 0}}) {
+        const AggStatePtr piece = dataframe::agg_extract_groups(*st, part);
+        CHECK(piece->light_on);
+        const auto wire = dftu_utils_test::ok(dataframe::agg_deserialize(
+            dataframe::agg_serialize(*piece, true), true, st.get()));
+        dataframe::agg_merge(*whole, *wire);
+    }
+    CHECK(st->light_on);
+    const auto finalized = [](const AggState& state) {
+        return dftu_utils_test::ok(
+            dataframe::agg_finalize(state, "k").sort_by("k", false));
+    };
+    const DataFrame got = finalized(*whole);
+    const DataFrame want = finalized(*folded());
+    REQUIRE(got.num_rows() == want.num_rows());
+    for (std::size_t c = 0; c < want.columns.size(); ++c)
+        check_same_cells(got.columns[c], want.columns[c]);
+}
+
 TEST_CASE("the spill cut keeps a temporal group key's unit and zone") {
     dstd::Vector<std::int64_t> v{1, 2, 3, 4};
     Series key = make_timestamp(
