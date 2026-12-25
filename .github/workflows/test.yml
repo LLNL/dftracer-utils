@@ -36,7 +36,7 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
 
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
 
     steps:
       - uses: actions/checkout@v7.0.1
