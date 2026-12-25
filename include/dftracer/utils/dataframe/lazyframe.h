@@ -348,6 +348,8 @@ class Source {
         dstd::Span<const NamedExpr>) const {
         return dstd::nullopt;
     }
+    /// The groups may come in any order: a group-by whose groups a later op
+    /// reads by their place is not offered.
     virtual dstd::Optional<SourceApplication> apply_aggregation(
         const AggregateSpec&) const {
         return dstd::nullopt;
@@ -391,11 +393,12 @@ class Source {
         return dstd::nullopt;
     }
     /// One frame per member, in order, each what collecting that member alone
-    /// would return. Called on members.front(); every member shares its
-    /// batch_key(). The default is fatal: a source that returns a batch_key()
-    /// must override it. An error result fails the collect. An override may
-    /// also end with an error, as next() of a cursor may: the engine awaits it
-    /// through @ref coro::settle and turns the error into an error result.
+    /// would return, with its rows in the order of an ordered scan. Called on
+    /// members.front(); every member shares its batch_key(). The default is
+    /// fatal: a source that returns a batch_key() must override it. An error
+    /// result fails the collect. An override may also end with an error, as
+    /// next() of a cursor may: the engine awaits it through @ref coro::settle
+    /// and turns the error into an error result.
     virtual coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_batch(
         dstd::Vector<dstd::SharedPtr<const Source>> members) const;
     /// One cursor per member, in order, over one shared read that runs in the
@@ -610,7 +613,9 @@ class LazyFrame {
     LazyFrame topk(dstd::String name, std::int64_t k,
                    bool largest = true) const;
     /// Group by `key` and compute each aggregate (streaming: one partial state,
-    /// bounded by the group count).
+    /// bounded by the group count). A later step that reads the groups by their
+    /// place, such as a slice, gets them in first-seen order unless they spill;
+    /// a collected result with no sort has no set order.
     LazyFrame group_by(dstd::String key, dstd::Vector<GroupAgg> aggs) const;
     /// Group by N key columns (a composite key: hashed and compared
     /// column-by-column, each keeping its own type). Streaming, as the
@@ -815,8 +820,9 @@ class LazyFrame {
     /// An InvalidArgument error, kept as @ref status(), if no node is
     /// registered under `name`. The node is an optimization barrier: no filter
     /// or projection is ever pushed through it, and the engine never reorders
-    /// around it. `args` is copied by value; a pointer-bearing operand it
-    /// carries must outlive every future execution of the returned
+    /// around it. Its input comes in the order that the step before it gives,
+    /// whatever reads its output. `args` is copied by value; a pointer-bearing
+    /// operand it carries must outlive every future execution of the returned
     /// @ref LazyFrame, not merely this call.
     LazyFrame op(dstd::String name, OpArgs args) const;
 

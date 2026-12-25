@@ -1650,8 +1650,7 @@ CursorResult make_ordered_join(dstd::UniquePtr<Cursor>& in,
         lkeys, dstd::Vector<bool>(lkeys.size(), false), budget);
     if (!sorted_made) return sorted_made.error();
     dstd::UniquePtr<Cursor> sorted_left = std::move(*sorted_made);
-    LazyFrame sorted_right =
-        other.sort_by_multi(rkeys, dstd::Vector<bool>(rkeys.size(), false));
+    LazyFrame sorted_right = sort_keeping_ties(other, rkeys);
     if (asof) {
         const auto direction = static_cast<AsofDirection>(args->i32_at(4));
         dstd::Optional<double> tol;

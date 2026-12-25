@@ -2246,12 +2246,11 @@ class IsDupCursor : public Cursor {
             auto keyed = dstd::make_unique<RowKeyCursor>(std::move(*spooled));
             auto numbered =
                 dstd::make_unique<WithRowIndexCursor>(std::move(keyed));
-            auto by_key =
-                make_sort_merge(std::move(numbered),
-                                dstd::Vector<dstd::String>{"row_index", "key"},
-                                dstd::Vector<dstd::String>{"key", "row_index"},
-                                dstd::Vector<bool>{false, false},
-                                budget_ / share::CHAINED_SORT);
+            auto by_key = make_sort_merge(
+                std::move(numbered),
+                dstd::Vector<dstd::String>{"row_index", "key"},
+                dstd::Vector<dstd::String>{"key", "row_index"},
+                dstd::Vector<bool>{false, false}, share::chained_sort(budget_));
             if (!by_key) co_return by_key.error();
             auto flagged =
                 dstd::make_unique<RunFlagCursor>(std::move(*by_key), unique_);
@@ -2259,7 +2258,7 @@ class IsDupCursor : public Cursor {
                 std::move(flagged),
                 dstd::Vector<dstd::String>{"row_index", "flag"},
                 dstd::Vector<dstd::String>{"row_index"},
-                dstd::Vector<bool>{false}, budget_ / share::CHAINED_SORT);
+                dstd::Vector<bool>{false}, share::chained_sort(budget_));
             if (!by_row) co_return by_row.error();
             external_ = dstd::make_unique<SelectCursor>(std::move(*by_row),
                                                         dstd::Vector<int>{1});
@@ -2597,7 +2596,8 @@ class TakeCursor : public Cursor {
 // streams each left morsel through it. A Right / Outer join emits the
 // unmatched right rows in pieces once the left is drained. A right
 // side that outgrows the plan's memory budget is joined by GraceJoin instead,
-// partition by partition, in no particular row order.
+// partition by partition, and sorted back only for a later op that finds rows
+// by their place.
 // Whether `lf` can return columns beyond its schema: its source can, or a
 // plan it joins or concatenates can.
 bool can_carry_rest(const LazyFrame& lf, bool from_source = true);
@@ -2611,10 +2611,38 @@ bool names_right_from_data(const LazyFrame& other, JoinHow how) {
            how != JoinHow::Nest && schema_is_empty(other);
 }
 
+// How the reader of a stream finds a row of it. A reader by id needs row ids
+// that follow the source order, a reader by place needs the rows to arrive in
+// that order, and one by count also stops at the rows it takes.
+enum class RowPick : std::uint8_t { Any, ById, ByPlace, ByCount };
+
+// Whether a join can give more rows than it reads on its left side. The other
+// joins give each left row once at most, so the row ids keep the source order.
+bool join_adds_rows(JoinHow how) {
+    return how == JoinHow::Inner || how == JoinHow::Left ||
+           how == JoinHow::Right || how == JoinHow::Outer ||
+           how == JoinHow::Cross;
+}
+
+// How a join finds the rows of its right plan, when a later op finds its output
+// by `need`.
+RowPick right_pick(JoinHow how, RowPick need) {
+    // The list of a row holds its right rows in order, whoever reads it.
+    if (how == JoinHow::Nest) return RowPick::ByPlace;
+    return need == RowPick::Any || how == JoinHow::Semi || how == JoinHow::Anti
+               ? RowPick::Any
+               : RowPick::ByPlace;
+}
+
+// How a plan that collects to a frame first finds its rows, when the reader of
+// the frame finds them by `need`: a frame has no row ids and is never cut.
+RowPick frame_pick(RowPick need) {
+    return need == RowPick::Any ? RowPick::Any : RowPick::ByPlace;
+}
+
 // The plan `other` as a cursor whose morsels end in a rest column when
-// `rest`, and carry none when not. With `ordered` its scan hands the rows out
-// in order.
-CursorResult concat_side(const LazyFrame& other, bool rest, bool ordered);
+// `rest`, and carry none when not, for a reader that finds its rows by `pick`.
+CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick);
 
 // The frames of plan `other`, with its scan handing the rows out in order.
 coro::AsyncGenerator<dstd::Result<DataFrame>> stream_ordered(
@@ -2658,7 +2686,7 @@ class JoinCursor : public Cursor {
                dstd::String suffix, dstd::Vector<Field> out_fields,
                std::uint64_t budget, bool nulls_equal, bool suffix_extras,
                dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held = {},
-               bool ordered_right = false)
+               RowPick pick = RowPick::Any)
         : in_(std::move(in)),
           sch_(std::move(sch)),
           left_fields_(std::move(left_fields)),
@@ -2677,7 +2705,12 @@ class JoinCursor : public Cursor {
                       can_carry_rest(other_)),
           suffix_extras_(suffix_extras),
           left_held_(std::move(left_held)),
-          ordered_right_(ordered_right) {}
+          ordered_(pick != RowPick::Any),
+          ordered_right_(right_pick(how, pick) != RowPick::Any),
+          left_in_order_(join_adds_rows(how) || pick >= RowPick::ByPlace) {
+        // A spilled join counts its left rows too, so both give one order.
+        renumbered_ = ordered_ && join_adds_rows(how);
+    }
 
     std::uint64_t resident_bytes() const override {
         return governor_.reserved();
@@ -2784,8 +2817,8 @@ class JoinCursor : public Cursor {
     // the budget.
     // The right plan's frames. With a right rest column they keep it, as
     // RIGHT_REST_COLUMN, so every frame has the same columns.
-    // With `ordered_right_`, a slice after the join takes rows by their place,
-    // so the right scan hands them out in order too.
+    // With `ordered_right_`, a later op finds rows by their place, so the right
+    // scan hands them out in order too.
     coro::AsyncGenerator<dstd::Result<DataFrame>> right_frames(
         std::int64_t max_rows) const {
         if (!right_rest_) {
@@ -2794,7 +2827,8 @@ class JoinCursor : public Cursor {
         }
         dstd::Vector<dstd::String> names = other_.schema();
         names.emplace_back(RIGHT_REST_COLUMN);
-        auto side = concat_side(other_, true, ordered_right_);
+        auto side = concat_side(
+            other_, true, ordered_right_ ? RowPick::ByPlace : RowPick::Any);
         if (!side) return failed_stream(side.error());
         return named_frames(std::move(*side), dstd::make_shared_strings(names),
                             max_rows);
@@ -2903,7 +2937,7 @@ class JoinCursor : public Cursor {
             if (!*next_df) co_return next_df->error();
             DataFrame* df = &**next_df;
             if (grace_) {
-                auto added = grace_->add_right(*df);
+                auto added = add_right(std::move(*df));
                 if (!added) co_return added;
                 continue;
             }
@@ -2911,13 +2945,20 @@ class JoinCursor : public Cursor {
             parts.push_back(std::move(*df));
             if (!spill || (bytes <= budget_ && governor_.check(bytes) == 0))
                 continue;
+            dstd::Vector<dstd::String> left_names = sch_;
+            dstd::Vector<dstd::String> right_names =
+                dstd::to_strings(parts.front().names);
+            if (ordered_) name_row_numbers(left_names, right_names);
+            // The sort of next_sorted runs beside the join.
             auto made = GraceJoin::make(
-                sch_, dstd::to_strings(parts.front().names), left_on_,
-                right_on_, how_, suffix_, budget_, nulls_equal_);
+                std::move(left_names), std::move(right_names), left_on_,
+                right_on_, how_, suffix_,
+                ordered_ ? share::chained_sort(budget_) : budget_,
+                nulls_equal_);
             if (!made) co_return made.error();
             grace_ = std::move(*made);
-            for (const DataFrame& p : parts) {
-                auto added = grace_->add_right(p);
+            for (DataFrame& p : parts) {
+                auto added = add_right(std::move(p));
                 if (!added) co_return added;
             }
             parts.clear();
@@ -3036,7 +3077,7 @@ class JoinCursor : public Cursor {
     coro::CoroTask<dstd::Result<bool>> next_left_block(std::int64_t max_rows) {
         dstd::Vector<DataFrame> parts;
         std::uint64_t bytes = 0;
-        const bool one_row = ordered_right_ || right_rest_;
+        const bool one_row = ordered_ || right_rest_;
         for (;;) {
             if (bytes >= cross_block_bytes_ || !in_) break;
             auto fill_task = feed_.fill(*in_, max_rows);
@@ -3130,6 +3171,119 @@ class JoinCursor : public Cursor {
         co_return dstd::Result<void>{};
     }
 
+    // A spilled join gives its rows by partition. When a later op finds rows by
+    // their place, a stable sort on the left row id puts them back in the order
+    // of the join in memory. Unmatched right rows have no left row, so they
+    // carry their own number.
+    // Adds the names of the row numbers. They differ from every column name of
+    // the two sides, a right one with its suffix and the list column of a nest
+    // join too.
+    void name_row_numbers(dstd::Vector<dstd::String>& left,
+                          dstd::Vector<dstd::String>& right) {
+        const dstd::StringView suffix = suffix_.empty()
+                                            ? dstd::StringView("_right")
+                                            : dstd::StringView(suffix_);
+        const auto free_name = [&](dstd::StringView base) {
+            dstd::String name(base);
+            const auto taken = [&](dstd::StringView other) {
+                return other == name ||
+                       (name.starts_with(other) &&
+                        dstd::StringView(name).substr(other.size()) == suffix);
+            };
+            while (name == suffix ||
+                   std::any_of(left.begin(), left.end(), taken) ||
+                   std::any_of(right.begin(), right.end(), taken))
+                name += '_';
+            return name;
+        };
+        left_row_ = free_name("__join_left_row");
+        right_row_ = free_name("__join_right_row");
+        left.push_back(left_row_);
+        if (numbers_right()) right.push_back(right_row_);
+    }
+
+    bool numbers_right() const {
+        return ordered_ && (how_ == JoinHow::Right || how_ == JoinHow::Outer);
+    }
+
+    static dstd::Result<void> append_row_numbers(DataFrame& f,
+                                                 dstd::StringView name,
+                                                 std::int64_t from) {
+        const auto n = static_cast<std::size_t>(f.num_rows());
+        // The numbers and the column that copies them.
+        const auto room = join_room(2 * n * sizeof(std::int64_t));
+        if (!room) return room.error();
+        dstd::Vector<std::int64_t> rows(n);
+        std::iota(rows.begin(), rows.end(), from);
+        f.columns.push_back(Series::flat_i64(rows.data(), f.num_rows()));
+        f.names.emplace_back(name);
+        return {};
+    }
+
+    dstd::Result<void> add_right(DataFrame f) {
+        if (numbers_right()) {
+            const std::int64_t from = right_seen_;
+            right_seen_ += f.num_rows();
+            auto numbered = append_row_numbers(f, right_row_, from);
+            if (!numbered) return numbered;
+        }
+        return grace_->add_right(f);
+    }
+
+    // The rows of `grace`, `first` before the others.
+    class GraceRows : public Cursor {
+       public:
+        GraceRows(DataFrame first, GraceJoin& grace)
+            : first_(std::move(first)), grace_(grace) {}
+        coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+            if (first_) {
+                Morsel m = morsel_of(std::move(*first_));
+                first_.reset();
+                co_return MorselResult(std::move(m));
+            }
+            auto task = grace_.next(max_rows);
+            auto out = co_await std::move(task).or_fail();
+            if (!out) co_return MorselResult(dstd::nullopt);
+            co_return MorselResult(morsel_of(std::move(*out)));
+        }
+
+       private:
+        dstd::Optional<DataFrame> first_;
+        GraceJoin& grace_;
+    };
+
+    // The next rows of the spilled join in the order of the join in memory.
+    coro::CoroTask<MorselResult> next_sorted(std::int64_t max_rows) {
+        if (!sorted_) {
+            auto first_task = grace_->next(max_rows);
+            auto first = co_await std::move(first_task).or_fail();
+            if (!first) co_return MorselResult(dstd::nullopt);
+            sorted_names_ = first->names;
+            dstd::Vector<dstd::String> keys{left_row_};
+            if (numbers_right()) keys.push_back(right_row_);
+            const std::size_t n = keys.size();
+            auto made = make_sort_merge(
+                dstd::make_unique<GraceRows>(std::move(*first), *grace_),
+                dstd::to_strings(sorted_names_), std::move(keys),
+                dstd::Vector<bool>(n, false), share::chained_sort(budget_));
+            if (!made) co_return made.error();
+            sorted_ = std::move(*made);
+        }
+        auto task = sorted_->next(max_rows);
+        auto m = co_await std::move(task).or_fail();
+        if (!m) co_return MorselResult(dstd::nullopt);
+        DataFrame out = frame_of(std::move(m->columns), sorted_names_);
+        for (std::size_t c = out.names.size(); c-- > 0;) {
+            if (out.names[c].view() != left_row_ &&
+                out.names[c].view() != right_row_)
+                continue;
+            const auto at = static_cast<std::ptrdiff_t>(c);
+            out.names.erase(out.names.begin() + at);
+            out.columns.erase(out.columns.begin() + at);
+        }
+        co_return finish_morsel(std::move(out));
+    }
+
     coro::CoroTask<MorselResult> next_spilled(std::int64_t max_rows) {
         while (in_) {
             auto task = in_->next(max_rows);
@@ -3138,7 +3292,16 @@ class JoinCursor : public Cursor {
                 in_.reset();
                 break;
             }
+            renumbered_ = renumbered_ || !m->numbered;
+            const std::int64_t id =
+                left_in_order_ ? left_rows_
+                               : output_id(m->row_id(), m->rows, m->rows);
+            left_rows_ += m->rows;
             DataFrame left = frame_of(std::move(m->columns), sch_names_);
+            if (ordered_) {
+                auto numbered = append_row_numbers(left, left_row_, id);
+                if (!numbered) co_return numbered.error();
+            }
             if (templates_.empty())
                 for (const Series& c : left.columns)
                     templates_.push_back(c.share());
@@ -3151,10 +3314,16 @@ class JoinCursor : public Cursor {
                 auto made = null_templates();
                 if (!made) co_return made.error();
                 templates_ = std::move(*made);
+                if (ordered_)
+                    templates_.push_back(Series::nulls(TypeId::Int64, 1));
             }
             dstd::Vector<Series> shared;
             for (const Series& t : templates_) shared.push_back(t.share());
             grace_->start(std::move(shared));
+        }
+        if (ordered_) {
+            auto sorting = next_sorted(max_rows);
+            co_return co_await std::move(sorting);
         }
         auto grace_task = grace_->next(max_rows);
         auto out = co_await std::move(grace_task).or_fail();
@@ -3290,7 +3459,21 @@ class JoinCursor : public Cursor {
     bool suffix_extras_;
     // The columns the left rows can hold, when the source listed them.
     dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held_;
+    // Whether a later op finds its rows by id or by place, and whether that
+    // reads the right rows too.
+    bool ordered_;
     bool ordered_right_;
+    // Whether the left rows arrive in the order that op reads, so that they
+    // count from 0; else their ids say it.
+    bool left_in_order_;
+    std::int64_t left_rows_ = 0;
+    // The names of the row numbers in a spilled join.
+    dstd::String left_row_;
+    dstd::String right_row_;
+    // The output of a spilled join sorted back, and its column names.
+    dstd::UniquePtr<Cursor> sorted_;
+    dstd::Vector<dstd::SharedString> sorted_names_;
+    std::int64_t right_seen_ = 0;
 };
 
 // Vertical concatenation: every morsel of the left plan, then every morsel
@@ -3299,11 +3482,11 @@ class JoinCursor : public Cursor {
 class ConcatCursor : public Cursor {
    public:
     ConcatCursor(dstd::UniquePtr<Cursor> in, LazyFrame other, bool rest,
-                 bool ordered)
+                 RowPick pick)
         : in_(std::move(in)),
           other_(std::move(other)),
           rest_(rest),
-          ordered_(ordered) {}
+          pick_(pick) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         if (in_) {
@@ -3316,7 +3499,7 @@ class ConcatCursor : public Cursor {
             }
             in_.reset();
             left_end_ = end_;
-            auto side = concat_side(other_, rest_, ordered_);
+            auto side = concat_side(other_, rest_, pick_);
             if (!side) co_return side.error();
             right_ = std::move(*side);
         }
@@ -3334,10 +3517,11 @@ class ConcatCursor : public Cursor {
 
    private:
     // Each side numbers its rows from 0, so the right side's row ids move
-    // past every row id of the left side.
+    // past every row id of the left side. Rows with no id come after the ones
+    // before them.
     void number(Morsel& m, std::int64_t& seen, std::int64_t base) {
         if (!m.numbered) m.set_row_id(seen);
-        seen += m.rows;
+        seen = std::max(seen, m.row_id() + m.rows);
         m.set_row_id(m.row_id() + base);
         end_ = std::max(end_, m.row_id() + m.rows);
     }
@@ -3345,7 +3529,7 @@ class ConcatCursor : public Cursor {
     dstd::UniquePtr<Cursor> in_;
     LazyFrame other_;
     bool rest_;
-    bool ordered_;
+    RowPick pick_;
     dstd::UniquePtr<Cursor> right_;
     std::int64_t left_seen_ = 0;
     std::int64_t right_seen_ = 0;
@@ -3430,6 +3614,8 @@ class FrameOpCursor : public Cursor {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) co_return MorselResult(dstd::nullopt);
+            const bool numbered = m->numbered;
+            const std::int64_t id = m->row_id();
             dstd::Vector<dstd::String> names = sch_;
             dstd::Vector<dstd::SharedString> shared = sch_names_;
             if (auto produced = in_->out_names();
@@ -3442,7 +3628,9 @@ class FrameOpCursor : public Cursor {
                                         std::move(names));
             DataFrame out = co_await std::move(running).or_fail();
             out_names_ = dstd::to_strings(out.names);
-            co_return MorselResult(morsel_of(std::move(out)));
+            Morsel mapped = morsel_of(std::move(out));
+            if (numbered) mapped.set_row_id(id);
+            co_return MorselResult(std::move(mapped));
         }
         if (!done_) {
             done_ = true;
@@ -3639,6 +3827,8 @@ struct SortByMultiOp {
     dstd::Vector<dstd::String> by;
     dstd::Vector<bool> descending;
     dstd::Vector<bool> nulls_last;
+    // Rows with equal keys keep their input order.
+    bool keeps_ties = false;
 };
 struct JoinOp {
     LazyFrame other;
@@ -5209,8 +5399,19 @@ struct PlanParts {
     dstd::Vector<dstd::SharedPtr<const LazyOp>> ops;
 };
 
+// The plan of `ops` over `source`, for a reader that finds its rows by `after`.
 PlanParts optimize_parts(dstd::SharedPtr<const Source> source,
-                         dstd::Vector<dstd::SharedPtr<const LazyOp>> ops);
+                         dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
+                         RowPick after = RowPick::Any);
+
+RowPick row_pick(dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
+                 RowPick after = RowPick::Any);
+
+// Whether a source may take `g`, whose groups the later ops find by `need`: it
+// gives them in any order. One group without keys has no order.
+bool source_can_group(const GroupByOp& g, RowPick need) {
+    return need == RowPick::Any || g.keys.empty();
+}
 
 // `g` as an AggregateSpec: each named column is the expression `by` gives it
 // (`names[i]` is `by[i]`), positional against the offering source.
@@ -5260,7 +5461,7 @@ dstd::Optional<AggregateSpec> aggregate_spec(
 std::size_t offer_merged_aggregation(
     const Source& source, dstd::Span<const dstd::String> source_names,
     dstd::Span<const dstd::SharedPtr<const LazyOp>> ops, std::size_t at,
-    dstd::Optional<SourceApplication>& app) {
+    RowPick after, dstd::Optional<SourceApplication>& app) {
     dstd::Vector<dstd::String> names(source_names.begin(), source_names.end());
     dstd::Vector<Expr> by;
     by.reserve(names.size());
@@ -5281,18 +5482,20 @@ std::size_t offer_merged_aggregation(
     }
     if (j == at || j >= ops.size()) return 0;
     const auto* g = std::get_if<GroupByOp>(&ops[j]->node);
-    if (!g) return 0;
+    if (!g || !source_can_group(*g, row_pick(ops.subspan(j + 1), after)))
+        return 0;
     dstd::Optional<AggregateSpec> spec = aggregate_spec(*g, names, by);
     if (!spec) return 0;
     app = source.apply_aggregation(*spec);
     return app ? j - at + 1 : 0;
 }
 
-// Offer `op` to the matching planning hook. `schema_changing` reports whether
-// an accepted answer replaces the source schema.
+// Offer `op`, whose output the later ops find by `need`, to the matching
+// planning hook. `schema_changing` reports whether an accepted answer replaces
+// the source schema.
 dstd::Optional<SourceApplication> offer_op(const Source& source,
                                            dstd::Span<const dstd::String> names,
-                                           const LazyOp& op,
+                                           const LazyOp& op, RowPick need,
                                            bool& schema_changing) {
     schema_changing = false;
     if (const auto* f = std::get_if<FilterOp>(&op.node))
@@ -5309,6 +5512,7 @@ dstd::Optional<SourceApplication> offer_op(const Source& source,
         return source.apply_projection(exprs);
     }
     if (const auto* g = std::get_if<GroupByOp>(&op.node)) {
+        if (!source_can_group(*g, need)) return dstd::nullopt;
         dstd::Vector<Expr> by;
         by.reserve(names.size());
         for (std::size_t i = 0; i < names.size(); ++i)
@@ -5331,6 +5535,8 @@ dstd::Optional<SourceApplication> offer_op(const Source& source,
         return source.apply_sort({{o->name}, {o->descending}});
     }
     if (const auto* o = std::get_if<SortByMultiOp>(&op.node)) {
+        // A source sorts by the keys alone.
+        if (o->keeps_ties) return dstd::nullopt;
         for (bool last : o->nulls_last)
             if (!last) return dstd::nullopt;
         return source.apply_sort({o->by, o->descending});
@@ -5351,9 +5557,9 @@ dstd::Optional<SourceApplication> offer_op(const Source& source,
         if (j->nulls_equal) return dstd::nullopt;
         // Only a right side that its own source fully absorbed can be handed
         // over; anything left above it would have to run first.
-        PlanParts right =
-            optimize_parts(detail::PlanAccess::source_ptr(j->other),
-                           detail::PlanAccess::ops(j->other));
+        PlanParts right = optimize_parts(
+            detail::PlanAccess::source_ptr(j->other),
+            detail::PlanAccess::ops(j->other), right_pick(j->how, need));
         if (!right.ops.empty()) return dstd::nullopt;
         schema_changing = true;
         return source.apply_join({std::move(right.source), j->left_on,
@@ -5367,7 +5573,7 @@ dstd::Optional<SourceApplication> offer_op(const Source& source,
 // (which commute with it) are still offered. The first refused op ends the
 // walk.
 PlanParts absorb_into_source(dstd::Span<const dstd::String> source_names,
-                             PlanParts plan) {
+                             PlanParts plan, RowPick after) {
     dstd::SharedPtr<const Source> source = std::move(plan.source);
     dstd::Vector<dstd::String> names(source_names.begin(), source_names.end());
     dstd::Vector<dstd::SharedPtr<const LazyOp>> kept;
@@ -5390,6 +5596,7 @@ PlanParts absorb_into_source(dstd::Span<const dstd::String> source_names,
         if (schema_changing) names = source->names();
         return app.status;
     };
+    const dstd::Span<const dstd::SharedPtr<const LazyOp>> ops = plan.ops;
     for (std::size_t i = 0; i < plan.ops.size(); ++i) {
         auto& op = plan.ops[i];
         const bool is_filter = std::holds_alternative<FilterOp>(op->node);
@@ -5402,7 +5609,7 @@ PlanParts absorb_into_source(dstd::Span<const dstd::String> source_names,
         if (kept.empty() && std::holds_alternative<WithColumnOp>(op->node)) {
             dstd::Optional<SourceApplication> app;
             const std::size_t covered =
-                offer_merged_aggregation(*source, names, plan.ops, i, app);
+                offer_merged_aggregation(*source, names, ops, i, after, app);
             if (covered) {
                 accept(std::move(*app), *plan.ops[i + covered - 1], true);
                 i += covered - 1;
@@ -5411,7 +5618,8 @@ PlanParts absorb_into_source(dstd::Span<const dstd::String> source_names,
         }
         bool schema_changing = false;
         dstd::Optional<SourceApplication> app =
-            offer_op(*source, names, *op, schema_changing);
+            offer_op(*source, names, *op, row_pick(ops.subspan(i + 1), after),
+                     schema_changing);
         if (!app) {
             offering = false;
             kept.push_back(std::move(op));
@@ -5428,7 +5636,7 @@ PlanParts absorb_into_source(dstd::Span<const dstd::String> source_names,
 
 PlanParts run_plan_rule(detail::PlanRule rule,
                         dstd::Span<const dstd::String> source_names,
-                        PlanParts plan) {
+                        PlanParts plan, RowPick after = RowPick::Any) {
     switch (rule) {
         case detail::PlanRule::PredicatePushdown:
             plan.ops = pushdown_predicates(source_names, plan.ops);
@@ -5437,19 +5645,20 @@ PlanParts run_plan_rule(detail::PlanRule rule,
             plan.ops = pushdown_projections(source_names, plan.ops);
             return plan;
         case detail::PlanRule::SourceAbsorption:
-            return absorb_into_source(source_names, std::move(plan));
+            return absorb_into_source(source_names, std::move(plan), after);
     }
     return plan;
 }
 
 // Absorption is last, so the source names stay valid for every rule.
 PlanParts optimize_parts(dstd::SharedPtr<const Source> source,
-                         dstd::Vector<dstd::SharedPtr<const LazyOp>> ops) {
+                         dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
+                         RowPick after) {
     if (ops.empty()) return PlanParts{std::move(source), std::move(ops)};
     const dstd::Vector<dstd::String> names = source->names();
     PlanParts plan{std::move(source), std::move(ops)};
     for (detail::PlanRule rule : detail::PLAN_PIPELINE)
-        plan = run_plan_rule(rule, names, std::move(plan));
+        plan = run_plan_rule(rule, names, std::move(plan), after);
     return plan;
 }
 
@@ -5733,13 +5942,13 @@ LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget) {
 // Build the cursor for one op over `in`, resolving names against `sch` (the
 // op's input schema).
 // `own_rest`: the rest column of `sch` comes from the input, not from a
-// partner plan of `op`. `order_after`: a slice later in the plan takes rows by
-// their place, so a plan the op reads must hand its rows out in order.
+// partner plan of `op`. `pick`: how the ops after a join or a concat find its
+// rows.
 // `mask_below`: a mask step runs below `op` (see has_mask_step).
 CursorResult make_cursor(
     const LazyOp& op, dstd::UniquePtr<Cursor> in,
     dstd::Span<const dstd::String> sch, std::uint64_t budget, bool own_rest,
-    const dstd::SharedPtr<RunCounters>& counters, bool order_after = false,
+    const dstd::SharedPtr<RunCounters>& counters, RowPick pick = RowPick::Any,
     bool mask_below = false,
     const dstd::SharedPtr<const dstd::Vector<dstd::String>>& left_held = {},
     TypedInput typed = {}) {
@@ -5919,14 +6128,14 @@ CursorResult make_cursor(
                 return dstd::make_unique<JoinCursor>(
                     std::move(in), own_sch(), o.left_fields, std::move(other),
                     o.left_on, o.right_on, o.how, o.suffix, std::move(*fields),
-                    budget, o.nulls_equal, own_rest, left_held, order_after);
+                    budget, o.nulls_equal, own_rest, left_held, pick);
             },
             [&](const ConcatOp& o) -> CursorResult {
                 return dstd::make_unique<ConcatCursor>(
                     std::move(in),
                     detail::PlanAccess::with_run(within_budget(o.other, budget),
                                                  counters),
-                    has_rest(sch), order_after);
+                    has_rest(sch), pick);
             },
             [&](const TapOp& o) -> CursorResult {
                 return dstd::make_unique<TapCursor>(std::move(in), own_sch(),
@@ -6149,7 +6358,10 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
             j && j->how != JoinHow::Cross && !df.row_index &&
             !has_rest(df.names) && resident_join(*j) &&
             plan_index(j->other).empty()) {
-            auto collecting = j->other.collect();
+            const bool any =
+                right_pick(j->how, RowPick::ByPlace) == RowPick::Any;
+            auto collecting = any ? j->other.collect()
+                                  : lazy_internal::collect_in_order(j->other);
             auto right = co_await std::move(collecting);
             if (!right) co_return right.error();
             auto joined = df.join(*right, j->left_on, j->right_on, j->how,
@@ -7256,49 +7468,107 @@ struct PlannedScan {
     dstd::Vector<std::size_t> cand_pos;
 };
 
-// Whether a group-by the scan feeds through row-keeping ops reads a row by
-// its place, so the source must hand its rows out in order. First, last and
-// arg_max pick by the morsels' row ids in any order, unless a row index
-// numbers the rows as they arrive. A slice or a tail takes rows by the count
-// of the rows that reach it, so it needs the order too, through the ops that
-// keep the order of the rows they pass (a drop of nulls, a join, a concat).
-// With `slice_only`, only a slice or a tail asks for it.
-bool picks_rows_in_order(dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
-                         bool slice_only = false) {
-    bool row_index = false;
-    // No op that only a slice reads through has run yet: a group-by after one
-    // reads its rows by id, as it did before.
-    bool plain = true;
-    for (const auto& op : ops) {
-        if (holds_any<SliceOp, TailOp>(op->node)) return true;
-        if (const auto* g = std::get_if<GroupByOp>(&op->node)) {
-            if (slice_only || !plain) return false;
-            auto pick = row_index ? agg_picks_a_row : agg_needs_row_order;
-            return std::any_of(g->aggs.begin(), g->aggs.end(),
-                               [&](const GroupAgg& a) {
-                                   return pick(to_agg_op(a.op));
-                               }) ||
-                   std::any_of(g->dyn.begin(), g->dyn.end(),
-                               [&](const AggDynSpec& a) { return pick(a.op); });
-        }
-        row_index |= std::holds_alternative<WithRowIndexOp>(op->node);
-        // A column op keeps the rows it reads, in their order.
-        const auto* frame = std::get_if<FrameOp>(&op->node);
-        if (holds_any<DropNullsOp, DropNansOp, JoinOp, ConcatOp>(op->node) ||
-            (frame && frame->name == COLUMN_OP)) {
-            plain = false;
-            continue;
-        }
-        if (!holds_any<FilterOp, SelectOp, DropOp, WithColumnOp, RenameOp,
-                       RenameColumnsOp, FillNullOp, FillNanOp, WithRowIndexOp,
-                       FrontOp>(op->node))
-            return false;
-    }
-    return false;
+// How a frame op finds the rows it reads, when a later op finds its output by
+// `need`.
+RowPick frame_op_pick(const FrameOp& f, RowPick need) {
+    if (f.name == COMPARE_AGG_OP) return RowPick::Any;
+    if (f.name == COLUMN_OP && f.args &&
+        column_op_elementwise(f.args->strings_at(2).front()))
+        return need;
+    // A window, an as-of join and an interval join sort their rows, with ties
+    // in input order.
+    return std::max(need, RowPick::ByPlace);
+}
+
+// How a pivot whose cells are the aggregate `name` finds its rows. Its output
+// is sorted by the index.
+RowPick pivot_pick(dstd::StringView name) {
+    const auto agg = agg_from_string(name);
+    return agg && agg_picks_a_row(to_agg_op(*agg)) ? RowPick::ByPlace
+                                                   : RowPick::Any;
+}
+
+RowPick group_pick(const GroupByOp& g, RowPick need) {
+    const auto any = [&](auto picks) {
+        return std::any_of(
+                   g.aggs.begin(), g.aggs.end(),
+                   [&](const GroupAgg& a) { return picks(to_agg_op(a.op)); }) ||
+               std::any_of(g.dyn.begin(), g.dyn.end(),
+                           [&](const AggDynSpec& a) { return picks(a.op); });
+    };
+    if (any(agg_needs_row_order)) return RowPick::ByPlace;
+    // The groups come out in the order their first rows arrive in. One group
+    // without keys has no order.
+    if (need != RowPick::Any && !g.keys.empty()) return RowPick::ByPlace;
+    return any(agg_picks_a_row) ? RowPick::ById : RowPick::Any;
+}
+
+// How `op` finds the rows it reads, when a later op finds its output by `need`.
+// Every op has its answer here, so a new one does not compile without it.
+RowPick input_pick(const LazyOp& op, RowPick need) {
+    const RowPick by_place = std::max(need, RowPick::ByPlace);
+    // For an op that numbers its output as it goes: the ids of its input do
+    // not reach a later op.
+    const RowPick moved = need == RowPick::ById ? RowPick::ByPlace : need;
+    return std::visit(
+        Overloaded{
+            [&](const OneOf<SliceOp, TailOp> auto&) {
+                return RowPick::ByCount;
+            },
+            // The ops that keep the rows they pass in their order, with their
+            // ids.
+            [&](const OneOf<FilterOp, SelectOp, WithColumnOp, RenameOp, DropOp,
+                            RenameColumnsOp, DropNullsOp, FillNullOp,
+                            DropNansOp, FillNanOp, FrontOp, TapOp,
+                            ConcatOp> auto&) { return need; },
+            [&](const JoinOp& o) {
+                return join_adds_rows(o.how) ? moved : need;
+            },
+            // These read rows by their number, keep the first ones or run code
+            // that sees its rows in order.
+            [&](const OneOf<WithRowIndexOp, HeadByOp, UniqueOp, SampleOp,
+                            TakeOp, FilterMaskOp, ReverseOp, GroupByDynamicOp,
+                            IsDupOp, DeferredOp, NodeOp> auto&) {
+                return by_place;
+            },
+            [&](const PivotOp& o) { return pivot_pick(o.agg); },
+            [&](const OneOf<ExplodeOp, UnnestOp, UnpivotOp,
+                            ToDummiesOp> auto&) { return moved; },
+            // Rows with equal sort keys have no set order.
+            [&](const OneOf<SortByOp, TopkOp> auto&) { return RowPick::Any; },
+            [&](const SortByMultiOp& o) {
+                return o.keeps_ties ? RowPick::ByPlace : RowPick::Any;
+            },
+            [&](const OneOf<NullCountOp, DescribeOp> auto&) {
+                return RowPick::Any;
+            },
+            [&](const GroupByOp& o) { return group_pick(o, need); },
+            [&](const FrameOp& o) { return frame_op_pick(o, need); }},
+        op.node);
+}
+
+// How `ops`, and `after` them a reader of their output, find the rows that
+// enter `ops`.
+RowPick row_pick(dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
+                 RowPick after) {
+    for (std::size_t i = ops.size(); i-- > 0;)
+        after = input_pick(*ops[i], after);
+    return after;
+}
+
+// How `op` finds the rows of a plan it reads beside its input, when a later op
+// finds its output by `need`.
+RowPick operand_pick(const LazyOp& op, RowPick need) {
+    if (const auto* j = std::get_if<JoinOp>(&op.node))
+        return right_pick(j->how, need);
+    if (std::holds_alternative<ConcatOp>(op.node)) return need;
+    const auto* f = std::get_if<FrameOp>(&op.node);
+    return f && f->name == COMPARE_AGG_OP ? RowPick::Any : RowPick::ByPlace;
 }
 
 PlannedScan plan_scan_request(
-    dstd::Span<const dstd::SharedPtr<const LazyOp>> ops, std::uint64_t budget) {
+    dstd::Span<const dstd::SharedPtr<const LazyOp>> ops, std::uint64_t budget,
+    RowPick after = RowPick::Any) {
     PlannedScan plan;
     ScanRequest& req = plan.req;
     if (!ops.empty())
@@ -7319,7 +7589,7 @@ PlannedScan plan_scan_request(
         req.filters.push_back(f->pred);
         plan.cand_pos.push_back(i);
     }
-    req.ordered = picks_rows_in_order(ops.subspan(plan.first));
+    req.ordered = row_pick(ops.subspan(plan.first), after) >= RowPick::ByPlace;
 
     // A slice reachable from the scan through row-preserving ops bounds how
     // many rows the source need produce. Only when NOTHING removes rows on the
@@ -7688,16 +7958,15 @@ dstd::Result<CursorChain> lower_cursor_chain(
     dstd::SharedPtr<const Source> source_ptr,
     dstd::Vector<dstd::SharedPtr<const LazyOp>> plan_ops, std::uint64_t budget,
     const dstd::SharedPtr<RunCounters>& counters, AnalyzeRun* analyze = nullptr,
-    bool whole = false, bool ordered = false) {
+    bool whole = false, RowPick after = RowPick::Any) {
     const dstd::Span<const dstd::SharedPtr<const LazyOp>> ops = plan_ops;
     dstd::SharedPtr<const dstd::Vector<dstd::SharedPtr<const LazyOp>>>
         shared_ops;
     const Source& source = *source_ptr;
     const dstd::Vector<dstd::String> names = source.names();
 
-    PlannedScan planned = plan_scan_request(ops, budget);
+    PlannedScan planned = plan_scan_request(ops, budget, after);
     ScanRequest& req = planned.req;
-    req.ordered = req.ordered || ordered;
     req.counters = counters;
     req.whole = whole && ops.empty();
     const dstd::Vector<dstd::String> projection = req.projection;
@@ -7793,17 +8062,11 @@ dstd::Result<CursorChain> lower_cursor_chain(
                 std::move(chain.cursor), std::move(idx));
             chain.schema.pop_back();
         }
-        // A concat, and a join that returns right rows, read a plan whose rows
-        // must come in order when a slice after them, or this whole chain,
-        // takes rows by their place.
-        const auto* joined_op = std::get_if<JoinOp>(&ops[i]->node);
-        const bool reads_plan =
-            std::holds_alternative<ConcatOp>(ops[i]->node) ||
-            (joined_op && joined_op->how != JoinHow::Semi &&
-             joined_op->how != JoinHow::Anti);
-        const bool order_after =
-            reads_plan &&
-            (ordered || picks_rows_in_order(ops.subspan(i + 1), true));
+        // A join and a concat keep their output, and the rows of the plan they
+        // read, as the ops after them find them.
+        const RowPick pick = holds_any<JoinOp, ConcatOp>(ops[i]->node)
+                                 ? row_pick(ops.subspan(i + 1), after)
+                                 : RowPick::Any;
         const dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held =
             own_rest && held_now
                 ? dstd::make_shared<const dstd::Vector<dstd::String>>(*held_now)
@@ -7851,8 +8114,8 @@ dstd::Result<CursorChain> lower_cursor_chain(
             };
         }
         auto made = make_cursor(*ops[i], std::move(chain.cursor), chain.schema,
-                                budget, own_rest, counters, order_after,
-                                mask_below, left_held, std::move(typed));
+                                budget, own_rest, counters, pick, mask_below,
+                                left_held, std::move(typed));
         if (!made) return made.error();
         mask_below = mask_below || has_mask_step(ops.subspan(i, 1));
         chain.cursor = std::move(*made);
@@ -7986,13 +8249,13 @@ namespace {
 dstd::Result<CursorChain> open_pooled_chain(
     PlanParts plan, std::uint64_t budget,
     const dstd::SharedPtr<RunCounters>& counters, AnalyzeRun* analyzed,
-    bool whole, bool ordered) {
+    bool whole, RowPick after) {
     memory::PoolHandle pool = memory::detail::Manager::get().root().child(
         "query", memory::PoolKind::Results);
     memory::detail::Scope scope{pool ? *pool : memory::detail::current_pool()};
     auto lowered =
         lower_cursor_chain(std::move(plan.source), std::move(plan.ops), budget,
-                           counters, analyzed, whole, ordered);
+                           counters, analyzed, whole, after);
     if (!lowered) return lowered.error();
     CursorChain chain = std::move(*lowered);
     chain.pool = std::move(pool);
@@ -8004,12 +8267,12 @@ dstd::Result<CursorChain> open_pooled_chain(
 // of its rest column.
 dstd::Result<CursorChain> open_run_chain(
     PlanParts plan, std::uint64_t memory_budget,
-    const dstd::SharedPtr<RunCounters>& counters, bool whole, bool ordered,
+    const dstd::SharedPtr<RunCounters>& counters, bool whole, RowPick after,
     dstd::Vector<dstd::String>* rest_tail, AnalyzeRun* analyzed = nullptr) {
     // 0 resolves to auto (~1/3 RAM), same policy as View.
     const std::uint64_t budget = memory::resolve_spill_budget(memory_budget);
     auto opened = open_pooled_chain(std::move(plan), budget, counters, analyzed,
-                                    whole, ordered);
+                                    whole, after);
     if (!opened) return opened;
     CursorChain& chain = *opened;
     memory::detail::Scope scope{chain.pool ? *chain.pool
@@ -8028,12 +8291,12 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_plan(
     PlanParts plan, std::uint64_t memory_budget, std::int64_t batch_size,
     const dstd::SharedPtr<RunCounters>& counters,
     dstd::Optional<LazyFrame> empty = dstd::nullopt, bool whole = false,
-    dstd::Vector<dstd::String>* rest_tail = nullptr, bool ordered = false,
-    AnalyzeRun* analyzed = nullptr) {
+    dstd::Vector<dstd::String>* rest_tail = nullptr,
+    RowPick after = RowPick::Any, AnalyzeRun* analyzed = nullptr) {
     const std::int64_t eff_rows =
         batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE;
     auto opened = open_run_chain(std::move(plan), memory_budget, counters,
-                                 whole, ordered, rest_tail, analyzed);
+                                 whole, after, rest_tail, analyzed);
     if (!opened) return failed_stream(opened.error());
     CursorChain chain = std::move(*opened);
     memory::detail::Scope scope{chain.pool ? *chain.pool
@@ -8183,21 +8446,51 @@ struct AnalyzedFrame {
     dstd::String text;
 };
 
+// Each collects `lf` for a reader that finds its rows by `after`.
 coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(LazyFrame lf,
-                                                             std::int64_t rows);
+                                                             std::int64_t rows,
+                                                             RowPick after);
+coro::CoroTask<dstd::Result<DataFrame>> collect_owned(
+    LazyFrame plan, std::uint64_t budget, std::int64_t batch_size,
+    RowPick after = RowPick::Any);
 
-// `lf` with each plan its ops read that has to be collected first replaced by
-// the frame it collects to, each of which has to fit the budget of `lf`. With
-// `report`, each of those plans runs under analysis and adds its section.
+// collect_owned(), or collect_analyzed() when `text` takes its report.
+coro::CoroTask<dstd::Result<DataFrame>> collect_part(LazyFrame part,
+                                                     std::uint64_t budget,
+                                                     std::int64_t rows,
+                                                     RowPick after,
+                                                     dstd::String* text) {
+    if (text) {
+        auto analyzing = collect_analyzed(std::move(part), rows, after);
+        auto analyzed = co_await std::move(analyzing);
+        if (!analyzed) co_return analyzed.error();
+        *text = std::move(analyzed->text);
+        co_return std::move(analyzed->frame);
+    }
+    if (auto kept = part.status(); !kept) co_return kept.error();
+    auto collecting = collect_owned(std::move(part), budget, rows, after);
+    co_return co_await std::move(collecting);
+}
+
+// `lf`, read by `after`, with each plan its ops read that has to be collected
+// first replaced by the frame it collects to, each of which has to fit the
+// budget of `lf`. With `report`, each of those plans runs under analysis and
+// adds its section.
 coro::CoroTask<dstd::Result<LazyFrame>> collect_others(
-    LazyFrame lf, std::int64_t rows, dstd::Vector<dstd::String>* report) {
+    LazyFrame lf, std::int64_t rows, dstd::Vector<dstd::String>* report,
+    RowPick after) {
     using detail::PlanAccess;
     dstd::Vector<dstd::SharedPtr<const LazyOp>> ops = PlanAccess::ops(lf);
     bool changed = false;
-    for (auto& op : ops) {
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        auto& op = ops[i];
         // A concat of such a plan is run by run_first, as the union of frames.
         if (std::holds_alternative<ConcatOp>(op->node)) continue;
         const dstd::Vector<const LazyFrame*> operands = operands_of(*op);
+        const RowPick pick = frame_pick(operand_pick(
+            *op, row_pick(dstd::Span<const dstd::SharedPtr<const LazyOp>>(ops)
+                              .subspan(i + 1),
+                          after)));
         dstd::Vector<LazyFrame> swapped;
         bool any = false;
         for (const LazyFrame* other : operands) {
@@ -8205,22 +8498,17 @@ coro::CoroTask<dstd::Result<LazyFrame>> collect_others(
                 swapped.push_back(*other);
                 continue;
             }
-            const LazyFrame side =
+            LazyFrame side =
                 within_budget(*other, PlanAccess::memory_budget(lf));
-            dstd::Optional<DataFrame> frame;
-            if (report) {
-                auto analyzing = collect_analyzed(side, rows);
-                auto analyzed = co_await std::move(analyzing);
-                if (!analyzed) co_return analyzed.error();
-                report->push_back(dstd::fmt<"side of {}:\n{}">(describe_op(*op),
-                                                               analyzed->text));
-                frame = std::move(analyzed->frame);
-            } else {
-                auto collecting = side.collect(rows);
-                auto collected = co_await std::move(collecting);
-                if (!collected) co_return collected.error();
-                frame = std::move(*collected);
-            }
+            const std::uint64_t side_budget = PlanAccess::memory_budget(side);
+            dstd::String text;
+            auto collecting = collect_part(std::move(side), side_budget, rows,
+                                           pick, report ? &text : nullptr);
+            auto frame = co_await std::move(collecting);
+            if (!frame) co_return frame.error();
+            if (report)
+                report->push_back(
+                    dstd::fmt<"side of {}:\n{}">(describe_op(*op), text));
             if (auto over =
                     past_budget(*frame, PlanAccess::memory_budget(lf), *op))
                 co_return *over;
@@ -8414,16 +8702,19 @@ dstd::Optional<LazyFrame> over_index(const LazyFrame& in, const LazyOp& op) {
 // run for its counters, and its text is added to `report` with the op that
 // waits for it. The plan the first round gives is over a frame that is
 // resident, and its rounds collect it whole, as the rest of the plan does.
+// Each frame has its rows as the ops after it, and then a reader by `after`,
+// find them.
 coro::CoroTask<dstd::Result<LazyFrame>> run_first(
     LazyFrame lf, std::int64_t rows,
-    dstd::Vector<dstd::String>* report = nullptr) {
+    dstd::Vector<dstd::String>* report = nullptr,
+    RowPick after = RowPick::Any) {
     using detail::PlanAccess;
     std::int64_t head_rows = rows;
     for (;;) {
         const std::size_t at = first_waiting_op(lf);
         if (at == PlanAccess::ops(lf).size()) {
             auto collecting_others =
-                collect_others(std::move(lf), rows, report);
+                collect_others(std::move(lf), rows, report, after);
             auto others = co_await std::move(collecting_others);
             co_return others;
         }
@@ -8441,38 +8732,32 @@ coro::CoroTask<dstd::Result<LazyFrame>> run_first(
             PlanAccess::make(PlanAccess::source_ptr(lf), std::move(head),
                              budget, declared_in_head ? decl : nullptr),
             lf);
-        dstd::Optional<DataFrame> frame;
-        if (report) {
-            auto analyzing = collect_analyzed(std::move(before), head_rows);
-            auto analyzed = co_await std::move(analyzing);
-            if (!analyzed) co_return analyzed.error();
-            report->push_back(dstd::fmt<"head:\n{}\n{}">(
-                analyzed->text, describe_op(*ops[at])));
-            frame = std::move(analyzed->frame);
-        } else {
-            auto collecting = before.collect(head_rows);
-            auto collected = co_await std::move(collecting);
-            if (!collected) co_return collected.error();
-            frame = std::move(*collected);
-        }
+        const dstd::Span<const dstd::SharedPtr<const LazyOp>> waiting =
+            dstd::Span<const dstd::SharedPtr<const LazyOp>>(ops).subspan(at);
+        const RowPick head_pick = frame_pick(row_pick(waiting, after));
+        dstd::String text;
+        auto collecting = collect_part(std::move(before), budget, head_rows,
+                                       head_pick, report ? &text : nullptr);
+        auto frame = co_await std::move(collecting);
+        if (!frame) co_return frame.error();
+        if (report)
+            report->push_back(
+                dstd::fmt<"head:\n{}\n{}">(text, describe_op(*ops[at])));
         head_rows = 0;
         std::size_t from = at;
         if (const auto* c = std::get_if<ConcatOp>(&ops[at]->node)) {
-            const LazyFrame side = within_budget(c->other, budget);
-            dstd::Optional<DataFrame> right;
-            if (report) {
-                auto analyzing = collect_analyzed(side, rows);
-                auto analyzed = co_await std::move(analyzing);
-                if (!analyzed) co_return analyzed.error();
-                report->push_back(dstd::fmt<"side of {}:\n{}">(
-                    describe_op(*ops[at]), analyzed->text));
-                right = std::move(analyzed->frame);
-            } else {
-                auto collecting_right = side.collect(rows);
-                auto collected = co_await std::move(collecting_right);
-                if (!collected) co_return collected.error();
-                right = std::move(*collected);
-            }
+            LazyFrame side = within_budget(c->other, budget);
+            const std::uint64_t side_budget = PlanAccess::memory_budget(side);
+            const RowPick pick =
+                frame_pick(row_pick(waiting.subspan(1), after));
+            auto collecting_right =
+                collect_part(std::move(side), side_budget, rows, pick,
+                             report ? &text : nullptr);
+            auto right = co_await std::move(collecting_right);
+            if (!right) co_return right.error();
+            if (report)
+                report->push_back(
+                    dstd::fmt<"side of {}:\n{}">(describe_op(*ops[at]), text));
             const DataFrame* const parts[] = {&*frame, &*right};
             auto joined = concat(parts, ConcatHow::Diagonal);
             if (!joined) co_return joined.error();
@@ -8637,7 +8922,7 @@ dstd::Result<CursorChain> open_analyzed(PlanParts plan,
                                         AnalyzeRun& run, bool whole = false) {
     return open_pooled_chain(std::move(plan),
                              memory::resolve_spill_budget(memory_budget),
-                             run.counters, &run, whole, false);
+                             run.counters, &run, whole, RowPick::Any);
 }
 
 // drain_analyzed() as a coroutine of the chain's pool, so what the cursors make
@@ -8736,13 +9021,13 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> LazyFrame::stream(
 namespace {
 
 dstd::Result<CursorChain> open_chain(const LazyFrame& lf,
-                                     bool ordered = false) {
+                                     RowPick after = RowPick::Any) {
     PlanParts plan = optimize_parts(detail::PlanAccess::source_ptr(lf),
-                                    detail::PlanAccess::ops(lf));
+                                    detail::PlanAccess::ops(lf), after);
     return lower_cursor_chain(
         std::move(plan.source), std::move(plan.ops),
         memory::resolve_spill_budget(detail::PlanAccess::memory_budget(lf)),
-        detail::PlanAccess::run_counters(lf), nullptr, false, ordered);
+        detail::PlanAccess::run_counters(lf), nullptr, false, after);
 }
 
 CursorResult without_rest_column(CursorChain chain) {
@@ -8756,15 +9041,16 @@ CursorResult without_rest_column(CursorChain chain) {
 coro::AsyncGenerator<dstd::Result<DataFrame>> stream_ordered(
     const LazyFrame& other, std::int64_t rows) {
     if (auto kept = other.status(); !kept) return failed_stream(kept.error());
-    return stream_plan(optimize_parts(detail::PlanAccess::source_ptr(other),
-                                      detail::PlanAccess::ops(other)),
-                       detail::PlanAccess::memory_budget(other), rows,
-                       detail::PlanAccess::run_counters(other), dstd::nullopt,
-                       false, nullptr, true);
+    return stream_plan(
+        optimize_parts(detail::PlanAccess::source_ptr(other),
+                       detail::PlanAccess::ops(other), RowPick::ByPlace),
+        detail::PlanAccess::memory_budget(other), rows,
+        detail::PlanAccess::run_counters(other), dstd::nullopt, false, nullptr,
+        RowPick::ByPlace);
 }
 
-CursorResult concat_side(const LazyFrame& other, bool rest, bool ordered) {
-    auto opened = open_chain(other, ordered);
+CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick) {
+    auto opened = open_chain(other, pick);
     if (!opened) return opened.error();
     CursorChain chain = std::move(*opened);
     if (!rest) return without_rest_column(std::move(chain));
@@ -8910,7 +9196,7 @@ std::atomic<std::uint64_t> group_by_streams_{0};
 coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
     PlanParts plan, std::uint64_t memory_budget, std::int64_t batch_size,
     dstd::SharedPtr<RunCounters> counters, dstd::Optional<LazyFrame> empty,
-    AnalyzeRun* analyzed = nullptr) {
+    AnalyzeRun* analyzed = nullptr, RowPick after = RowPick::Any) {
     const bool ends_in_group = ends_in_group_by(plan);
     if (!analyzed)
         if (const DataFrame* f =
@@ -8938,7 +9224,7 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
     dstd::Vector<dstd::String> tail;
     auto draining = drain_stream(
         stream_plan(std::move(plan), memory_budget, batch_size, counters,
-                    std::move(empty), whole, &tail, false, analyzed),
+                    std::move(empty), whole, &tail, after, analyzed),
         budget);
     auto out = co_await std::move(draining);
     if (out && !tail.empty()) columns_to_back(*out, tail);
@@ -9023,8 +9309,9 @@ coro::CoroTask<dstd::Result<dstd::String>> analyze_tail(LazyFrame lf) {
     co_return text;
 }
 
-coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(
-    LazyFrame lf, std::int64_t rows) {
+coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(LazyFrame lf,
+                                                             std::int64_t rows,
+                                                             RowPick after) {
     using detail::PlanAccess;
     if (auto status = lf.status(); !status) co_return status.error();
     dstd::String text;
@@ -9033,7 +9320,7 @@ coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(
     std::int64_t batch_size = rows;
     if (needs_run_first(lf)) {
         dstd::Vector<dstd::String> report;
-        auto running = run_first(lf, rows, &report);
+        auto running = run_first(lf, rows, &report, after);
         auto ran = co_await std::move(running);
         if (!ran) co_return ran.error();
         for (const dstd::String& section : report) {
@@ -9045,7 +9332,7 @@ coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(
         batch_size = 0;
     }
     PlanParts plan =
-        optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf));
+        optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf), after);
     std::uint64_t budget = PlanAccess::memory_budget(lf);
     text += plan_text(plan, budget);
     const IndexList index = plan_index(lf);
@@ -9066,7 +9353,7 @@ coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(
     }
     AnalyzeRun run;
     auto collecting = collect_plan(std::move(plan), budget, batch_size,
-                                   run.counters, lf, &run);
+                                   run.counters, lf, &run, after);
     auto collected = co_await std::move(collecting);
     if (!collected) co_return collected.error();
     apply_index_names(index, *collected);
@@ -9085,29 +9372,29 @@ namespace {
 struct PlannedTree {
     PlanParts parts;
     std::uint64_t memory_budget = 0;
+    // How the reader of the plan finds its rows.
+    RowPick after = RowPick::Any;
     dstd::Vector<dstd::Pair<std::size_t, dstd::Vector<PlannedTree>>> children;
 };
 
-PlannedTree plan_tree(const LazyFrame& lf) {
+PlannedTree plan_tree(const LazyFrame& lf, RowPick after = RowPick::Any) {
     using detail::PlanAccess;
     const std::uint64_t budget = PlanAccess::memory_budget(lf);
     PlannedTree t{
-        optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf)),
+        optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf), after),
         budget,
+        after,
         {}};
-    for (std::size_t i = 0; i < t.parts.ops.size(); ++i) {
-        const LazyOp& op = *t.parts.ops[i];
+    const dstd::Span<const dstd::SharedPtr<const LazyOp>> ops = t.parts.ops;
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        const dstd::Vector<const LazyFrame*> operands = operands_of(*ops[i]);
+        if (operands.empty()) continue;
+        const RowPick pick =
+            operand_pick(*ops[i], row_pick(ops.subspan(i + 1), after));
         dstd::Vector<PlannedTree> kids;
-        if (const auto* j = std::get_if<JoinOp>(&op.node)) {
-            kids.push_back(plan_tree(within_budget(j->other, budget)));
-        } else if (const auto* c = std::get_if<ConcatOp>(&op.node)) {
-            kids.push_back(plan_tree(within_budget(c->other, budget)));
-        } else if (const auto* f = std::get_if<FrameOp>(&op.node)) {
-            if (f->args)
-                for (const LazyFrame& child : f->args->frames())
-                    kids.push_back(plan_tree(within_budget(child, budget)));
-        }
-        if (!kids.empty()) t.children.emplace_back(i, std::move(kids));
+        for (const LazyFrame* child : operands)
+            kids.push_back(plan_tree(within_budget(*child, budget), pick));
+        t.children.emplace_back(i, std::move(kids));
     }
     return t;
 }
@@ -9284,13 +9571,20 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
                 return std::find(all.begin(), all.end(), n) != all.end();
             });
     };
+    const auto is_root = [&](const PlannedTree* m) {
+        return std::find(roots.begin(), roots.end(), m) != roots.end();
+    };
     dstd::Vector<Group> groups;
     for (PlannedTree* leaf : leaves) {
         dstd::Optional<dstd::String> key = leaf->parts.source->batch_key();
         if (!key) continue;
         // A shared read hands the rows of each member out as they come, so a
-        // leaf that a slice reads by place scans alone, in order.
-        if (picks_rows_in_order(leaf->parts.ops, true)) continue;
+        // leaf that a slice reads by place scans alone, in order. So does a
+        // root that finds rows by place: a buffered read would hold its rows.
+        const RowPick pick = row_pick(leaf->parts.ops, leaf->after);
+        if (pick == RowPick::ByCount ||
+            (pick == RowPick::ByPlace && is_root(leaf)))
+            continue;
         // A batch reads no projection, so a leaf whose projection names a
         // column the source does not declare reads alone, with its
         // projection, as collecting it alone would.
@@ -9307,9 +9601,6 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
     }
     // A member streams when it is a root: the opened source projects its
     // leading projection itself.
-    auto streamable = [&](const PlannedTree* m) {
-        return std::find(roots.begin(), roots.end(), m) != roots.end();
-    };
     auto sources_of = [](dstd::Span<PlannedTree* const> members) {
         dstd::Vector<dstd::SharedPtr<const Source>> out;
         out.reserve(members.size());
@@ -9348,8 +9639,8 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
         if (g.members.size() < 2) continue;
         dstd::Vector<PlannedTree*> stream, buffered;
         for (PlannedTree* m : g.members)
-            (streamable(m) && m->parts.source->streams_in_batch() ? stream
-                                                                  : buffered)
+            (is_root(m) && m->parts.source->streams_in_batch() ? stream
+                                                               : buffered)
                 .push_back(m);
         if (stream.size() < 2) {
             buffered = g.members;
@@ -9395,21 +9686,22 @@ namespace {
 
 coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
                                                       std::uint64_t budget,
-                                                      std::int64_t batch_size) {
+                                                      std::int64_t batch_size,
+                                                      RowPick after) {
     if (needs_run_first(plan)) {
-        auto running = run_first(plan, batch_size);
+        auto running = run_first(plan, batch_size, nullptr, after);
         auto ran = co_await std::move(running);
         if (!ran) co_return ran.error();
         // The rest of the plan runs over frames that are resident now: as
         // whole frames, which is how the eager ops give a zero-row result.
         // Its index is that of the replayed plan: a deferred op sets its own,
         // which the index of the plan as it was planned cannot know.
-        auto collecting = collect_owned(std::move(*ran), budget, 0);
+        auto collecting = collect_owned(std::move(*ran), budget, 0, after);
         auto collected = co_await std::move(collecting);
         co_return collected;
     }
     const IndexList index = plan_index(plan);
-    PlannedTree tree = plan_tree(plan);
+    PlannedTree tree = plan_tree(plan, after);
     if (!tree.children.empty()) {
         dstd::Vector<PlannedTree*> leaves;
         tree_leaves(tree, leaves);
@@ -9417,9 +9709,9 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
         auto batched = co_await std::move(batching);
         if (!batched) co_return batched.error();
     }
-    auto collecting =
-        collect_plan(finish_tree(std::move(tree)), budget, batch_size,
-                     detail::PlanAccess::run_counters(plan), plan);
+    auto collecting = collect_plan(
+        finish_tree(std::move(tree)), budget, batch_size,
+        detail::PlanAccess::run_counters(plan), plan, nullptr, after);
     auto collected = co_await std::move(collecting);
     if (collected) apply_index_names(index, *collected);
     co_return collected;
@@ -9433,6 +9725,22 @@ coro::CoroTask<dstd::Result<T>> failed_task(dstd::Error error) {
 }
 
 }  // namespace
+
+coro::CoroTask<dstd::Result<DataFrame>> lazy_internal::collect_in_order(
+    LazyFrame plan) {
+    if (auto kept = plan.status(); !kept)
+        return failed_task<DataFrame>(kept.error());
+    const std::uint64_t budget = detail::PlanAccess::memory_budget(plan);
+    return collect_owned(std::move(plan), budget, 0, RowPick::ByPlace);
+}
+
+LazyFrame lazy_internal::sort_keeping_ties(const LazyFrame& plan,
+                                           dstd::Vector<dstd::String> by) {
+    dstd::Vector<bool> descending(by.size(), false);
+    return detail::PlanAccess::with_op(
+        plan, LazyOp{SortByMultiOp{std::move(by), std::move(descending),
+                                   dstd::Vector<bool>{true}, true}});
+}
 
 coro::CoroTask<dstd::Result<DataFrame>> join_chunks(DataFrame f) {
     dstd::Vector<dstd::Optional<dstd::Error>> failed(f.columns.size());
@@ -9591,8 +9899,13 @@ coro::CoroTask<dstd::Result<AggStatePtr>> LazyFrame::collect_group_state(
     dstd::Vector<AggDynSpec> dyn, dstd::String dyn_prefix,
     std::int64_t batch_size) const {
     if (error_) co_return *error_;
+    // The plan keeps the input order when the aggregate reads rows by their
+    // place, as it would for the same group-by in the plan.
+    const dstd::SharedPtr<const LazyOp> grouped = dstd::make_shared<LazyOp>(
+        LazyOp{GroupByOp{keys, aggs, dyn, dyn_prefix}});
+    const RowPick pick = row_pick({&grouped, 1});
     if (needs_run_first(*this)) {
-        auto running = run_first(*this, batch_size);
+        auto running = run_first(*this, batch_size, nullptr, pick);
         auto ran = co_await std::move(running);
         if (!ran) co_return ran.error();
         auto grouping = ran->collect_group_state(
@@ -9602,18 +9915,10 @@ coro::CoroTask<dstd::Result<AggStatePtr>> LazyFrame::collect_group_state(
     }
     LoweredGroupAggs lowered = lower_group_aggs(aggs);
     AggStatePtr state = agg_new(lowered.specs, dyn);
-    PlanParts plan = optimize_parts(source_, ops_);
-    // The scan keeps the input order when the aggregate reads rows by their
-    // place, as it would for the same group-by in the plan.
-    dstd::Vector<dstd::SharedPtr<const LazyOp>> grouped(plan.ops.begin(),
-                                                        plan.ops.end());
-    grouped.push_back(dstd::make_shared<LazyOp>(
-        LazyOp{GroupByOp{keys, std::move(aggs), std::move(dyn), dyn_prefix}}));
-    const bool ordered = picks_rows_in_order(grouped);
-    const bool any_dyn = !std::get<GroupByOp>(grouped.back()->node).dyn.empty();
-    grouped.clear();
+    PlanParts plan = optimize_parts(source_, ops_, pick);
+    const bool any_dyn = !dyn.empty();
     auto opened = open_run_chain(std::move(plan), memory_budget_, run_counters_,
-                                 false, ordered, nullptr);
+                                 false, pick, nullptr);
     if (!opened) co_return opened.error();
     CursorChain chain = std::move(*opened);
     const std::int64_t rows = batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE;
@@ -9625,8 +9930,9 @@ coro::CoroTask<dstd::Result<AggStatePtr>> LazyFrame::collect_group_state(
         if (!m) co_return m.error();
         if (!*m) break;
         // A numbered morsel keeps its place in the input in any arrival order.
-        agg_set_row_base(*state, (*m)->numbered ? (*m)->row_id() : rows_seen);
-        rows_seen += (*m)->rows;
+        const std::int64_t base = (*m)->numbered ? (*m)->row_id() : rows_seen;
+        agg_set_row_base(*state, base);
+        rows_seen = std::max(rows_seen, base + (*m)->rows);
         auto df = frame_from_morsel(std::move(**m), cache, chain.schema,
                                     chain.cursor->out_names(),
                                     rest_before(chain), chain.rest_named);

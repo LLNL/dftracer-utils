@@ -639,6 +639,41 @@ TEST_SUITE("batched leaves") {
         CHECK(out[3].num_rows() == 6);
     }
 
+    TEST_CASE("a concat arm that a head can leave unread reads alone") {
+        auto log = dstd::make_shared<BatchLog>();
+        dstd::Vector<DataFrame> out =
+            run(dftracer::utils::dataframe::collect_all(
+                {make_df().lazy().concat(keyed("k", log)).head(1),
+                 keyed("k", log).null_count()}));
+        CHECK(log->batches == 0);
+        CHECK(log->opened == 0);
+        CHECK(log->scans == 1);
+        CHECK(ints(out[0], "a") == dstd::Vector<std::int64_t>{1});
+        CHECK(out[1].num_rows() == 1);
+    }
+
+    TEST_CASE("a plan that reads its rows by place takes no streamed rows") {
+        // An opened read hands rows out as they come. The first of a group
+        // after a join reads them by place, so it does not stream.
+        using dftracer::utils::dataframe::Agg;
+        using dftracer::utils::dataframe::GroupAgg;
+        auto log = dstd::make_shared<BatchLog>();
+        const auto grouped = [&](Agg op) {
+            return keyed("k", log)
+                .join(make_df().lazy().select({"g"}), {"g"})
+                .group_by("g", {GroupAgg{op, "a", "out"}});
+        };
+        dstd::Vector<DataFrame> out =
+            run(dftracer::utils::dataframe::collect_all(
+                {grouped(Agg::First), grouped(Agg::Sum), keyed("k", log)}));
+        CHECK(log->opened == 1);
+        CHECK(log->last_opened == 2);
+        CHECK(log->scans == 1);
+        CHECK(ints(out[0], "out") == dstd::Vector<std::int64_t>{1, 3, 5});
+        CHECK(ints(out[1], "out") == dstd::Vector<std::int64_t>{6, 14, 22});
+        CHECK(out[2].num_rows() == 6);
+    }
+
     TEST_CASE("a single member that can stream reads with the others") {
         auto log = dstd::make_shared<BatchLog>();
         run(dftracer::utils::dataframe::collect_all(
