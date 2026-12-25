@@ -120,7 +120,7 @@ class SpoolSource : public Source {
 // sides are spooled (and spill past the budget), their names and types are read
 // off the spooled morsels, and the typed plan of compose_compare_agg runs over
 // the two spools.
-class CompareAggCursor : public Cursor {
+class CompareAggCursor : public EndingCursor {
    public:
     CompareAggCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                      LazyFrame other, std::int64_t n_key, std::uint64_t budget)
@@ -132,12 +132,14 @@ class CompareAggCursor : public Cursor {
 
     std::uint64_t resident_bytes() const override { return gov_.reserved(); }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (!built_) {
-            auto building = build(max_rows);
-            auto built = co_await std::move(building);
-            if (!built) co_return built.error();
-        }
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return out_names_;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t) override {
+        // The build has read it.
+        other_.reset();
         auto df = co_await gen_->next();
         if (!df) co_return MorselResult(dstd::nullopt);
         if (!*df) co_return df->error();
@@ -145,8 +147,12 @@ class CompareAggCursor : public Cursor {
         co_return MorselResult(morsel_of(std::move(**df)));
     }
 
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return out_names_;
+    void close() override {
+        in_.reset();
+        other_.reset();
+        gen_.reset();
+        plan_.reset();
+        gov_.spilled(0);
     }
 
    private:
@@ -191,7 +197,7 @@ class CompareAggCursor : public Cursor {
         return out;
     }
 
-    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         auto lspool = dstd::make_shared<spill::Spool>(share_of(budget_));
         auto rspool = dstd::make_shared<spill::Spool>(share_of(budget_));
         dstd::Vector<dstd::String> lnames = sch_;
@@ -210,7 +216,7 @@ class CompareAggCursor : public Cursor {
             lnames = std::move(*produced);
         in_.reset();
 
-        const LazyFrame& other = other_;
+        const LazyFrame& other = *other_;
         dstd::Vector<dstd::String> rnames;
         dstd::Vector<DataType> rtypes;
         auto gen = other.stream(max_rows);
@@ -250,20 +256,19 @@ class CompareAggCursor : public Cursor {
             *composed = composed->memory_budget(budget_);
         plan_.emplace(std::move(*composed));
         gen_.emplace(plan_->stream(max_rows));
-        built_ = true;
         co_return dstd::Result<void>{};
     }
 
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
-    LazyFrame other_;
+    // The right plan, until it is read.
+    dstd::Optional<LazyFrame> other_;
     std::int64_t n_key_;
     std::uint64_t budget_;
     Governor gov_{"compare_agg"};
     dstd::Optional<LazyFrame> plan_;
     dstd::Optional<coro::AsyncGenerator<dstd::Result<DataFrame>>> gen_;
     dstd::Optional<dstd::Vector<dstd::String>> out_names_;
-    bool built_ = false;
 };
 
 }  // namespace

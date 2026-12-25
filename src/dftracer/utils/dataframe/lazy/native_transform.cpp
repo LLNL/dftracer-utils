@@ -896,7 +896,7 @@ dstd::String free_row_column(dstd::Span<const dstd::String> input,
 // the spool in input order. Otherwise the spool is sorted by (keys, row),
 // streamed through a pass that keeps one group's state, and the results are
 // sorted back by row, so memory is the budget however many groups there are.
-class NativeTransformCursor : public Cursor {
+class NativeTransformCursor : public EndingCursor {
    public:
     NativeTransformCursor(dstd::UniquePtr<Cursor> in,
                           dstd::Vector<dstd::String> sch,
@@ -915,18 +915,23 @@ class NativeTransformCursor : public Cursor {
           out_names_(std::move(out_names)),
           budget_(budget) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (!tail_) {
-            auto building = build(max_rows);
-            auto built = co_await std::move(building);
-            if (!built) co_return built.error();
-        }
-        auto task = tail_->next(max_rows);
-        co_return co_await std::move(task);
-    }
-
     dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
         return out_names_;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        auto task = tail_->next(max_rows);
+        MorselResult out = co_await std::move(task);
+        // The sorts read every spooled row for their first one.
+        if (sorted_) spool_.reset();
+        co_return out;
+    }
+
+    void close() override {
+        in_.reset();
+        tail_.reset();
+        spool_.reset();
     }
 
    private:
@@ -934,7 +939,7 @@ class NativeTransformCursor : public Cursor {
         return GroupTransformCore(kind_, shift_, value_, declared_);
     }
 
-    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         const bool bounded = budget_ != memory::NO_SPILL_BUDGET && budget_ > 0;
         if (!bounded || keys_.empty()) {
             tail_ = dstd::make_unique<TransformPassCursor>(
@@ -1008,6 +1013,7 @@ class NativeTransformCursor : public Cursor {
         std::iota(pick.begin(), pick.end(), std::size_t{0});
         tail_ = dstd::make_unique<ProjectCursor>(std::move(*restored),
                                                  std::move(pick));
+        sorted_ = true;
         co_return dstd::Result<void>{};
     }
 
@@ -1022,6 +1028,7 @@ class NativeTransformCursor : public Cursor {
     std::uint64_t budget_;
     dstd::SharedPtr<spill::Spool> spool_;
     dstd::UniquePtr<Cursor> tail_;
+    bool sorted_ = false;
 };
 
 // ---- plan ops (tagged union) ------------------------------------------------

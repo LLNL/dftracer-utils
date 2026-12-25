@@ -618,7 +618,7 @@ bool window_needs_stats(dstd::Vector<WindowSpecInfo>& specs, PartitionStats& st,
 // (SpilledPartition), or held whole when one of its functions cannot be.
 // The window kernel is the same in every case: the chunk's rows leave in the
 // kernel's own (partition, order) order, which the sort has already given.
-class WindowStreamCursor : public Cursor {
+class WindowStreamCursor : public EndingCursor {
    public:
     WindowStreamCursor(dstd::UniquePtr<Cursor> sorted,
                        dstd::Vector<dstd::String> sch,
@@ -661,7 +661,12 @@ class WindowStreamCursor : public Cursor {
         return mode_ != Carry::Aligned;
     }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return out_names_;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (std::exchange(output_reserved_, false))
             gov_.gave_out(held_bytes_, partition_bytes());
         while (true) {
@@ -678,8 +683,7 @@ class WindowStreamCursor : public Cursor {
                 auto task = in_->next(max_rows);
                 auto m = co_await std::move(task).or_fail();
                 if (!m) {
-                    eof_ = true;
-                    gov_.settle();
+                    end_input();
                     break;
                 }
                 if (!planned_) {
@@ -847,8 +851,21 @@ class WindowStreamCursor : public Cursor {
         }
     }
 
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return out_names_;
+    void close() override {
+        large_.reset();
+        in_.reset();
+        figures_reader_.reset();
+        figures_.reset();
+        body_.reset();
+        suffix_spool_.reset();
+        stats_.reset();
+        specs_ = dstd::Vector<SpecState>();
+        figs_buf_ = dstd::Deque<PartitionStats::Part>();
+        seq_parts_ = dstd::Vector<PartitionStats::Part>();
+        carry_part_ = PartitionStats::Part();
+        held_ = dstd::Vector<Morsel>();
+        ctx_ = dstd::Vector<Series>();
+        gov_.spilled(0);
     }
 
    private:
@@ -1214,7 +1231,7 @@ class WindowStreamCursor : public Cursor {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) {
-                eof_ = true;
+                end_input();
                 break;
             }
             const dstd::Vector<Series> pk = key_columns(m->columns, part_);
@@ -1731,6 +1748,16 @@ class WindowStreamCursor : public Cursor {
         return held_bytes_ + (body_ ? body_->memory_bytes() : 0) +
                (suffix_spool_ ? suffix_spool_->memory_bytes() : 0);
     }
+    // Every row is read, so what gave them goes. The held rows leave with the
+    // output, so none is on offer.
+    void end_input() {
+        eof_ = true;
+        in_.reset();
+        body_.reset();
+        suffix_spool_.reset();
+        gov_.spilled(held_bytes_, 0);
+    }
+
     // The held rows of a partition large enough for SpilledPartition.
     std::uint64_t partition_bytes() const noexcept {
         return can_spill_ && mode_ == Carry::Aligned &&

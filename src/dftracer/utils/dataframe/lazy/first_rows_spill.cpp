@@ -179,6 +179,12 @@ class FirstRowsSpill {
         return {};
     }
 
+    // What the spool holds in memory.
+    std::uint64_t memory_bytes() const noexcept {
+        return spool_.memory_bytes();
+    }
+
+    // Asks `already` for the last time.
     coro::CoroTask<dstd::Result<void>> finish() {
         gov_.settle();
         auto closed = parts_.close();
@@ -437,20 +443,58 @@ bool refused(Governor& gov, std::uint64_t budget, std::uint64_t keys) {
     return has_cap(budget) && gov.check(keys, 0) != 0;
 }
 
+// What unique and head_by share: the input, the spill of its later rows, and
+// how both and the keys go.
+class FirstRowsCursor : public EndingCursor {
+   public:
+    std::uint64_t resident_bytes() const override { return gov_.reserved(); }
+
+   protected:
+    FirstRowsCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
+                    dstd::StringView name)
+        : in_(std::move(in)), budget_(budget), gov_(name) {}
+
+    virtual void drop_keys() = 0;
+
+    // The spill has every row, so the input goes, and the keys go once the
+    // spill has asked them.
+    coro::CoroTask<dstd::Result<void>> finish_external() {
+        in_.reset();
+        auto finishing = external_->finish();
+        auto finished = co_await std::move(finishing);
+        if (!finished) co_return finished;
+        drop_keys();
+        // The spool is read from here on, so no spill can free its rows.
+        gov_.spilled(external_->memory_bytes(), 0);
+        co_return dstd::Result<void>{};
+    }
+
+    void close() override {
+        in_.reset();
+        external_.reset();
+        drop_keys();
+        gov_.spilled(0);
+    }
+
+    dstd::UniquePtr<Cursor> in_;
+    std::uint64_t budget_;
+    // Its pool closes after the keys of the subclass free.
+    Governor gov_;
+    dstd::UniquePtr<FirstRowsSpill> external_;
+};
+
 // Keeps the first n rows of each distinct key tuple, in input order. Streams:
 // holds one counter per distinct key. A null key is its own key.
-class HeadByCursor : public Cursor {
+class HeadByCursor : public FirstRowsCursor {
    public:
     HeadByCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<std::int64_t> key_idx,
                  std::int64_t n, std::uint64_t budget)
-        : in_(std::move(in)),
+        : FirstRowsCursor(std::move(in), budget, "head_by"),
           key_idx_(std::move(key_idx)),
-          n_(n),
-          budget_(budget) {}
+          n_(n) {}
 
-    std::uint64_t resident_bytes() const override { return gov_.reserved(); }
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (n_ <= 0) co_return MorselResult(dstd::nullopt);
         if (!spilling_) {
             for (;;) {
@@ -513,13 +557,15 @@ class HeadByCursor : public Cursor {
                 auto added = external_->add(std::move(*m), std::move(*keyed));
                 if (!added) co_return added.error();
             }
-            auto finishing = external_->finish();
+            auto finishing = finish_external();
             auto finished = co_await std::move(finishing);
             if (!finished) co_return finished.error();
         }
         auto replaying = external_->next(max_rows);
         co_return co_await std::move(replaying);
     }
+
+    void drop_keys() override { counts_ = decltype(counts_)(); }
 
    private:
     dstd::Result<dstd::Vector<dstd::String>> keys_of(const Morsel& m) const {
@@ -541,16 +587,12 @@ class HeadByCursor : public Cursor {
         return keys;
     }
 
-    dstd::UniquePtr<Cursor> in_;
     dstd::Vector<std::int64_t> key_idx_;
     std::int64_t n_;
-    std::uint64_t budget_;
     dstd::HashMap<dstd::String, std::int64_t> counts_;
     std::size_t fast_bytes_ = 0;
     std::int64_t next_row_id_ = 0;
     bool spilling_ = false;
-    Governor gov_{"head_by"};
-    dstd::UniquePtr<FirstRowsSpill> external_;
 };
 
 // Streaming distinct (keep first occurrence, original order). The fast path
@@ -558,15 +600,14 @@ class HeadByCursor : public Cursor {
 // materialized by collect anyway - and streams input and output morsel by
 // morsel. When that set outgrows half of `budget_`, the rest of the input
 // goes through FirstRowsSpill with one row kept per key.
-class UniqueCursor : public Cursor {
+class UniqueCursor : public FirstRowsCursor {
    public:
     UniqueCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                  dstd::Vector<std::int64_t> key_idx, std::uint64_t budget)
-        : in_(std::move(in)),
+        : FirstRowsCursor(std::move(in), budget, "unique"),
           sch_(std::move(sch)),
-          key_idx_(std::move(key_idx)),
-          budget_(budget),
-          seen_(arena_pool()) {
+          key_idx_(std::move(key_idx)) {
+        seen_.emplace(arena_pool());
         if (parallel_backend_installed()) {
             seen_p_.reserve(DEDUP_PARTITIONS);
             for (std::size_t g = 0; g < DEDUP_PARTITIONS; ++g)
@@ -574,9 +615,8 @@ class UniqueCursor : public Cursor {
         }
     }
 
-    std::uint64_t resident_bytes() const override { return gov_.reserved(); }
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (!spilling_) {
             for (;;) {
                 auto task = in_->next(max_rows);
@@ -642,10 +682,10 @@ class UniqueCursor : public Cursor {
                         }
                         refuse =
                             refused(gov_, budget_,
-                                    seen_.bytes_after(nz, key_total, key_max));
+                                    seen_->bytes_after(nz, key_total, key_max));
                     }
                     for (std::size_t at = 0; at < nz; ++at)
-                        if (seen_.insert(hashes[at], key_view(at)))
+                        if (seen_->insert(hashes[at], key_view(at)))
                             keep_mask[at] = 1;
                 } else {
                     const std::size_t p = seen_p_.size();
@@ -728,12 +768,17 @@ class UniqueCursor : public Cursor {
                 auto added = external_->add(std::move(*m), std::move(keys));
                 if (!added) co_return added.error();
             }
-            auto finishing = external_->finish();
+            auto finishing = finish_external();
             auto finished = co_await std::move(finishing);
             if (!finished) co_return finished.error();
         }
         auto replaying = external_->next(max_rows);
         co_return co_await std::move(replaying);
+    }
+
+    void drop_keys() override {
+        seen_.reset();
+        seen_p_.clear();
     }
 
    private:
@@ -756,7 +801,7 @@ class UniqueCursor : public Cursor {
         const std::uint64_t h = dstd::hash::xxh3_64(key.data(), key.size());
         if (!seen_p_.empty())
             return seen_p_[h % seen_p_.size()]->contains(h, key);
-        return seen_.contains(h, key);
+        return seen_->contains(h, key);
     }
 
     // The arenas never leave the cursor, so they live in its Scratch pool.
@@ -765,25 +810,20 @@ class UniqueCursor : public Cursor {
     }
 
     std::uint64_t arena_bytes() const {
-        std::uint64_t total = seen_.bytes();
+        std::uint64_t total = seen_->bytes();
         for (const dstd::UniquePtr<HashArena>& a : seen_p_) total += a->bytes();
         return total;
     }
 
-    dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::SharedString> sch_names_ =
         dstd::make_shared_strings(sch_);
     dstd::Vector<std::int64_t> key_idx_;
-    std::uint64_t budget_;
-    // Declared before the arenas, so its pool closes after they free.
-    Governor gov_{"unique"};
-    HashArena seen_;
+    dstd::Optional<HashArena> seen_;
     dstd::Vector<dstd::UniquePtr<HashArena>> seen_p_;
     std::size_t fast_bytes_ = 0;
     std::int64_t next_row_id_ = 0;
     bool spilling_ = false;
-    dstd::UniquePtr<FirstRowsSpill> external_;
 };
 
 }  // namespace

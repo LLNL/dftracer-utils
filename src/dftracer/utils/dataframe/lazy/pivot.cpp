@@ -27,7 +27,7 @@ namespace {
 // batch of output rows, not the input or the output. Rows with a null index are
 // dropped; a null `on` makes a row of nulls. Output columns are data-dependent,
 // reported via out_names().
-class PivotCursor : public Cursor {
+class PivotCursor : public EndingCursor {
    public:
     PivotCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
                 dstd::Vector<dstd::String> sch, dstd::String index,
@@ -45,12 +45,12 @@ class PivotCursor : public Cursor {
 
     std::uint64_t resident_bytes() const override { return gov_.reserved(); }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (!built_) {
-            auto building = build(max_rows);
-            auto built = co_await std::move(building);
-            if (!built) co_return built.error();
-        }
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return produced_;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         const std::int64_t C = static_cast<std::int64_t>(col_of_.size());
         // One output row costs C cells of up to 16 bytes (the source value and
         // its take index), so a batch holds at most a fraction of the budget.
@@ -60,7 +60,7 @@ class PivotCursor : public Cursor {
                 : std::max<std::int64_t>(
                       1, static_cast<std::int64_t>(budget_ / share::CHUNK) /
                              std::max<std::int64_t>(1, C * 16));
-        const std::int64_t pull = max_rows > 0 ? std::min(max_rows, cap) : cap;
+        const std::int64_t batch = max_rows > 0 ? std::min(max_rows, cap) : cap;
         while (true) {
             // `m` is the next sorted morsel and `ahead_` the one after it, so
             // an index value that continues into the next morsel is held
@@ -68,12 +68,16 @@ class PivotCursor : public Cursor {
             dstd::Optional<Morsel> m = std::move(ahead_);
             ahead_.reset();
             if (!m && !eof_) {
-                auto task = sorted_->next(pull);
+                auto task = sorted_->next(batch);
                 m = co_await std::move(task).or_fail();
                 if (!m) eof_ = true;
+                // This was the first read of the sort, which read every
+                // spooled row for it.
+                spool_.drop();
+                gov_.spilled(0);
             }
             if (m && !eof_) {
-                auto task = sorted_->next(pull);
+                auto task = sorted_->next(batch);
                 ahead_ = co_await std::move(task).or_fail();
                 if (!ahead_) eof_ = true;
             }
@@ -156,8 +160,15 @@ class PivotCursor : public Cursor {
         }
     }
 
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return produced_;
+    void close() override {
+        first_.reset();
+        sorted_.reset();
+        spool_.drop();
+        ahead_.reset();
+        pending_ = dstd::Vector<Series>();
+        uniq_col_ = Series();
+        col_of_ = decltype(col_of_)();
+        gov_.spilled(0);
     }
 
    private:
@@ -190,7 +201,7 @@ class PivotCursor : public Cursor {
         return it == sch_.end() ? -1 : static_cast<int>(it - sch_.begin());
     }
 
-    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         auto index_at = require_col(sch_, index_, "pivot");
         if (!index_at) co_return index_at.error();
         auto on_at = require_col(sch_, on_, "pivot");
@@ -397,7 +408,6 @@ class PivotCursor : public Cursor {
                             dstd::Vector<bool>{false}, budget_ / share::SPOOL);
         if (!sorted) co_return sorted.error();
         sorted_ = std::move(*sorted);
-        built_ = true;
         co_return dstd::Result<void>{};
     }
 
@@ -595,7 +605,6 @@ class PivotCursor : public Cursor {
     std::uint64_t budget_;
     dstd::Vector<dstd::String> sch_;
     dstd::String index_, on_, values_, agg_;
-    bool built_ = false;
     bool eof_ = false;
     dstd::Vector<Field> fields_;
     Series uniq_col_;

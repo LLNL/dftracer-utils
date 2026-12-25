@@ -219,11 +219,10 @@ class RightFeed {
     coro::CoroTask<dstd::Result<bool>> fill(std::int64_t max_rows) {
         while (!seg_ || i_ >= seg_->rows) {
             if (done_) co_return false;
-            if (!gen_) gen_.emplace(plan_.stream(max_rows));
+            if (!gen_) gen_.emplace(plan_->stream(max_rows));
             auto next_df = co_await gen_->next();
             if (!next_df) {
-                done_ = true;
-                seg_.reset();
+                close();
                 if (proto_.empty()) {
                     auto proto = empty_proto();
                     if (!proto) co_return proto.error();
@@ -255,9 +254,10 @@ class RightFeed {
     std::uint64_t null_row() const { return null_row_; }
     // The morsels read so far, which names the one in seg().
     std::int64_t morsels() const { return morsels_; }
-    // Lets the plan's stream and its files go. No row comes after it.
+    // Lets the plan, its stream and its files go. No row comes after it.
     void close() {
         gen_.reset();
+        plan_.reset();
         seg_.reset();
         done_ = true;
     }
@@ -311,7 +311,8 @@ class RightFeed {
         return {};
     }
 
-    LazyFrame plan_;
+    // The right plan, until it is read.
+    dstd::Optional<LazyFrame> plan_;
     Layout lay_;
     dstd::Vector<dstd::String> rsch_;
     dstd::Vector<std::size_t> map_;
@@ -327,7 +328,7 @@ class RightFeed {
 // The shared frame of the two joins: both sides arrive sorted by (by, time),
 // the left row by row, the right through RightFeed. A subclass decides, for
 // each left row, which right rows pair with it.
-class OrderedJoin : public Cursor {
+class OrderedJoin : public EndingCursor {
    public:
     OrderedJoin(dstd::UniquePtr<Cursor> left, LazyFrame right_sorted,
                 const Layout& lay, dstd::Vector<dstd::String> rsch,
@@ -341,22 +342,6 @@ class OrderedJoin : public Cursor {
           who_(std::move(who)),
           share_(output_share(budget)) {}
 
-    // An error is given again on each later call, as the state it left cannot
-    // give the next rows.
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (failed_) co_return *failed_;
-        if (ended_) co_return MorselResult(dstd::nullopt);
-        MorselResult out;
-        {
-            auto pulling = pull(max_rows);
-            out = co_await std::move(pulling);
-        }
-        if (!out) failed_ = out.error();
-        ended_ = out && !*out;
-        if (failed_ || ended_) close();
-        co_return out;
-    }
-
     dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
         return names_;
     }
@@ -366,7 +351,7 @@ class OrderedJoin : public Cursor {
     static constexpr std::size_t OUTPUT_INDEX_BYTES =
         sizeof(std::int64_t) + sizeof(Ref);
 
-    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) {
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         max_rows_ = max_rows;
         for (;;) {
             if (lb_ && (busy() || li_ < lb_->m.rows) && !full()) {
@@ -387,9 +372,8 @@ class OrderedJoin : public Cursor {
         }
     }
 
-    // Lets the inputs, the held rows and every file go. A caller can keep the
-    // stream long after its last row.
-    virtual void close() {
+    // Lets the inputs, the held rows and every file go.
+    void close() override {
         left_.reset();
         feed_.close();
         lb_.reset();
@@ -778,8 +762,6 @@ class OrderedJoin : public Cursor {
     // What the output rows may take, and the right morsels they point into.
     std::uint64_t share_;
     std::int64_t max_rows_ = 0;
-    dstd::Optional<dstd::Error> failed_;
-    bool ended_ = false;
 
     dstd::SharedPtr<LeftBlock> lb_;
     std::int64_t li_ = 0;
@@ -923,8 +905,8 @@ class IntervalCursor final : public OrderedJoin {
         chunk_bytes_ = morsel_bytes_ = 0;
         drop_run();
         dir_.reset();
-        gov_.spilled(0);
         OrderedJoin::close();
+        gov_.spilled(0);
     }
 
     bool busy() const override { return scanning_ || emitting_; }

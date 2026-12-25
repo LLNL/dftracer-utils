@@ -42,7 +42,7 @@ class SlicedRows : public Cursor {
 
 // The rows of a group-by, folded by ops::GroupByOp on the first pull and given
 // at most max_rows at a time.
-class GroupByCursor : public Cursor {
+class GroupByCursor : public EndingCursor {
    public:
     GroupByCursor(dstd::UniquePtr<Cursor> in, ops::GroupBySpec spec,
                   std::uint64_t budget)
@@ -56,16 +56,8 @@ class GroupByCursor : public Cursor {
         return op_ ? op_->resident_bytes() : 0;
     }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (!started_) {
-            started_ = true;
-            auto building = build(max_rows);
-            auto built = co_await std::move(building);
-            if (!built) {
-                op_.reset();
-                co_return built.error();
-            }
-        }
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         while (chunks_.empty()) {
             if (!op_) co_return MorselResult(dstd::nullopt);
             auto piece = op_->finish_next(max_rows);
@@ -82,15 +74,23 @@ class GroupByCursor : public Cursor {
             chunks_.next(max_rows, output_share(within_hard_cap(budget_))));
     }
 
+    void close() override {
+        in_.reset();
+        op_.reset();
+        chunks_ = ResultChunks();
+    }
+
    private:
-    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         auto op = ops::GroupByOp::bind(std::move(spec_), budget_, max_rows);
         if (!op) co_return op.error();
         op_ = std::move(*op);
         SlicedRows sliced(*in_, *op_);
         auto running =
             exec::run_sink(sliced, *op_, max_rows, MAX_ACCUMULATE_BATCH);
-        co_return co_await std::move(running);
+        auto ran = co_await std::move(running);
+        in_.reset();
+        co_return ran;
     }
 
     dstd::UniquePtr<Cursor> in_;
@@ -99,7 +99,6 @@ class GroupByCursor : public Cursor {
     dstd::UniquePtr<ops::GroupByOp> op_;
     dstd::Optional<dstd::Vector<dstd::String>> out_names_;
     ResultChunks chunks_;
-    bool started_ = false;
 };
 
 }  // namespace
