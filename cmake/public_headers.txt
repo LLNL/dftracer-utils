@@ -74,6 +74,7 @@ dftracer/utils/dataframe/agg_expr.h
 dftracer/utils/dataframe/agg_op_codes.h
 dftracer/utils/dataframe/agg_ops.def
 dftracer/utils/dataframe/dataframe.h
+dftracer/utils/dataframe/detail/function_handle.h
 dftracer/utils/dataframe/exported_frame_ops.def
 dftracer/utils/dataframe/exported_lazy_ops.def
 dftracer/utils/dataframe/exported_series_ops.def

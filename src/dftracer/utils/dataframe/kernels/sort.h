@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/radix_dedup.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -98,20 +99,11 @@ bool bucket_packed_sort(T* data, std::size_t n, std::size_t buckets,
                          ++h[w];
                      }
                  });
-    // Bucket starts, and per chunk the write cursor into each bucket
-    // (column-major prefix: bucket by bucket, chunk by chunk within it).
-    dstd::Vector<std::size_t> start(buckets + 1, 0);
+    const dstd::Vector<std::size_t> start =
+        bucket_starts(hist, chunks, buckets);
     std::size_t largest = 0;
-    for (std::size_t k = 0; k < buckets; ++k) {
-        std::size_t total = 0;
-        for (std::size_t c = 0; c < chunks; ++c) {
-            const std::size_t cnt = hist[c * buckets + k];
-            hist[c * buckets + k] = start[k] + total;
-            total += cnt;
-        }
-        start[k + 1] = start[k] + total;
-        largest = std::max(largest, total);
-    }
+    for (std::size_t k = 0; k < buckets; ++k)
+        largest = std::max(largest, start[k + 1] - start[k]);
     if (largest > n / 4) return false;
     // The sorted order lands in `sorted`, which the caller reads; copying
     // it back over `data` would be one more pass over everything.

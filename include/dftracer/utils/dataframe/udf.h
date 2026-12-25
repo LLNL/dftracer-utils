@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_UDF_H
 
 #include <dftracer/utils/dataframe/c_api_udf.h>
+#include <dftracer/utils/dataframe/detail/function_handle.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/udf_adapter.h>
 #include <dftracer/utils/dstd/error.h>
@@ -17,6 +18,13 @@
 
 namespace dftracer::utils::dataframe {
 
+class Udf;
+
+namespace detail {
+template <>
+void FunctionHandle<Udf>::unregister(dstd::StringView name);
+}  // namespace detail
+
 /// A registered scalar UDF, callable over expressions: `udf(col(0), col(1))`
 /// is the @ref Expr that calls it. Move-only.
 ///
@@ -25,29 +33,12 @@ namespace dftracer::utils::dataframe {
 /// name up and never removes it. Either way an expression, a plan or a copy
 /// of the UDF that was taken before keeps the UDF callable, and so keeps the
 /// plugin library that holds it loaded.
-class Udf {
+///
+/// `name()` is the name the UDF is registered under, and `is_owning()` tells
+/// whether destroying this handle removes that name.
+class Udf : public detail::FunctionHandle<Udf> {
    public:
-    Udf(dstd::String name, dstd::SharedPtr<const void> record,
-        bool is_owning) noexcept
-        : name_(std::move(name)),
-          record_(std::move(record)),
-          is_owning_(is_owning) {}
-    Udf(Udf&& other) noexcept
-        : name_(std::move(other.name_)),
-          record_(std::move(other.record_)),
-          is_owning_(other.is_owning_) {
-        other.name_.clear();
-        other.is_owning_ = false;
-    }
-    Udf& operator=(Udf&& other) noexcept;
-    Udf(const Udf&) = delete;
-    Udf& operator=(const Udf&) = delete;
-    ~Udf();
-
-    dstd::StringView name() const noexcept { return name_; }
-
-    /// Whether destroying this handle removes the name from the registry.
-    bool is_owning() const noexcept { return is_owning_; }
+    using FunctionHandle::FunctionHandle;
 
     /// The call over `args`. Argument counts and types are checked when the
     /// expression compiles, with the UDF's own message.
@@ -60,11 +51,6 @@ class Udf {
         (list.push_back(args), ...);
         return (*this)(list);
     }
-
-   private:
-    dstd::String name_;
-    dstd::SharedPtr<const void> record_;
-    bool is_owning_;
 };
 
 /// Registers the UDF record `desc` like dftu_svc_ops::register_udf, for code in
@@ -81,7 +67,7 @@ dstd::Result<Udf> make_udf(const dftu_udf_desc& desc, void* self = nullptr);
 template <NamedUdfType T>
 dstd::Result<Udf> make_udf() {
     const dftu_udf_desc desc =
-        detail::udf_desc_of<T>(T::NAME, detail::udf_options_of<T>());
+        detail::udf_desc_of<T>(T::NAME, detail::options_of<UdfOptions, T>());
     return make_udf(desc, nullptr);
 }
 

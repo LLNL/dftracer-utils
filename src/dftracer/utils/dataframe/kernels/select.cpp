@@ -7,6 +7,7 @@
 
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/compare_simd.h>  // pack_flags
@@ -30,11 +31,6 @@
 namespace dftracer::utils::dataframe {
 
 namespace {
-
-// Borrow a C ABI handle as a Series without owning it (release before return).
-Series borrow(const dftu_series* v) {
-    return Series{const_cast<dftu_series*>(v)};
-}
 
 // A bit-packed Bool column from per-row flags (no validity).
 Series bool_from_flags(dstd::Span<const char> flags) {
@@ -466,20 +462,10 @@ dstd::Vector<std::int64_t> to_index_vector(const Series& idx) {
 }
 }  // namespace dftracer::utils::dataframe
 
-using dftracer::utils::dataframe::borrow;
 using dftracer::utils::dataframe::Series;
+using dftracer::utils::dataframe::with_borrowed;
 
 namespace {
-
-// Borrows the handle for the call and gives it back afterwards, so each entry
-// below pairs its borrow and release once instead of by hand.
-template <class Fn>
-auto with_borrowed(const dftu_series* v, Fn&& fn) {
-    Series c = borrow(v);
-    auto r = fn(c);
-    c.release();
-    return r;
-}
 
 // The two shapes the selection kernels come in: none takes the count and one
 // takes it.

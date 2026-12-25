@@ -33,6 +33,17 @@ struct BorrowedInputs {
     BorrowedInputs& operator=(const BorrowedInputs&) = delete;
 };
 
+/// `fn(series)` over the column behind `v`, which the call borrows and does
+/// not free.
+template <class Fn>
+auto with_borrowed(const dftu_series* v, Fn&& fn) {
+    struct Borrowed {
+        Series series;
+        ~Borrowed() { series.release(); }
+    } b{Series{const_cast<dftu_series*>(v)}};
+    return fn(b.series);
+}
+
 }  // namespace dftracer::utils::dataframe
 
 #endif  // DFTRACER_UTILS_DATAFRAME_INTERNAL_BORROWED_INPUTS_H

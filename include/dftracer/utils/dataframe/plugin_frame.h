@@ -33,6 +33,42 @@ class FrameView;
 
 namespace detail {
 class FrameViewAccess;
+
+/// Owns one handle of the dataframe C ABI and frees it with `FREE`. Move only.
+template <class T, void (*FREE)(T*)>
+class OwnedAbiHandle {
+   public:
+    OwnedAbiHandle() noexcept = default;
+    explicit OwnedAbiHandle(T* handle) noexcept : handle_(handle) {}
+    OwnedAbiHandle(const OwnedAbiHandle&) = delete;
+    OwnedAbiHandle& operator=(const OwnedAbiHandle&) = delete;
+    OwnedAbiHandle(OwnedAbiHandle&& other) noexcept
+        : handle_(other.release()) {}
+    OwnedAbiHandle& operator=(OwnedAbiHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = other.release();
+        }
+        return *this;
+    }
+    ~OwnedAbiHandle() { reset(); }
+
+    /// The handle, or null when there is none. It stays owned by this object.
+    T* get() const noexcept { return handle_; }
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+    bool is_null() const noexcept { return handle_ == nullptr; }
+
+    /// Give up ownership; the caller, or whatever it hands the handle to, frees
+    /// it, and the destructor no longer does.
+    T* release() noexcept { return std::exchange(handle_, nullptr); }
+    void reset() noexcept {
+        if (handle_ != nullptr) FREE(handle_);
+        handle_ = nullptr;
+    }
+
+   private:
+    T* handle_ = nullptr;
+};
 }  // namespace detail
 
 /// A native columnar result the plugin surface hands back to the engine, freed
@@ -41,47 +77,14 @@ class FrameViewAccess;
 /// "DataFrame" with no Arrow round-trip. The one frame owner type of the
 /// plugin surface: the frame that a named result, a source, a node or a format
 /// hands back.
-class OwnedDataFrame {
+class OwnedDataFrame
+    : public detail::OwnedAbiHandle<dftu_dataframe, &dftu_dataframe_free> {
    public:
-    OwnedDataFrame() noexcept = default;
-    explicit OwnedDataFrame(dftu_dataframe* frame) noexcept : frame_(frame) {}
-    OwnedDataFrame(const OwnedDataFrame&) = delete;
-    OwnedDataFrame& operator=(const OwnedDataFrame&) = delete;
-    OwnedDataFrame(OwnedDataFrame&& other) noexcept : frame_(other.release()) {}
-    OwnedDataFrame& operator=(OwnedDataFrame&& other) noexcept {
-        if (this != &other) {
-            reset();
-            frame_ = other.release();
-        }
-        return *this;
-    }
-    ~OwnedDataFrame() { reset(); }
-
-    /// The frame, or null when there is none. It stays owned by this object.
-    dftu_dataframe* get() const noexcept { return frame_; }
-    explicit operator bool() const noexcept { return frame_ != nullptr; }
-    bool is_null() const noexcept { return frame_ == nullptr; }
+    using OwnedAbiHandle::OwnedAbiHandle;
 
     /// The frame without a copy. A view over it stays valid only while this
     /// object, or whatever it is released to, keeps the frame alive.
     FrameView view() const noexcept;
-
-    /// Give up ownership; the caller frees the frame (or hands it to something
-    /// that will), and the destructor no longer does.
-    dftu_dataframe* release() noexcept {
-        dftu_dataframe* const out = frame_;
-        frame_ = nullptr;
-        return out;
-    }
-    void reset() noexcept {
-        if (frame_ != nullptr) {
-            dftu_dataframe_free(frame_);
-        }
-        frame_ = nullptr;
-    }
-
-   private:
-    dftu_dataframe* frame_ = nullptr;
 };
 
 /// One column the plugin made, with the release callback its buffers need.
@@ -97,47 +100,17 @@ class OwnedDataFrame {
 /// timezone. A Timestamp or Duration column therefore reads as
 /// @ref TimeUnit "TimeUnit::Micro", the engine's default; a source that needs
 /// another unit declares it in the schema it reports.
-class Column {
+class Column : public detail::OwnedAbiHandle<dftu_series, &dftu_series_free> {
    public:
-    Column() noexcept = default;
-    explicit Column(dftu_series* series) noexcept : series_(series) {}
-    Column(const Column&) = delete;
-    Column& operator=(const Column&) = delete;
-    Column(Column&& other) noexcept : series_(other.release()) {}
-    Column& operator=(Column&& other) noexcept {
-        if (this != &other) {
-            reset();
-            series_ = other.release();
-        }
-        return *this;
-    }
-    ~Column() { reset(); }
+    using OwnedAbiHandle::OwnedAbiHandle;
 
-    /// The column, or null when there is none. The engine takes it by pointer.
-    dftu_series* get() const noexcept { return series_; }
-    explicit operator bool() const noexcept { return series_ != nullptr; }
-    bool is_null() const noexcept { return series_ == nullptr; }
     /// The element type, or @ref TypeId "TypeId::Unknown" for a null handle.
     TypeId dtype() const noexcept {
-        return series_ != nullptr
-                   ? static_cast<TypeId>(dftu_series_type(series_))
-                   : TypeId::Unknown;
+        return *this ? static_cast<TypeId>(dftu_series_type(get()))
+                     : TypeId::Unknown;
     }
     std::int64_t size() const noexcept {
-        return series_ != nullptr ? dftu_series_length(series_) : 0;
-    }
-
-    /// Give the column up: the host or the frame owns it from here.
-    dftu_series* release() noexcept {
-        dftu_series* const out = series_;
-        series_ = nullptr;
-        return out;
-    }
-    void reset() noexcept {
-        if (series_ != nullptr) {
-            dftu_series_free(series_);
-        }
-        series_ = nullptr;
+        return *this ? dftu_series_length(get()) : 0;
     }
 
     /// An int64 column over @p values, which it frees when the column dies.
@@ -198,9 +171,6 @@ class Column {
                                       dstd::StringView bytes);
     static Column from_static_strings(dstd::Span<const std::int64_t> offsets,
                                       dstd::StringView bytes);
-
-   private:
-    dftu_series* series_ = nullptr;
 };
 
 /// Columns and the frame they make. Add each column by name, then @ref build.
@@ -381,9 +351,33 @@ Column borrow_string(dftu_dtype type, dstd::Vector<Offset> offsets,
         release_string<Offset>, raw));
 }
 
-}  // namespace detail
+// borrow_flat with one row for each value.
+template <class T>
+Column borrow_values(dftu_dtype type, dstd::Vector<T> values,
+                     dstd::Vector<std::uint8_t> validity) {
+    const std::int64_t rows = static_cast<std::int64_t>(values.size());
+    return borrow_flat(type, rows, std::move(values), std::move(validity));
+}
 
-namespace detail {
+// A column over `values`, which it does not own.
+template <class T>
+Column static_flat(dftu_dtype type, dstd::Span<const T> values) {
+    return Column(dftu_series_new_flat_borrowed(
+        type, values.data(), static_cast<std::int64_t>(values.size()), nullptr,
+        nullptr, nullptr));
+}
+
+template <class Offset>
+Column static_text(dftu_dtype type, dstd::Span<const Offset> offsets,
+                   dstd::StringView bytes) {
+    if (offsets.empty()) return Column();
+    return Column(dftu_series_new_string_borrowed(
+        type, offsets.data(), bytes.data(),
+        static_cast<std::int64_t>(bytes.size()),
+        static_cast<std::int64_t>(offsets.size()) - 1, nullptr, nullptr,
+        nullptr));
+}
+
 class ColumnViewAccess;
 }  // namespace detail
 
@@ -588,49 +582,43 @@ inline const dftu_dataframe* frame_pointer(const FrameView& view) noexcept {
 }  // namespace detail
 
 inline FrameView OwnedDataFrame::view() const noexcept {
-    return FrameView(frame_);
+    return FrameView(get());
 }
 
 inline Column Column::from_int64(dstd::Vector<std::int64_t> values,
                                  dstd::Vector<std::uint8_t> validity) {
-    const std::int64_t rows = static_cast<std::int64_t>(values.size());
-    return detail::borrow_flat(DFTU_TYPE_INT64, rows, std::move(values),
-                               std::move(validity));
+    return detail::borrow_values(DFTU_TYPE_INT64, std::move(values),
+                                 std::move(validity));
 }
 
 inline Column Column::from_int32(dstd::Vector<std::int32_t> values,
                                  dstd::Vector<std::uint8_t> validity) {
-    const std::int64_t rows = static_cast<std::int64_t>(values.size());
-    return detail::borrow_flat(DFTU_TYPE_INT32, rows, std::move(values),
-                               std::move(validity));
+    return detail::borrow_values(DFTU_TYPE_INT32, std::move(values),
+                                 std::move(validity));
 }
 
 inline Column Column::from_uint64(dstd::Vector<std::uint64_t> values,
                                   dstd::Vector<std::uint8_t> validity) {
-    const std::int64_t rows = static_cast<std::int64_t>(values.size());
-    return detail::borrow_flat(DFTU_TYPE_UINT64, rows, std::move(values),
-                               std::move(validity));
+    return detail::borrow_values(DFTU_TYPE_UINT64, std::move(values),
+                                 std::move(validity));
 }
 
 inline Column Column::from_double(dstd::Vector<double> values,
                                   dstd::Vector<std::uint8_t> validity) {
-    const std::int64_t rows = static_cast<std::int64_t>(values.size());
-    return detail::borrow_flat(DFTU_TYPE_FLOAT64, rows, std::move(values),
-                               std::move(validity));
+    return detail::borrow_values(DFTU_TYPE_FLOAT64, std::move(values),
+                                 std::move(validity));
 }
 
 inline Column Column::from_timestamp(dstd::Vector<std::int64_t> values,
                                      dstd::Vector<std::uint8_t> validity) {
-    const std::int64_t rows = static_cast<std::int64_t>(values.size());
-    return detail::borrow_flat(DFTU_TYPE_TIMESTAMP, rows, std::move(values),
-                               std::move(validity));
+    return detail::borrow_values(DFTU_TYPE_TIMESTAMP, std::move(values),
+                                 std::move(validity));
 }
 
 inline Column Column::from_duration(dstd::Vector<std::int64_t> values,
                                     dstd::Vector<std::uint8_t> validity) {
-    const std::int64_t rows = static_cast<std::int64_t>(values.size());
-    return detail::borrow_flat(DFTU_TYPE_DURATION, rows, std::move(values),
-                               std::move(validity));
+    return detail::borrow_values(DFTU_TYPE_DURATION, std::move(values),
+                                 std::move(validity));
 }
 
 inline Column Column::from_bool(dstd::Vector<std::uint8_t> bits,
@@ -658,42 +646,30 @@ inline Column Column::from_strings(dstd::Vector<std::int64_t> offsets,
 }
 
 inline Column Column::from_static_int64(dstd::Span<const std::int64_t> values) {
-    return Column(dftu_series_new_flat_borrowed(
-        DFTU_TYPE_INT64, values.data(),
-        static_cast<std::int64_t>(values.size()), nullptr, nullptr, nullptr));
+    return detail::static_flat(DFTU_TYPE_INT64, values);
 }
 
 inline Column Column::from_static_int32(dstd::Span<const std::int32_t> values) {
-    return Column(dftu_series_new_flat_borrowed(
-        DFTU_TYPE_INT32, values.data(),
-        static_cast<std::int64_t>(values.size()), nullptr, nullptr, nullptr));
+    return detail::static_flat(DFTU_TYPE_INT32, values);
 }
 
 inline Column Column::from_static_uint64(
     dstd::Span<const std::uint64_t> values) {
-    return Column(dftu_series_new_flat_borrowed(
-        DFTU_TYPE_UINT64, values.data(),
-        static_cast<std::int64_t>(values.size()), nullptr, nullptr, nullptr));
+    return detail::static_flat(DFTU_TYPE_UINT64, values);
 }
 
 inline Column Column::from_static_double(dstd::Span<const double> values) {
-    return Column(dftu_series_new_flat_borrowed(
-        DFTU_TYPE_FLOAT64, values.data(),
-        static_cast<std::int64_t>(values.size()), nullptr, nullptr, nullptr));
+    return detail::static_flat(DFTU_TYPE_FLOAT64, values);
 }
 
 inline Column Column::from_static_timestamp(
     dstd::Span<const std::int64_t> values) {
-    return Column(dftu_series_new_flat_borrowed(
-        DFTU_TYPE_TIMESTAMP, values.data(),
-        static_cast<std::int64_t>(values.size()), nullptr, nullptr, nullptr));
+    return detail::static_flat(DFTU_TYPE_TIMESTAMP, values);
 }
 
 inline Column Column::from_static_duration(
     dstd::Span<const std::int64_t> values) {
-    return Column(dftu_series_new_flat_borrowed(
-        DFTU_TYPE_DURATION, values.data(),
-        static_cast<std::int64_t>(values.size()), nullptr, nullptr, nullptr));
+    return detail::static_flat(DFTU_TYPE_DURATION, values);
 }
 
 inline Column Column::from_static_bool(dstd::Span<const std::uint8_t> bits,
@@ -705,22 +681,12 @@ inline Column Column::from_static_bool(dstd::Span<const std::uint8_t> bits,
 
 inline Column Column::from_static_strings(
     dstd::Span<const std::int32_t> offsets, dstd::StringView bytes) {
-    if (offsets.empty()) return Column();
-    return Column(dftu_series_new_string_borrowed(
-        DFTU_TYPE_STRING, offsets.data(), bytes.data(),
-        static_cast<std::int64_t>(bytes.size()),
-        static_cast<std::int64_t>(offsets.size()) - 1, nullptr, nullptr,
-        nullptr));
+    return detail::static_text(DFTU_TYPE_STRING, offsets, bytes);
 }
 
 inline Column Column::from_static_strings(
     dstd::Span<const std::int64_t> offsets, dstd::StringView bytes) {
-    if (offsets.empty()) return Column();
-    return Column(dftu_series_new_string_borrowed(
-        DFTU_TYPE_LARGE_STRING, offsets.data(), bytes.data(),
-        static_cast<std::int64_t>(bytes.size()),
-        static_cast<std::int64_t>(offsets.size()) - 1, nullptr, nullptr,
-        nullptr));
+    return detail::static_text(DFTU_TYPE_LARGE_STRING, offsets, bytes);
 }
 
 }  // namespace dftracer::utils::dataframe

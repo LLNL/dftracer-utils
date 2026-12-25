@@ -69,22 +69,11 @@ dataframe::Series empty(const dataframe::DataType& type) {
         type.id == TypeId::Unknown ? TypeId::String : type.id, 0);
 }
 
-dstd::Result<dataframe::Series> joined(
-    dstd::Span<const dataframe::Series> parts,
-    const dataframe::DataType& type) {
+dstd::Result<dataframe::Series> joined(dstd::Vector<dataframe::Series> parts,
+                                       const dataframe::DataType& type) {
     if (parts.empty()) return empty(type);
-    if (parts.size() == 1) return parts.front().share();
-    dstd::Vector<dataframe::DataFrame> frames(parts.size());
-    dstd::Vector<const dataframe::DataFrame*> ptrs;
-    const dstd::SharedString value_name{"v"};
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        frames[i].names.push_back(value_name);
-        frames[i].columns.push_back(parts[i].share());
-        ptrs.push_back(&frames[i]);
-    }
-    dstd::Result<dataframe::DataFrame> all = dataframe::concat(ptrs);
-    if (!all) return all.error();
-    return std::move(all->columns.front());
+    if (parts.size() == 1) return std::move(parts.front());
+    return join_parts(std::move(parts));
 }
 
 dftu_op_arg plugin_arg(const dftu_op_desc& op,
@@ -472,7 +461,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
     }
     for (std::size_t k = 0; k < key_types_.size(); ++k) {
         dstd::Result<dataframe::Series> key =
-            joined(key_parts_[k], key_types_[k]);
+            joined(std::move(key_parts_[k]), key_types_[k]);
         if (!key) return key.error();
         out.columns.push_back(std::move(*key));
     }
@@ -516,7 +505,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                     offsets.push_back(static_cast<std::int32_t>(rows.size()));
                 }
                 dstd::Result<dataframe::Series> all =
-                    joined(parts_[a], f.type.fields.front().type);
+                    joined(std::move(parts_[a]), f.type.fields.front().type);
                 if (!all) return all.error();
                 out.columns.push_back(
                     dataframe::Series::list(offsets, all->take(rows)));
@@ -539,7 +528,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                 const bool real = f.type.id == TypeId::Float64;
                 if (!parts_[a].empty()) {
                     dstd::Result<dataframe::Series> joined_all =
-                        joined(parts_[a], f.type);
+                        joined(std::move(parts_[a]), f.type);
                     if (!joined_all) return joined_all.error();
                     const dataframe::Series all = std::move(*joined_all);
                     for (std::size_t g = 0; g < count; ++g) {
@@ -591,7 +580,8 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                 dstd::Vector<std::int64_t> rows(count, -1);
                 for (std::size_t g = 0; g < args_[a].size(); ++g)
                     rows[g] = args_[a][g].at;
-                dstd::Result<dataframe::Series> all = joined(parts_[a], f.type);
+                dstd::Result<dataframe::Series> all =
+                    joined(std::move(parts_[a]), f.type);
                 if (!all) return all.error();
                 out.columns.push_back(all->take(rows));
                 break;
