@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
 #include <dftracer/utils/dataframe/exec/run.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -57,35 +58,6 @@ struct SpillDir {
     SpillDir& operator=(const SpillDir&) = delete;
     bool empty() const { return dftu_utils_test::list_dir(dir.path()).empty(); }
 };
-
-struct CapGuard {
-    explicit CapGuard(std::size_t cap) {
-        memory::Config capped;
-        capped.hard_cap = cap;
-        capped.budget = cap;
-        memory::configure(capped);
-    }
-    ~CapGuard() { memory::configure(memory::Config{}); }
-    CapGuard(const CapGuard&) = delete;
-    CapGuard& operator=(const CapGuard&) = delete;
-};
-
-std::size_t heap_base() {
-    // Its start makes the threads and sets the memory configuration.
-    (void)default_runtime();
-    memory::detail::trim(memory::detail::Mode::All);
-    return memory::detail::backed_total();
-}
-
-// The hard cap that leaves data `room` bytes past the heap base. The cap keeps
-// back more on a machine with more processors, for the heaps of its threads.
-std::size_t cap_with(std::size_t room) {
-    const std::size_t want = heap_base() + room;
-    std::size_t cap = want;
-    while (memory::detail::fallible_cap_for(cap) < want)
-        cap += want - memory::detail::fallible_cap_for(cap);
-    return cap;
-}
 
 // A sum with a state of its own, which moves by a combine only.
 struct WindowSum {

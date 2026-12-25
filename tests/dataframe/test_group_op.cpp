@@ -6,6 +6,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/filesystem_info.h>
@@ -104,42 +105,11 @@ struct Threads {
     std::size_t count;
 };
 
-struct CapGuard {
-    explicit CapGuard(std::size_t cap) {
-        memory::Config capped;
-        capped.hard_cap = cap;
-        capped.budget = cap;
-        memory::configure(capped);
-    }
-    ~CapGuard() { memory::configure(memory::Config{}); }
-    CapGuard(const CapGuard&) = delete;
-    CapGuard& operator=(const CapGuard&) = delete;
-};
-
 // The system heap takes no hard cap, so nothing is refused on it.
 bool cap_holds() {
     if (memory::config().backend == memory::Backend::System) return false;
     REQUIRE(memory::explicit_hard_cap() != 0);
     return true;
-}
-
-// The bytes on the heap before a cap is set. The first runtime of the process
-// comes first: it sets the memory configuration, which would drop a cap, and
-// counts its threads into the room that a cap keeps back.
-std::size_t heap_base() {
-    default_runtime();
-    memory::detail::trim(memory::detail::Mode::All);
-    return memory::detail::backed_total();
-}
-
-// The hard cap that leaves data `room` bytes past the heap base. The cap keeps
-// back more on a machine with more processors, for the heaps of its threads.
-std::size_t cap_with(std::size_t room) {
-    const std::size_t want = heap_base() + room;
-    std::size_t cap = want;
-    while (memory::detail::fallible_cap_for(cap) < want)
-        cap += want - memory::detail::fallible_cap_for(cap);
-    return cap;
 }
 
 // What the runs of this guard's life are made to do.
