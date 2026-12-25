@@ -4,8 +4,9 @@
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
-#include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
+#include <dftracer/utils/dataframe/lazy/window_large.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -15,6 +16,10 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+
+#include <algorithm>
+#include <limits>
+#include <numeric>
 
 namespace dftracer::utils::dataframe {
 
@@ -375,32 +380,6 @@ class AppendCursor : public Cursor {
     dstd::UniquePtr<Cursor> extra_;
 };
 
-// One window function of a streaming window, as the cursor needs it: the
-// columns it reads, its output name, and how much of the rows around a row it
-// reads.
-struct WindowSpecInfo {
-    dftu_window_func func = DFTU_WINDOW_ROW_NUMBER;
-    int value = -1;
-    dstd::String out;
-    std::int64_t before = 0;  // rows behind (a lag, a row frame)
-    std::int64_t after = 0;   // rows ahead (a lead, a row frame)
-    bool unbounded = false;   // a bound the cursor cannot cut inside
-    bool whole = false;       // a frame over the whole partition
-    bool start = false;       // a frame from the partition start
-    bool to_end = false;      // a row or range frame to the partition end
-    int tail = -1;            // its slot in PartitionStats::tail_specs
-    std::int64_t nth = 0;     // nth_value
-    bool range = false;       // a RANGE frame, bounded by `pre` and `fol`
-    double pre = 0.0;
-    double fol = 0.0;
-    std::int64_t min_count = 0;
-    std::int64_t buckets = 0;  // ntile
-    int time = -1;             // sessionize
-    int end = -1;
-    double gap = 0.0;
-    double span = 0.0;
-};
-
 dstd::Vector<WindowSpecInfo> window_specs(const OwnedFrameOpArgs& args,
                                           dstd::Span<const dstd::String> sch) {
     dstd::Vector<dstd::Vector<const char*>> cstrs;
@@ -419,6 +398,8 @@ dstd::Vector<WindowSpecInfo> window_specs(const OwnedFrameOpArgs& args,
         i.func = w.func;
         i.out = w.out ? w.out : "";
         i.value = w.value ? index_of(w.value) : -1;
+        if (is_offset_func(static_cast<WindowFunc>(w.func)))
+            i.offset = w.param.offset;
         switch (w.func) {
             case DFTU_WINDOW_LAG:
                 i.before = w.param.offset;
@@ -428,8 +409,11 @@ dstd::Vector<WindowSpecInfo> window_specs(const OwnedFrameOpArgs& args,
                 i.after = w.param.offset;
                 i.unbounded = w.param.offset < 0;
                 break;
-            case DFTU_WINDOW_DELTA:
             case DFTU_WINDOW_RATE:
+                i.time = w.param.rate.time ? index_of(w.param.rate.time) : -1;
+                i.before = 1;
+                break;
+            case DFTU_WINDOW_DELTA:
                 i.before = 1;
                 break;
             case DFTU_WINDOW_NTILE:
@@ -463,8 +447,21 @@ dstd::Vector<WindowSpecInfo> window_specs(const OwnedFrameOpArgs& args,
                 const bool up = f.preceding == DFTU_WINDOW_UNBOUNDED;
                 const bool uf = f.following == DFTU_WINDOW_UNBOUNDED;
                 i.min_count = f.min_count;
+                i.from_start = up;
+                i.to_last = uf;
+                i.by_value = f.mode == DFTU_WINDOW_FRAME_RANGE;
+                i.preceding = f.preceding;
+                i.following = f.following;
+                if (w.func == DFTU_WINDOW_FRAME_ARG_MAX ||
+                    w.func == DFTU_WINDOW_FRAME_ARG_MIN)
+                    i.by = f.by ? index_of(f.by) : -1;
+                i.q = f.q;
                 if ((f.preceding < 0 && !up) || (f.following < 0 && !uf) ||
                     f.min_count < 0) {
+                    i.unbounded = true;
+                } else if (up && uf && i.by_value) {
+                    // The rows with an order value and those without are two
+                    // frames.
                     i.unbounded = true;
                 } else if (up && uf) {
                     i.whole = true;
@@ -590,10 +587,10 @@ bool window_needs_stats(dstd::Vector<WindowSpecInfo>& specs, PartitionStats& st,
 // functions need from the rows before it, so memory is a chunk and its
 // result, whatever the size of a partition:
 //   running functions (sum, product, min, max, forward fill) get a seed row
-//   that holds their value so far; counts and ranks are shifted by the rows
-//   already emitted; lag, lead, delta, rate and the frames that are a function
-//   of their rows alone (min, max, count, integer sums, quantiles, distinct
-//   counts, arg min and max), over a bounded number of rows or a
+//   that holds their value so far (set_aside); counts and ranks are shifted by
+//   the rows already emitted; lag, lead, delta, rate and the frames that are a
+//   function of their rows alone (min, max, count, integer sums, quantiles,
+//   distinct counts, arg min and max), over a bounded number of rows or a
 //   bounded range of the order value, get the rows around the cut as context,
 //   and a chunk holds back the rows that still lack their following context.
 // Some functions are answered here and not by the kernel: ntile, percent_rank,
@@ -617,7 +614,8 @@ bool window_needs_stats(dstd::Vector<WindowSpecInfo>& specs, PartitionStats& st,
 // to the partition end, a variance over a range, a float sum over a range from
 // the partition start, running functions that share a column or that mix with
 // ranks or look-around) needs its whole partition, so a chunk then ends at a
-// partition boundary and a partition larger than a chunk is held whole.
+// partition boundary. A partition larger than a chunk is answered from disk
+// (SpilledPartition), or held whole when one of its functions cannot be.
 // The window kernel is the same in every case: the chunk's rows leave in the
 // kernel's own (partition, order) order, which the sort has already given.
 class WindowStreamCursor : public Cursor {
@@ -639,19 +637,39 @@ class WindowStreamCursor : public Cursor {
           args_(std::move(args)),
           stats_(std::move(stats)),
           budget_(budget),
-          chunk_bytes_(budget / share::CHUNK) {
+          chunk_bytes_(budget / share::CHUNK),
+          can_spill_(has_cap(budget) && std::all_of(specs.begin(), specs.end(),
+                                                    answers_from_disk)) {
         for (WindowSpecInfo& w : specs) {
             SpecState s;
             s.info = std::move(w);
+            s.info.result = specs_.size();
             specs_.push_back(std::move(s));
         }
     }
 
-    std::uint64_t resident_bytes() const override { return gov_.reserved(); }
+    std::uint64_t resident_bytes() const override {
+        return gov_.reserved() + (large_ ? large_->resident_bytes() : 0);
+    }
+
+    // Plans for rows of the types of `head` and says whether chunks can cut
+    // inside a partition. The rows are on disk already, so none go there.
+    bool cuts(dstd::Span<const Series> head) {
+        can_spill_ = false;
+        plan(head, 1);
+        planned_ = true;
+        return mode_ != Carry::Aligned;
+    }
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         while (true) {
-            while (!eof_ &&
+            if (large_) {
+                auto reading = large_->next(max_rows);
+                auto m = co_await std::move(reading).or_fail();
+                if (m) co_return MorselResult(std::move(m));
+                large_.reset();
+            }
+            while (!eof_ && !pressed_ &&
                    (held_rows_ <= after_ || held_bytes_ < chunk_bytes_ ||
                     held_bytes_ < grow_to_ || need_more_)) {
                 need_more_ = false;
@@ -662,7 +680,7 @@ class WindowStreamCursor : public Cursor {
                     break;
                 }
                 if (!planned_) {
-                    plan(m->columns);
+                    plan(m->columns, m->rows);
                     planned_ = true;
                     if (mode_ == Carry::Aligned)
                         DFTRACER_UTILS_LOG_DEBUG(
@@ -712,6 +730,20 @@ class WindowStreamCursor : public Cursor {
 
             const std::int64_t emit = emit_count(cols, n, key, refusal);
             if (refusal.refused()) co_return refusal.error();
+            const bool pressed = std::exchange(pressed_, false);
+            // Rows of this partition that left before cannot be read again.
+            if (emit <= 0 && can_spill_ &&
+                held_bytes_ >=
+                    std::max(pressed ? 0 : chunk_bytes_, LARGE_PARTITION_MIN) &&
+                (e_ == 0 || key(0) != last_key_) && key(0) == key(n - 1)) {
+                Morsel rows;
+                rows.rows = n;
+                rows.columns = std::move(cols);
+                auto spilling =
+                    spill_partition(std::move(rows), key(0), max_rows);
+                co_await std::move(spilling).or_fail();
+                continue;
+            }
             if (emit <= 0) {
                 // One partition (or tie group) spans everything held: read as
                 // much again before looking for its end, so the rows are
@@ -730,13 +762,14 @@ class WindowStreamCursor : public Cursor {
             const std::int64_t take_n = mode_ == Carry::Aligned ? emit : n;
             dstd::Vector<Series> fcols;
             fcols.reserve(ncols);
-            for (std::size_t c = 0; c < ncols; ++c) {
-                Series body = cols[c].share();
+            for (std::size_t c = 0; c < ncols + aside_.size(); ++c) {
+                const Series& from = cols[c < ncols ? c : aside_[c - ncols]];
+                Series body = from.share();
                 if (take_n < n) {
                     dstd::Vector<std::int64_t> head(
                         static_cast<std::size_t>(take_n));
                     std::iota(head.begin(), head.end(), std::int64_t{0});
-                    body = cols[c].take(head).materialize();
+                    body = from.take(head).materialize();
                 }
                 if (ctx_n > 0) {
                     const Series* const pair[] = {&ctx_[c], &body};
@@ -753,13 +786,29 @@ class WindowStreamCursor : public Cursor {
                 if (!fetched) co_return fetched.error();
                 if (refusal.refused()) co_return refusal.error();
             }
+            if (!aside_.empty() && !kernel_args_) {
+                auto set = set_aside();
+                if (!set) co_return set.error();
+            }
             DataFrame frame;
-            frame.names = sch_names_;
+            frame.names = kernel_names_;
             for (const Series& c : fcols) frame.columns.push_back(c.share());
             auto running =
-                run_frame_op(op_.get(), *args_, std::move(frame), name_, sch_);
+                run_frame_op(op_.get(), kernel_args_ ? *kernel_args_ : *args_,
+                             std::move(frame), name_, sch_);
             DataFrame out = co_await std::move(running).or_fail();
             DataFrame res = out.slice(ctx_n, emit);
+            if (!aside_.empty()) {
+                const std::size_t at = ncols - (has_rest(sch_) ? 1 : 0);
+                const auto drop = [&](auto& list) {
+                    const auto first =
+                        list.begin() + static_cast<std::ptrdiff_t>(at);
+                    list.erase(first, first + static_cast<std::ptrdiff_t>(
+                                                  aside_.size()));
+                };
+                drop(res.names);
+                drop(res.columns);
+            }
             for (Series& c : res.columns) c = c.materialize();
 
             if (mode_ != Carry::Aligned) {
@@ -820,9 +869,7 @@ class WindowStreamCursor : public Cursor {
         std::int64_t rank_pos = 0;
         std::int64_t rank_last = 1;
         // sessionize
-        std::int64_t session_id = 0;
-        double session_first = 0.0;
-        double session_end = 0.0;
+        SessionSteps session;
         // frames answered from state
         struct Cell {
             double v = 0.0;
@@ -886,6 +933,7 @@ class WindowStreamCursor : public Cursor {
         bool tie = false;
         bool order = false;  // reads the order value without a context range
         std::int64_t before = 0, after = 0;
+        std::int64_t cells = 0;  // rows behind a row that its state keeps
         double rpre = 0.0, rfol = 0.0;
         dstd::Vector<int> acc_cols;
     };
@@ -915,6 +963,7 @@ class WindowStreamCursor : public Cursor {
             n.rfol = std::max(n.rfol, w.fol);
         } else {
             n.after = std::max(n.after, w.after);
+            n.cells = std::max(n.cells, w.before);
         }
         return true;
     }
@@ -1036,6 +1085,7 @@ class WindowStreamCursor : public Cursor {
                     }
                     if (!is_count && !is_sum && !is_mean) n.need_sorted = true;
                     if (w.range) n.order = true;
+                    n.cells = std::max(n.cells, w.before);
                     n.need_stats = true;
                     s.kind = Kind::Frame;
                     break;
@@ -1095,6 +1145,7 @@ class WindowStreamCursor : public Cursor {
                     // leaves rows behind it; whether the rows left are all
                     // equal comes from suffix_pass.
                     if (!stats_ || !stats_->whole_var) return false;
+                    n.cells = std::max(n.cells, w.before);
                     n.need_stats = true;
                 } else if (!frame_native(w, n, false)) {
                     return false;
@@ -1129,8 +1180,90 @@ class WindowStreamCursor : public Cursor {
         return true;
     }
 
-    // Chooses how a cut may fall from the functions and the column types.
-    void plan(dstd::Span<const Series> cols) {
+    // Moves the held rows, all of the partition `part_key`, and the rest of
+    // that partition to disk and answers it from there. The rows read past
+    // its end stay held.
+    coro::CoroTask<dstd::Result<void>> spill_partition(Morsel rows,
+                                                       dstd::String part_key,
+                                                       std::int64_t max_rows) {
+        const auto own = static_cast<std::ptrdiff_t>(sch_.size());
+        dstd::Vector<WindowSpecInfo> infos;
+        for (const SpecState& s : specs_) infos.push_back(s.info);
+        auto large = make_spilled_partition(sch_, order_, std::move(infos),
+                                            name_, op_, args_, budget_);
+        rows.columns.erase(rows.columns.begin() + own, rows.columns.end());
+        auto added = large->add(rows);
+        if (!added) co_return added;
+        rows = Morsel{};
+        held_rows_ = 0;
+        held_bytes_ = 0;
+        gov_.spilled(0);
+        while (!eof_ && held_rows_ == 0) {
+            auto task = in_->next(max_rows);
+            auto m = co_await std::move(task).or_fail();
+            if (!m) {
+                eof_ = true;
+                break;
+            }
+            const dstd::Vector<Series> pk = key_columns(m->columns, part_);
+            KeyRefusal refusal;
+            std::int64_t same = 0, other = m->rows;
+            while (same < other) {
+                const std::int64_t mid = same + (other - same) / 2;
+                if (row_key(pk, mid, refusal) == part_key)
+                    same = mid + 1;
+                else
+                    other = mid;
+            }
+            if (refusal.refused()) co_return refusal.error();
+            if (same < m->rows) {
+                auto rest = try_slice_morsel(*m, same, m->rows - same);
+                if (!rest) co_return rest.error();
+                held_rows_ = rest->rows;
+                held_bytes_ = spill::columns_bytes(rest->columns);
+                held_.push_back(std::move(*rest));
+            }
+            if (same == 0) continue;
+            auto mine = try_slice_morsel(*m, 0, same);
+            if (!mine) co_return mine.error();
+            mine->columns.erase(mine->columns.begin() + own,
+                                mine->columns.end());
+            added = large->add(*mine);
+            if (!added) co_return added;
+        }
+        if (seq_) {
+            auto reading = read_figures(1);
+            co_await std::move(reading).or_fail();
+            figs_buf_.pop_front();
+        }
+        ctx_.clear();
+        ctx_rows_ = 0;
+        e_ = 0;
+        grow_to_ = 0;
+        auto answering = large->answer();
+        co_await std::move(answering).or_fail();
+        out_names_ = large->out_names();
+        large_ = std::move(large);
+        co_return dstd::Result<void>{};
+    }
+
+    // Whether the rows a chunk keeps around a cut would fill a chunk.
+    bool keeps_too_much(const Needs& n, dstd::Span<const Series> cols,
+                        std::int64_t rows) const {
+        const double row = static_cast<double>(spill::columns_bytes(cols)) /
+                           static_cast<double>(std::max<std::int64_t>(rows, 1));
+        const double kept =
+            (static_cast<double>(n.before) + static_cast<double>(n.after)) *
+                row +
+            static_cast<double>(n.cells) *
+                static_cast<double>(sizeof(SpecState::Cell));
+        return kept >
+               static_cast<double>(std::max(chunk_bytes_, LARGE_PARTITION_MIN));
+    }
+
+    // Chooses how a cut may fall from the functions and the column types, of
+    // which `cols` holds the first `rows` rows.
+    void plan(dstd::Span<const Series> cols, std::int64_t rows) {
         mode_ = Carry::Aligned;
         Needs n;
         for (SpecState& s : specs_)
@@ -1167,6 +1300,8 @@ class WindowStreamCursor : public Cursor {
             // A row count to the partition end reads the partition's rows.
             if (s.slot < 0 && !(s.info.to_end && s.info.value < 0)) return;
         }
+        why_ = "a look-around as large as a chunk";
+        if (can_spill_ && keeps_too_much(n, cols, rows)) return;
         seq_ = n.need_sorted ||
                (n.need_stats && (stats_->overflow || stats_->sorted));
         for (SpecState& s : specs_) {
@@ -1181,6 +1316,12 @@ class WindowStreamCursor : public Cursor {
             suffix_.push_back(
                 {w.value, apart, w.func == DFTU_WINDOW_FRAME_MIN});
         }
+        for (const int c : n.acc_cols) {
+            const auto at = static_cast<std::size_t>(c);
+            if (std::find(part_.begin(), part_.end(), at) != part_.end() ||
+                std::find(order_.begin(), order_.end(), at) != order_.end())
+                aside_.push_back(at);
+        }
         mode_ = n.acc ? Carry::Seed : Carry::Halo;
         before_ = n.before;
         after_ = n.after;
@@ -1188,6 +1329,42 @@ class WindowStreamCursor : public Cursor {
         rpre_ = n.rpre;
         rfol_ = n.rfol;
         need_tie_ = n.tie;
+    }
+
+    // Gives the kernel a second copy of each column of `aside_` and points the
+    // running function over it there. The seed row then keeps the keys of the
+    // row before the cut, so it still sorts before the rows after it. A
+    // partition on disk has no such copy and takes `args_`.
+    dstd::Result<void> set_aside() {
+        dstd::Vector<dstd::Vector<const char*>> cstrs;
+        dstd::Vector<dstd::Vector<dftu_window_spec>> wins;
+        dstd::Vector<dstd::Vector<dftu_group_agg>> aggs;
+        OpArgs args(args_->bind(cstrs, wins, aggs));
+        dstd::Vector<dstd::String> names;
+        for (const std::size_t c : aside_) {
+            dstd::String name = sch_[c];
+            do name += " so far";
+            while (column_index_of(sch_, name) >= 0 ||
+                   column_index_of(names, name) >= 0);
+            names.push_back(std::move(name));
+        }
+        dstd::Vector<dftu_window_spec>& specs = wins[3];
+        for (std::size_t k = 0; k < specs_.size(); ++k) {
+            const auto at =
+                std::find(aside_.begin(), aside_.end(),
+                          static_cast<std::size_t>(specs_[k].info.value));
+            if (specs_[k].acc != Acc::None && at != aside_.end())
+                specs[k].value =
+                    names[static_cast<std::size_t>(at - aside_.begin())]
+                        .c_str();
+        }
+        args.winlist(3, specs);
+        auto owned = OwnedFrameOpArgs::make(*op_.get(), args, {});
+        if (!owned) return owned.error();
+        kernel_args_ = std::move(*owned);
+        for (const dstd::String& name : names)
+            kernel_names_.push_back(dstd::SharedString{name});
+        return {};
     }
 
     // Reads the rest of the sorted stream into a spool, tallying the figures
@@ -1536,14 +1713,18 @@ class WindowStreamCursor : public Cursor {
         co_return dstd::Result<void>{};
     }
 
-    // The rows held for the chunk cannot leave before the kernel runs. The
-    // spools of a sequential pass can, when the governor asks.
+    // The rows held for a chunk that cuts partitions cannot leave before the
+    // kernel runs. The spools of a sequential pass can, when the governor asks,
+    // and so can the rows of a partition that SpilledPartition can answer.
     dstd::Result<void> govern() {
         if (!has_cap(budget_)) return {};
         const std::uint64_t spooled =
             (body_ ? body_->memory_bytes() : 0) +
             (suffix_spool_ ? suffix_spool_->memory_bytes() : 0);
-        if (gov_.check(held_bytes_ + spooled, spooled) == 0) return {};
+        const std::uint64_t rows =
+            can_spill_ && mode_ == Carry::Aligned ? held_bytes_ : 0;
+        if (gov_.check(held_bytes_ + spooled, spooled + rows) == 0) return {};
+        pressed_ = rows >= LARGE_PARTITION_MIN;
         if (body_) {
             auto spilled = body_->spill();
             if (!spilled) return spilled.error();
@@ -1585,13 +1766,20 @@ class WindowStreamCursor : public Cursor {
                 prev = std::move(k);
             }
         }
-        while (static_cast<std::int64_t>(figs_buf_.size()) < starts) {
+        auto reading = read_figures(starts);
+        co_await std::move(reading).or_fail();
+        figs_need_ = starts;
+        co_return dstd::Result<void>{};
+    }
+
+    // Reads until the figures of the next `n` partitions are held.
+    coro::CoroTask<dstd::Result<void>> read_figures(std::int64_t n) {
+        while (static_cast<std::int64_t>(figs_buf_.size()) < n) {
             auto task = figures_reader_->next(1 << 20);
             auto m = co_await std::move(task).or_fail();
             if (!m) dstd::fatal("window: the figures end before the rows do");
             decode_figures(*m);
         }
-        figs_need_ = starts;
         co_return dstd::Result<void>{};
     }
 
@@ -1654,10 +1842,14 @@ class WindowStreamCursor : public Cursor {
         return Series::flat_i64(v.data(), n);
     }
 
+    // The place of the result of `w` among the columns the kernel gave. By
+    // position: an input column or another result can have its name.
+    std::size_t result_index(const WindowSpecInfo& w) const {
+        return sch_.size() - (has_rest(sch_) ? 1 : 0) + w.result;
+    }
     // The column of a native result, with the type the kernel gives it.
-    static void put(DataFrame& res, dstd::StringView name, Series col) {
-        const int oc = column_index_of(res.names, name);
-        if (oc >= 0) res.columns[static_cast<std::size_t>(oc)] = std::move(col);
+    void put(DataFrame& res, const WindowSpecInfo& w, Series col) const {
+        res.columns[result_index(w)] = std::move(col);
     }
 
     // The functions this cursor answers itself, over the emitted rows of the
@@ -1683,19 +1875,12 @@ class WindowStreamCursor : public Cursor {
                 okv[r] = 0;
                 continue;
             }
-            const std::int64_t sz = row.part_of[r]->rows;
-            const std::int64_t local = row.pos[r] - 1;
-            const std::int64_t base = sz / w.buckets;
-            const std::int64_t rem = sz % w.buckets;
-            const std::int64_t big = rem * (base + 1);
-            v[r] = local < big ? local / (base + 1) + 1
-                               : rem + (local - big) / base + 1;
+            v[r] = ntile_of(row.pos[r] - 1, row.part_of[r]->rows, w.buckets);
         }
         dstd::Vector<std::uint64_t> bits(ue);
         for (std::size_t r = 0; r < ue; ++r)
             bits[r] = static_cast<std::uint64_t>(v[r]);
-        put(res, w.out,
-            make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
+        put(res, w, make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
     }
 
     void native_distribution(SpecState& s, DataFrame& res, std::size_t ue,
@@ -1720,8 +1905,7 @@ class WindowStreamCursor : public Cursor {
             }
             bits[r] = dstd::double_bits(out);
         }
-        put(res, w.out,
-            make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
+        put(res, w, make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
     }
 
     void native_whole(SpecState& s, dstd::Span<const Series> cols,
@@ -1753,7 +1937,7 @@ class WindowStreamCursor : public Cursor {
                 bits[r] = std::bit_cast<std::uint64_t>(
                     w.func == DFTU_WINDOW_FRAME_STD ? std::sqrt(var) : var);
             }
-            put(res, w.out,
+            put(res, w,
                 make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
             return;
         }
@@ -1801,7 +1985,7 @@ class WindowStreamCursor : public Cursor {
             out_cls = cls;
             out_type = vt;
         }
-        put(res, w.out, make_numeric(bits, okv, out_cls, out_type));
+        put(res, w, make_numeric(bits, okv, out_cls, out_type));
     }
 
     template <class Key>
@@ -1953,11 +2137,7 @@ class WindowStreamCursor : public Cursor {
         dstd::Vector<std::uint64_t> bits(emit, 0);
         dstd::Vector<std::uint8_t> okv(emit, 1);
         for (std::size_t r = 0; r < emit; ++r) {
-            if (new_part[r]) {
-                s.session_id = 0;
-                s.session_first = 0.0;
-                s.session_end = 0.0;
-            }
+            if (new_part[r]) s.session = SessionSteps{};
             if (!t.ok[r]) {
                 okv[r] = 0;
                 continue;
@@ -1966,18 +2146,10 @@ class WindowStreamCursor : public Cursor {
             double end = at;
             if (w.end >= 0 && e.ok[r])
                 end = std::max(at, cell_double(ec, e.bits[r]));
-            if (s.session_id == 0 || at - s.session_end > w.gap ||
-                (w.span > 0.0 && at - s.session_first > w.span)) {
-                ++s.session_id;
-                s.session_first = at;
-                s.session_end = end;
-            } else {
-                s.session_end = std::max(s.session_end, end);
-            }
-            bits[r] = static_cast<std::uint64_t>(s.session_id);
+            bits[r] = static_cast<std::uint64_t>(
+                s.session.step(at, end, w.gap, w.span));
         }
-        put(res, w.out,
-            make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
+        put(res, w, make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
     }
 
     // A frame answered by the kernel's own steps, from the state of the rows
@@ -2282,7 +2454,7 @@ class WindowStreamCursor : public Cursor {
             auto joined = concat_columns(pair);
             if (!joined) return joined.error();
             const Series all = joined->materialize();
-            put(res, w.out, all.take(src).materialize());
+            put(res, w, all.take(src).materialize());
             const auto rows = static_cast<std::int64_t>(emit);
             const std::int64_t keep_n =
                 std::min(w.before, hist_size - 1 + rows);
@@ -2294,19 +2466,19 @@ class WindowStreamCursor : public Cursor {
             return {};
         }
         if (count_fn)
-            put(res, w.out,
+            put(res, w,
                 make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
         else if (var_fn || float_acc)
-            put(res, w.out,
+            put(res, w,
                 make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
         else if (sum_fn)
-            put(res, w.out,
+            put(res, w,
                 cls == NumClass::Unsigned
                     ? make_numeric(bits, okv, NumClass::Unsigned,
                                    TypeId::Uint64)
                     : make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
         else
-            put(res, w.out, make_numeric(bits, okv, cls, vcol.type()));
+            put(res, w, make_numeric(bits, okv, cls, vcol.type()));
         return {};
     }
 
@@ -2366,7 +2538,7 @@ class WindowStreamCursor : public Cursor {
         auto joined = concat_columns(pair);
         if (!joined) return joined.error();
         const Series all = joined->materialize();
-        put(res, w.out, all.take(src).materialize());
+        put(res, w, all.take(src).materialize());
         s.have_ext = have;
         s.ext_count = count;
         s.win_hi = hi;
@@ -2404,7 +2576,7 @@ class WindowStreamCursor : public Cursor {
         auto joined = concat_columns(pair);
         if (!joined) return joined.error();
         const Series all = joined->materialize();
-        put(res, w.out, all.take(src).materialize());
+        put(res, w, all.take(src).materialize());
         if (emit == 0) return {};
         const auto last = static_cast<std::int64_t>(emit) - 1;
         if (row.pos[emit - 1] - 1 <= last) s.have_pick = false;
@@ -2436,7 +2608,7 @@ class WindowStreamCursor : public Cursor {
         if (pieces.empty()) return {};
         auto joined = concat_columns(pieces);
         if (!joined) return joined.error();
-        put(res, w.out, joined->take(src).materialize());
+        put(res, w, joined->take(src).materialize());
         return {};
     }
 
@@ -2479,9 +2651,7 @@ class WindowStreamCursor : public Cursor {
         const std::int64_t shift = e_ - k_same;
 
         for (SpecState& s : specs_) {
-            const int oc = column_index_of(res.names, s.info.out);
-            if (oc < 0) continue;
-            Series& col = res.columns[static_cast<std::size_t>(oc)];
+            Series& col = res.columns[result_index(s.info)];
             const bool is_rank = s.kind == Kind::Rank;
             const bool is_dense = s.kind == Kind::Dense;
             if (continuing && run > 0) {
@@ -2531,10 +2701,16 @@ class WindowStreamCursor : public Cursor {
         const dstd::Vector<std::int64_t> null_row{-1};
         ctx_.clear();
         if (mode_ == Carry::Seed) {
-            for (std::size_t c = 0; c < sch_.size(); ++c) {
+            for (std::size_t k = 0; k < sch_.size() + aside_.size(); ++k) {
+                const bool copy = k >= sch_.size();
+                const std::size_t c = copy ? aside_[k - sch_.size()] : k;
+                // The copy holds the value so far, the key column a key.
+                const bool holds =
+                    copy ||
+                    std::find(aside_.begin(), aside_.end(), c) == aside_.end();
                 const SpecState* acc = nullptr;
                 for (const SpecState& s : specs_)
-                    if (s.acc != Acc::None &&
+                    if (holds && s.acc != Acc::None &&
                         s.info.value == static_cast<int>(c))
                         acc = &s;
                 if (!acc)
@@ -2542,11 +2718,9 @@ class WindowStreamCursor : public Cursor {
                 else if (acc->acc == Acc::PostAdd)
                     ctx_.push_back(cols[c].take(null_row).materialize());
                 else
-                    ctx_.push_back(
-                        res.columns[static_cast<std::size_t>(column_index_of(
-                                        res.names, acc->info.out))]
-                            .take(last_row)
-                            .materialize());
+                    ctx_.push_back(res.columns[result_index(acc->info)]
+                                       .take(last_row)
+                                       .materialize());
             }
             ctx_rows_ = 1;
         } else if (range_) {
@@ -2612,19 +2786,26 @@ class WindowStreamCursor : public Cursor {
 
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
-    dstd::Vector<dstd::SharedString> sch_names_ =
-        dstd::make_shared_strings(sch_);
     dstd::Vector<std::size_t> part_;
     dstd::Vector<std::size_t> order_;
     dstd::String name_;
     OpDesc op_;
-    dstd::SharedPtr<const OwnedFrameOpArgs> args_;
+    const dstd::SharedPtr<const OwnedFrameOpArgs> args_;
+    // What the kernel runs with: `sch_` and `args_`, or those of set_aside.
+    dstd::Vector<dstd::SharedString> kernel_names_ =
+        dstd::make_shared_strings(sch_);
+    dstd::SharedPtr<const OwnedFrameOpArgs> kernel_args_;
     dstd::SharedPtr<PartitionStats> stats_;
     std::uint64_t budget_;
     std::uint64_t chunk_bytes_;
+    bool can_spill_;        // a large partition can be answered from disk
+    bool pressed_ = false;  // the governor wants the held rows gone
+    dstd::UniquePtr<SpilledPartition> large_;
     Governor gov_{"window"};
     dstd::Vector<SpecState> specs_;
     dstd::Vector<Suffix> suffix_;
+    // The key columns that a running function reads (set_aside).
+    dstd::Vector<std::size_t> aside_;
     bool seq_ = false;
     dstd::UniquePtr<spill::Spool> body_;
     dstd::UniquePtr<spill::Spool> suffix_spool_;
@@ -2658,11 +2839,23 @@ class WindowStreamCursor : public Cursor {
     dstd::Optional<dstd::Vector<dstd::String>> out_names_;
 };
 
-// ---- native group-wise transforms ------------------------------------------
-
 }  // namespace
 
 namespace lazy_internal {
+
+dstd::UniquePtr<Cursor> cutting_window(
+    dstd::UniquePtr<Cursor> rows, dstd::Vector<dstd::String> sch,
+    dstd::Vector<std::size_t> order, dstd::Vector<WindowSpecInfo> specs,
+    dstd::StringView name, const OpDesc& op,
+    dstd::SharedPtr<const OwnedFrameOpArgs> args, dstd::Span<const Series> head,
+    std::uint64_t budget) {
+    auto window = dstd::make_unique<WindowStreamCursor>(
+        std::move(rows), std::move(sch), dstd::Vector<std::size_t>{},
+        std::move(order), std::move(specs), dstd::String(name), op,
+        std::move(args), nullptr, budget);
+    if (!window->cuts(head)) return nullptr;
+    return window;
+}
 
 CursorResult make_window(dstd::UniquePtr<Cursor> in,
                          dstd::Span<const dstd::String> sch,

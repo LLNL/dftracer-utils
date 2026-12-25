@@ -767,6 +767,43 @@ struct Ranks {
             of[static_cast<std::size_t>(scratch[i])] = count - 1;
         }
     }
+
+    // Zeros of both signs are one value, and so are all NaN. The sort leaves
+    // any of their rows first, so take the bits of the first row in order.
+    void first_row_bits(const Layout& lay, const ColumnReader& v,
+                        std::int64_t p) {
+        if (v.kind() != Kind::Float || value.empty()) return;
+        const auto zero = std::lower_bound(
+            value.begin(), value.end(), 0.0,
+            [](double a, double b) { return compare_doubles(a, b) < 0; });
+        if (zero != value.end() && *zero == 0.0)
+            *zero = first_of(lay, v, p, zero - value.begin());
+        if (std::isnan(value.back()))
+            value.back() = first_of(lay, v, p, count - 1);
+    }
+
+    // The value of the first row of rank `k`.
+    double first_of(const Layout& lay, const ColumnReader& v, std::int64_t p,
+                    std::int64_t k) const {
+        const auto rank = [&](std::int32_t at) {
+            return of[static_cast<std::size_t>(at)];
+        };
+        // `scratch` holds the rows by rank.
+        auto at = std::lower_bound(
+            scratch.begin(), scratch.end(), k,
+            [&](std::int32_t row, std::int64_t r) { return rank(row) < r; });
+        // Looks from the first row on too, and stops where either ends.
+        std::int32_t first = *at;
+        for (std::int32_t row = 0; at != scratch.end() && rank(*at) == k;
+             ++at, ++row) {
+            if (rank(row) == k) {
+                first = row;
+                break;
+            }
+            first = std::min(first, *at);
+        }
+        return v.get_double(lay.row(p + first));
+    }
 };
 
 struct Fenwick {
@@ -896,6 +933,7 @@ dstd::Result<Series> frame_quantile(const FrameCtx& c, const Series& column,
     Fenwick fen;
     for (const auto& [p, q] : c.lay.parts) {
         ranks.build(c.lay, v, p, q, true);
+        ranks.first_row_bits(c.lay, v, p);
         fen.reset(ranks.count);
         std::int32_t n = 0;
         const auto at = [&](std::int32_t k) {
