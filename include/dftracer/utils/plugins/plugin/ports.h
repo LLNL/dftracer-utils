@@ -151,9 +151,7 @@ class Ports {
     Ports(const dftu_plugin_host* h, dftu_ctx* ctx)
         : h_(h),
           ctx_(ctx),
-          e_(h && h->get_service ? static_cast<const dftu_svc_ports*>(
-                                       h->get_service(h->h, DFTU_SVC_PORTS))
-                                 : nullptr) {}
+          e_(detail::service_table<dftu_svc_ports>(h, DFTU_SVC_PORTS)) {}
 
     /// Declare (in a plugin factory) or open (in a callback) a channel. A bare
     /// name is the plugin's own; another plugin's channel is named in full,

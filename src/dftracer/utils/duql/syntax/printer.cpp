@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/tuple.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/detail/string_literal.h>
@@ -21,28 +22,119 @@
 
 namespace dftracer::utils::duql::syntax {
 
-static bool eq(const Expr& a, const Expr& b);
-static bool eq(const Pipeline& a, const Pipeline& b);
+// The fields equal() compares, for each node that has no operator==.
+static auto fields(const Unary& x) { return std::tie(x.op, x.operand); }
+static auto fields(const Binary& x) { return std::tie(x.op, x.left, x.right); }
+static auto fields(const In& x) {
+    return std::tie(x.negated, x.list_param, x.subject, x.list, x.subquery);
+}
+static auto fields(const Contains& x) {
+    return std::tie(x.text, x.negated, x.path, x.any);
+}
+static auto fields(const Between& x) {
+    return std::tie(x.negated, x.subject, x.low, x.high);
+}
+static auto fields(const Like& x) {
+    return std::tie(x.negated, x.icase, x.pattern, x.escape, x.pattern_param,
+                    x.subject);
+}
+static auto fields(const Is& x) {
+    return std::tie(x.negated, x.missing, x.subject);
+}
+static auto fields(const Arrow& x) {
+    return std::tie(x.rowset, x.target_key, x.path, x.key);
+}
+static auto fields(const Arg& x) { return std::tie(x.name, x.value); }
+static auto fields(const Call& x) { return std::tie(x.name, x.args); }
+static auto fields(const Over& x) { return std::tie(x.rows, x.call, x.width); }
+static auto fields(const List& x) { return std::tie(x.items); }
+static auto fields(const Tuple& x) { return std::tie(x.items); }
+static auto fields(const Subquery& x) { return std::tie(x.pipeline); }
+static auto fields(const Index& x) { return std::tie(x.base, x.index); }
+static auto fields(const Expr& x) { return std::tie(x.node); }
+static auto fields(const Assign& x) { return std::tie(x.name, x.value); }
+static auto fields(const Item& x) { return std::tie(x.name, x.value); }
+static auto fields(const SortKey& x) {
+    return std::tie(x.descending, x.nulls, x.value);
+}
+static auto fields(const Where& x) { return std::tie(x.condition); }
+static auto fields(const Derive& x) { return std::tie(x.fields); }
+static auto fields(const Parse& x) { return std::tie(x.column, x.pattern); }
+static auto fields(const Select& x) { return std::tie(x.items); }
+static auto fields(const Drop& x) { return std::tie(x.paths); }
+static auto fields(const Rename& x) { return std::tie(x.pairs); }
+static auto fields(const Distinct& x) { return std::tie(x.keys); }
+static auto fields(const Group& x) { return std::tie(x.keys, x.aggregates); }
+static auto fields(const Agg& x) { return std::tie(x.aggregates); }
+static auto fields(const Window& x) {
+    return std::tie(x.partition, x.order, x.fields);
+}
+static auto fields(const Pivot& x) {
+    return std::tie(x.key, x.values, x.labels, x.aggregates);
+}
+static auto fields(const Unpivot& x) {
+    return std::tie(x.paths, x.key_name, x.value_name);
+}
+static auto fields(const Sort& x) { return std::tie(x.keys); }
+static auto fields(const Take& x) {
+    return std::tie(x.count, x.last, x.by, x.order);
+}
+static auto fields(const Skip& x) { return std::tie(x.count); }
+static auto fields(const Sample& x) {
+    return std::tie(x.amount, x.percent, x.seed);
+}
+static auto fields(const Expand& x) {
+    return std::tie(x.path, x.as, x.with_index, x.keep_empty);
+}
+static auto fields(const Lookup& x) {
+    return std::tie(x.rowset, x.kind, x.into, x.side, x.keys);
+}
+static auto fields(const AsofLookup& x) {
+    return std::tie(x.rowset, x.side, x.direction, x.within, x.keys, x.time);
+}
+static auto fields(const OverlapLookup& x) {
+    return std::tie(x.rowset, x.into, x.side, x.keys);
+}
+static auto fields(const Union& x) { return std::tie(x.other); }
+static auto fields(const CallStage& x) { return std::tie(x.call); }
+static auto fields(const TimeRange& x) {
+    return std::tie(x.overlap, x.low, x.high);
+}
+static auto fields(const CallTree&) { return std::tie(); }
+static auto fields(const Use& x) { return std::tie(x.call); }
+static auto fields(const Sink& x) { return std::tie(x.name, x.options); }
+static auto fields(const Bucket& x) {
+    return std::tie(x.fill, x.fill_mode, x.as, x.width, x.every, x.at, x.low,
+                    x.high);
+}
+static auto fields(const Session& x) {
+    return std::tie(x.keys, x.gap, x.max, x.as);
+}
+static auto fields(const Stage& x) { return std::tie(x.node); }
+static auto fields(const From& x) { return std::tie(x.quoted, x.name); }
+static auto fields(const Pipeline& x) { return std::tie(x.sources, x.stages); }
+static auto fields(const Let& x) { return std::tie(x.name, x.pipeline); }
+static auto fields(const Def& x) { return std::tie(x.name, x.params, x.body); }
+static auto fields(const RowSet& x) { return std::tie(x.name, x.pipeline); }
+static auto fields(const SourceDecl& x) {
+    return std::tie(x.name, x.rowsets, x.defs);
+}
+static auto fields(const Program& x) {
+    return std::tie(x.explain, x.decls, x.pipeline);
+}
 
-static bool eq(const ExprPtr& a, const ExprPtr& b) {
+template <class T>
+static bool eq(const T& a, const T& b);
+
+template <class T>
+static bool eq(const dstd::UniquePtr<T>& a, const dstd::UniquePtr<T>& b) {
     if (!a || !b) return !a && !b;
     return eq(*a, *b);
 }
 
-static bool eq(const PipelinePtr& a, const PipelinePtr& b) {
-    if (!a || !b) return !a && !b;
-    return eq(*a, *b);
-}
-
-template <class V>
-    requires std::is_convertible_v<const V&,
-                                   dstd::Span<const typename V::value_type>>
-static bool eq(const V& a, const V& b) {
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (!eq(a[i], b[i])) return false;
-    }
-    return true;
+template <class A, class B>
+static bool eq(const dstd::Pair<A, B>& a, const dstd::Pair<A, B>& b) {
+    return eq(a.first, b.first) && eq(a.second, b.second);
 }
 
 template <class... Ts>
@@ -55,195 +147,28 @@ static bool eq(const dstd::Variant<Ts...>& a, const dstd::Variant<Ts...>& b) {
         a);
 }
 
-static bool eq(const Literal& a, const Literal& b) { return a == b; }
-static bool eq(const Duration& a, const Duration& b) { return a == b; }
-static bool eq(const Path& a, const Path& b) { return a == b; }
-static bool eq(const Param& a, const Param& b) { return a == b; }
-
-static bool eq(const Unary& a, const Unary& b) {
-    return a.op == b.op && eq(a.operand, b.operand);
-}
-static bool eq(const Binary& a, const Binary& b) {
-    return a.op == b.op && eq(a.left, b.left) && eq(a.right, b.right);
-}
-static bool eq(const In& a, const In& b) {
-    return a.negated == b.negated && a.list_param == b.list_param &&
-           eq(a.subject, b.subject) && eq(a.list, b.list) &&
-           eq(a.subquery, b.subquery);
-}
-static bool eq(const Contains& a, const Contains& b) {
-    return a.text == b.text && a.negated == b.negated && a.path == b.path &&
-           a.any == b.any;
-}
-static bool eq(const Between& a, const Between& b) {
-    return a.negated == b.negated && eq(a.subject, b.subject) &&
-           eq(a.low, b.low) && eq(a.high, b.high);
-}
-static bool eq(const Like& a, const Like& b) {
-    return a.negated == b.negated && a.icase == b.icase &&
-           a.pattern == b.pattern && a.escape == b.escape &&
-           a.pattern_param == b.pattern_param && eq(a.subject, b.subject);
-}
-static bool eq(const Is& a, const Is& b) {
-    return a.negated == b.negated && a.missing == b.missing &&
-           eq(a.subject, b.subject);
-}
-static bool eq(const Arrow& a, const Arrow& b) {
-    return a.rowset == b.rowset && a.target_key == b.target_key &&
-           a.path == b.path && eq(a.key, b.key);
-}
-static bool eq(const Arg& a, const Arg& b) {
-    return a.name == b.name && eq(a.value, b.value);
-}
-static bool eq(const Call& a, const Call& b) {
-    return a.name == b.name && eq(a.args, b.args);
-}
-static bool eq(const Over& a, const Over& b) {
-    return a.rows == b.rows && eq(a.call, b.call) && eq(a.width, b.width);
-}
-static bool eq(const List& a, const List& b) { return eq(a.items, b.items); }
-static bool eq(const Tuple& a, const Tuple& b) { return eq(a.items, b.items); }
-static bool eq(const Subquery& a, const Subquery& b) {
-    return eq(a.pipeline, b.pipeline);
+template <class... Ts>
+static bool eq(const dstd::Tuple<Ts...>& a, const dstd::Tuple<Ts...>& b) {
+    return [&]<std::size_t... I>(std::index_sequence<I...>) {
+        return (eq(std::get<I>(a), std::get<I>(b)) && ...);
+    }(std::index_sequence_for<Ts...>{});
 }
 
-static bool eq(const Index& a, const Index& b) {
-    return eq(a.base, b.base) && eq(a.index, b.index);
+template <class T>
+static bool eq(const T& a, const T& b) {
+    if constexpr (requires { fields(a); })
+        return eq(fields(a), fields(b));
+    else if constexpr (requires {
+                           dstd::Span<const typename T::value_type>(a);
+                       })
+        return std::equal(
+            a.begin(), a.end(), b.begin(), b.end(),
+            [](const auto& x, const auto& y) { return eq(x, y); });
+    else
+        return a == b;
 }
 
-static bool eq(const Expr& a, const Expr& b) { return eq(a.node, b.node); }
-
-static bool eq(const Assign& a, const Assign& b) {
-    return a.name == b.name && eq(a.value, b.value);
-}
-static bool eq(const Item& a, const Item& b) {
-    return a.name == b.name && eq(a.value, b.value);
-}
-static bool eq(const SortKey& a, const SortKey& b) {
-    return a.descending == b.descending && a.nulls == b.nulls &&
-           eq(a.value, b.value);
-}
-static bool eq(const dstd::Pair<ExprPtr, ExprPtr>& a,
-               const dstd::Pair<ExprPtr, ExprPtr>& b) {
-    return eq(a.first, b.first) && eq(a.second, b.second);
-}
-
-static bool eq(const Where& a, const Where& b) {
-    return eq(a.condition, b.condition);
-}
-static bool eq(const Derive& a, const Derive& b) {
-    return eq(a.fields, b.fields);
-}
-static bool eq(const Parse& a, const Parse& b) {
-    return a.column == b.column && eq(a.pattern, b.pattern);
-}
-static bool eq(const Select& a, const Select& b) {
-    return eq(a.items, b.items);
-}
-static bool eq(const Drop& a, const Drop& b) { return a.paths == b.paths; }
-static bool eq(const Rename& a, const Rename& b) { return a.pairs == b.pairs; }
-static bool eq(const Distinct& a, const Distinct& b) {
-    return eq(a.keys, b.keys);
-}
-static bool eq(const Group& a, const Group& b) {
-    return eq(a.keys, b.keys) && eq(a.aggregates, b.aggregates);
-}
-static bool eq(const Agg& a, const Agg& b) {
-    return eq(a.aggregates, b.aggregates);
-}
-static bool eq(const Window& a, const Window& b) {
-    return eq(a.partition, b.partition) && eq(a.order, b.order) &&
-           eq(a.fields, b.fields);
-}
-static bool eq(const Pivot& a, const Pivot& b) {
-    return eq(a.key, b.key) && eq(a.values, b.values) && a.labels == b.labels &&
-           eq(a.aggregates, b.aggregates);
-}
-static bool eq(const Unpivot& a, const Unpivot& b) {
-    return a.paths == b.paths && a.key_name == b.key_name &&
-           a.value_name == b.value_name;
-}
-static bool eq(const Sort& a, const Sort& b) { return eq(a.keys, b.keys); }
-static bool eq(const Take& a, const Take& b) {
-    return a.count == b.count && a.last == b.last && eq(a.by, b.by) &&
-           eq(a.order, b.order);
-}
-static bool eq(const Skip& a, const Skip& b) { return a.count == b.count; }
-static bool eq(const Sample& a, const Sample& b) {
-    return a.amount == b.amount && a.percent == b.percent && a.seed == b.seed;
-}
-static bool eq(const Expand& a, const Expand& b) {
-    return a.path == b.path && a.as == b.as && a.with_index == b.with_index &&
-           a.keep_empty == b.keep_empty;
-}
-static bool eq(const Lookup& a, const Lookup& b) {
-    return a.rowset == b.rowset && a.kind == b.kind && a.into == b.into &&
-           eq(a.side, b.side) && eq(a.keys, b.keys);
-}
-static bool eq(const AsofLookup& a, const AsofLookup& b) {
-    return a.rowset == b.rowset && eq(a.side, b.side) &&
-           a.direction == b.direction && eq(a.within, b.within) &&
-           eq(a.keys, b.keys) && eq(a.time, b.time);
-}
-static bool eq(const OverlapLookup& a, const OverlapLookup& b) {
-    return a.rowset == b.rowset && a.into == b.into && eq(a.side, b.side) &&
-           eq(a.keys, b.keys);
-}
-static bool eq(const Union& a, const Union& b) { return eq(a.other, b.other); }
-static bool eq(const CallStage& a, const CallStage& b) {
-    return eq(a.call, b.call);
-}
-static bool eq(const TimeRange& a, const TimeRange& b) {
-    return a.overlap == b.overlap && eq(a.low, b.low) && eq(a.high, b.high);
-}
-static bool eq(const CallTree&, const CallTree&) { return true; }
-static bool eq(const Use& a, const Use& b) { return eq(a.call, b.call); }
-static bool eq(const Sink& a, const Sink& b) {
-    return a.name == b.name && a.options == b.options;
-}
-static bool eq(const Bucket& a, const Bucket& b) {
-    return a.fill == b.fill && a.fill_mode == b.fill_mode && a.as == b.as &&
-           eq(a.width, b.width) && eq(a.every, b.every) && eq(a.at, b.at) &&
-           eq(a.low, b.low) && eq(a.high, b.high);
-}
-
-static bool eq(const Session& a, const Session& b) {
-    return eq(a.keys, b.keys) && eq(a.gap, b.gap) && eq(a.max, b.max) &&
-           a.as == b.as;
-}
-
-static bool eq(const Stage& a, const Stage& b) { return eq(a.node, b.node); }
-
-static bool eq(const From& a, const From& b) {
-    return a.quoted == b.quoted && a.name == b.name;
-}
-
-static bool eq(const Pipeline& a, const Pipeline& b) {
-    return eq(a.sources, b.sources) && eq(a.stages, b.stages);
-}
-
-static bool eq(const Let& a, const Let& b) {
-    return a.name == b.name && eq(a.pipeline, b.pipeline);
-}
-static bool eq(const Def& a, const Def& b) {
-    if (a.name != b.name || a.params != b.params ||
-        a.body.index() != b.body.index())
-        return false;
-    if (a.body.index() == 0)
-        return eq(std::get<0>(a.body), std::get<0>(b.body));
-    return eq(std::get<1>(a.body), std::get<1>(b.body));
-}
-static bool eq(const RowSet& a, const RowSet& b) {
-    return a.name == b.name && eq(a.pipeline, b.pipeline);
-}
-static bool eq(const SourceDecl& a, const SourceDecl& b) {
-    return a.name == b.name && eq(a.rowsets, b.rowsets) && eq(a.defs, b.defs);
-}
-
-bool equal(const Program& a, const Program& b) {
-    return a.explain == b.explain && eq(a.decls, b.decls) &&
-           eq(a.pipeline, b.pipeline);
-}
+bool equal(const Program& a, const Program& b) { return eq(a, b); }
 
 namespace {
 

@@ -256,80 +256,50 @@ struct FileFormatVt {
         });
     }
 
+    static auto* typed_file(void* file) noexcept {
+        return static_cast<typename F::File*>(
+            static_cast<FormatFileBox*>(file)->file.get());
+    }
+
     static dftu_status chunk_token(dftu_ctx* ctx, void* file,
                                    std::uint64_t chunk,
-                                   std::uint64_t* token) noexcept {
-        if constexpr (HasChunkToken<F>) {
-            return to_status(ctx, [&]() -> dftu_status {
-                auto got = static_cast<typename F::File*>(
-                               static_cast<FormatFileBox*>(file)->file.get())
-                               ->chunk_token(chunk);
-                if (!got.has_value()) return report(ctx, got.error());
-                *token = *got;
-                return DFTU_OK;
-            });
-        } else {
-            (void)ctx;
-            (void)file;
-            (void)chunk;
-            (void)token;
-            return DFTU_E_INTERNAL;
-        }
+                                   std::uint64_t* token) noexcept
+        requires HasChunkToken<F>
+    {
+        return to_status(ctx, [&]() -> dftu_status {
+            auto got = typed_file(file)->chunk_token(chunk);
+            if (!got.has_value()) return report(ctx, got.error());
+            *token = *got;
+            return DFTU_OK;
+        });
     }
 
     static dftu_status explain(dftu_ctx* ctx, void* file,
                                const dftu_scan_request* req,
-                               const dftu_explain_out* out) noexcept {
-        if constexpr (HasFileExplain<F>) {
-            return to_status(ctx, [&]() {
-                return static_cast<typename F::File*>(
-                           static_cast<FormatFileBox*>(file)->file.get())
-                    ->explain(scan_view_of(*req), ExplainOut(out));
-            });
-        } else {
-            (void)ctx;
-            (void)file;
-            (void)req;
-            (void)out;
-            return DFTU_E_INTERNAL;
-        }
+                               const dftu_explain_out* out) noexcept
+        requires HasFileExplain<F>
+    {
+        return to_status(ctx, [&]() {
+            return typed_file(file)->explain(scan_view_of(*req),
+                                             ExplainOut(out));
+        });
     }
 
     static dftu_status plan(dftu_ctx* ctx, void* file,
                             const dftu_scan_request* req,
-                            dftu_plan_result* out) noexcept {
-        if constexpr (HasFilePlan<F>) {
-            return plan_for(ctx,
-                            static_cast<typename F::File*>(
-                                static_cast<FormatFileBox*>(file)->file.get()),
-                            req, out);
-        } else {
-            (void)ctx;
-            (void)file;
-            (void)req;
-            (void)out;
-            return DFTU_E_INTERNAL;
-        }
+                            dftu_plan_result* out) noexcept
+        requires HasFilePlan<F>
+    {
+        return plan_for(ctx, typed_file(file), req, out);
     }
 
     static dftu_status plan_duql(dftu_ctx* ctx, void* file,
                                  const dftu_scan_request* req,
                                  const dftu_plan_duql* q,
-                                 dftu_plan_result* out) noexcept {
-        if constexpr (HasFilePlanDuql<F>) {
-            return plan_duql_for(
-                ctx,
-                static_cast<typename F::File*>(
-                    static_cast<FormatFileBox*>(file)->file.get()),
-                req, q, out);
-        } else {
-            (void)ctx;
-            (void)file;
-            (void)req;
-            (void)q;
-            (void)out;
-            return DFTU_E_INTERNAL;
-        }
+                                 dftu_plan_result* out) noexcept
+        requires HasFilePlanDuql<F>
+    {
+        return plan_duql_for(ctx, typed_file(file), req, q, out);
     }
 
     static void close(void* file) { delete static_cast<FormatFileBox*>(file); }

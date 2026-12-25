@@ -20,29 +20,26 @@ namespace dftracer::utils::plugins {
 /// is not thread safe.
 class Reservation {
    public:
-    Reservation(Reservation&& other) noexcept : e_(other.e_), r_(other.r_) {
-        other.r_ = nullptr;
-    }
-    Reservation(const Reservation&) = delete;
-    Reservation& operator=(const Reservation&) = delete;
+    Reservation(Reservation&&) noexcept = default;
     Reservation& operator=(Reservation&&) = delete;
-    ~Reservation() { release(); }
 
     /// Adds `bytes`. DFTU_E_NO_MEMORY with the message on the host's ctx when
     /// the budget has no room, and the reservation is as it was.
     dstd::Result<void> try_grow(const Host& host, std::uint64_t bytes) const {
         return detail::reported(
-            e_->try_grow(detail::host_ctx(host), r_, bytes));
+            service()->try_grow(detail::host_ctx(host), r_.get(), bytes));
     }
     /// Gives back at most what the reservation holds.
-    void shrink(std::uint64_t bytes) const noexcept { e_->shrink(r_, bytes); }
+    void shrink(std::uint64_t bytes) const noexcept {
+        service()->shrink(r_.get(), bytes);
+    }
 
     /// Sets the function the host calls when a grow needs room; `fn` frees up
     /// to `want` bytes and returns how many it freed. `ud` must outlive the
     /// reservation.
     void set_reclaimer(std::uint64_t (*fn)(void* ud, std::uint64_t want),
                        void* ud) const noexcept {
-        e_->set_reclaimer(r_, fn, ud);
+        service()->set_reclaimer(r_.get(), fn, ud);
     }
     /// Uses `owner->reclaim(want)`, which returns the bytes freed, as the
     /// reclaimer.
@@ -56,18 +53,18 @@ class Reservation {
     }
 
     /// Gives every byte back now; the destructor does the same.
-    void release() noexcept {
-        if (r_) e_->release(r_);
-        r_ = nullptr;
-    }
+    void release() noexcept { r_.reset(); }
 
    private:
     friend class Memory;
     Reservation(const dftu_svc_memory* e, dftu_reservation* r) noexcept
-        : e_(e), r_(r) {}
+        : r_(e, r) {}
 
-    const dftu_svc_memory* e_;
-    dftu_reservation* r_;
+    const dftu_svc_memory* service() const noexcept { return r_.service(); }
+
+    detail::OwnedHandle<dftu_svc_memory, dftu_reservation,
+                        &dftu_svc_memory::release>
+        r_;
 };
 
 /// Typed wrapper over the dftu.svc.memory service (see abi/memory.h). A host
@@ -77,9 +74,7 @@ class Memory {
     Memory(const dftu_plugin_host* h, dftu_ctx* ctx)
         : h_(h),
           ctx_(ctx),
-          e_(h && h->get_service ? static_cast<const dftu_svc_memory*>(
-                                       h->get_service(h->h, DFTU_SVC_MEMORY))
-                                 : nullptr) {}
+          e_(detail::service_table<dftu_svc_memory>(h, DFTU_SVC_MEMORY)) {}
 
     /// A block charged to the plugin's pool, or nullptr. Free it with the same
     /// size and alignment.

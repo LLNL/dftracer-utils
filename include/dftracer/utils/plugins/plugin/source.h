@@ -192,26 +192,14 @@ class OwnedExpr {
    public:
     OwnedExpr() = default;
     explicit OwnedExpr(dftu_expr* e) noexcept : e_(e) {}
-    OwnedExpr(OwnedExpr&& o) noexcept : e_(std::exchange(o.e_, nullptr)) {}
-    OwnedExpr& operator=(OwnedExpr&& o) noexcept {
-        if (this != &o) {
-            reset();
-            e_ = std::exchange(o.e_, nullptr);
-        }
-        return *this;
-    }
-    OwnedExpr(const OwnedExpr&) = delete;
-    OwnedExpr& operator=(const OwnedExpr&) = delete;
-    ~OwnedExpr() { reset(); }
 
-    ExprView view() const noexcept { return ExprView(e_); }
+    ExprView view() const noexcept { return ExprView(e_.get()); }
 
    private:
-    void reset() noexcept {
-        if (e_) dftu_expr_free(e_);
-        e_ = nullptr;
-    }
-    dftu_expr* e_ = nullptr;
+    struct Free {
+        void operator()(dftu_expr* e) const noexcept { dftu_expr_free(e); }
+    };
+    detail::Owned<dftu_expr, Free> e_;
 };
 
 struct ExprView::Logical {

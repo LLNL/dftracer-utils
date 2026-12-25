@@ -118,10 +118,7 @@ inline dftu_status drive_coro(dftu_ctx* ctx, const dftu_plugin_host* host,
                               Task&& coro,
                               dstd::UniquePtr<detail::ProxyCtx> proxy,
                               dftu_task** pending) {
-    const dftu_svc_task* svc =
-        host->get_service ? static_cast<const dftu_svc_task*>(
-                                host->get_service(host->h, DFTU_SVC_TASK))
-                          : nullptr;
+    const dftu_svc_task* svc = task_service(host);
     if (!svc || !svc->drive)
         return dftu_fail(ctx, DFTU_E_UNSUPPORTED,
                          "host lacks the service dftu.svc.task");
@@ -653,8 +650,7 @@ class PluginBuilder {
    private:
     template <class Ext>
     const Ext* ext(const char* id) const {
-        if (!host_ || !host_->get_service) return nullptr;
-        return static_cast<const Ext*>(host_->get_service(host_->h, id));
+        return detail::service_table<Ext>(host_, id);
     }
 
     // Calls the op registry slot `slot` with `args`.

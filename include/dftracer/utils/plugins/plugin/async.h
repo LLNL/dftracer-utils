@@ -197,10 +197,7 @@ struct ResultAwait {
 /// The task service of `host`, or NULL when it has none.
 inline const dftu_svc_task* task_service(
     const dftu_plugin_host* host) noexcept {
-    return host && host->get_service
-               ? static_cast<const dftu_svc_task*>(
-                     host->get_service(host->h, DFTU_SVC_TASK))
-               : nullptr;
+    return service_table<dftu_svc_task>(host, DFTU_SVC_TASK);
 }
 
 /// The status of the first failed task, read through the service so its message
@@ -480,12 +477,7 @@ template <class Table>
 class TaskService {
    protected:
     TaskService(const dftu_plugin_host* h, dftu_ctx* ctx, dstd::CStringView id)
-        : h_(h),
-          ctx_(ctx),
-          id_(id),
-          table_(h && h->get_service ? static_cast<const Table*>(
-                                           h->get_service(h->h, id.c_str()))
-                                     : nullptr) {}
+        : h_(h), ctx_(ctx), id_(id), table_(service_table<Table>(h, id)) {}
 
     // Starts the table slot `slot` with `args`; the task it writes is the op.
     template <class Slot, class... Args>
