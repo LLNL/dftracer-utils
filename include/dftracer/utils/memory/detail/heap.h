@@ -67,10 +67,17 @@ void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
                       void* site, Status& refusal) noexcept;
 
-/// Registers the heap's fork handler that takes a lock, once, and allocates
-/// nothing. Prepare handlers run last registered first, so a lock whose holder
+/// Registers every fork handler of the memory library, once, and allocates
+/// nothing. A C library can hold its handler list while it runs prepare
+/// handlers, so none may be registered later under a lock that one of them
+/// takes. Prepare handlers run last registered first, so a lock whose holder
 /// allocates registers its own handler after this call.
 void install_fork_hooks() noexcept;
+
+/// How many forks made this process since the heap's first pool use, so code
+/// that runs on in a forked child can tell. A handler of the caller can run
+/// before the count goes up.
+std::uint32_t fork_count() noexcept;
 
 /**
  * @brief Report that @p size bytes are not available and abort.

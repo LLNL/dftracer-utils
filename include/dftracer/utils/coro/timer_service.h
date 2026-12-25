@@ -29,6 +29,14 @@
 
 namespace dftracer::utils::coro {
 
+/**
+ * @brief Runs each callback when it is due, on one thread of its own.
+ *
+ * A callback may call start() and process_timers(), register and cancel
+ * timeouts and fork. It must not stop, retire or destroy its service, which
+ * waits on this thread, and what it owns must not start it either. In the child
+ * of a fork in either, this thread leaves the service after both.
+ */
 class TimerService {
    public:
     using Callback = dstd::Function<void()>;
@@ -84,7 +92,7 @@ class TimerService {
     // Set by stop() and cleared by a start, both under wake_mutex_. A timer
     // added while it is set is refused.
     bool stopped_ = false;
-    // Set once the thread runs. Changed under start_mutex_.
+    // Set while there is a thread. Changed under start_mutex_ and wake_mutex_.
     std::atomic<bool> started_{false};
     // Held by an attempt until its waiters have its outcome, and by stop().
     std::mutex start_mutex_;
@@ -107,6 +115,7 @@ class TimerService {
 
     dstd::Result<void> attempt_start();
     void end_attempt(const dstd::Result<void>& outcome) noexcept;
+    bool on_loop() const noexcept;
 
    public:
     TimerService() = default;
@@ -119,6 +128,8 @@ class TimerService {
         Checked,
         /// A start marked the service running and makes its thread next.
         Starting,
+        /// A start has its thread and says so next.
+        Threaded,
         /// A start found another one in progress and waits for its outcome.
         Waiting,
         /// A start made its attempt and has not given its outcome out yet.
@@ -127,10 +138,15 @@ class TimerService {
         StopWaits,
         /// A registration made its timer and links it next.
         Adding,
+        /// The first use of the process timers adds their shutdown hook next.
+        FirstUse,
+        /// A fork waits for that first use to end.
+        ForkWaits,
     };
     using ProbeHook = void (*)(Probe point) noexcept;
     /// Null removes the hook.
     static void set_probe(ProbeHook hook) noexcept;
+    static void at_probe(Probe point) noexcept;
     /// The bytes of the one block of a repeating timeout.
     static constexpr std::size_t REPEATING_BLOCK = sizeof(RepeatingTimer);
 #endif
@@ -146,7 +162,8 @@ class TimerService {
     /// tries again. Does nothing once retired.
     dstd::Result<void> start();
 
-    /// Stops the timer thread and frees the timers left, which never fire.
+    /// Stops the timer thread and frees the timers left, started or not. They
+    /// never fire.
     /// A timeout registered after it is refused until the next start().
     void stop();
 
@@ -186,7 +203,8 @@ class TimerService {
      * The first run comes after @p first, and each later one after the delay
      * @p callback returned. No run allocates, so a full cap refuses only the
      * registration. Runs never overlap. It ends when @p callback returns none,
-     * at cancel_timeout() or when the service stops.
+     * at cancel_timeout() or when the service stops. NO_TIMER also when no
+     * start() has succeeded yet, as nothing is sure to run it.
      */
     template <typename Duration>
     dstd::Expected<TimerId, memory::Status> try_register_repeating(
@@ -203,8 +221,9 @@ class TimerService {
      * @brief Makes the copy of a service that a forked child has a new one.
      *
      * Call only in the child of a fork, before it uses the service. Its thread
-     * is not in the child, so nothing of it is joined or freed: the timeouts it
-     * held never fire, and their blocks stay. A retired service stays retired.
+     * is not in the child, or runs the callback that forked and then leaves, so
+     * nothing of it is joined or freed: the timeouts it held never fire, and
+     * their blocks stay. A retired service stays retired.
      */
     void renew_after_fork() noexcept;
 
@@ -218,6 +237,7 @@ class TimerService {
         return next_id_.fetch_add(1, std::memory_order_relaxed);
     }
     TimerId add(Timer* timer) noexcept;
+    void run(Timer* timer);
     void run_repeating(RepeatingTimer* timer);
     bool keep_repeating(RepeatingTimer* timer, bool wanted) noexcept;
     void unlink(Timer* timer) noexcept;
@@ -234,7 +254,8 @@ class TimerService {
 /// shutdown after the runtime. An executor that names no timers of its own
 /// uses these. They stay stopped once shutdown began, and a timeout registered
 /// then returns TimerService::NO_TIMER. Ends the process when the timer thread
-/// cannot start: try_process_timers() returns that error instead.
+/// cannot start: try_process_timers() returns that error instead. A forked
+/// child has its own, which stay stopped when the fork met the shutdown.
 TimerService& process_timers();
 
 /// process_timers() that returns the start failure. A later call tries to

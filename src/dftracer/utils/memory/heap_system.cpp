@@ -244,7 +244,7 @@ void system_init() {
 
 }  // namespace
 
-void install_fork_hooks() noexcept {
+void install_system_fork_hooks() noexcept {
     ::pthread_once(&g_system_once, system_init);
 }
 

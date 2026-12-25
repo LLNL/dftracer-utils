@@ -1436,11 +1436,11 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void renew_tables_in_child() {
     registry_mutex().unlock();
 }
 
-// A holder of a table allocates, so a fork takes the tables before the heap's
-// locks: the heap registers first, and prepare handlers run last registered
-// first. At load, so no fork meets a half-made registration.
+// A holder of a table allocates and adds a shutdown hook, so a fork takes the
+// tables before those locks: they register first, and prepare handlers run last
+// registered first. At load, so no fork meets a half-made registration.
 [[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
-    memory::detail::install_fork_hooks();
+    dstd::install_shutdown_fork_hooks();
     if (::pthread_atfork(lock_tables_for_fork, unlock_tables_in_parent,
                          renew_tables_in_child) != 0) {
         dstd::fatal("store: cannot register the fork handler");
@@ -1686,7 +1686,7 @@ void delete_or_log(const dstd::Dir& parent, dstd::StringView name,
 
 void Store::register_shutdown_close() {
     static std::atomic<bool> registered{false};
-    if (registered.exchange(true, std::memory_order_acq_rel)) return;
+    if (registered.load(std::memory_order_acquire)) return;
     // The exit check registers here, so it runs after the hook that this adds
     // has stopped what holds memory.
     if (auto configured = common::configure_memory_from_env(); !configured) {
@@ -1695,6 +1695,8 @@ void Store::register_shutdown_close() {
     }
     dstd::add_shutdown_hook(dstd::ShutdownStage::CloseStores,
                             &close_all_at_shutdown);
+    // Last, so the child of a fork that came before the hook adds its own.
+    registered.store(true, std::memory_order_release);
 }
 
 struct Store::State {

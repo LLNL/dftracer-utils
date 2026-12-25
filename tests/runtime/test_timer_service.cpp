@@ -582,6 +582,97 @@ TEST_CASE("a start that a retire overtakes starts nothing") {
           coro::TimerService::NO_TIMER);
 }
 
+TEST_CASE("a repeating timeout added while the start fails is refused") {
+    coro::TimerService timers;
+    dstd::Result<void> started;
+    PauseAt pause(Probe::Starting);
+    dstd::Thread a([&] {
+        static_cast<void>(eventually([&] { return g_begin.load() != 0; }));
+        started = timers.start();
+    });
+    dstd::detail::fail_thread_creates(1);
+    g_begin.store(1);
+    REQUIRE(wait_flag(g_paused));
+    // The service says it runs, and it has no thread yet.
+    CHECK(timers.running());
+    const auto id = timers.try_register_repeating(
+        std::chrono::milliseconds(0), []() -> RepeatDelay { return {}; });
+    g_go.store(true, std::memory_order_release);
+    a.join();
+    CHECK_FALSE(started.has_value());
+    REQUIRE(id);
+    CHECK(*id == coro::TimerService::NO_TIMER);
+}
+
+TEST_CASE("a service that never started takes no repeating timeout") {
+    static std::atomic<int> made{0};
+    coro::TimerService timers;
+    const auto add = [&] {
+        const auto id = timers.try_register_repeating(
+            std::chrono::hours(1), []() -> RepeatDelay { return {}; });
+        REQUIRE(id);
+        return *id;
+    };
+    coro::TimerService::set_probe([](Probe point) noexcept {
+        if (point == Probe::Adding) ++made;
+    });
+    CHECK(add() == coro::TimerService::NO_TIMER);
+    dstd::detail::fail_thread_creates(1);
+    CHECK_FALSE(timers.start());
+    CHECK(add() == coro::TimerService::NO_TIMER);
+    CHECK(made.load() == 0);
+    CHECK(timers.start());
+    CHECK(add() != coro::TimerService::NO_TIMER);
+    CHECK(made.load() == 1);
+    coro::TimerService::set_probe(nullptr);
+}
+
+TEST_CASE("a stop discards the timers of a service that never ran") {
+    for (const int failed_starts : {0, 1}) {
+        coro::TimerService timers;
+        std::atomic<int> live{0};
+        timers.register_timeout(std::chrono::milliseconds(0),
+                                [held = Counted(&live)] { (void)held; });
+        CHECK(live.load() == 1);
+        dstd::detail::fail_thread_creates(failed_starts);
+        if (failed_starts != 0) CHECK_FALSE(timers.start());
+        timers.stop();
+        CHECK(live.load() == 0);
+    }
+}
+
+TEST_CASE("a start in a callback never waits on the stop that joins it") {
+    run_with_deadline("a stop beside a start in a callback", [] {
+        coro::TimerService timers;
+        REQUIRE(timers.start());
+        std::atomic<bool> runs{false};
+        std::atomic<bool> started{false};
+        timers.register_timeout(std::chrono::milliseconds(0), [&] {
+            runs.store(true);
+            if (eventually([&] { return !timers.running(); }))
+                started.store(timers.start().has_value());
+        });
+        REQUIRE(wait_flag(runs));
+        timers.stop();
+        CHECK(started.load());
+    });
+}
+
+TEST_CASE("a start in a callback never waits on the start of its thread") {
+    coro::TimerService timers;
+    std::atomic<bool> started{false};
+    timers.register_timeout(std::chrono::milliseconds(0),
+                            [&] { started.store(timers.start().has_value()); });
+    PauseAt pause(Probe::Threaded);
+    dstd::Thread a([&] { CHECK(timers.start()); });
+    REQUIRE(wait_flag(g_paused));
+    // One that waits here can meet a retire that joins its thread.
+    CHECK(eventually([&] { return started.load() || g_waiting.load(); }));
+    CHECK_FALSE(g_waiting.load());
+    g_go.store(true, std::memory_order_release);
+    a.join();
+}
+
 TEST_CASE("a timer added while the service stops is refused") {
     coro::TimerService timers;
     REQUIRE(timers.start().has_value());

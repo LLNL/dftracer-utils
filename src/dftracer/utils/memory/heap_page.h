@@ -66,6 +66,9 @@ struct PageStats {
     std::size_t reserved;
 };
 
+/// Registers the fork handler of this heap, once.
+void install_page_fork_hooks() noexcept;
+
 void* page_allocate(std::size_t size, std::size_t align);
 /// Like page_allocate but charges the block to @p pool whatever the scope.
 void* page_allocate_to(std::size_t size, std::size_t align, std::uint16_t pool);

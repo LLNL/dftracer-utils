@@ -1770,6 +1770,10 @@ void* allocate_in_to(std::size_t size, std::size_t align, std::uint16_t pool) {
 
 }  // namespace
 
+void install_page_fork_hooks() noexcept {
+    ::pthread_once(&g_once, process_init);
+}
+
 void* page_allocate(std::size_t size, std::size_t align) {
     return allocate_in<true>(size, align);
 }

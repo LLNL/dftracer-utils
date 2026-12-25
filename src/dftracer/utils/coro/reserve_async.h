@@ -129,8 +129,7 @@ inline memory::Status ReserveWaitState::start_retry(
         std::chrono::milliseconds(memory::detail::constants::CAP_RETRY_MIN_MS),
         CapRetry{state});
     if (!id) return id.error();
-    if (*id == TimerService::NO_TIMER || !found->running()) {
-        if (*id != TimerService::NO_TIMER) found->cancel_timeout(*id);
+    if (*id == TimerService::NO_TIMER) {
         const auto stopping = state->executor->shutdown_token();
         return stopping && stopping->load(std::memory_order_acquire)
                    ? memory::Status::Cancelled
