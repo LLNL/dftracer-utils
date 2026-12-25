@@ -5,10 +5,13 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/join_set.h>
+#include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/stage.h>
+#include <dftracer/utils/coro/stop_token.h>
 #include <dftracer/utils/coro/stream.h>
 #include <dftracer/utils/coro/time.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -19,6 +22,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <thread>
+#include <utility>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::coro;
@@ -58,6 +63,14 @@ AsyncGenerator<int> counted_numbers(std::atomic<int>* produced, int count) {
 }
 
 using coro_test::collect;
+
+struct Counted {
+    static inline std::atomic<int> live{0};
+    Counted() { ++live; }
+    Counted(Counted&&) noexcept { ++live; }
+    Counted& operator=(Counted&&) noexcept = default;
+    ~Counted() { --live; }
+};
 
 struct SlowFirst {
     using Input = int;
@@ -292,4 +305,34 @@ TEST_CASE("next_within loses no result when a result and the timeout race") {
             co_return count;
         })));
     CHECK(seen == ROUNDS);
+}
+
+TEST_CASE("a stopped next_within leaves no write to a set that ended") {
+    Counted::live = 0;
+    StopSource source;
+    std::atomic<bool> has_set_ended{false};
+    std::atomic<bool> is_late{false};
+    Runtime runtime(2);
+    // Ends with a result only after the frame of the set is gone.
+    auto late = [&]() -> CoroTask<Counted> {
+        source.request_stop();
+        const auto end = dstd::steady_now() + 10s;
+        while (!has_set_ended && dstd::steady_now() < end)
+            std::this_thread::sleep_for(1ms);
+        is_late = has_set_ended.load();
+        co_return Counted{};
+    };
+    auto body = [&](JoinSet<Counted>& set) -> CoroTask<void> {
+        const auto ended = dstd::defer([&] { has_set_ended = true; });
+        set.spawn(late());
+        auto waiting = set.next_within(60s);
+        auto outcome = co_await std::move(waiting);
+        CHECK_FALSE(outcome);
+    };
+    const auto stopped = runtime.block_on(
+        with_stop_token(with_join_set<Counted>(body), source.token()));
+    CHECK_FALSE(stopped);
+    runtime.shutdown();
+    CHECK(is_late);
+    CHECK(Counted::live == 0);
 }

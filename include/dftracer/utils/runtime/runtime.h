@@ -328,6 +328,10 @@ class Runtime {
     friend dstd::SharedPtr<Runtime> default_runtime_shared();
     friend Runtime& configure_default_runtime(const RuntimeSettings& settings);
     void become_process_runtime();
+    /// The runtime of a thread that goes on past the stop at exit: it stops or
+    /// has stopped, so it refuses work, and is never destroyed. Call it under
+    /// the default lock.
+    static const dstd::SharedPtr<Runtime>& after_exit();
     void stop();
 
     dstd::UniquePtr<TaskExecutor> executor_;
@@ -386,18 +390,17 @@ TypedTaskHandle<T> Runtime::submit(coro::CoroTask<T> task,
     }
 
     if (shutdown_called_.load(std::memory_order_acquire)) {
-        auto refused = dstd::make_shared<R>(dstd::Unexpected<dstd::Error>(
-            dstd::Error{dstd::Condition::Cancelled, "Runtime is shut down"}));
+        auto refused = dstd::make_shared<R>(
+            dstd::Unexpected<dstd::Error>(detail::refused_error()));
         refused->discard();
         typed_promise->set_value(std::move(refused));
         return TypedTaskHandle<T>{typed_future, -1, std::move(task_name)};
     }
 
-    auto wrapper = [](coro::CoroTask<T> t,
-                      dstd::SharedPtr<dstd::Promise<dstd::SharedPtr<R>>> tp,
-                      dstd::SharedPtr<dstd::Promise<dstd::Result<void>>> vp,
-                      TaskExecutor* exec,
-                      dstd::SharedPtr<std::atomic<common::TaskIndex>> task_id)
+    auto wrapper =
+        [](coro::CoroTask<T> t, detail::TaskPromise<dstd::SharedPtr<R>> typed,
+           detail::TaskPromise<dstd::Result<void>> tracked, TaskExecutor* exec,
+           dstd::SharedPtr<std::atomic<common::TaskIndex>> task_id)
         -> coro::detail::Coro {
         detail::mark_started(*exec, *task_id);
         auto settled = co_await coro::settle(std::move(t));
@@ -405,18 +408,19 @@ TypedTaskHandle<T> Runtime::submit(coro::CoroTask<T> task,
             auto failed = dstd::make_shared<R>(
                 dstd::Unexpected<dstd::Error>(std::move(*failure)));
             failed->discard();
-            tp->set_value(std::move(failed));
-            vp->set_value(dstd::Result<void>{});
+            typed.promise->set_value(std::move(failed));
+            tracked.promise->set_value(dstd::Result<void>{});
             co_return;
         }
         detail::mark_completed(*exec, *task_id);
-        tp->set_value(dstd::make_shared<R>(std::move(*settled.value)));
-        vp->set_value(dstd::Result<void>{});
+        typed.promise->set_value(
+            dstd::make_shared<R>(std::move(*settled.value)));
+        tracked.promise->set_value(dstd::Result<void>{});
     };
 
     detail::attach_executor(task, executor_.get());
-    auto coro = wrapper(std::move(task), typed_promise, void_promise,
-                        executor_.get(), tid);
+    auto coro = wrapper(std::move(task), {typed_promise, typed_future},
+                        {void_promise, void_future}, executor_.get(), tid);
     common::TaskIndex id =
         executor_->enqueue_tracked(std::move(coro), task_name, tid);
 

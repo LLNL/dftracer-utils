@@ -289,8 +289,9 @@ class ReplayEngine {
 
     /**
      * Replay files in parallel, one lane per file, at most one file per
-     * executor thread, with the file workers spawned on `scope`. Waits of a
-     * millisecond or more suspend on the timer. `result` gets the per-file
+     * executor thread. The file workers end before the task does, also at a
+     * stop, and nothing is spawned on `scope`. Waits of a millisecond or more
+     * suspend on the timer. `result` gets the per-file
      * results merged in input order and must outlive the awaited coroutine.
      * Returns the first read error of a file; `result` is then not merged.
      */

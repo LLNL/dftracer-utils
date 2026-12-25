@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/domains/analysis/comparator/comparison_aggregation.h>
@@ -243,9 +244,9 @@ coro::CoroTask<dstd::Result<void>> index_and_aggregate_side(
 
 // Both sides share one index root: build it once, baseline first, then
 // aggregate. The two aggregations run at once unless both sides are the same
-// files.
+// files. `scope` must end before `state`.
 coro::CoroTask<dstd::Result<void>> index_and_aggregate_shared(
-    ComparatorState& state, bool same_files) {
+    coro::Scope& scope, ComparatorState& state, bool same_files) {
     const auto& config = state.config;
     auto resolving_baseline =
         resolve_and_build(config, config.baseline, config.baseline_index_dir,
@@ -273,7 +274,9 @@ coro::CoroTask<dstd::Result<void>> index_and_aggregate_shared(
         aggregate_all(state.variant_files, copy_of(state.filters),
                       config.variant_index_dir, config, agg_threads,
                       state.strings, state.variant_side, state.variant_failed);
-    co_await coro::when_all(std::move(baseline_task), std::move(variant_task));
+    auto baseline_done = scope.spawn_future(std::move(baseline_task));
+    auto variant_done = scope.spawn_future(std::move(variant_task));
+    co_await coro::when_all(std::move(baseline_done), std::move(variant_done));
     co_return dstd::Result<void>();
 }
 
@@ -492,9 +495,10 @@ static int run_comparator(const ComparatorArgParse* cli) {
 
     auto ran = cli::run_on_pool(
         "DFTracer Comparator", cli->runtime_args,
-        [&](coro::Scope&) -> coro::CoroTask<dstd::Result<int>> {
+        [&](coro::Scope& scope) -> coro::CoroTask<dstd::Result<int>> {
             if (shared_index) {
-                auto shared = index_and_aggregate_shared(state, same_files);
+                auto shared =
+                    index_and_aggregate_shared(scope, state, same_files);
                 co_await coro::or_fail(std::move(shared));
             } else {
                 // The two sides run at once on one executor, so each plans
@@ -506,8 +510,11 @@ static int run_comparator(const ComparatorArgParse* cli) {
                     state, /*is_baseline=*/true, side_threads);
                 auto variant_task = index_and_aggregate_side(
                     state, /*is_baseline=*/false, side_threads);
-                auto sides = co_await coro::when_all(std::move(baseline_task),
-                                                     std::move(variant_task));
+                auto baseline_side =
+                    scope.spawn_future(std::move(baseline_task));
+                auto variant_side = scope.spawn_future(std::move(variant_task));
+                auto sides = co_await coro::when_all(std::move(baseline_side),
+                                                     std::move(variant_side));
                 auto& [baseline_done, variant_done] = sides;
                 if (!baseline_done) co_return baseline_done.error();
                 if (!variant_done) co_return variant_done.error();

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <coro/owner_watch.h>
+#include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/domains/workload/genesis/genesis.h>
 #include <dftracer/utils/dstd/base64.h>
@@ -12,9 +14,11 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <refused_lines.h>
 #include <simdjson.h>
+#include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 
@@ -1317,4 +1321,35 @@ TEST_CASE(
     auto refused = process(disc.groups[0], TINY_SHARE, &none);
     CHECK(refused.runs.empty());
     CHECK(refused.over_budget);
+}
+
+TEST_CASE("a stop keeps a group until its reads, sorts and walks end") {
+    dftu_utils_test::ScopedTestDir d("genesis_stop");
+    matrix_run(d, 2, busy_trace());
+    auto disc = discover_dir(d);
+    REQUIRE(disc.groups.size() == 1);
+    using Phase = GroupProgress::Phase;
+    Phase held_in = Phase::Read;
+    SUBCASE("read") { held_in = Phase::Read; }
+    SUBCASE("sort") { held_in = Phase::Sort; }
+    SUBCASE("walk") { held_in = Phase::Walk; }
+    coro_test::OwnerWatch watch;
+    GroupProgress progress;
+    progress.on_update = [&] {
+        if (progress.phase.load() == held_in) watch.hold();
+    };
+    Runtime rt(4);
+    auto body = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+        coro_test::OwnerWatch::Owner owner(watch);
+        auto processing =
+            process_group(scope, disc.groups[0], TINY_SHARE, &progress);
+        co_await std::move(processing);
+    };
+    const bool stopped =
+        dftu_utils_test::ok(rt.block_on(watch.run(coro::with_scope(body))));
+    // The walk is the last wait of a group, so its group may end complete.
+    CHECK((stopped || held_in == Phase::Walk));
+    rt.shutdown();
+    CHECK(watch.held());
+    CHECK(watch.gone());
 }

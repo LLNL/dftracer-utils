@@ -11,6 +11,8 @@
 #include <dftracer/utils/dstd/string.h>
 
 #include <chrono>
+#include <future>
+#include <type_traits>
 #include <utility>
 
 namespace dftracer::utils {
@@ -25,6 +27,38 @@ inline void fulfill(dstd::Promise<dstd::Result<void>>& promise,
     promise.set_value(std::move(result));
     future.get().discard();
 }
+
+inline dstd::Error refused_error() {
+    return {dstd::Condition::Cancelled, "Runtime is shut down"};
+}
+
+/// The promise of a submitted task, in the frame of that task. A shutdown can
+/// destroy the frame before it runs, and then the waiters get `Cancelled`.
+template <typename Outcome>
+struct TaskPromise {
+    dstd::SharedPtr<dstd::Promise<Outcome>> promise;
+    dstd::SharedFuture<Outcome> future;
+
+    TaskPromise(dstd::SharedPtr<dstd::Promise<Outcome>> p,
+                dstd::SharedFuture<Outcome> f)
+        : promise(std::move(p)), future(std::move(f)) {}
+    TaskPromise(TaskPromise&&) noexcept = default;
+    TaskPromise& operator=(TaskPromise&&) = delete;
+    ~TaskPromise() {
+        if (!promise || future.wait_for(std::chrono::seconds(0)) ==
+                            std::future_status::ready)
+            return;
+        if constexpr (std::is_same_v<Outcome, dstd::Result<void>>) {
+            fulfill(*promise, future,
+                    dstd::Unexpected<dstd::Error>(refused_error()));
+        } else {
+            auto refused = dstd::make_shared<typename Outcome::element_type>(
+                dstd::Unexpected<dstd::Error>(refused_error()));
+            refused->discard();
+            promise->set_value(std::move(refused));
+        }
+    }
+};
 
 /// The value of `future`. A worker that waits here hands off its run slot, as
 /// the task it waits for can need that slot.

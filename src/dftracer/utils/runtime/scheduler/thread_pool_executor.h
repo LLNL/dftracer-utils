@@ -120,6 +120,10 @@ class ThreadPoolExecutor final : public TaskExecutor {
     // and never touches this vector.
     dstd::Vector<dstd::UniquePtr<WorkerContext>> workers_;
     mutable std::mutex workers_mutex_;
+    // Workers told to exit and not joined yet, and the tasks that the joined
+    // ones ran. Under workers_mutex_.
+    dstd::Vector<const WorkerContext*> retiring_;
+    std::uint64_t retired_resumes_ = 0;
     std::atomic<std::size_t> live_workers_{0};    // current live worker threads
     std::atomic<std::size_t> idle_workers_{0};    // currently parked in wait()
     std::atomic<std::size_t> next_worker_id_{0};  // monotonic ids, churn-safe
@@ -246,6 +250,10 @@ class ThreadPoolExecutor final : public TaskExecutor {
     dstd::Vector<Core*> free_cores_;
 
     runtime::scheduler::InjectQueue inject_;
+    /// Set before the shutdown destroys what is left in inject_. A tracked
+    /// enqueue that sees it refuses its task.
+    std::atomic<bool> swept_{false};
+    void sweep_orphans() noexcept;
     // Workers looking for work. A wake is skipped while one is, and the last
     // one to find work wakes the next.
     alignas(DFTRACER_UTILS_OPTIMAL_ALIGNMENT)
@@ -326,8 +334,15 @@ class ThreadPoolExecutor final : public TaskExecutor {
 
     coro::TimerService* timers() noexcept override { return &timer_service_; }
 
-    bool is_running() const override { return running_.load(); }
-    void quiesce();
+    /// False from the start of shutdown(), which waits for a task that polls
+    /// this in a blocking call.
+    bool is_running() const override {
+        return running_.load() &&
+               !shutdown_token_->load(std::memory_order_acquire);
+    }
+    /// Waits until each worker is idle or in a blocking call. True when one
+    /// is in a blocking call.
+    bool quiesce();
 
     coro::detail::ParkNode* park(
         void* waiter, coro::detail::ParkCancelFn cancel) noexcept override {
@@ -433,9 +448,20 @@ class ThreadPoolExecutor final : public TaskExecutor {
    private:
     void worker_thread(WorkerContext* context);
 
+    struct WorkersSeen {
+        /// One runs a task, or is about to take one.
+        bool busy = false;
+        /// How many are in a blocking call.
+        std::size_t blocked = 0;
+        /// Tasks all workers ran.
+        std::uint64_t resumes = 0;
+    };
+    WorkersSeen look_at_workers();
+
     /// Cancels pending I/O and every parked waiter, and runs the woken frames
-    /// until each reaches its final suspend. Gives up with a warning when a
-    /// waiter stays parked without progress.
+    /// until each reaches its final suspend and no worker is in a blocking
+    /// call. Gives up with a warning when a waiter stays parked without
+    /// progress.
     void cancel_in_flight();
 
     /**

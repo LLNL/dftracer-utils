@@ -15,6 +15,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <binaries/temp_dir.h>
+#include <coro/owner_watch.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/domains/workload/replay/replay.h>
@@ -369,4 +370,35 @@ TEST_CASE("Replay pipelined - max_events caps the whole run") {
 
     CHECK(result.total_events == FILES * N);
     CHECK(result.executed_events == MAX_EVENTS);
+}
+
+TEST_CASE("Replay pipelined - a stop keeps the lanes until the replays end") {
+    common::logger::init();
+
+    dftu_utils_test::TempDir dir("dftracer_replay_stop");
+    dstd::Vector<dstd::Path> files;
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        files.push_back(dir.path() / (dstd::to_string(i) + ".pfw.gz"));
+        write_evenly_spaced_trace(files.back(), 8, 1, 100 + i);
+    }
+    coro_test::OwnerWatch watch;
+    ReplayConfig config;
+    config.maintain_timing = false;
+    config.dry_run = true;
+    config.on_dispatch = [&](const Trace&,
+                             std::chrono::steady_clock::time_point) {
+        watch.hold();
+    };
+    ReplayEngine engine(std::move(config));
+    ReplayResult result;
+    Runtime rt(4);
+    auto body = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+        coro_test::OwnerWatch::Owner owner(watch);
+        auto replaying = engine.run_pipelined(scope, files, result, 64);
+        dftu_utils_test::ok(co_await std::move(replaying));
+    };
+    CHECK(dftu_utils_test::ok(rt.block_on(watch.run(coro::with_scope(body)))));
+    rt.shutdown();
+    CHECK(watch.held());
+    CHECK(watch.gone());
 }

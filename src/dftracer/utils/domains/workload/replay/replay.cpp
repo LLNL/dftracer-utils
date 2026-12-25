@@ -2,10 +2,10 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/channel.h>
+#include <dftracer/utils/coro/combinators.h>
 #include <dftracer/utils/coro/detail/resumption_helper.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/scope.h>
-#include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/coro/when_any.h>
 #include <dftracer/utils/dataframe/containment.h>
 #include <dftracer/utils/domains/workload/replay/replay.h>
@@ -125,10 +125,6 @@ coro::CoroTask<dstd::Result<void>> ReplayEngine::replay_file(
         dstd::make_unique<coro::Channel<Trace>>(channel_capacity);
     auto* channel = ch_instance.get();
 
-    // Run producer and consumer concurrently via when_all rather than spawning
-    // them inside a nested scope: the extra spawn-and-return coroutine layer
-    // let the scope report completion before the consumer had drained the
-    // channel, dropping every buffered event under load.
     auto producer = [this, channel,
                      &file]() -> coro::CoroTask<dstd::Result<void>> {
         auto p = channel->producer();
@@ -158,13 +154,18 @@ coro::CoroTask<dstd::Result<void>> ReplayEngine::replay_file(
         co_return;
     };
 
-    auto [produced, consumed] = co_await coro::when_all(producer(), consumer());
-    co_return std::move(produced);
+    // Both borrow this frame, so the scope that joins the consumer is here.
+    const auto both = [&](coro::Scope& scope) {
+        scope.spawn(consumer());
+        return producer();
+    };
+    auto replaying = coro::with_scope(both);
+    co_return co_await std::move(replaying);
 }
 
 coro::CoroTask<dstd::Result<void>> ReplayEngine::run_pipelined(
-    coro::Scope& scope, dstd::Vector<dstd::Path> files, ReplayResult& result,
-    std::size_t channel_capacity) {
+    coro::Scope& /*scope*/, dstd::Vector<dstd::Path> files,
+    ReplayResult& result, std::size_t channel_capacity) {
     admitted_.store(0, std::memory_order_relaxed);
     dstd::Vector<Lane> lanes(files.size());
     coro::Executor* executor = coro::detail::resume_executor_for(nullptr);
@@ -174,23 +175,22 @@ coro::CoroTask<dstd::Result<void>> ReplayEngine::run_pipelined(
         std::min(files.size(), std::max<std::size_t>(threads, 1));
     std::atomic<std::size_t> next{0};
 
-    dstd::Vector<coro::SpawnFuture<dstd::Result<void>>> runs;
-    runs.reserve(workers);
-    for (std::size_t w = 0; w < workers; ++w) {
-        runs.push_back(scope.spawn_future(
-            [this, &files, &lanes, &next,
-             channel_capacity]() -> coro::CoroTask<dstd::Result<void>> {
-                for (std::size_t i = next.fetch_add(1); i < files.size();
-                     i = next.fetch_add(1)) {
-                    lanes[i] = make_lane();
-                    auto replayed = co_await replay_file(files[i], lanes[i],
-                                                         channel_capacity);
-                    if (!replayed) co_return replayed.error();
-                }
-                co_return dstd::Result<void>{};
-            }));
-    }
-    auto done = co_await coro::when_all(std::move(runs));
+    // A file that cannot be read ends its worker alone, so the others go on.
+    const auto replay_files =
+        [&](std::size_t) -> coro::CoroTask<dstd::Result<void>> {
+        for (std::size_t i = next.fetch_add(1); i < files.size();
+             i = next.fetch_add(1)) {
+            lanes[i] = make_lane();
+            auto replayed =
+                co_await replay_file(files[i], lanes[i], channel_capacity);
+            if (!replayed) co_return replayed.error();
+        }
+        co_return dstd::Result<void>{};
+    };
+    dstd::Vector<std::size_t> ids(workers);
+    const coro::ParallelOptions all{.max_in_flight = workers};
+    auto running = coro::parallel_map(std::move(ids), replay_files, all);
+    auto done = co_await std::move(running);
     for (auto& worker : done) {
         if (!worker) {
             for (const auto& other : done) other.discard();

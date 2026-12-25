@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 namespace dftracer::utils::trace::writer {
@@ -766,6 +767,9 @@ struct OutputWriter::Impl {
     coro::CoroTask<dstd::Result<void>> write_text(dstd::StringView text);
     coro::CoroTask<dstd::Result<void>> write_scoped(
         const dataframe::DataFrame* batch, dstd::StringView text);
+    template <class Fn,
+              class R = typename std::invoke_result_t<Fn&>::value_type>
+    coro::CoroTask<R> in_own_scope(Fn fn);
     coro::CoroTask<dstd::Result<void>> append_text(dstd::StringView text);
     coro::CoroTask<dstd::Result<void>> roll_part();
     bool part_full() const {
@@ -2133,6 +2137,28 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::write_lines(
     co_return co_await std::move(writing);
 }
 
+// Runs `fn()` with a scope of its own for the tasks that read this writer, so
+// they end before this returns, also at a stop.
+template <class Fn, class R>
+coro::CoroTask<R> OutputWriter::Impl::in_own_scope(Fn fn) {
+    auto body = [this, &fn](coro::Scope& own) -> coro::CoroTask<R> {
+        scope = &own;
+        auto running = fn();
+        R result = co_await std::move(running);
+        if (feed) {
+            // A stop in the wait below drops the result.
+            result.discard();
+            auto abandoning = feed->abandon();
+            co_await std::move(abandoning);
+        }
+        co_return result;
+    };
+    auto joined = coro::with_scope(body);
+    R result = co_await std::move(joined);
+    scope = nullptr;
+    co_return result;
+}
+
 // Without a bound scope, the index parse tasks a write starts run in a scope of
 // its own, drained and joined before it returns.
 coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::write_scoped(
@@ -2147,28 +2173,16 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::write_scoped(
         auto bound_writing = s.write_text(text);
         co_return co_await std::move(bound_writing);
     }
-    coro::Scope own_scope;
-    s.scope = &own_scope;
-    dstd::Result<void> written;
-    if (batch != nullptr) {
-        auto writing = s.write_batch(*batch);
-        written = co_await std::move(writing);
-    } else {
-        auto writing = s.write_text(text);
-        written = co_await std::move(writing);
-    }
-    if (written) {
+    const auto write = [&]() -> coro::CoroTask<dstd::Result<void>> {
+        auto writing =
+            batch != nullptr ? s.write_batch(*batch) : s.write_text(text);
+        auto written = co_await std::move(writing);
+        if (!written) co_return written;
         auto draining = s.drain_feeds();
-        written = co_await std::move(draining);
-    }
-    if (s.feed) {
-        auto abandoning = s.feed->abandon();
-        co_await std::move(abandoning);
-    }
-    auto joining = own_scope.join();
-    co_await std::move(joining);
-    s.scope = nullptr;
-    co_return written;
+        co_return co_await std::move(draining);
+    };
+    auto running = s.in_own_scope(write);
+    co_return co_await std::move(running);
 }
 
 coro::CoroTask<dstd::Result<OutputSummary>> OutputWriter::Impl::finish_all() {
@@ -2257,18 +2271,9 @@ coro::CoroTask<dstd::Result<OutputSummary>> OutputWriter::close() {
         auto bound_finishing = s.finish_all();
         co_return co_await std::move(bound_finishing);
     }
-    coro::Scope scope;
-    s.scope = &scope;
-    auto finishing = s.finish_all();
-    auto finished = co_await std::move(finishing);
-    if (s.feed) {
-        auto abandoning = s.feed->abandon();
-        co_await std::move(abandoning);
-    }
-    auto joining = scope.join();
-    co_await std::move(joining);
-    s.scope = nullptr;
-    co_return finished;
+    const auto finish = [&s] { return s.finish_all(); };
+    auto running = s.in_own_scope(finish);
+    co_return co_await std::move(running);
 }
 
 dstd::Result<void> index_output(const OutputSummary& summary,

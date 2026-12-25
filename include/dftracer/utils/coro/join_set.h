@@ -117,11 +117,11 @@ class JoinSet {
 
     explicit JoinSet(Scope& scope)
         : scope_(scope),
-          results_(make_unbounded_channel<detail::QueuedOutcome<T>>()) {}
+          results_(make_unbounded_channel<detail::QueuedOutcome<T>>()),
+          ready_(dstd::make_shared<Ready>()) {}
 
     JoinSet(const JoinSet&) = delete;
     JoinSet& operator=(const JoinSet&) = delete;
-    ~JoinSet() { dstd::discard_unread(ready_); }
 
     /// A task that the scope refuses, or that a stop ends, gives a
     /// dstd::Condition::Cancelled error from @ref next.
@@ -133,8 +133,8 @@ class JoinSet {
 
     /// The next result, or nothing when no added task is left to report.
     CoroTask<Outcome> next() {
-        if (!ready_ && outstanding_ != 0) {
-            auto wait = fill();
+        if (!ready_->outcome && outstanding_ != 0) {
+            auto wait = fill(results_, ready_);
             co_await std::move(wait);
         }
         co_return take_ready();
@@ -146,8 +146,8 @@ class JoinSet {
     template <class Rep, class Period>
     CoroTask<dstd::Result<Outcome>> next_within(
         std::chrono::duration<Rep, Period> wait) {
-        if (!ready_ && outstanding_ != 0) {
-            auto bounded = with_timeout(fill(), wait);
+        if (!ready_->outcome && outstanding_ != 0) {
+            auto bounded = with_timeout(fill(results_, ready_), wait);
             auto waited = co_await std::move(bounded);
             if (!waited) co_return dstd::Unexpected(waited.error());
         }
@@ -161,21 +161,28 @@ class JoinSet {
     void request_stop() noexcept { scope_.request_stop(); }
 
    private:
-    CoroTask<void> fill() {
-        auto outcome = co_await results_->receive();
-        if (outcome) ready_ = std::move(outcome->outcome);
+    struct Ready {
+        Outcome outcome;
+        ~Ready() { dstd::discard_unread(outcome); }
+    };
+
+    // Shares what it writes: after a stop, a bounded wait can outlive the set.
+    static CoroTask<void> fill(dstd::SharedPtr<detail::SettledResults<T>> from,
+                               dstd::SharedPtr<Ready> ready) {
+        auto outcome = co_await from->receive();
+        if (outcome) ready->outcome = std::move(outcome->outcome);
     }
 
     Outcome take_ready() {
-        Outcome outcome = std::move(ready_);
-        ready_.reset();
+        Outcome outcome = std::move(ready_->outcome);
+        ready_->outcome.reset();
         if (outcome) --outstanding_;
         return outcome;
     }
 
     Scope& scope_;
     dstd::SharedPtr<detail::SettledResults<T>> results_;
-    Outcome ready_;
+    dstd::SharedPtr<Ready> ready_;
     std::size_t outstanding_{0};
 };
 

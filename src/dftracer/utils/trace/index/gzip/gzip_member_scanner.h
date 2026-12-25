@@ -3,8 +3,8 @@
 #define DFTRACER_UTILS_TRACE_INDEX_GZIP_GZIP_MEMBER_SCANNER_H
 
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/coro/combinators.h>
 #include <dftracer/utils/coro/task.h>
-#include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/io.h>
@@ -53,9 +53,13 @@ inline constexpr std::size_t MEMBER_SCAN_WINDOW = std::size_t{4} << 20;
 inline constexpr std::uint64_t MEMBER_SCAN_RANGE = std::uint64_t{256} << 20;
 inline constexpr std::size_t MEMBER_SCAN_WAYS = 16;
 
+#if DFTRACER_UTILS_TEST_PROBES
+/// Runs after each read of a member scan. For tests.
+inline std::atomic<void (*)()> g_member_scan_probe{nullptr};
+#endif
+
 /// Scans the ranges [start + r * MEMBER_SCAN_RANGE, ...) of `fd` taken from
-/// `next` into `hits[r]`; 0 on a read error, else 1. Not bool: when_all writes
-/// the results of tasks on different threads into one vector.
+/// `next` into `hits[r]`; 0 on a read error, else 1.
 inline coro::CoroTask<std::uint8_t> scan_member_ranges(
     int fd, std::uint64_t start, std::uint64_t file_size,
     std::atomic<std::size_t>* next,
@@ -83,6 +87,9 @@ inline coro::CoroTask<std::uint8_t> scan_member_ranges(
             while (got < want) {
                 const ssize_t n = co_await dftracer::utils::runtime::io::pread(
                     fd, buf.data() + got, want - got, from + got);
+#if DFTRACER_UTILS_TEST_PROBES
+                if (auto* probe = g_member_scan_probe.load()) probe();
+#endif
                 if (n <= 0) co_return 0;
                 got += static_cast<std::size_t>(n);
             }
@@ -129,13 +136,14 @@ inline coro::CoroTask<bool> enumerate_gzip_member_candidates(
         (file_size - start + MEMBER_SCAN_RANGE - 1) / MEMBER_SCAN_RANGE);
     dstd::Vector<dstd::Vector<GzipHeaderHit>> hits(ranges);
     std::atomic<std::size_t> next{0};
-    dstd::Vector<coro::CoroTask<std::uint8_t>> scans;
-    const std::size_t ways = std::min(ranges, MEMBER_SCAN_WAYS);
-    scans.reserve(ways);
-    for (std::size_t i = 0; i < ways; ++i)
-        scans.push_back(scan_member_ranges(fd, start, file_size, &next, &hits));
-    const dstd::Vector<std::uint8_t> ok =
-        co_await coro::when_all(std::move(scans));
+    dstd::Vector<std::size_t> scans(std::min(ranges, MEMBER_SCAN_WAYS));
+    coro::ParallelOptions all;
+    all.max_in_flight = scans.size();
+    const auto scan = [&](std::size_t) {
+        return scan_member_ranges(fd, start, file_size, &next, &hits);
+    };
+    auto scanning = coro::parallel_map(std::move(scans), scan, all);
+    const dstd::Vector<std::uint8_t> ok = co_await std::move(scanning);
     if (std::find(ok.begin(), ok.end(), 0) != ok.end()) co_return false;
 
     for (const auto& range : hits)

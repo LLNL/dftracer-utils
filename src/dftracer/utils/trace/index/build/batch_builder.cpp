@@ -218,7 +218,7 @@ static coro::CoroTask<void> commit_group(
 }
 
 static coro::CoroTask<void> parse_and_write_worker(
-    coro::Scope* scope, std::atomic<std::size_t>* next_block_ptr,
+    std::atomic<std::size_t>* next_block_ptr,
     const dstd::Vector<std::size_t>* block_starts,
     std::atomic<std::size_t>* done_ptr,
     dstd::Vector<IndexBuildResult>* results_ptr,
@@ -554,18 +554,23 @@ static coro::CoroTask<void> parse_and_write_worker(
                         member_sink.uc_base = stored->max_bytes;
                         member_sink.line_base = stored->line_count;
                     }
+                    // The tasks of this scope borrow the file's folds, driver
+                    // and pools, so a stop leaves this frame only after them.
+                    const auto read_file = [&](coro::Scope& file_scope) {
+                        return trace::index::gzip::build_gzip_index_artifacts(
+                            fd, pf.file_path,
+                            is_appending ? stored->checkpoint_size
+                                         : checkpoint_size,
+                            visitors, &file_scope,
+                            whole_only ? &member_slice : nullptr,
+                            admission->files.inflate_ways(), member_sink);
+                    };
                     // The reader keeps its pool across its waits. The driver
                     // parses and folds in the file's pool.
                     auto building = [&] {
                         dstd::Optional<memory::detail::Scope> reader_scope;
                         if (read_pool) reader_scope.emplace(*read_pool);
-                        return trace::index::gzip::build_gzip_index_artifacts(
-                            fd, pf.file_path,
-                            is_appending ? stored->checkpoint_size
-                                         : checkpoint_size,
-                            visitors, scope,
-                            whole_only ? &member_slice : nullptr,
-                            admission->files.inflate_ways(), member_sink);
+                        return coro::with_scope(read_file);
                     }();
                     auto arts = co_await std::move(building);
                     // A false header or a hole in the new bytes is a
@@ -973,15 +978,15 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
          tier_only, costs_ptr, admission_ptr, writer_ptr,
          progress_ptr](coro::Scope& child) -> coro::CoroTask<void> {
         for (std::size_t w = 0; w < parse_workers; ++w) {
-            child.spawn([&child, block_starts_ptr, next_block_ptr, done_ptr,
+            child.spawn([block_starts_ptr, next_block_ptr, done_ptr,
                          parse_ns_ptr, results_ptr, parsed_jobs_ptr,
                          prepared_ptr, checkpoint_size, bloom_config_ptr,
                          agg_fold_factory_ptr, build_bloom, tier_only,
                          costs_ptr, progress_ptr, admission_ptr,
                          writer_ptr]() -> coro::CoroTask<void> {
                 co_await parse_and_write_worker(
-                    &child, next_block_ptr, block_starts_ptr, done_ptr,
-                    results_ptr, parsed_jobs_ptr, prepared_ptr, checkpoint_size,
+                    next_block_ptr, block_starts_ptr, done_ptr, results_ptr,
+                    parsed_jobs_ptr, prepared_ptr, checkpoint_size,
                     *bloom_config_ptr, parse_ns_ptr, agg_fold_factory_ptr,
                     build_bloom, tier_only, costs_ptr, progress_ptr,
                     admission_ptr, writer_ptr);

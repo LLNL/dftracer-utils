@@ -126,6 +126,7 @@ dstd::Result<void> ThreadPoolExecutor::start_threads() {
     std::lock_guard<std::mutex> resize(resize_mutex_);
     running_ = true;
     shutdown_token_->store(false, std::memory_order_release);
+    swept_.store(false, std::memory_order_relaxed);
     const std::size_t threads = thread_count_.load(std::memory_order_acquire);
     const std::size_t floor = min_workers_.load(std::memory_order_acquire);
     workers_.clear();
@@ -233,7 +234,6 @@ void ThreadPoolExecutor::shutdown() {
 
     DFTRACER_UTILS_LOG_DEBUG("{}", "Shutting down executor");
     cancel_in_flight();
-    quiesce();
     running_ = false;
     wake_all_workers();
 
@@ -271,16 +271,12 @@ void ThreadPoolExecutor::shutdown() {
         }
     }
 
-    // Every worker moved its queues here before it exited.
-    {
-        void* orphans[INJECT_BATCH_MAX];
-        while (const std::size_t count =
-                   inject_.pop_batch(orphans, INJECT_BATCH_MAX)) {
-            for (std::size_t i = 0; i < count; ++i) {
-                std::coroutine_handle<>::from_address(orphans[i]).destroy();
-            }
-        }
-    }
+    // Every worker moved its queues here before it exited. A thread that saw
+    // swept_ unset is still counted, so its task is swept too.
+    swept_.store(true, std::memory_order_seq_cst);
+    while (foreign_enqueues_.load(std::memory_order_seq_cst) != 0)
+        std::this_thread::yield();
+    sweep_orphans();
 
     {
         std::lock_guard<std::mutex> workers_lock(workers_mutex_);
@@ -301,6 +297,16 @@ void ThreadPoolExecutor::shutdown() {
     DFTRACER_UTILS_LOG_DEBUG("{}", "Executor shutdown complete");
 }
 
+void ThreadPoolExecutor::sweep_orphans() noexcept {
+    void* orphans[INJECT_BATCH_MAX];
+    while (const std::size_t count =
+               inject_.pop_batch(orphans, INJECT_BATCH_MAX)) {
+        for (std::size_t i = 0; i < count; ++i) {
+            std::coroutine_handle<>::from_address(orphans[i]).destroy();
+        }
+    }
+}
+
 void ThreadPoolExecutor::cancel_in_flight() {
     constexpr auto NO_PROGRESS_GRACE = std::chrono::seconds(2);
 
@@ -310,10 +316,12 @@ void ThreadPoolExecutor::cancel_in_flight() {
     auto last_progress = dstd::steady_now();
     for (;;) {
         park_registry_.cancel_all();
-        quiesce();
+        // A worker back from its blocking call can wait for another worker, so
+        // all of them stay until it ends. Its join would wait as long.
+        const bool blocked = quiesce();
         const std::size_t left = park_registry_.size();
-        if (left == 0) return;
-        if (left < last_left) {
+        if (left == 0 && !blocked) return;
+        if (left < last_left || blocked) {
             last_left = left;
             last_progress = dstd::steady_now();
         } else if (dstd::steady_now() - last_progress > NO_PROGRESS_GRACE) {
@@ -327,33 +335,51 @@ void ThreadPoolExecutor::cancel_in_flight() {
     }
 }
 
+ThreadPoolExecutor::WorkersSeen ThreadPoolExecutor::look_at_workers() {
+    WorkersSeen seen;
+    const auto look = [&seen](const WorkerContext& worker, bool started) {
+        if (started && !worker.is_idle.load(std::memory_order_seq_cst)) {
+            if (worker.blk_state.load(std::memory_order_acquire) == BLK_NONE)
+                seen.busy = true;
+            else
+                ++seen.blocked;
+        }
+        // After is_idle, so an idle worker's last task is counted.
+        seen.resumes += worker.resumes.load(std::memory_order_acquire);
+    };
+    std::lock_guard<std::mutex> lock(workers_mutex_);
+    for (const auto& worker : workers_)
+        look(*worker, worker->thread.joinable());
+    for (const WorkerContext* worker : retiring_) look(*worker, true);
+    seen.resumes += retired_resumes_;
+    return seen;
+}
+
 // Runnable work finishes before the workers stop. A coroutine chain woken to
 // unwind, such as a scan producer whose consumer stopped early, is destroyed
 // mid-chain by the orphan sweep below otherwise, and every frame still
 // awaiting it leaks. A worker in a blocking handoff counts as parked.
-void ThreadPoolExecutor::quiesce() {
+bool ThreadPoolExecutor::quiesce() {
     for (;;) {
-        if (live_workers_.load(std::memory_order_acquire) == 0) return;
+        if (live_workers_.load(std::memory_order_acquire) == 0) return false;
         if (io_backend_) io_backend_->flush();
-        bool busy = pending_tasks(true) != 0;
-        if (!busy) {
-            std::lock_guard<std::mutex> lock(workers_mutex_);
-            for (const auto& worker : workers_) {
-                if (worker->thread.joinable() &&
-                    !worker->is_idle.load(std::memory_order_seq_cst) &&
-                    worker->blk_state.load(std::memory_order_acquire) ==
-                        BLK_NONE) {
-                    busy = true;
-                    break;
-                }
-            }
+        if (pending_tasks(true) == 0) {
+            const WorkersSeen before = look_at_workers();
             // A read still in flight resumes its coroutine when it lands.
             // Counted before the queue is read again: a completion enqueues
             // before it stops counting.
-            busy = busy || (io_backend_ && io_backend_->in_flight() != 0) ||
-                   pending_tasks(true) != 0;
+            if (!before.busy &&
+                !(io_backend_ && io_backend_->in_flight() != 0) &&
+                pending_tasks(true) == 0) {
+                // A worker seen idle can have taken a task that a later one
+                // posted before it went idle, and one seen blocked can have
+                // gone on and started an operation since.
+                const WorkersSeen after = look_at_workers();
+                if (!after.busy && after.resumes == before.resumes &&
+                    after.blocked == before.blocked)
+                    return after.blocked != 0;
+            }
         }
-        if (!busy) return;
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
 }
@@ -419,12 +445,15 @@ void ThreadPoolExecutor::retire_worker() {
         // longer see it, then drive its exit outside the lock.
         victim = std::move(workers_.back());
         workers_.pop_back();
+        retiring_.push_back(victim.get());
         live_workers_.fetch_sub(1, std::memory_order_acq_rel);
     }
     victim->retire.store(true, std::memory_order_release);
     wake_all_workers();  // wake it if parked so it observes retire
     if (victim->thread.joinable()) victim->thread.join();
     std::lock_guard<std::mutex> lock(workers_mutex_);
+    std::erase(retiring_, victim.get());
+    retired_resumes_ += victim->resumes.load(std::memory_order_relaxed);
     free_cores_.push_back(victim->core);
     // victim (and its WorkerContext) is destroyed here, after the join.
 }
@@ -1415,6 +1444,12 @@ common::TaskIndex ThreadPoolExecutor::enqueue_tracked(
     dstd::SharedPtr<std::atomic<common::TaskIndex>> tid_out) {
     common::TaskIndex id =
         next_coro_task_id_.fetch_sub(1, std::memory_order_relaxed);
+    foreign_enqueues_.fetch_add(1, std::memory_order_seq_cst);
+    if (swept_.load(std::memory_order_seq_cst)) {
+        // Refused: nothing would run the frame, and its end tells the waiter.
+        foreign_enqueues_.fetch_sub(1, std::memory_order_release);
+        return id;
+    }
     coro.handle().promise().executor = this;
 
     // The registry and tracking nodes outlive the submitting thread's pool
@@ -1455,6 +1490,7 @@ common::TaskIndex ThreadPoolExecutor::enqueue_tracked(
                        coro::CoroutineOrigin::Task);
     }
     post(handle);
+    foreign_enqueues_.fetch_sub(1, std::memory_order_release);
     return id;
 }
 

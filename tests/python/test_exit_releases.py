@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """A native task still running at interpreter exit lets go of Python objects."""
 
+import gzip
 import subprocess
 import sys
 
@@ -87,6 +88,76 @@ def test_exit_with_a_running_task_that_drops_python_objects(script, threads, tmp
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.split() == ["running"], r.stdout
+
+
+# As in _PRELUDE, the probe is registered before the exit hooks of the library.
+_INDEX_BUILD = """
+import atexit, sys, threading, time
+from concurrent.futures import Future
+handle, reached = Future(), threading.Event()
+
+
+def probe():
+    if not handle.done():
+        print("running", flush=True)
+    else:
+        print("failed" if handle.exception() else "done", flush=True)
+
+
+atexit.register(probe)
+import dftracer.utils.dftracer_utils_ext as ext
+
+index_dir, calls, pause, *traces = sys.argv[1:]
+seen = 0
+
+
+def progress(done, total):
+    global seen
+    seen += 1
+    if seen == int(calls):
+        reached.set()
+    time.sleep(float(pause))
+
+
+def build():
+    try:
+        handle.set_result(ext.build_index_batch(traces, index_dir, progress=progress))
+    except BaseException as e:
+        handle.set_exception(e)
+
+
+threading.Thread(target=build, daemon=True).start()
+assert reached.wait(30)
+"""
+
+
+@pytest.mark.parametrize("threads", ["1", "4"])
+@pytest.mark.parametrize("pause", ["0", "0.02"], ids=["busy", "in_the_callback"])
+def test_exit_with_a_running_index_build_that_reports_progress(
+    pause, threads, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("DFTRACER_UTILS_THREADS", threads)
+    event = (
+        '{"id":%d,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":%d,"dur":5,"ph":"X","args":{}}\n'
+    )
+    text = "[\n" + "".join(event % (i, i * 10) for i in range(2_000)) + "]\n"
+    traces = [tmp_path / f"t{i}.pfw.gz" for i in range(24)]
+    for trace in traces:
+        trace.write_bytes(gzip.compress(text.encode()))
+    seen = []
+    # The number of calls moves the moment of the exit in the build.
+    for calls in (1, 5, 16):
+        r = subprocess.run(
+            [sys.executable, "-I", "-c", _INDEX_BUILD]
+            + [str(tmp_path / f"index{calls}"), str(calls), pause, *map(str, traces)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        seen += r.stdout.split()
+    assert "failed" not in seen, seen
+    assert "running" in seen, seen
 
 
 _SUB_INTERPRETER = """

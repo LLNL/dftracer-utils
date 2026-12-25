@@ -186,8 +186,9 @@ class OutputWriter {
 
     /// Runs the index parse tasks of a records write on `scope`, which the
     /// caller joins after close(), instead of waiting for them at the end of
-    /// each write(). The scope must outlive this writer. Without it each
-    /// write() and close() runs its own scope.
+    /// each write(). The tasks read this writer, so it must outlive the join
+    /// of the scope: declare it outside the body of a @ref coro::with_scope.
+    /// Without it each write() and close() runs its own scope.
     void bind_scope(coro::Scope& scope);
 
     /// Appends every row of `batch`. Records: the batch's columns are the

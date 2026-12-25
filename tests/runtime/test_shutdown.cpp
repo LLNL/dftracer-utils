@@ -352,6 +352,59 @@ TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
     }
 }
 
+TEST_CASE("a worker blocked as shutdown begins can wait for another worker") {
+    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Probe probe;
+    Gate gate;
+    dstd::Promise<void> resumed;
+    auto parked = [&]() -> coro::CoroTask<void> {
+        NeverReady awaiter{&gate};
+        co_await awaiter;
+        resumed.set_value();
+    };
+    rt.submit(parked(), "Parked");
+    bool ran = false;
+    auto blocked = [&]() -> coro::CoroTask<void> {
+        std::coroutine_handle<> handle;
+        {
+            coro::BlockingRegion region;
+            while (!handle) {
+                std::lock_guard<std::mutex> lock(gate.mutex);
+                if (!gate.parked.empty()) handle = gate.parked.back();
+            }
+            probe.entered.store(true);
+            while (!rt.executor()->shutdown_token()->load())
+                std::this_thread::sleep_for(1ms);
+            // Time for the shutdown to find nothing else that runs.
+            std::this_thread::sleep_for(SETTLE);
+        }
+        coro::resume_continuation(rt.executor(), handle);
+        coro::BlockingRegion region;
+        ran = resumed.get_future().wait_for(HANG_LIMIT / 2) ==
+              std::future_status::ready;
+        co_return;
+    };
+    rt.submit(blocked(), "Blocked");
+    wait_until_entered(probe);
+    shutdown_or_fail(rt);
+    CHECK(ran);
+}
+
+TEST_CASE("a task submitted as the executor stops is refused") {
+    // A thread that passed the runtime's own check just before the stop.
+    Runtime rt(ExecutorConfig{.thread_count = 1}, false);
+    rt.executor()->shutdown();
+    auto nothing = []() -> coro::CoroTask<void> { co_return; };
+    auto number = []() -> coro::CoroTask<int> { co_return 1; };
+    TaskHandle plain = rt.submit(nothing(), "Plain");
+    wait_or_fail(plain, "plain task");
+    CHECK_FALSE(plain.wait().has_value());
+    TypedTaskHandle<int> typed = rt.submit(number(), "Typed");
+    if (typed.future.wait_for(HANG_LIMIT) != std::future_status::ready)
+        fail_hung("typed task");
+    CHECK_FALSE(typed.wait().has_value());
+}
+
 TEST_CASE("a generator dropped after a scope fan-out does not terminate") {
     Runtime rt(ExecutorConfig{.thread_count = 4}, false);
 

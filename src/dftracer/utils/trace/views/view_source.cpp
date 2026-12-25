@@ -318,38 +318,66 @@ dstd::Optional<Pushable> translate_pred(const dataframe::Expr& e,
     return Pushable{std::move(*leaf), true};
 }
 
-coro::detail::Coro run_detached(
-    coro::CoroTask<dstd::Result<void>> task,
-    dstd::SharedPtr<dstd::Promise<dstd::Result<void>>> done,
-    dstd::SharedFuture<dstd::Result<void>> fut) {
+using MorselChannel =
+    dstd::SharedPtr<coro::UnboundedChannel<dftracer::utils::dataframe::Morsel>>;
+
+// The channels a producer feeds, in the frame of that producer. A pool that
+// stops can destroy the frame before it runs, and its reader then finds a
+// closed channel and the error of the producer.
+struct ProducerEnd {
+    dstd::Vector<MorselChannel> channels;
+    dftracer::utils::detail::TaskPromise<dstd::Result<void>> done;
+
+    ProducerEnd(dstd::Vector<MorselChannel> c,
+                dftracer::utils::detail::TaskPromise<dstd::Result<void>> d)
+        : channels(std::move(c)), done(std::move(d)) {}
+    ProducerEnd(ProducerEnd&&) noexcept = default;
+    ProducerEnd& operator=(ProducerEnd&&) = delete;
+    ~ProducerEnd() {
+        for (const MorselChannel& ch : channels) ch->close();
+    }
+};
+
+coro::detail::Coro run_detached(coro::CoroTask<dstd::Result<void>> task,
+                                ProducerEnd end) {
+    auto& done = end.done;
     auto settled = co_await coro::settle(std::move(task));
     if (settled.error) {
         dftracer::utils::detail::fulfill(
-            *done, fut,
+            *done.promise, done.future,
             dstd::Unexpected<dstd::Error>(std::move(*settled.error)));
     } else if (settled.stopped) {
         dftracer::utils::detail::fulfill(
-            *done, fut,
+            *done.promise, done.future,
             dstd::Unexpected<dstd::Error>(coro::detail::stopped_error()));
     } else {
-        dftracer::utils::detail::fulfill(*done, fut, std::move(*settled.value));
+        dftracer::utils::detail::fulfill(*done.promise, done.future,
+                                         std::move(*settled.value));
     }
 }
 
 // Enqueues onto Executor::current() rather than default_runtime(), so the
 // producer shares whatever is pulling the cursor - a real pool, or the ad hoc
 // coro::RunLoop a bare CoroTask::get() stands up, which cannot wait across
-// pools.
+// pools. The process runtime can be stopped already, so a thread with no
+// executor hands it the producer in the way that refuses one.
 dstd::SharedFuture<dstd::Result<void>> spawn_on_current_executor(
-    coro::CoroTask<dstd::Result<void>> task) {
-    dftracer::utils::coro::Executor* exec =
+    coro::CoroTask<dstd::Result<void>> task,
+    dstd::Vector<MorselChannel> channels) {
+    dftracer::utils::coro::Executor* const current =
         dftracer::utils::coro::Executor::current();
-    if (!exec) exec = dftracer::utils::default_runtime().executor();
+    dftracer::utils::TaskExecutor* const pool =
+        current ? nullptr : dftracer::utils::default_runtime().executor();
+    dftracer::utils::coro::Executor* const exec = current ? current : pool;
     if (task.handle()) task.handle().promise().set_executor(exec);
     auto done = dstd::make_shared<dstd::Promise<dstd::Result<void>>>();
     dstd::SharedFuture<dstd::Result<void>> fut = done->get_future().share();
-    coro::detail::Coro c = run_detached(std::move(task), std::move(done), fut);
-    exec->post(c.release());
+    coro::detail::Coro c = run_detached(
+        std::move(task), {std::move(channels), {std::move(done), fut}});
+    if (pool)
+        pool->enqueue_tracked(std::move(c), "view producer", nullptr);
+    else
+        exec->post(c.release());
     return fut;
 }
 
@@ -1195,9 +1223,10 @@ ViewSource::open_batch(
     dstd::Vector<dataframe::Schema> schemas;
     for (const ViewSource* v : views) schemas.push_back(v->schema());
 
-    dstd::SharedFuture<dstd::Result<void>> producer =
-        spawn_on_current_executor(run_open_batch(
-            session, std::move(frames), std::move(schemas), channels, budgets));
+    dstd::SharedFuture<dstd::Result<void>> producer = spawn_on_current_executor(
+        run_open_batch(session, std::move(frames), std::move(schemas), channels,
+                       budgets),
+        channels);
     dstd::Vector<dstd::UniquePtr<dataframe::Cursor>> cursors;
     cursors.reserve(views.size());
     for (std::size_t i = 0; i < views.size(); ++i)
@@ -1618,7 +1647,7 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
         gate);
 
     dstd::SharedFuture<dstd::Result<void>> producer =
-        spawn_on_current_executor(std::move(task));
+        spawn_on_current_executor(std::move(task), {channel});
     return dstd::make_unique<StreamViewCursor>(
         std::move(channel), std::move(budget), std::move(producer),
         std::move(stop), std::move(dyn_prune), v->files, time_scale,
