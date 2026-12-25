@@ -9,6 +9,7 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/event_source.h>
 
+#include <algorithm>
 #include <cstdint>
 
 // Generic per-event field extraction over an EventSource, written once so it
@@ -21,8 +22,11 @@ namespace dftracer::utils::trace::views::detail {
 template <class Src>
 dstd::Optional<double> derived_size_t(const Src& src) {
     auto as_i64 = [&](dstd::StringView k) -> dstd::Optional<std::int64_t> {
-        if (auto n = src.arg_number(k)) return static_cast<std::int64_t>(*n);
-        return dstd::nullopt;
+        const auto n = src.arg_number(k);
+        if (!n) return dstd::nullopt;
+        // Past the range of int64 the cast is undefined.
+        if (*n >= 0x1p63) return INT64_MAX;
+        return static_cast<std::int64_t>(std::max(*n, -0x1p63));
     };
     auto s = trace::internal::derive_io_size(
         src.value("cat"), src.value("name"), as_i64("size_sum"), as_i64("ret"),

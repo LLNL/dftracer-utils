@@ -335,8 +335,8 @@ TEST_SUITE("AggPartial") {
         };
         dftracer::utils::trace::views::detail::FoldEvent ev;
         // A repeated arg keeps its first value. A negative or too large number
-        // clamps to 0. A string arg is present with no number. An arg the
-        // metric rules do not read is left alone.
+        // clamps to 0. A string arg is not there. An arg the metric rules do
+        // not read is left alone.
         ev.args.emplace_back(id("dur_sum"), 12.0);
         ev.args.emplace_back(id("dur_sum"), 99.0);
         ev.args.emplace_back(id("dur_min"), -3.0);
@@ -357,7 +357,7 @@ TEST_SUITE("AggPartial") {
         CHECK(m.get(MetricArg::Dur) == 3);
         check_metric(m, MetricArg::RetSum, 0);
         CHECK(m.get(MetricArg::RetMin) == 7);
-        check_metric(m, MetricArg::OffsetSum, 0);
+        CHECK_FALSE(m.has(MetricArg::OffsetSum));
         CHECK(m.get(MetricArg::OffsetMax) == (std::uint64_t{1} << 63));
         CHECK_FALSE(m.has(MetricArg::Count));
         CHECK_FALSE(m.has(MetricArg::DftCnt));
@@ -401,6 +401,45 @@ TEST_SUITE("AggPartial") {
         CHECK(p.duration.n == 5);
         CHECK(p.size.n == 5);
         CHECK(p.offset.n == 5);
+    }
+
+    TEST_CASE("a call and a total keep the sign of their offsets") {
+        const auto cfg = make_config(true);
+        Ev call;
+        call.cat = "POSIX";
+        call.name = "read";
+        call.ts = 1000;
+        call.args = {{"offset", -4}};
+        Ev totals = call;
+        totals.has_dur = false;
+        totals.aggregated = true;
+        totals.args = {{"dft_cnt", 2},
+                       {"dur_sum", 30},
+                       {"offset_sum", -8},
+                       {"offset_min", -5},
+                       {"offset_max", -3}};
+        Ev counter = totals;
+        counter.aggregated = false;
+        counter.counter = true;
+
+        dstd::Vector<Ev> events{call, totals};
+        const auto check = [&](dataframe::FieldStatDomain domain, double sum,
+                               double least, double most) {
+            Partials whole;
+            feed(whole, events, 0, events.size(), cfg);
+            const AggPartial p = round_trip(whole.at(key_of(call)));
+            CHECK(p.offset.domain == domain);
+            check_stat(p.offset, events.size() == 2 ? 3 : 5, sum, least, most);
+            const auto ref = reference(events, cfg).at(key_of(call));
+            CHECK(p.offset.domain == ref.offset.stat.domain);
+            if (domain != dataframe::FieldStatDomain::F64)
+                CHECK(p.offset.exact_sum128() ==
+                      ref.offset.stat.exact_sum128());
+            check_stat(ref.offset.stat, p.offset.n, sum, least, most);
+        };
+        check(dataframe::FieldStatDomain::I64, -12, -5, -3);
+        events.push_back(counter);
+        check(dataframe::FieldStatDomain::F64, -20, -5, -3);
     }
 
     TEST_CASE("a producer aggregate gives the partial its calls and totals") {

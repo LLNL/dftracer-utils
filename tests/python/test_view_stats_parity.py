@@ -54,6 +54,8 @@ def test_view_agg_tier_matches_raw_scan(tmp_path):
     (cat excluded: the tier lowercases it). sumsq is event-exact via the stored
     m2, so it matches too."""
 
+    import pandas as pd
+
     from dftracer.utils.index import AggregationConfig
     from dftracer.utils.trace import TraceViewer
 
@@ -79,11 +81,7 @@ def test_view_agg_tier_matches_raw_scan(tmp_path):
 
     tier, raw = collect(agg), collect(agg, scan=True)
     assert tier.shape == raw.shape and len(tier) > 0
-    for c in tier.columns:
-        if tier[c].dtype.kind in "if":
-            assert (tier[c].astype(float) - raw[c].astype(float)).abs().max() < 1e-6, c
-        else:
-            assert (tier[c].astype(str).values == raw[c].astype(str).values).all(), c
+    pd.testing.assert_frame_equal(tier, raw, rtol=0, atol=1e-6)
 
 
 def test_view_agg_tier_serves_offset_like_raw_scan(tmp_path):
@@ -478,8 +476,7 @@ def test_lost_spread_survives_a_counter_in_the_group(tmp_path):
 
 @pytest.mark.parametrize("narrow", ["ts_filter", "time_range"])
 def test_calls_with_no_index_keep_their_frame_values(tmp_path, narrow):
-    """Only a scan that meets a producer aggregate folds by the index rules,
-    which read a failed call as size 0."""
+    """A failed call has no size and a negative offset keeps its sign."""
     calls = "".join(
         '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,'
         '"args":{"ret":%d,"offset":%d}}\n' % values
@@ -512,7 +509,7 @@ def test_session_queries_decide_on_the_records_they_keep(tmp_path):
     queries["both"] = viewer.group_by("cat").agg("count", "mean:size")
     with viewer.session() as session:
         together = {name: session.collect(query) for name, query in queries.items()}
-    for name, want in (("read", (2, 8)), ("write", (2, 7)), ("both", (4, 5.5))):
+    for name, want in (("read", (2, 8)), ("write", (2, 7)), ("both", (4, 22 / 3))):
         for frame in (together[name].result(), queries[name].collect()):
             assert (frame["count"].to_list(), frame["mean_size"].to_list()) == (
                 [want[0]],
@@ -575,6 +572,24 @@ def test_rollup_of_producer_aggregates_serves_a_coarser_bucket(tmp_path):
     assert coarse["time_bucket"].to_list() == ["1000"]
     assert coarse["count"].to_list() == [8]
     assert coarse["sum_dur"].to_list() == [84]
+
+
+def test_index_records_of_failed_reads_have_no_size_bounds(tmp_path):
+    """A reader of the records casts the size columns to int64."""
+    calls = "".join(
+        '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":5,'
+        '"args":{"ret":%d,"offset":-4}}\n' % ret
+        for ret in (0, -1)
+    )
+    viewer = _mixed_viewer(tmp_path, calls).group_by("name")
+    metrics = ("count", "sum:size", "min:size", "max:size", "sumsq:size", "min:offset")
+    frame = viewer.agg(*metrics).collect_index_records().regular
+    assert frame["count"].astype("int64").to_list() == [2]
+    assert frame["sum_size"].astype("int64").to_list() == [0]
+    assert frame["min_size"].astype("int64").to_list() == [None]
+    assert frame["max_size"].astype("int64").to_list() == [None]
+    assert frame["sumsq_size"].astype("float64").to_list() == [0]
+    assert frame["min_offset"].astype("int64").to_list() == [-4]
 
 
 def test_collect_index_records_cat_filter_matches_collect(tmp_path):

@@ -465,6 +465,8 @@ void agg_seed_group(AggState& st, dstd::Span<const dstd::String> str_keys,
                 break;
             }
         if (fj < 0) continue;
+        if (v.stat.n == 0)
+            st.field_domain[static_cast<std::size_t>(fj)] = v.stat.domain;
         st.fstats[static_cast<std::size_t>(g) * st.nf +
                   static_cast<std::size_t>(fj)]
             .merge(v.stat);
@@ -482,23 +484,33 @@ void agg_seed_finalize(AggState& st) {
     st.inited = true;
     const std::int64_t ng = st.ngroups();
     for (std::size_t fj = 0; fj < st.nf; ++fj) {
-        // The columnar materializer picks a column's domain from the first
-        // group then downgrades to F64 on any mismatch, treating an absent
-        // (n == 0) group as F64. Reproduce that so a field present in every
-        // group stays exact-integer and one absent from some groups is Float64.
-        bool first = true;
-        FieldStatDomain dom = FieldStatDomain::F64;
-        for (std::int64_t g = 0; g < ng; ++g) {
-            const FieldStat& f =
-                st.fstats[static_cast<std::size_t>(g) * st.nf + fj];
-            const FieldStatDomain e = f.n > 0 ? f.domain : FieldStatDomain::F64;
-            if (first) {
-                dom = e;
-                first = false;
-            } else if (e != dom) {
-                dom = FieldStatDomain::F64;
+        // As one column of all the values: a group with no value has no part in
+        // the domain, and int64 meets uint64 as uint64 while none is negative.
+        bool i64 = false, u64 = false, f64 = false, negative = false;
+        const auto each = [&](auto&& fn) {
+            for (std::int64_t g = 0; g < ng; ++g) {
+                FieldStat& f =
+                    st.fstats[static_cast<std::size_t>(g) * st.nf + fj];
+                if (f.n > 0) fn(f);
             }
-        }
+        };
+        each([&](const FieldStat& f) {
+            i64 |= f.domain == FieldStatDomain::I64;
+            u64 |= f.domain == FieldStatDomain::U64;
+            f64 |= f.domain == FieldStatDomain::F64;
+            negative |= f.domain == FieldStatDomain::I64 && f.emin < 0;
+        });
+        if (!i64 && !u64 && !f64) continue;
+        const FieldStatDomain dom = f64 || (i64 && u64 && negative)
+                                        ? FieldStatDomain::F64
+                                    : u64 ? FieldStatDomain::U64
+                                          : FieldStatDomain::I64;
+        if (i64 && dom == FieldStatDomain::U64)
+            each([](FieldStat& f) {
+                if (f.domain != FieldStatDomain::I64) return;
+                f.domain = FieldStatDomain::U64;
+                if (f.esum < 0) --f.ecarry;  // the sum passed INT64_MAX
+            });
         st.field_domain[fj] = dom;
     }
 }

@@ -80,8 +80,14 @@ struct MetricStats {
         return std::bit_cast<std::uint64_t>(stat.emax);
     }
 
-    void update(double value, bool compute_percentiles = false);
-    void update(std::uint64_t value, bool compute_percentiles = false);
+    /// `T` is double, or int64 or uint64, which keep their exact totals.
+    template <class T>
+    void update(T value, bool compute_percentiles = false) {
+        stat.add(value);
+        if (!compute_percentiles) return;
+        if (!sketch) sketch = dstd::make_unique<DDSketch>(sketch_accuracy);
+        sketch->add(static_cast<double>(value));
+    }
     void merge_from(const MetricStats& other);
     double stddev() const;
     double skewness() const;

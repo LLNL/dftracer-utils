@@ -141,7 +141,9 @@ void AggEventFolder::add_event(
                  .emplace(key, trace::index::schemas::dft::agg::AggPartial(
                                    r_.q.config.sketch_accuracy))
                  .first;
-    trace::index::schemas::dft::agg::fold_into_partial(it->second, acc,
+    trace::index::schemas::dft::agg::MetricArgs args;
+    acc.metric_args(args);
+    trace::index::schemas::dft::agg::fold_into_partial(it->second, acc, args,
                                                        r_.read_cfg);
     ++stats_.events_read;
 }

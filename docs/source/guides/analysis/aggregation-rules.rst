@@ -147,9 +147,7 @@ For one record with ``dft_cnt`` 2 and ``dur_sum`` 30, ``sum:dur`` alone is 30.
 Next to ``count:dur`` it is 0, because the row has no plain ``dur``.
 Run such a metric in a query of its own.
 
-An index takes the size of a failed call, whose ``ret`` is negative, and a negative ``offset`` as 0.
-A frame leaves that size out and keeps the offset.
-So a merge of shards can differ from one scan of all the files when only some shards hold producer aggregates and others hold failed calls.
+A call whose ``ret`` is 0 or negative, such as a failed one, has no size, and a negative ``offset`` keeps its sign, with and without an index.
 
 ``phase("events")`` selects only the complete calls and ``phase("aggregated")`` only the producer aggregates, one row each.
 

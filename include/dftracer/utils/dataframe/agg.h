@@ -519,8 +519,9 @@ void agg_seed_group(AggState& state, dstd::Span<const dstd::String> str_keys,
                     std::uint64_t count, dstd::Span<const AggSeedValue> values);
 
 /// Fix each value column's finalized integer/float domain from the seeded
-/// per-group stats, matching the columnar materializer's per-column rule (a
-/// field absent from some groups finalizes as Float64). Marks `state` ready for
+/// per-group stats, as one column of all the values has it. A group with no
+/// value of the field has no part in it; when no group has one, the domain is
+/// that of the last empty stat seeded. Marks `state` ready for
 /// finalize/serialize/merge. Call once after all agg_seed_group calls.
 void agg_seed_finalize(AggState& state);
 

@@ -7,22 +7,6 @@
 
 namespace dftracer::utils::trace::index::schemas::dft::agg {
 
-void MetricStats::update(double value, bool compute_percentiles) {
-    stat.add(value);
-    if (compute_percentiles) {
-        if (!sketch) sketch = dstd::make_unique<DDSketch>(sketch_accuracy);
-        sketch->add(value);
-    }
-}
-
-void MetricStats::update(std::uint64_t value, bool compute_percentiles) {
-    stat.add(value);  // keeps the exact uint64 domain (durations/timestamps)
-    if (compute_percentiles) {
-        if (!sketch) sketch = dstd::make_unique<DDSketch>(sketch_accuracy);
-        sketch->add(static_cast<double>(value));
-    }
-}
-
 void MetricStats::merge_from(const MetricStats& other) {
     stat.merge(other.stat);
     if (other.sketch) {

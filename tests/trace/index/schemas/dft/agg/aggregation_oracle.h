@@ -67,7 +67,10 @@ class OracleSink {
         entry_.duration.update(dur, percentiles_);
     }
     void size(std::uint64_t v) { entry_.size.update(v, percentiles_); }
-    void offset(std::uint64_t v) { entry_.offset.update(v, percentiles_); }
+    template <class T>
+    void offset(T v) {
+        entry_.offset.update(v, percentiles_);
+    }
     void merge_duration(const dataframe::FieldStat& s) {
         entry_.duration.stat.merge(s);
     }
@@ -98,7 +101,9 @@ void oracle_event(const Acc& acc, AggregationMetrics& entry,
     if (!cfg.group_by_file && !fhash.empty())
         entry.distinct_files.add_hash(agg_hash_of_hex(fhash));
     OracleSink sink(entry, cfg);
-    accumulate_event_metrics(acc, cfg, sink);
+    MetricArgs args;
+    acc.metric_args(args);
+    accumulate_event_metrics(acc, args, cfg, sink);
 }
 
 }  // namespace dftracer::utils::trace::index::schemas::dft::agg
