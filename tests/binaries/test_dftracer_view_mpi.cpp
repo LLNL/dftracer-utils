@@ -10,10 +10,12 @@
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
+#include <dftracer/utils/trace/views/sharded_view.h>
 #include <doctest/doctest.h>
 #include <mpi_launcher.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <unistd.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -58,6 +60,13 @@ void write_event_file(dstd::CStringView path, dstd::StringView name,
     gzputs(gz, "]\n");
     gzclose(gz);
 }
+
+// Seconds until a rank counts as hung. Valgrind is too slow for a limit.
+#ifdef DFTRACER_UTILS_VALGRIND_MODE
+constexpr const char* HANG_LIMIT = "0";
+#else
+constexpr const char* HANG_LIMIT = "60";
+#endif
 
 // The view tool and the MPI launcher that runs it.
 struct ViewMpi {
@@ -160,6 +169,42 @@ struct ViewMpiCase {
         return read_sorted(run(out_name, std::move(extra)).str());
     }
 
+    // The output of `ranks` ranks that count by name over `input` with `extra`
+    // flags, with one line "exit <code>" per rank. Each rank runs in its folder
+    // `<env>/<rank>` when there is one.
+    dstd::String exits_of(int ranks, dstd::StringView out_name,
+                          dstd::PathView input,
+                          dstd::Span<const dstd::String> extra = {}) const {
+        ::setenv("OMPI_ALLOW_RUN_AS_ROOT", "1", 1);
+        ::setenv("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1", 1);
+        dstd::Vector<dstd::String> launch = {
+            "-n",
+            dstd::to_string(ranks),
+            "sh",
+            "-c",
+            "cd \"$1/${OMPI_COMM_WORLD_RANK:-${PMI_RANK:-none}}\" 2>/dev/null; "
+            "secs=$2; shift 2; \"$@\" & run=$!; "
+            "if [ $secs -gt 0 ]; then "
+            "(sleep $secs; kill -9 $run) >/dev/null 2>&1 & limit=$!; fi; "
+            "wait $run; echo \"exit $?\"; "
+            "if [ $secs -gt 0 ]; then kill $limit; fi",
+            "sh",
+            dstd::String(env.dir().str()),
+            HANG_LIMIT,
+            view.bin,
+            dstd::String(input.str()),
+            "--group-by",
+            "name",
+            "--agg",
+            "count",
+            "--output",
+            dstd::String(out(out_name).str())};
+        launch.insert(launch.end(), extra.begin(), extra.end());
+        int code = 0;
+        return dftu_utils_test::run_process_capture(view.launcher, launch, true,
+                                                    &code);
+    }
+
     // The output path `<env>/<out_name>`, run or not.
     dstd::Path out(dstd::StringView out_name) const {
         return env.dir() / out_name;
@@ -235,6 +280,110 @@ TEST_SUITE("dftracer_view_mpi") {
         // Rank 1 reports its own error, and rank 0 the abort it caused.
         CHECK(out.find("its rebuild failed") != dstd::String::npos);
         CHECK(out.find("aborted by rank 1") != dstd::String::npos);
+    }
+
+    // Rank 1 ends alone, before the ranks agreed on the mode of the run.
+    TEST_CASE("a rank that fails on its own input ends every rank") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        for (const char* rank : {"0", "1"})
+            REQUIRE(dstd::fs::create_directories(c.env.dir() / rank / "in")
+                        .has_value());
+        dstd::Vector<dstd::String> extra;
+        dstd::StringView why;
+        const dstd::Path first = c.env.dir() / "0";
+        SUBCASE("a recipe that it cannot read") {
+            write_two_shards(first / "in");
+            write_two_shards(c.env.dir() / "1" / "in");
+            REQUIRE(
+                dstd::fs::write_file(first / "mine.json", R"({"name":"all"})")
+                    .has_value());
+            extra = {"--recipe", "mine.json"};
+            why = "mine.json";
+        }
+        SUBCASE("an input path that it does not have") {
+            write_two_shards(first / "in");
+            dstd::fs::remove(c.env.dir() / "1" / "in").discard();
+            why = "in";
+        }
+        const dstd::String done =
+            c.exits_of(2, "x.json", dstd::PathView("in"), extra);
+        CHECK_MESSAGE(done.find(why) != dstd::String::npos, done);
+        CHECK_MESSAGE(done.find("aborted by rank 1") != dstd::String::npos,
+                      done);
+        CHECK_MESSAGE(done.find("exit 0") == dstd::String::npos, done);
+        // The limit on a rank that hangs kills it with signal 9.
+        CHECK_MESSAGE(done.find("exit 137") == dstd::String::npos, done);
+    }
+
+    // A plain file at the store path of the root breaks the merge of rank 0.
+    TEST_CASE("a failed merge fails every rank and one rank finishes it") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_two_shards(c.in);
+        const dstd::Path root = c.in / ".dftindex";
+        REQUIRE(dstd::fs::create_directories(root).has_value());
+        const dstd::Path store = trace::index::store_dir(root);
+        REQUIRE(dstd::fs::write_file(store, "not a store").has_value());
+
+        const dstd::String failed = c.exits_of(2, "f.json", c.in);
+        const auto first = failed.find("exit 1");
+        REQUIRE_MESSAGE(first != dstd::String::npos, failed);
+        CHECK_MESSAGE(failed.find("exit 1", first + 1) != dstd::String::npos,
+                      failed);
+        const dstd::Path manifest = trace::index::shard_manifest_path(root);
+        CHECK(dstd::fs::exists(manifest).value());
+
+        dstd::fs::remove(store).discard();
+        const dstd::String done = c.exits_of(1, "o.json", c.in);
+        CHECK_MESSAGE(done.find("exit 0") != dstd::String::npos, done);
+        CHECK_FALSE(dstd::fs::exists(manifest).value());
+        CHECK_FALSE(dstd::fs::exists(trace::index::shards_dir(root)).value());
+        CHECK(read_sorted(c.out("o.json").str()).find('4') !=
+              dstd::String::npos);
+    }
+
+    // Another call may end a shard set between the looks of two ranks. Here the
+    // ranks see one `shards` folder, but only one of them sees a set.
+    TEST_CASE("the ranks follow what rank 0 sees of a shard set") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        dstd::StringView holder;
+        SUBCASE("rank 0 sees it") { holder = "0"; }
+        SUBCASE("rank 1 sees it") { holder = "1"; }
+        const auto root_of = [&](dstd::StringView rank) {
+            return c.env.dir() / rank / "in" / ".dftindex";
+        };
+        for (const char* rank : {"0", "1"}) {
+            REQUIRE(dstd::fs::create_directories(root_of(rank)).has_value());
+            write_two_shards(root_of(rank).view().parent());
+        }
+        const dstd::Path runs = trace::index::shards_dir(root_of("0"));
+        REQUIRE(dstd::fs::create_directories(runs).has_value());
+        const dstd::Path link = trace::index::shards_dir(root_of("1"));
+        REQUIRE(::symlink(runs.c_str(), link.c_str()) == 0);
+
+        dstd::Vector<dstd::Path> shards;
+        for (const char* name : {"r0.pfw.gz", "r1.pfw.gz"}) {
+            shards.push_back(c.env.dir() / "set" / name);
+            trace::index::IndexerOptions options;
+            options.index_dir = shards.back();
+            const dstd::Path trace = root_of(holder).view().parent() / name;
+            auto indexer = trace::index::Indexer::open(
+                {dstd::String(trace.str())}, options);
+            REQUIRE(indexer.has_value());
+            REQUIRE(indexer->build().has_value());
+        }
+        REQUIRE(
+            trace::views::write_shard_set(root_of(holder), shards).has_value());
+
+        const dstd::String done = c.exits_of(2, "s.json", dstd::PathView("in"));
+        const auto first = done.find("exit 0");
+        REQUIRE_MESSAGE(first != dstd::String::npos, done);
+        CHECK_MESSAGE(done.find("exit 0", first + 1) != dstd::String::npos,
+                      done);
+        CHECK(read_sorted(c.out("s.json").str()).find('4') !=
+              dstd::String::npos);
     }
 
     // Distributed occupancy: each rank aggregate_partial()s its shard, the

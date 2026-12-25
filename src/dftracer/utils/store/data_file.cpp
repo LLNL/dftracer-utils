@@ -465,7 +465,8 @@ bool counted_down(std::atomic<std::uint32_t>& left) {
 /// unlink of the source, else Unsupported.
 dstd::Expected<void, dstd::Error> move_data_file(const dstd::Dir& from,
                                                  const dstd::Dir& to,
-                                                 dstd::StringView name) {
+                                                 dstd::StringView name,
+                                                 bool keeps_source = false) {
     const auto there = [&] {
         return dstd::Unexpected<dstd::Error>(
             dstd::Error(dstd::Condition::Io, dstd::fmt<"{} is there">(name)));
@@ -474,8 +475,22 @@ dstd::Expected<void, dstd::Error> move_data_file(const dstd::Dir& from,
 #if DFTRACER_UTILS_TEST_PROBES
     support = g_data_move_support.load();
 #endif
+    if (keeps_source && support != 2) {
+        const auto linked = support == 4
+                                ? dstd::Expected<bool, dstd::Error>(
+                                      dstd::Unexpected<dstd::Error>(dstd::Error(
+                                          dstd::Condition::Io, "simulated")))
+                                : from.link(name, to, name);
+        if (linked.has_value()) {
+            if (!*linked) return there();
+            return {};
+        }
+        // Only a file system without links lets the source lose the file.
+        if (!linked.error().is(dstd::Condition::Unsupported))
+            return dstd::Unexpected<dstd::Error>(linked.error());
+    }
     auto renamed =
-        support == 0
+        support == 0 || support == 4
             ? from.rename_no_replace(name, to, name)
             : dstd::Expected<bool, dstd::Error>(dstd::Unexpected<dstd::Error>(
                   dstd::Error(dstd::Condition::Unsupported, "simulated")));
@@ -504,7 +519,33 @@ dstd::Expected<void, dstd::Error> move_data_file(const dstd::Dir& from,
     return {};
 }
 
+dstd::Expected<bool, dstd::Error> drop_shared_link(const dstd::Dir& from,
+                                                   const dstd::Dir& to,
+                                                   dstd::StringView name) {
+    const auto kept = from.lstat(name);
+    const auto linked = to.lstat(name);
+    if (!kept || !linked || kept->dev != linked->dev ||
+        kept->ino != linked->ino)
+        return false;
+    if (auto unlinked = to.unlink(name); !unlinked)
+        return dstd::Unexpected<dstd::Error>(unlinked.error());
+    return true;
+}
+
 }  // namespace
+
+dstd::Expected<std::size_t, dstd::Error> drop_shared_links(
+    const dstd::Dir& from, const dstd::Dir& to,
+    dstd::Span<const dstd::String> names) {
+    std::size_t dropped = 0;
+    for (const dstd::String& name : names) {
+        const auto unlinked = drop_shared_link(from, to, name);
+        if (!unlinked.has_value())
+            return dstd::Unexpected<dstd::Error>(unlinked.error());
+        if (*unlinked) ++dropped;
+    }
+    return dropped;
+}
 
 dstd::Expected<dstd::Vector<dstd::String>, dstd::Error> list_data_files(
     const dstd::Dir& dir, dstd::PathView shown) {
@@ -568,7 +609,7 @@ dstd::Expected<void, dstd::Error> refuse_shared_names(
 dstd::Expected<std::size_t, dstd::Error> move_data_files(
     const dstd::Dir& from, dstd::PathView from_shown, const dstd::Dir& to,
     dstd::PathView to_shown, dstd::Span<const dstd::String> names,
-    dstd::Vector<dstd::String>* moved) {
+    dstd::Vector<dstd::String>* moved, bool keeps_source) {
     const auto io_error = [](dstd::StringView what, dstd::StringView path,
                              dstd::StringView cause) {
         return dstd::Unexpected<dstd::Error>(
@@ -591,7 +632,7 @@ dstd::Expected<std::size_t, dstd::Error> move_data_files(
                             "test failure");
         }
 #endif
-        const auto renamed = move_data_file(from, to, name);
+        const auto renamed = move_data_file(from, to, name, keeps_source);
         if (!renamed) {
             return io_error("store: cannot move ", (from_shown / name).str(),
                             renamed.error().message());
@@ -614,7 +655,13 @@ dstd::Expected<void, dstd::Error> return_data_files(
                 dstd::Error(dstd::Condition::Io, "test failure"));
         }
 #endif
-        if (back) back = move_data_file(to, from, name);
+        if (back) {
+            const auto dropped = drop_shared_link(from, to, name);
+            if (!dropped.has_value())
+                back = dstd::Unexpected<dstd::Error>(dropped.error());
+            else if (!*dropped)
+                back = move_data_file(to, from, name);
+        }
         if (!back) {
             if (!stayed.empty()) stayed.append("; ");
             stayed.append(dstd::fmt<"{}: {}">(name, back.error().message()));

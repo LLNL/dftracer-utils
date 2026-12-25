@@ -32,7 +32,7 @@ _ANY_ALLOWED = {
 # The count may only go down; lower it when a signature gets a precise type.
 _OBJECT_BASELINE = {
     "utils/_dataframe.py": 1,
-    "utils/dftracer_utils_ext.pyi": 11,
+    "utils/dftracer_utils_ext.pyi": 10,
     "utils/_expr.py": 3,
     "utils/_groupby.py": 3,
     "utils/jit/_maps.py": 12,

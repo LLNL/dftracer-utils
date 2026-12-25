@@ -109,33 +109,24 @@ dstd::Result<void> write_shard_manifest(dstd::PathView root,
 dstd::Result<dstd::Optional<IndexShardManifest>> read_shard_manifest(
     dstd::PathView root) {
     const dstd::Path path = shard_manifest_path(root);
-    // An unreadable path reads as no manifest.
-    const auto found = dstd::fs::exists(path);
-    if (!found.has_value() || !*found) return dstd::nullopt;
-
-    simdjson::padded_string contents;
-    auto load_err = simdjson::padded_string::load(path.str()).get(contents);
-    if (load_err) {
+    const auto contents = dstd::fs::read_file(path);
+    if (!contents) {
+        if (contents.error().is(dstd::Condition::NotFound))
+            return dstd::nullopt;
         return common::make_error<"failed to read shard manifest {}: {}">(
-            common::ErrorCode::Io, path.str(),
-            simdjson::error_message(load_err));
+            common::ErrorCode::Io, path.str(), contents.error().message());
     }
-    auto parsed =
-        parse_manifest(dstd::StringView(contents.data(), contents.size()));
+    auto parsed = parse_manifest(*contents);
     if (!parsed) return parsed.error();
     return dstd::Optional<IndexShardManifest>(std::move(*parsed));
-}
-
-bool has_shard_manifest(dstd::PathView root) {
-    const auto found = dstd::fs::exists(shard_manifest_path(root));
-    return found.has_value() && *found;
 }
 
 dstd::Path resolve_shard_set_root(dstd::PathView target) {
     if (target.empty()) return {};
     dstd::Path root = normalize_index_root(target);
-    if (has_shard_manifest(root)) return root;
-    return {};
+    const auto found = dstd::fs::exists(shard_manifest_path(root));
+    if (!found.has_value() || !*found) return {};
+    return root;
 }
 
 }  // namespace dftracer::utils::trace::index::store

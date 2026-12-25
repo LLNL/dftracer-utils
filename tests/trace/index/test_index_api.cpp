@@ -560,6 +560,31 @@ TEST_CASE("a root whose close failed closes on the next call") {
 }
 #endif
 
+TEST_CASE("a close under another name of the root lets its store go") {
+    IndexRoot fixture;
+    const dstd::String plain(fixture.root.str());
+    const dstd::String slash = plain + "/";
+    const dstd::String dotted(
+        (fixture.env.dir() / "." / ".." / fixture.env.dir().view().filename() /
+         ".dftindex")
+            .str());
+    const dstd::Pair<dstd::String, dstd::String> names[] = {
+        {slash, plain}, {plain, slash}, {dotted, plain}, {plain, dotted}};
+    for (const auto& [opened, closed] : names) {
+        CAPTURE(opened);
+        CAPTURE(closed);
+        dstd::fs::remove_all(fixture.root).discard();
+        trace::index::release_root(fixture.root);
+        commit_members(take(Index::open(opened)), "/traces/a.pfw.gz",
+                       stat_of(1, 10, 1), 2, 2);
+        const std::uint64_t opens = dftracer::utils::store::internal::opens();
+        REQUIRE(run(trace::index::close_root(dstd::Path(closed))).has_value());
+        const auto snapshot = take(take(Index::open(opened)).snapshot());
+        CHECK(snapshot.file("/traces/a.pfw.gz").has_value());
+        CHECK(dftracer::utils::store::internal::opens() == opens + 1);
+    }
+}
+
 TEST_CASE("a copy at another format version is not current") {
     OpenIndex fixture;
     const dstd::Path& root = fixture.root;
@@ -2111,4 +2136,24 @@ TEST_CASE("a child of a fork opens a retained root without waiting") {
     REQUIRE(::waitpid(pid, &status, 0) == pid);
     REQUIRE_MESSAGE(WIFEXITED(status), "the child died or hung: ", status);
     CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE(
+    "an install makes the folders of a root but not those of an ended run") {
+    IndexRoot fixture;
+    const dstd::Path& root = fixture.root;
+    dftu_utils_test::ok(dstd::fs::create_directories(root));
+    const dstd::Path built = root / "built";
+    const dstd::Path run = shards_dir(root / "new") / "run-gone";
+    dftu_utils_test::ok(dstd::fs::create_directories(built));
+    CHECK_FALSE(
+        install_store_dir(built, store_dir(run / "0"), true).has_value());
+    CHECK_FALSE(dstd::fs::exists(root / "new").value());
+    CHECK(dstd::fs::exists(built).value());
+
+    dftu_utils_test::ok(dstd::fs::create_directories(run));
+    CHECK(take(install_store_dir(built, store_dir(run / "0"), true)));
+    dftu_utils_test::ok(dstd::fs::create_directories(built));
+    CHECK(take(install_store_dir(
+        built, store_dir(root / "run-december" / ".dftindex"))));
 }

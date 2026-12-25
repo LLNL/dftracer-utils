@@ -43,6 +43,12 @@ struct Index::Impl {
     bool is_current();
 };
 
+/// Whether an index of `path` with the stat `own` covers only a first part of
+/// what one with the stat `live` covers, while the file still holds both. Every
+/// publish asks this about the live copy that its fence shows.
+bool is_older_part(dstd::PathView path, const SourceStat& own,
+                   const SourceStat& live);
+
 /// The drops a remove picks inside the publish fence: drop i is the copy of
 /// `scopes[i]` in `namespaces[i]`.
 struct FencedDrops {
@@ -130,6 +136,8 @@ struct FileBuild::Impl {
     /// What the written keys add to. Its copies must still be the current ones
     /// when the build publishes.
     dstd::Optional<dftracer::utils::store::Snapshot> base;
+    /// Set by refuse_shorter().
+    dstd::Optional<SourceStat> seen_stat;
     /// The first error of a put or a finish, reported by commit.
     dstd::Optional<dstd::Error> error;
     bool committed = false;
@@ -153,6 +161,9 @@ struct FileBuild::Impl {
     static dstd::Expected<void, dstd::Error> resolve_drops(
         void* context, const dftracer::utils::store::Snapshot& fenced,
         dstd::Vector<dftracer::utils::store::OwnedPublish>& more);
+    /// Whether `fenced` shows a copy that refuse_shorter() keeps.
+    bool is_shorter_than_live(
+        const dftracer::utils::store::Snapshot& fenced) const;
     /// The written copies as `base` shows them. Empty with no base.
     dstd::Expected<dstd::Vector<dftracer::utils::store::internal::ScopeExpect>,
                    dstd::Error>

@@ -380,17 +380,22 @@ void build_with(dstd::PathView file, dstd::PathView index_dir,
 struct Tiers {
     bool bloom = true;
     bool aggregation = true;
+    bool force = false;
+    /// Only the tiers above, for a file whose members are there.
+    bool alone = false;
 };
 
 /// One batch build of `file`, which takes no lock on the index.
-void build_batch_of(dstd::PathView file, dstd::PathView index_dir,
-                    Tiers tiers = {}) {
+trace::index::build::IndexBuildBatchResult run_batch_of(
+    dstd::PathView file, dstd::PathView index_dir, Tiers tiers) {
     const dstd::Path files[] = {dstd::Path(file)};
-    const auto result = build_batch_helpers::run_batch_build(
+    return build_batch_helpers::run_batch_build(
         2, "agg-batch", files, index_dir,
         [&](trace::index::build::IndexBuildBatchConfig& config) {
             config.checkpoint_size = CHECKPOINT_SIZE;
             config.build_bloom = tiers.bloom;
+            config.force_rebuild = tiers.force;
+            config.tier_only = tiers.alone;
             if (tiers.aggregation)
                 config.agg_fold_factory =
                     dftu_utils_test::ok(
@@ -400,8 +405,16 @@ void build_batch_of(dstd::PathView file, dstd::PathView index_dir,
                             interval_config(INTERVAL_US)))
                         .factory;
         });
+}
+
+/// run_batch_of() of a build that must not fail.
+trace::index::build::IndexBuildResult build_batch_of(dstd::PathView file,
+                                                     dstd::PathView index_dir,
+                                                     Tiers tiers = {}) {
+    const auto result = run_batch_of(file, index_dir, tiers);
     REQUIRE(result.results.size() == 1);
     CHECK_MESSAGE(result.failed == 0, result.results[0].error_message);
+    return result.results[0];
 }
 
 void append_bytes_of(dstd::PathView file, dstd::PathView tail) {
@@ -435,16 +448,50 @@ struct SecondBuild {
         }).join();
     }
 
-    static void run(dstd::PathView at, dstd::PathView other, dstd::PathView dir,
-                    Tiers first) {
+    static trace::index::build::IndexBuildResult run(dstd::PathView at,
+                                                     dstd::PathView other,
+                                                     dstd::PathView dir,
+                                                     Tiers first) {
         file = dstd::Path(at);
         next = dstd::Path(other);
         index_dir = dstd::Path(dir);
         fired = 0;
         trace::index::build::g_before_write_probe.store(&probe);
-        build_batch_of(file, index_dir, first);
+        const auto result = build_batch_of(file, index_dir, first);
         trace::index::build::g_before_write_probe.store(nullptr);
         CHECK(fired >= 2);
+        return result;
+    }
+};
+
+/// Appends `tail` to `file` and indexes the file with the tiers `other`, each
+/// time a build of the file is parsed and not yet written.
+struct GrowingFile {
+    static inline dstd::Path file;
+    static inline dstd::Path tail;
+    static inline dstd::Path index_dir;
+    static inline Tiers other;
+    static inline std::atomic<bool> busy{false};
+    static inline std::atomic<int> grown{0};
+
+    static void probe() {
+        if (busy.exchange(true)) return;
+        dstd::Thread([] {
+            append_bytes_of(file, tail);
+            build_batch_of(file, index_dir, other);
+        }).join();
+        ++grown;
+        busy = false;
+    }
+
+    static trace::index::build::IndexBuildBatchResult run(Tiers first) {
+        grown = 0;
+        trace::index::build::g_before_write_probe.store(&probe);
+        auto result = run_batch_of(file, index_dir, first);
+        trace::index::build::g_before_write_probe.store(nullptr);
+        // The first look, two more and the last one.
+        CHECK(grown == 4);
+        return result;
     }
 };
 #endif
@@ -916,6 +963,111 @@ TEST_SUITE("AggPartialsStore") {
         build_batch_of(file, fresh);
         check_rows(agg_rows(file, index_dir), agg_rows(file, fresh));
         CHECK(span_count_of(file, index_dir) == span_count_of(file, fresh));
+    }
+
+    TEST_CASE("a second look skips a file that is current") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Path file = write_trace(env.dir(), 0, durations);
+        const dstd::Path tail = write_trace(env.dir(), 1, durations);
+        const auto index_dir = index_dir_of(env);
+        build_batch_of(file, index_dir);
+        append_bytes_of(file, tail);
+        const dstd::Path next = env.dir() / "next.pfw.gz";
+        REQUIRE(dstd::fs::copy_file(file, next, dstd::fs::CopyMode::Overwrite)
+                    .has_value());
+
+        CHECK(SecondBuild::run(file, next, index_dir, {}).was_skipped);
+        const dstd::Path fresh = env.dir() / "fresh";
+        build_batch_of(file, fresh);
+        check_rows(agg_rows(file, index_dir), agg_rows(file, fresh));
+    }
+
+    TEST_CASE("a forced build does not replace a longer index") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Path file = write_trace(env.dir(), 0, durations);
+        const dstd::Path tail = write_trace(env.dir(), 1, durations);
+        const auto index_dir = index_dir_of(env);
+        build_batch_of(file, index_dir);
+        const dstd::Path cut = env.dir() / "cut.pfw.gz";
+        const dstd::Path next = env.dir() / "next.pfw.gz";
+        for (const dstd::Path& copy : {cut, next})
+            REQUIRE(
+                dstd::fs::copy_file(file, copy, dstd::fs::CopyMode::Overwrite)
+                    .has_value());
+        append_bytes_of(next, tail);
+
+        SecondBuild::run(file, next, index_dir, {true, true, true});
+        const dstd::Path fresh = env.dir() / "fresh";
+        build_batch_of(file, fresh);
+        check_rows(agg_rows(file, index_dir), agg_rows(file, fresh));
+        CHECK(span_count_of(file, index_dir) == span_count_of(file, fresh));
+
+        // A file that was cut has no longer part to keep.
+        REQUIRE(dstd::fs::rename(cut, file).has_value());
+        CHECK_FALSE(
+            build_batch_of(file, index_dir, {true, true, true}).was_skipped);
+        const dstd::Path short_index = env.dir() / "short";
+        build_batch_of(file, short_index);
+        check_rows(agg_rows(file, index_dir), agg_rows(file, short_index));
+    }
+
+    TEST_CASE("a build of one tier does not replace a longer one") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Path file = write_trace(env.dir(), 0, durations);
+        const dstd::Path tail = write_trace(env.dir(), 1, durations);
+        const auto index_dir = index_dir_of(env);
+        build_batch_of(file, index_dir, {false, false});
+        const dstd::Path next = env.dir() / "next.pfw.gz";
+        REQUIRE(dstd::fs::copy_file(file, next, dstd::fs::CopyMode::Overwrite)
+                    .has_value());
+        append_bytes_of(next, tail);
+
+        SUBCASE("the pruning tier") {
+            SecondBuild::run(file, next, index_dir, {true, false, false, true});
+        }
+        SUBCASE("the aggregation") {
+            SecondBuild::run(file, next, index_dir, {false, true, false, true});
+        }
+        const auto snapshot =
+            open_index(trace::internal::determine_index_path(file, index_dir));
+        const auto held = file_of(snapshot, file);
+        CHECK(held.stat().size == dstd::fs::file_size(file).value());
+        for (const auto ext : {trace::index::store::IndexExtension::Bloom,
+                               trace::index::store::IndexExtension::Agg})
+            CHECK(trace::index::extension_current(snapshot, held, ext));
+    }
+
+    TEST_CASE("a build that loses every look tells what the index lacks") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        GrowingFile::file = write_trace(env.dir(), 0, durations);
+        GrowingFile::tail = write_trace(env.dir(), 1, durations);
+        GrowingFile::index_dir = index_dir_of(env);
+        build_batch_of(GrowingFile::file, GrowingFile::index_dir,
+                       {false, false});
+
+        SUBCASE("the live index has all of it") {
+            GrowingFile::other = {};
+            const auto result = GrowingFile::run({true, true, true});
+            CHECK(result.skipped == 1);
+            CHECK(result.failed == 0);
+            CHECK(result.agg_outputs.empty());
+        }
+        SUBCASE("the live index has no aggregation") {
+            GrowingFile::other = {true, false};
+            const auto result = GrowingFile::run({});
+            CHECK(result.skipped == 0);
+            REQUIRE(result.failed == 1);
+            CHECK_FALSE(result.results[0].error_message.empty());
+            CHECK(result.agg_outputs.empty());
+        }
+        SUBCASE("the live index has no pruning tier") {
+            GrowingFile::other = {false, true};
+            CHECK(GrowingFile::run({}).failed == 1);
+        }
     }
 #endif
 

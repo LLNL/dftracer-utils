@@ -84,6 +84,8 @@ struct ParsedBloomJob : trace::index::build::FileFolds {
     PreparedFile identity;
     IndexBuildResult result;
     dstd::Optional<trace::index::schemas::dft::agg::AggFoldOutput> agg_output;
+    /// The params hash of its aggregation rows.
+    dstd::Optional<std::uint64_t> agg_params;
     /// The publish met a change of another build of the file.
     bool has_conflict = false;
 };
@@ -100,6 +102,15 @@ PreparedFile prepare_file(std::size_t i, dstd::Path file_path,
 
 }  // namespace
 
+/// How often a build has looked at its files. Each look after the first is for
+/// the files that another build changed meanwhile.
+enum class Look : std::uint8_t {
+    First,
+    Again,
+    /// Appends to nothing, so another append of the file is no conflict.
+    Last,
+};
+
 struct Admission {
     Admission(std::uint64_t budget, std::size_t workers,
               std::uint64_t sink_bytes_each, std::size_t sinks,
@@ -111,6 +122,7 @@ struct Admission {
     /// RecordSchema id for every file; empty detects each file's.
     dstd::String schema;
     bool force_rebuild = false;
+    Look look = Look::First;
     bool whole_members = false;
     bool walk_members = false;
     std::atomic<std::size_t> spilled{0};
@@ -135,8 +147,8 @@ struct BatchWriteState {
     bool walk_members = false;
     bool build_bloom = true;
     bool tier_only = false;
-    /// Look for what other processes published before the build starts.
-    bool refresh = false;
+    /// A look after the first starts from what other processes published.
+    Look look = Look::First;
     std::uint64_t memory_budget = 0;
     dstd::String schema;
     IndexBuildBatchConfig::AggFoldFactory agg_fold_factory;
@@ -303,8 +315,16 @@ static coro::CoroTask<void> parse_and_write_worker(
                 // A file that grew by whole members adds only those members.
                 const auto known = writer->snapshot->file(pf.logical_path);
                 dstd::Optional<trace::index::store::FileMetadataResult> stored;
-                if (known && !tier_only && !admission->force_rebuild &&
-                    pf.file_size > known->stat().size &&
+                // The build that changed it meanwhile may have read it all.
+                const bool may_be_current =
+                    known && admission->look != Look::First &&
+                    pf.file_size == known->stat().size &&
+                    pf.file_mtime == known->stat().mtime;
+                const bool may_append = known &&
+                                        admission->look != Look::Last &&
+                                        pf.file_size > known->stat().size;
+                if ((may_be_current || may_append) && !tier_only &&
+                    !admission->force_rebuild &&
                     trace::index::extensions::registered_extensions().empty()) {
                     auto meta =
                         trace::index::file_metadata(*writer->snapshot, *known);
@@ -388,6 +408,9 @@ static coro::CoroTask<void> parse_and_write_worker(
                         dstd::String(started.error().message());
                 } else {
                     build.emplace(std::move(*started));
+                    if (!is_appending)
+                        build->refuse_shorter(
+                            known ? known->stat() : trace::index::SourceStat{});
                     trace::index::gzip::CheckpointIndexer::VisitorList visitors;
                     job.schema = &schema;
                     const auto file_config =
@@ -619,6 +642,9 @@ static coro::CoroTask<void> parse_and_write_worker(
                 ParsedBloomJob holder;
                 holder.identity = pf;
                 holder.agg_output = std::move(job.agg_output);
+                holder.schema = write_job.schema;
+                if (write_job.agg_fold)
+                    holder.agg_params = write_job.agg_fold->params_hash();
                 holder.result = result;
                 (*parsed_jobs_ptr)[idx] = std::move(holder);
                 (*results_ptr)[idx] = std::move(result);
@@ -705,8 +731,9 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
         }
         co_return;
     }
-    const auto refreshed = state->refresh ? writer_index->refresh()
-                                          : dstd::Expected<void, dstd::Error>{};
+    const auto refreshed = state->look != Look::First
+                               ? writer_index->refresh()
+                               : dstd::Expected<void, dstd::Error>{};
     auto taken = refreshed
                      ? writer_index->snapshot()
                      : dstd::Expected<trace::index::Snapshot, dstd::Error>(
@@ -735,6 +762,7 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
     admission->spill = budget != NO_BUDGET;
     admission->schema = state->schema;
     admission->force_rebuild = state->force_rebuild;
+    admission->look = state->look;
     admission->whole_members = state->whole_members;
     admission->walk_members = state->walk_members;
     auto* admission_ptr = admission.get();
@@ -870,7 +898,9 @@ static void finalize_batch_result(BatchWriteState* state,
 
     for (std::size_t i = 0; i < state->file_count; ++i) {
         auto& job_opt = (*state->parsed_jobs)[i];
-        if (job_opt && job_opt->agg_output) {
+        const auto& built = out->results[i];
+        const bool published = built.success && !built.was_skipped;
+        if (published && job_opt && job_opt->agg_output) {
             out->agg_outputs.push_back(std::move(*job_opt->agg_output));
         }
     }
@@ -934,9 +964,57 @@ static void add_metrics(IndexBuildBatchMetrics& into,
     into.max_spill_runs = std::max(into.max_spill_runs, from.max_spill_runs);
 }
 
+// Whether `live` holds all that the build of `job` was asked for.
+static dstd::Result<bool> covers_job(const BatchWriteState& state,
+                                     const trace::index::Snapshot& live,
+                                     const ParsedBloomJob& job) {
+    const auto file = live.file(job.identity.logical_path);
+    if (!file) return false;
+    // A build of one tier keeps the members it finds.
+    if (!state.tier_only && state.checkpoint_size != 0) {
+        const auto meta = trace::index::file_metadata(live, *file);
+        if (!meta) return meta.error();
+        if (!*meta || (*meta)->checkpoint_size != state.checkpoint_size)
+            return false;
+    }
+    ChunkTiers tiers;
+    tiers.schema = job.schema;
+    if (state.build_bloom) tiers.bloom_config = state.bloom_config;
+    tiers.aggregation = job.agg_params;
+    return can_append(live, *file, tiers);
+}
+
+// A conflict that is left is a success only when the live index holds what the
+// build was asked for.
+static dstd::Result<void> settle_conflicts(BatchWriteState& state) {
+    dstd::Optional<trace::index::Snapshot> live;
+    for (std::size_t i = 0; i < state.file_count; ++i) {
+        const auto& job = (*state.parsed_jobs)[i];
+        if (!job || !job->has_conflict) continue;
+        if (!live) {
+            auto index = trace::index::Index::open(
+                trace::index::normalize_index_root(state.index_path));
+            if (!index) return index.error();
+            auto fresh = index->refresh();
+            if (!fresh) return fresh.error();
+            auto taken = index->snapshot();
+            if (!taken) return taken.error();
+            live = std::move(*taken);
+        }
+        const auto covered = covers_job(state, *live, *job);
+        if (!covered.has_value()) return covered.error();
+        if (!*covered) continue;
+        auto& result = (*state.results)[i];
+        result.success = true;
+        result.was_skipped = true;
+        result.error_message.clear();
+    }
+    return {};
+}
+
 // Builds the files that another build changed meanwhile again, each time from
-// a new snapshot. The last look reads each file whole, and a whole build
-// replaces what it finds, so it meets no conflict.
+// a new snapshot. The last look reads each file whole, so only a longer index
+// of the file is a conflict then.
 static coro::CoroTask<void> build_conflicted(BatchWriteState* state) {
     constexpr int MAX_LOOKS = 3;
     dstd::Vector<std::size_t> at;
@@ -947,8 +1025,7 @@ static coro::CoroTask<void> build_conflicted(BatchWriteState* state) {
             "IndexBatch: another build changed {} of the files; building them "
             "again",
             at.size());
-        again->refresh = true;
-        again->force_rebuild = again->force_rebuild || look == MAX_LOOKS;
+        again->look = look == MAX_LOOKS ? Look::Last : Look::Again;
         co_await run_streaming_pipeline(again.get());
         for (std::size_t k = 0; k < at.size(); ++k) {
             (*state->results)[at[k]] = std::move((*again->results)[k]);
@@ -956,6 +1033,10 @@ static coro::CoroTask<void> build_conflicted(BatchWriteState* state) {
         }
         add_metrics(state->metrics, again->metrics);
     }
+    // Each result still holds its conflict, so a failed look changes none.
+    if (auto settled = settle_conflicts(*state); !settled)
+        DFTRACER_UTILS_LOG_WARN("IndexBatch: cannot read the live index: {}",
+                                settled.error().message());
 }
 
 static coro::CoroTask<IndexBuildBatchResult> run_single_batch(

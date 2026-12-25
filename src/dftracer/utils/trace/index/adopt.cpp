@@ -30,6 +30,8 @@ constexpr int ADOPT_ROUNDS = 4;
 struct ReplacedFile {
     ScopeKey scope;
     dstd::Vector<dstd::String> written;
+    /// The destination covers more of the file, so its copies stay.
+    bool keeps_own = false;
 };
 
 using ReplacedFiles = dstd::Vector<ReplacedFile>;
@@ -40,6 +42,7 @@ dstd::Expected<void, dstd::Error> pick_stale(
     void* context, dftracer::utils::store::Store& into,
     const dftracer::utils::store::Snapshot& fenced, FencedDrops& drops) {
     for (const ReplacedFile& file : *static_cast<ReplacedFiles*>(context)) {
+        if (file.keeps_own) continue;
         auto held = held_copies(into, fenced, file.scope);
         if (!held) return dstd::Unexpected<dstd::Error>(held.error());
         for (const dftracer::utils::store::Namespace& ns : *held) {
@@ -51,9 +54,44 @@ dstd::Expected<void, dstd::Error> pick_stale(
     return {};
 }
 
+/// Whether `into` covers more of the file `path` than `from` does.
+bool keeps_longer(const Snapshot& from, const Snapshot& into,
+                  dstd::StringView path) {
+    const auto own = from.file(path);
+    const auto live = into.file(path);
+    return own && live && is_older_part(path, own->stat(), live->stat());
+}
+
+/// Whether the index-wide aggregation records of `into` stay as they are: it
+/// has files and no file of `from` wins, or the longer index of a file stays
+/// there and was aggregated with another config.
+dstd::Expected<bool, dstd::Error> keeps_meta(const Snapshot& from,
+                                             const Snapshot& into) {
+    using schemas::dft::agg::tier::read_config;
+    using Failure = dstd::Unexpected<dstd::Error>;
+    const auto files = from.files();
+    if (!files) return Failure(files.error());
+    if (files->empty()) {
+        const auto held = into.files();
+        if (!held) return Failure(held.error());
+        return !held->empty();
+    }
+    const auto is_kept = [&](const FileRef& file) {
+        return keeps_longer(from, into, file.path());
+    };
+    if (std::none_of(files->begin(), files->end(), is_kept)) return false;
+    if (std::all_of(files->begin(), files->end(), is_kept)) return true;
+    const auto theirs = read_config(from);
+    if (!theirs) return Failure(theirs.error());
+    const auto own = read_config(into);
+    if (!own) return Failure(own.error());
+    return *theirs && *own && (*theirs)->params_hash != (*own)->params_hash;
+}
+
 /// Writes every scope of `from` that `into` holds with other content into
-/// `into`, in one record, and adds them to `settled`, which the move takes.
-/// Only reads `from`.
+/// `into`, in one record, and adds them to `settled`, which the move takes. A
+/// file of which `into` holds the longer index keeps the copies of `into`, and
+/// none that only `from` has. Only reads `from`.
 coro::CoroTask<dstd::Expected<void, dstd::Error>> copy_clashes(
     const Index& from, const Index& into, dstd::Vector<ScopeCopy>& settled) {
     using Failure = dstd::Unexpected<dstd::Error>;
@@ -72,6 +110,8 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> copy_clashes(
     auto clashes = dftracer::utils::store::internal::clashing_scopes(
         *taken, *seen, settled);
     if (!clashes) co_return Failure(clashes.error());
+    const Snapshot theirs = IndexAccess::make_snapshot(*taken);
+    const Snapshot own = IndexAccess::make_snapshot(*seen);
 
     const dstd::String members = ext_spec(store::IndexExtension::Members).name;
     // Each replaced file and its place in `files`.
@@ -87,8 +127,9 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> copy_clashes(
         if (!held) co_return Failure(held.error());
         ReplacedFile& file = files[at];
         file.scope = scope;
+        file.keeps_own = keeps_longer(theirs, own, scope.paths[0]);
         for (const dftracer::utils::store::Namespace& ns : *held) {
-            copies.push_back({ns.spec, scope, false});
+            copies.push_back({ns.spec, scope, false, nullptr, file.keeps_own});
             file.written.push_back(ns.spec.name);
         }
     }
@@ -103,6 +144,7 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> copy_clashes(
                 written.end())
                 continue;
             written.push_back(clash.spec.name);
+            clash.keeps_own = files[file->second].keeps_own;
         }
         // An extension stands for its whole file, as a build of it does.
         clash.keeps_keys = clash.keeps_keys && !indexed;
@@ -112,15 +154,60 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> copy_clashes(
 
     // Bounds of another aggregation config are replaced, else both are kept.
     using schemas::dft::agg::tier::TIME_BOUNDS_NAME;
-    auto joined = schemas::dft::agg::tier::joined_time_bounds(
-        IndexAccess::make_snapshot(*taken), IndexAccess::make_snapshot(*seen));
+    const auto is_kept = keeps_meta(theirs, own);
+    if (!is_kept.has_value()) co_return Failure(is_kept.error());
+    auto joined = schemas::dft::agg::tier::joined_time_bounds(theirs, own);
     if (!joined) co_return Failure(joined.error());
     dstd::Vector<ScopeRow> bounds;
-    if (*joined) {
+    const auto meta_copy = [&](dstd::StringView name) {
+        const dstd::String space = agg_meta_spec(name).name;
+        return std::find_if(
+            copies.begin(), copies.end(),
+            [&](const ScopeCopy& one) { return one.spec.name == space; });
+    };
+    const auto config = meta_copy(schemas::dft::agg::tier::CONFIG_NAME);
+    const auto held_config =
+        agg_meta(theirs, schemas::dft::agg::tier::CONFIG_NAME);
+    if (!held_config) co_return Failure(held_config.error());
+    // The bounds count buckets of the config, so the two go together. A config
+    // that the shard dropped never replaces one.
+    if (*is_kept || (config != copies.end() && !*held_config)) {
+        for (const dstd::StringView name :
+             schemas::dft::agg::tier::META_NAMES) {
+            const auto held = agg_meta(theirs, name);
+            if (!held) co_return Failure(held.error());
+            const auto copy = meta_copy(name);
+            if (copy != copies.end()) {
+                copy->keeps_own = true;
+            } else if (*held) {
+                // `into` lacks it, and the move would make it live.
+                copies.push_back({agg_meta_spec(name), ScopeKey::root(), false,
+                                  nullptr, true});
+            }
+        }
+    } else if (*joined) {
         bounds.push_back({agg_meta_key(TIME_BOUNDS_NAME), std::move(**joined)});
-        const dstd::String name = agg_meta_spec(TIME_BOUNDS_NAME).name;
-        for (ScopeCopy& copy : copies)
-            if (copy.spec.name == name) copy.rows = &bounds;
+        const auto copy = meta_copy(TIME_BOUNDS_NAME);
+        if (copy != copies.end()) copy->rows = &bounds;
+    } else {
+        // One side has no bounds, or the shard brings another config.
+        using schemas::dft::agg::tier::read_config;
+        const auto brought = read_config(theirs);
+        if (!brought) co_return Failure(brought.error());
+        const auto live = read_config(own);
+        if (!live) co_return Failure(live.error());
+        const bool is_same = *brought && *live &&
+                             (*brought)->params_hash == (*live)->params_hash;
+        const auto held = agg_meta(theirs, TIME_BOUNDS_NAME);
+        if (!held) co_return Failure(held.error());
+        const auto copy = meta_copy(TIME_BOUNDS_NAME);
+        if (is_same && !*held && copy != copies.end()) {
+            copy->keeps_own = true;
+        } else if (*brought && !is_same && copy == copies.end()) {
+            // The shard never wrote bounds, so its copy is a drop.
+            copies.push_back({agg_meta_spec(TIME_BOUNDS_NAME), ScopeKey::root(),
+                              false, nullptr, false});
+        }
     }
 
     DropRun stale;

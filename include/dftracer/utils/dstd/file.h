@@ -188,6 +188,10 @@ class File {
     /// another open file holds it. The lock goes with @ref unlock or close.
     Expected<bool, Error> try_lock() const;
 
+    /// Takes the advisory lock (flock) for shared use without waiting. False
+    /// when another open file holds it with @ref lock or @ref try_lock.
+    Expected<bool, Error> try_lock_shared() const;
+
     /// Takes the exclusive advisory lock (flock), waiting while another open
     /// file holds it. The lock goes with @ref unlock or close.
     Expected<void, Error> lock() const;

@@ -477,10 +477,34 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::prepare(
     co_return dstd::Expected<void, dstd::Error>{};
 }
 
+bool is_older_part(dstd::PathView path, const SourceStat& own,
+                   const SourceStat& live) {
+    if (live.size <= own.size) return false;
+    const auto file = dstd::File::open(path, {});
+    if (!file) return false;
+    // A file that was cut or replaced is no longer what the copy describes.
+    const auto size = file->size();
+    return size.has_value() && *size >= live.size &&
+           fileio::calculate_file_hash(*file, own.size) == own.hash &&
+           fileio::calculate_file_hash(*file, live.size) == live.hash;
+}
+
+bool FileBuild::Impl::is_shorter_than_live(
+    const dftracer::utils::store::Snapshot& fenced) const {
+    if (!seen_stat) return false;
+    const auto live = fenced.copy_info(read_ns(Ext::Members), scope);
+    if (!copy_exists(live.state) || live.sources.empty()) return false;
+    return !same_stat(live.sources[0], *seen_stat) &&
+           is_older_part(scope.paths[0], sources[0], live.sources[0]);
+}
+
 dstd::Expected<void, dstd::Error> FileBuild::Impl::resolve_drops(
     void* context, const dftracer::utils::store::Snapshot& fenced,
     dstd::Vector<dftracer::utils::store::OwnedPublish>& more) {
     Impl& build = *static_cast<Impl*>(context);
+    if (build.is_shorter_than_live(fenced))
+        return dstd::Unexpected<dstd::Error>(
+            dftracer::utils::store::internal::conflict_error());
     if (build.drop_unwritten) {
         auto held = held_copies(build.store, fenced, build.scope);
         if (!held) return dstd::Unexpected<dstd::Error>(held.error());
@@ -565,6 +589,8 @@ FileBuild::Impl::commit_group_task(dstd::Vector<dstd::SharedPtr<Impl>> group) {
         if (errors[i]) continue;
         const bool drops =
             group[i]->drop_unwritten || !group[i]->cleared.empty();
+        // A build of one tier drops nothing, but may be the shorter one too.
+        const bool resolves = drops || group[i]->seen_stat.has_value();
         if (begin[i] == begin[i + 1] && !drops) continue;
         dftracer::utils::store::internal::PublishGroup part;
         part.targets = dstd::Span<const dftracer::utils::store::OwnedPublish>(
@@ -572,7 +598,7 @@ FileBuild::Impl::commit_group_task(dstd::Vector<dstd::SharedPtr<Impl>> group) {
         part.expects =
             dstd::Span<const dftracer::utils::store::internal::ScopeExpect>(
                 expects[i].data(), expects[i].size());
-        if (drops) {
+        if (resolves) {
             part.resolve = &FileBuild::Impl::resolve_drops;
             part.context = group[i].get();
             // A file with no members was never indexed, so it has no copies.
@@ -619,6 +645,10 @@ void FileBuild::keep_older_copies(const Snapshot& base) {
     keep_older_copies();
     if (const auto* held = IndexAccess::store_snapshot(base))
         impl_->base = *held;
+}
+
+void FileBuild::refuse_shorter(const SourceStat& seen) {
+    impl_->seen_stat = seen;
 }
 
 void FileBuild::clear(store::IndexExtension ext) {
@@ -890,7 +920,13 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> close_root(dstd::Path root) {
 }
 
 dstd::Expected<bool, dstd::Error> install_store_dir(dstd::PathView src,
-                                                    dstd::PathView dst) {
+                                                    dstd::PathView dst,
+                                                    bool in_shard_run) {
+    if (in_shard_run) {
+        auto made = dstd::fs::create_directory(dst.parent());
+        if (!made.has_value())
+            return dstd::Unexpected<dstd::Error>(made.error());
+    }
     return dftracer::utils::store::internal::install_dir(src, dst);
 }
 

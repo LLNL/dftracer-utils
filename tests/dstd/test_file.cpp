@@ -232,6 +232,18 @@ TEST_CASE("one open file holds the lock until it unlocks") {
     CHECK(a->try_lock().value());
 }
 
+TEST_CASE("shared holders of a lock keep an exclusive one out") {
+    dftu_utils_test::ScopedTestDir dir("dstd_file_shared_lock");
+    TwoHandles open(in(dir, ".lock"), dstd::Access::ReadWrite);
+    auto& [a, b] = open;
+    CHECK(a->try_lock_shared().value());
+    CHECK(b->try_lock_shared().value());
+    CHECK_FALSE(b->try_lock().value());
+    REQUIRE(a->unlock());
+    CHECK(b->try_lock().value());
+    CHECK_FALSE(a->try_lock_shared().value());
+}
+
 TEST_CASE("bypass caching opens or reports Unsupported") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_bypass");
     const auto path = in(dir, "a.bin");

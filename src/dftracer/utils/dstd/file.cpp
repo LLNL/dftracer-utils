@@ -508,14 +508,26 @@ Expected<void, Error> File::punch_hole(std::uint64_t offset,
 #endif
 }
 
-Expected<bool, Error> File::try_lock() const {
+namespace {
+
+Expected<bool, Error> try_flock(NativeHandle handle, int mode) {
     int rc = -1;
     do {
-        rc = ::flock(handle_, LOCK_EX | LOCK_NB);
+        rc = ::flock(handle, mode | LOCK_NB);
     } while (rc != 0 && errno == EINTR);
     if (rc == 0) return true;
     if (errno == EWOULDBLOCK) return false;
     return Unexpected(internal::errno_error(errno, "flock"));
+}
+
+}  // namespace
+
+Expected<bool, Error> File::try_lock() const {
+    return try_flock(handle_, LOCK_EX);
+}
+
+Expected<bool, Error> File::try_lock_shared() const {
+    return try_flock(handle_, LOCK_SH);
 }
 
 Expected<void, Error> File::lock() const {

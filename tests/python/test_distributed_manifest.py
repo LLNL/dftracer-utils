@@ -7,6 +7,8 @@ correctness vs a serial single-node build.
 
 import contextlib
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -332,6 +334,15 @@ class TestMergeIntoFilledRoot:
                 distributed_index(files=files, index_dir=index_path, aggregation_config=config)
             self._check(env, files, index_path, coarse)
 
+    def test_a_weaker_config_keeps_the_stored_one(self):
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2])
+            index_path = os.path.join(env.temp_dir, ".dftindex")
+            weaker = AggregationConfig(time_interval_ms=5000, compute_percentiles=False)
+            for paths, config in ((files[:1], AGG_CFG), (files, weaker)):
+                distributed_index(files=paths, index_dir=index_path, aggregation_config=config)
+            self._check(env, files, index_path)
+
     def test_new_files_join_an_index_that_a_query_built(self):
         with Environment(lines=60) as env:
             files = self._files(env, [1, 2, 3])
@@ -514,6 +525,22 @@ class TestFailedMerge:
             assert _missing(files, root).needs_work == [files[1]]
 
 
+@contextlib.contextmanager
+def _time_limit(seconds):
+    """Fail the test when its body runs longer, such as in a wait with no end."""
+
+    def stop(signum, frame):
+        pytest.fail(f"still running after {seconds} s")
+
+    before = signal.signal(signal.SIGALRM, stop)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
 def _files_of(files, *names):
     """Whether a build of ``files`` holds one of ``names``."""
     return any(os.path.basename(f) in names for f in files)
@@ -570,6 +597,187 @@ class TestOneCallOwnsItsShards:
             assert sum(again["per_worker"]) == 1
             assert _shards_left(root) == (False, False)
             assert _missing(files, root).needs_work == files[:2]
+
+    def test_a_worker_that_is_killed_does_not_stop_the_call(self):
+        """The first worker dies with its store open. Another one builds its
+        shard again, in a folder of its own."""
+        from dask.distributed import Client, LocalCluster
+
+        with (
+            LocalCluster(
+                n_workers=2, threads_per_worker=1, dashboard_address=None, processes=True
+            ) as cluster,
+            Client(cluster) as client,
+            Environment(lines=60) as env,
+        ):
+            files = self._files(env, [1, 2])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            killed = os.path.join(env.temp_dir, "killed")
+
+            def kill_the_first():
+                from dftracer.utils.dask import _index
+
+                build = _index.build_index_batch
+
+                def build_and_die(*args, **kwargs):
+                    build(*args, **kwargs)
+                    try:
+                        os.close(os.open(killed, os.O_CREAT | os.O_EXCL))
+                    except FileExistsError:
+                        return
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                _index.build_index_batch = build_and_die
+
+            client.run(kill_the_first)
+            with _time_limit(60):
+                distributed_index(
+                    files=files, index_dir=root, client=client, aggregation_config=AGG_CFG
+                )
+            assert os.path.exists(killed)
+            assert _shards_left(root) == (False, False)
+            assert _missing(files, root).needs_work == []
+            assert _agg_event_count(files, root) == _serial_event_count(env, files)
+
+    def test_a_client_with_no_worker_left_raises(self, monkeypatch):
+        from dask.distributed import Client, LocalCluster
+
+        monkeypatch.setenv("DFTRACER_UTILS_DASK_WORKER_TIMEOUT", "2")
+        with (
+            LocalCluster(
+                n_workers=1, threads_per_worker=1, dashboard_address=None, processes=True
+            ) as cluster,
+            Client(cluster) as client,
+            Environment(lines=60) as env,
+        ):
+            files = self._files(env, [1])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            started = os.path.join(env.temp_dir, "started")
+
+            def never_end():
+                from dftracer.utils.dask import _index
+
+                def build(*args, **kwargs):
+                    open(started, "w").close()
+                    time.sleep(600)
+
+                _index.build_index_batch = build
+
+            def stop_the_worker():
+                while not os.path.exists(started):
+                    time.sleep(0.05)
+                cluster.sync(cluster.workers[0].close, timeout=1)
+
+            client.run(never_end)
+            stopper = threading.Thread(target=stop_the_worker)
+            stopper.start()
+            with _time_limit(60), pytest.raises(TimeoutError, match="no Dask worker"):
+                distributed_index(
+                    files=files, index_dir=root, client=client, aggregation_config=AGG_CFG
+                )
+            stopper.join()
+            # A lost worker may still write there, so the next call removes it.
+            assert len(os.listdir(os.path.join(root, "shards"))) == 1
+            assert consolidate_shard_set(root, []) == 0
+            assert _shards_left(root) == (False, False)
+
+    def test_a_worker_that_is_lost_after_its_task_ended_raises(self, monkeypatch):
+        """The result goes with the worker, and no other worker can make it again."""
+        from dask.distributed import Client, Future, LocalCluster, wait
+
+        monkeypatch.setenv("DFTRACER_UTILS_DASK_WORKER_TIMEOUT", "2")
+        with (
+            LocalCluster(
+                n_workers=1, threads_per_worker=1, dashboard_address=None, processes=True
+            ) as cluster,
+            Client(cluster) as client,
+            Environment(lines=60) as env,
+        ):
+            lost = []
+
+            def lose_the_worker(futures):
+                if not lost:
+                    wait(futures)
+                    lost.append(cluster.sync(cluster.workers[0].close, timeout=1))
+
+            result, gather = Future.result, Client.gather
+
+            def lose_and_result(future, *args, **kwargs):
+                lose_the_worker([future])
+                return result(future, *args, **kwargs)
+
+            def lose_and_gather(owner, futures, *args, **kwargs):
+                lose_the_worker(futures)
+                return gather(owner, futures, *args, **kwargs)
+
+            root = os.path.join(env.temp_dir, ".dftindex")
+            with monkeypatch.context() as patch:
+                patch.setattr(Future, "result", lose_and_result)
+                patch.setattr(Client, "gather", lose_and_gather)
+                with _time_limit(40), pytest.raises(TimeoutError, match="no Dask worker"):
+                    distributed_index(files=self._files(env, [1]), index_dir=root, client=client)
+            assert lost
+            assert consolidate_shard_set(root, []) == 0
+            assert _shards_left(root) == (False, False)
+
+    def test_only_the_caller_of_an_inline_build_knows_that_no_task_writes(self, monkeypatch):
+        """A task that raises a TimeoutError of its own ended as any other one."""
+        from dask.distributed import Client, LocalCluster
+
+        from dftracer.utils.dask import _index
+
+        discard = _index.discard_shard_run
+        ended = []
+
+        def discard_run(root, run_dir, writers_ended):
+            ended.append(writers_ended)
+            discard(root, run_dir, writers_ended)
+
+        def fail(*args, **kwargs):
+            raise TimeoutError("mine")
+
+        monkeypatch.setattr(_index, "discard_shard_run", discard_run)
+        monkeypatch.setattr(_index, "build_index_batch", fail)
+        with (
+            LocalCluster(
+                n_workers=1, threads_per_worker=1, dashboard_address=None, processes=False
+            ) as cluster,
+            Client(cluster) as client,
+            Environment(lines=60) as env,
+        ):
+            files = self._files(env, [1])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            for given in (None, client):
+                with _time_limit(40), pytest.raises(TimeoutError, match="mine"):
+                    distributed_index(files=files, index_dir=root, client=given)
+                assert _shards_left(root) == (False, False)
+            assert ended == [True, False]
+
+    def test_the_lock_of_the_call_is_closed_before_its_folder_goes(self, monkeypatch):
+        """NFS keeps the name of an open file, so the folder would stay."""
+        from dftracer.utils.dask import _index
+
+        held = []
+        start, discard = _index._start_shard_run, _index._discard_run
+
+        def start_run(root):
+            run_dir, lock = start(root)
+            held.append((lock, os.fstat(lock).st_ino))
+            return run_dir, lock
+
+        def discard_run(root, run_dir):
+            lock, inode = held.pop()
+            with contextlib.suppress(OSError):
+                assert os.fstat(lock).st_ino != inode
+            discard(root, run_dir)
+
+        monkeypatch.setattr(_index, "_start_shard_run", start_run)
+        monkeypatch.setattr(_index, "_discard_run", discard_run)
+        with Environment(lines=60) as env:
+            root = os.path.join(env.temp_dir, ".dftindex")
+            distributed_index(files=self._files(env, [1]), index_dir=root)
+            assert held == []
+            assert _shards_left(root) == (False, False)
 
     def test_a_client_that_is_not_the_default_one(self):
         from dask.distributed import Client, LocalCluster
@@ -690,6 +898,87 @@ distributed_index(files=sys.argv[2:], index_dir=sys.argv[1], aggregation_config=
             time.sleep(1.2)
             assert _missing(files, root).needs_work == []
             assert _agg_event_count(files, root) == _serial_event_count(env, files)
+
+    def test_the_next_call_removes_the_run_of_a_killed_call(self):
+        other = """
+import sys
+from dftracer.utils.dask import _index, distributed_index
+
+build = _index.build_index_batch
+
+def build_and_hold(*args, **kwargs):
+    build(*args, **kwargs)
+    print("built", flush=True)
+    sys.stdin.readline()
+
+_index.build_index_batch = build_and_hold
+distributed_index(files=sys.argv[2:], index_dir=sys.argv[1])
+"""
+        with Environment(lines=60) as env:
+            files = self._files(env, [1, 2, 3])
+            root = os.path.join(env.temp_dir, ".dftindex")
+            shards = os.path.join(root, "shards")
+
+            def build(paths):
+                distributed_index(files=paths, index_dir=root, aggregation_config=AGG_CFG)
+
+            with subprocess.Popen(
+                [sys.executable, "-c", other, root, files[0]],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as child:
+                assert child.stdout is not None
+                assert child.stdout.readline() == "built\n"
+                left = os.listdir(shards)
+                assert len(left) == 1
+                build(files[1:2])
+                assert os.listdir(shards) == left
+                child.kill()
+            build(files[1:])
+            assert _shards_left(root) == (False, False)
+            build(files)
+            assert _missing(files, root).needs_work == []
+
+    def test_a_task_that_starts_after_its_run_is_gone_fails(self):
+        from dftracer.utils.dask import _index
+
+        with Environment(lines=60) as env:
+            files = self._files(env, [1])
+            run = os.path.join(env.temp_dir, ".dftindex", "shards", "run-gone")
+            with pytest.raises(Exception, match="run-gone"):
+                _index._build_index_task(
+                    files, "worker_0", os.path.join(run, "0"), 1 << 20, None, False, 1, run_dir=run
+                )
+            assert not os.path.exists(run)
+
+    def test_a_task_does_not_make_the_folder_of_its_run_again(self, monkeypatch):
+        from dftracer.utils.dask import _index
+
+        hold = _index._hold_shard_run
+
+        def hold_and_lose(run_dir):
+            lock = hold(run_dir)
+            shutil.rmtree(run_dir)
+            return lock
+
+        monkeypatch.setattr(_index, "_hold_shard_run", hold_and_lose)
+        with Environment(lines=60) as env:
+            root = os.path.join(env.temp_dir, ".dftindex")
+            run, lock = _index._start_shard_run(root)
+            os.close(lock)
+            with pytest.raises(FileNotFoundError):
+                _index._build_index_task(
+                    self._files(env, [1]),
+                    "worker_0",
+                    os.path.join(run, "0"),
+                    1 << 20,
+                    None,
+                    False,
+                    1,
+                    run_dir=run,
+                )
+            assert not os.path.exists(run)
 
     def test_a_pending_merge_needs_no_input_file(self, monkeypatch):
         with Environment(lines=60) as env:

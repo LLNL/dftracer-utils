@@ -166,12 +166,6 @@ dstd::Error stale_root_error(dstd::PathView dir) {
             dir.str()));
 }
 
-dstd::Error conflict_error() {
-    return dstd::Error(PublishErrc::Conflict,
-                       "store: a scope changed after it was read, so its "
-                       "group was not published");
-}
-
 std::atomic<std::uint64_t> g_fence_holds{0};
 std::atomic<std::uint64_t> g_fence_ns{0};
 std::atomic<std::uint64_t> g_fence_max_ns{0};
@@ -1070,6 +1064,8 @@ constexpr dstd::StringView REMOVAL_CLAIM = ".claim";
 constexpr dstd::StringView REMOVAL_TREE = "tree";
 /// The tag of a removal container's name, before its random suffix.
 constexpr dstd::StringView REMOVAL_TAG = ".removed.";
+/// The tag of the name that it has before its claim is held.
+constexpr dstd::StringView STAGE_TAG = ".stage.";
 /// The length of the random suffix of a container's name.
 constexpr std::size_t CONTAINER_SUFFIX_CHARS = 6;
 
@@ -3354,7 +3350,7 @@ struct Store::State::GroupChange final : Store::State::Change {
                     break;
                 }
                 if (*seen != expect.seen.words) {
-                    refused = conflict_error();
+                    refused = internal::conflict_error();
                     break;
                 }
             }
@@ -3948,7 +3944,8 @@ Store::State::copy_scopes_task(dstd::SharedPtr<State> self, Snapshot from,
         auto handle = store.ns(copy.spec);
         if (!handle) co_return Failure(handle.error());
         handles.push_back(*handle);
-        copies.push_back(source.copy_info(copy.spec, copy.scope));
+        const engine::Snapshot& content = copy.keeps_own ? old : source;
+        copies.push_back(content.copy_info(copy.spec, copy.scope));
         const CopyInfo& info = copies.back();
         auto mark = old.scope_mark(copy.spec, copy.scope);
         if (!mark) co_return Failure(mark.error());
@@ -3986,7 +3983,7 @@ Store::State::copy_scopes_task(dstd::SharedPtr<State> self, Snapshot from,
                     if (!kept) co_return kept;
                 }
                 auto staged = co_await stage_rows(
-                    self, source, copy.spec, *handle, copy.scope, build, true);
+                    self, content, copy.spec, *handle, copy.scope, build, true);
                 if (!staged) co_return staged;
                 break;
         }
@@ -4661,6 +4658,24 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
                               "moved">(name, from_key.str())));
             }
         }
+        if (retire_source) {
+            // An adopt that ended early left links to some of the files here,
+            // and the source still has them all.
+            auto dropped =
+                engine::drop_shared_links(from->dir, into->dir, *names);
+            if (!dropped.has_value()) {
+                return dstd::Unexpected<dstd::Error>(
+                    dstd::Error::from_format<"store: cannot unlink a data file "
+                                             "of {} from {}: {}">(
+                        dstd::Condition::Io, from_key.str(), key.str(),
+                        dropped.error().message()));
+            }
+            if (*dropped != 0) {
+                auto counted = count_change(from_first ? second : first);
+                if (!counted)
+                    return dstd::Unexpected<dstd::Error>(counted.error());
+            }
+        }
         // A name in both roots is refused before the views read either.
         if (auto shared = engine::refuse_shared_names(
                 from_key.view(), into->dir, key.view(), *names);
@@ -4720,7 +4735,8 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
         }
         dstd::Vector<dstd::String> moved_names;
         moved = engine::move_data_files(from->dir, from_key.view(), into->dir,
-                                        key.view(), *names, &moved_names);
+                                        key.view(), *names, &moved_names,
+                                        retire_source);
         fence_probe(internal::FencePoint::AdoptMoved);
         // All or nothing: on a failure the files that moved go back, still
         // under both fences, so neither root shows half of the source.
@@ -4810,6 +4826,12 @@ internal::StoreAccess::publish_groups(Store& store,
         work[i].known_scope = groups[i].known_scope;
     }
     return Store::State::publish_groups_task(store.state_, std::move(work));
+}
+
+dstd::Error internal::conflict_error() {
+    return dstd::Error(PublishErrc::Conflict,
+                       "store: a scope changed after it was read, so its "
+                       "group was not published");
 }
 
 bool internal::is_conflict(const dstd::Error& error) {
@@ -5423,7 +5445,8 @@ dstd::Expected<RemovalBox, dstd::Error> make_removal_box(
     const dstd::Dir& parent, dstd::StringView tree_name) {
     constexpr int ATTEMPTS = 8;
     for (int attempt = 0; attempt < ATTEMPTS; ++attempt) {
-        auto stage = parent.make_unique_dir(dstd::fmt<".{}.stage.">(tree_name));
+        auto stage =
+            parent.make_unique_dir(dstd::fmt<".{}{}">(tree_name, STAGE_TAG));
         if (!stage) return dstd::Unexpected<dstd::Error>(stage.error());
         fence_probe(internal::FencePoint::RemovalStaged);
         RemovalBox box;
@@ -5481,18 +5504,20 @@ dstd::Expected<RemovalBox, dstd::Error> make_removal_box(
             tree_name)));
 }
 
-/// True when `name` is the stage name of a removal container of the tree
-/// `tree`.
-bool stage_of(dstd::StringView name, dstd::StringView tree) {
-    const dstd::String prefix = dstd::fmt<".{}.stage.">(tree);
-    if (name.size() != prefix.size() + CONTAINER_SUFFIX_CHARS ||
-        !name.starts_with(prefix)) {
-        return false;
+/// The tree of the container `name`, whose tag is `tag`, else nothing.
+dstd::Optional<dstd::StringView> tree_before(dstd::StringView name,
+                                             dstd::StringView tag) {
+    const std::size_t fixed = 1 + tag.size() + CONTAINER_SUFFIX_CHARS;
+    if (name.size() <= fixed || name.front() != '.') return dstd::nullopt;
+    const dstd::StringView suffix =
+        name.substr(name.size() - CONTAINER_SUFFIX_CHARS);
+    for (const char c : suffix) {
+        if (!dstd::is_ascii_alnum(c)) return dstd::nullopt;
     }
-    for (const char c : name.substr(prefix.size())) {
-        if (!dstd::is_ascii_alnum(c)) return false;
-    }
-    return true;
+    const std::size_t tag_at =
+        name.size() - CONTAINER_SUFFIX_CHARS - tag.size();
+    if (name.substr(tag_at, tag.size()) != tag) return dstd::nullopt;
+    return name.substr(1, tag_at - 1);
 }
 
 /// sweep_removed() at the end of a removal, which logs a failure: the
@@ -5503,19 +5528,21 @@ void sweep_after(dstd::PathView tree);
 
 dstd::Optional<dstd::StringView> internal::removed_tree_name(
     dstd::StringView name) {
-    const std::size_t fixed = 1 + REMOVAL_TAG.size() + CONTAINER_SUFFIX_CHARS;
-    if (name.size() <= fixed || name.front() != '.') return dstd::nullopt;
-    const dstd::StringView suffix =
-        name.substr(name.size() - CONTAINER_SUFFIX_CHARS);
-    for (const char c : suffix) {
-        if (!dstd::is_ascii_alnum(c)) return dstd::nullopt;
-    }
-    const std::size_t tag_at =
-        name.size() - CONTAINER_SUFFIX_CHARS - REMOVAL_TAG.size();
-    if (name.substr(tag_at, REMOVAL_TAG.size()) != REMOVAL_TAG) {
-        return dstd::nullopt;
-    }
-    return name.substr(1, tag_at - 1);
+    return tree_before(name, REMOVAL_TAG);
+}
+
+dstd::Optional<dstd::StringView> internal::container_tree_name(
+    dstd::StringView name) {
+    const auto removed = tree_before(name, REMOVAL_TAG);
+    return removed ? removed : tree_before(name, STAGE_TAG);
+}
+
+bool internal::is_store_file(dstd::StringView name) {
+    return name.ends_with(engine::DATA_FILE_SUFFIX) ||
+           name == engine::SUMMARY_FILE_NAME ||
+           (name.starts_with("id-") && name.ends_with(".mark")) ||
+           name.starts_with(detail::STORE_ID_FILE) || names_root_file(name) ||
+           name == REMOVAL_CLAIM;
 }
 
 dstd::Expected<bool, dstd::Error> internal::remove_container(
@@ -5578,11 +5605,9 @@ dstd::Expected<void, dstd::Error> internal::sweep_removed(dstd::PathView tree) {
     if (!listing) return dstd::Unexpected<dstd::Error>(listing.error());
     dstd::Vector<dstd::String> containers;
     for (const dstd::DirEntry& entry : *listing) {
-        const auto named = removed_tree_name(entry.name);
-        if ((named && *named == tree.filename()) ||
-            stage_of(entry.name, tree.filename())) {
+        const auto named = container_tree_name(entry.name);
+        if (named && *named == tree.filename())
             containers.emplace_back(entry.name);
-        }
     }
     dstd::Optional<dstd::Error> failed;
     for (const dstd::String& name : containers) {

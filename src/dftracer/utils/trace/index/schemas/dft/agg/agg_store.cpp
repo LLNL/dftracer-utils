@@ -10,14 +10,12 @@
 #include <dftracer/utils/trace/index/tables.h>
 
 #include <algorithm>
-#include <array>
 #include <utility>
 
 namespace dftracer::utils::trace::index::schemas::dft::agg::tier {
 
 namespace {
 
-constexpr dstd::StringView CONFIG_NAME = "config";
 constexpr std::size_t CONFIG_FIXED_BYTES = 37;
 constexpr char KEY_SEP = '\x1f';
 constexpr std::uint8_t FLAG_GROUP_BY_FILE = 1U << 0;
@@ -27,9 +25,6 @@ constexpr std::uint8_t FLAG_STATISTICS = 1U << 3;
 constexpr std::uint8_t FLAG_PERCENTILES = 1U << 4;
 // An earlier record has only the first bit and no settings after the flags.
 constexpr std::uint8_t FLAG_SETTINGS = 1U << 7;
-
-constexpr std::array<dstd::StringView, 2> META_NAMES = {CONFIG_NAME,
-                                                        TIME_BOUNDS_NAME};
 
 /// Publishes one index-wide record. Blocking, so a caller inside a coroutine
 /// does not have to await it.
@@ -53,6 +48,8 @@ dstd::Result<void> drop_meta(const Index& index, dstd::StringView name) {
     if (!ran) return ran.error();
     return dropped;
 }
+
+}  // namespace
 
 dstd::Optional<Config> decode_config(dstd::StringView value) {
     if (value.size() < CONFIG_FIXED_BYTES) return dstd::nullopt;
@@ -85,6 +82,8 @@ dstd::Optional<Config> decode_config(dstd::StringView value) {
     }
     return c;
 }
+
+namespace {
 
 dstd::Optional<TimeBounds> decode_time_bounds(dstd::StringView value) {
     if (value.size() < 16) return dstd::nullopt;
@@ -159,7 +158,7 @@ dstd::Expected<bool, dstd::Error> has_config_record(const Snapshot& snapshot) {
     return value->has_value();
 }
 
-dstd::Result<void> write_config(const Index& index, const Config& config) {
+dstd::Result<dstd::String> encode_config(const Config& config) {
     for (const auto& key : config.extra_group_keys)
         if (key.empty() || key.find(KEY_SEP) != dstd::String::npos)
             return common::make_error<
@@ -184,7 +183,13 @@ dstd::Result<void> write_config(const Index& index, const Config& config) {
         if (i != 0) value.push_back(KEY_SEP);
         value.append(config.extra_group_keys[i]);
     }
-    return publish_meta(index, CONFIG_NAME, value);
+    return value;
+}
+
+dstd::Result<void> write_config(const Index& index, const Config& config) {
+    auto value = encode_config(config);
+    if (!value) return value.error();
+    return publish_meta(index, CONFIG_NAME, *value);
 }
 
 dstd::Expected<dstd::Optional<TimeBounds>, dstd::Error> read_time_bounds(

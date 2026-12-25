@@ -12,6 +12,7 @@
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/transaction.h>
+#include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/store/layout.h>
@@ -131,6 +132,37 @@ TEST_CASE("the loser of a cold install builds its files into the winner") {
     }
 }
 #endif
+
+TEST_CASE("a staged build of a shard does not make its ended run again") {
+    dftu_utils_test::TestEnvironment env;
+    REQUIRE(env.is_valid());
+    const auto traces = create_traces(env, env.dir() / "traces");
+    const dstd::Path run_dir =
+        trace::index::shards_dir(env.dir() / ".dftindex") / "run-gone";
+    trace::index::build::ResolveAndBuildInput input;
+    input.files.emplace_back(traces[0]);
+    input.index_dir = run_dir / "0";
+    bool is_open = false;
+    SUBCASE("an ended run") {}
+    SUBCASE("an open run") {
+        is_open = true;
+        REQUIRE(dstd::fs::create_directories(run_dir).has_value());
+    }
+    input.in_shard_run = true;
+    ::setenv("DFTRACER_UTILS_INDEX_STAGE", "always", 1);
+    const auto built =
+        run(trace::index::build::resolve_and_build_index(std::move(input)));
+    ::unsetenv("DFTRACER_UTILS_INDEX_STAGE");
+    CHECK(built.has_value() == is_open);
+    CHECK(dstd::fs::exists(run_dir).value() == is_open);
+    const auto opened = trace::index::Index::open(
+        trace::internal::determine_index_path(traces[0], run_dir / "0"));
+    REQUIRE(opened.has_value());
+    const auto snapshot = opened->snapshot();
+    REQUIRE(snapshot.has_value());
+    CHECK(snapshot->file(fileio::get_logical_path(traces[0])).has_value() ==
+          is_open);
+}
 
 TEST_CASE(
     "a remove drops a copy another process published after the last "

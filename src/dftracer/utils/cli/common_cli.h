@@ -62,6 +62,8 @@ struct CliSchema {
     virtual void register_on(ArgParser& p) = 0;
     virtual dstd::Result<void> after_parse() { return {}; }
     virtual bool validate() { return true; }
+    /// Ends the peers of a process that stops before its tool runs.
+    virtual void abort_run() const {}
 };
 
 // Register/apply the shared --log-level flag on any parser. A CLI flag
@@ -135,6 +137,11 @@ class ArgParse {
         return dstd::nullopt;
     }
 
+    /// Ends the other ranks of the run, which wait for this one.
+    void abort_run() const {
+        for (const auto* s : schemas_) s->abort_run();
+    }
+
     template <typename... Schemas>
     void schema(Schemas&... args) {
         (schemas_.push_back(&args), ...);
@@ -198,16 +205,20 @@ int cli_main(int argc, char** argv, dstd::String name, dstd::String description,
     ArgParser program(std::move(name), DFTRACER_UTILS_PACKAGE_VERSION,
                       std::move(description));
     CliT cli(program);
-    if (auto code = setup_and_parse(cli, argc, argv)) return *code;
+    auto code = setup_and_parse(cli, argc, argv);
     // After the parse, so help and version never depend on a plugin, and only
     // for a tool that picks a reader.
-    if (cli.loads_plugins()) {
+    if (!code && cli.loads_plugins()) {
         if (auto loaded =
                 dftracer::utils::plugins::host::ensure_global_plugins();
             !loaded) {
             DFTRACER_UTILS_LOG_ERROR("Error: {}", loaded.error().format());
-            return 1;
+            code = 1;
         }
+    }
+    if (code) {
+        if (*code != 0) cli.abort_run();
+        return *code;
     }
     auto outcome = run(cli);
     if constexpr (std::is_same_v<decltype(outcome), int>) {
