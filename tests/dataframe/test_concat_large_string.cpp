@@ -569,6 +569,30 @@ TEST_SUITE("concat string and large_string") {
         CHECK(cells_of(joined) == Cells{"a", "bb", "ccc", dstd::nullopt});
     }
 
+    TEST_CASE("rows taken from a chunked large_string column keep its type") {
+        dstd::Vector<Series> parts;
+        parts.push_back(make_large_utf8({"a", "bb"}));
+        parts.push_back(make_large_utf8({"ccc", dstd::nullopt}));
+        const Series chunked =
+            dftu_utils_test::ok(dataframe::chunked_column(std::move(parts)));
+        REQUIRE(chunked.encoding() == Encoding::Chunked);
+        for (const bool rising : {false, true}) {
+            CAPTURE(rising);
+            const dstd::Vector<std::int64_t> rows =
+                rising ? dstd::Vector<std::int64_t>{0, 2, 3}
+                       : dstd::Vector<std::int64_t>{3, 2, 0};
+            const Series taken{
+                dftu_series_take(chunked.handle(), rows.data(),
+                                 static_cast<std::int64_t>(rows.size()))};
+            REQUIRE(taken.valid());
+            CHECK(taken.type() == TypeId::LargeString);
+            CHECK(taken.materialize().type() == TypeId::LargeString);
+            CHECK(cells_of(taken) == (rising
+                                          ? Cells{"a", "ccc", dstd::nullopt}
+                                          : Cells{dstd::nullopt, "ccc", "a"}));
+        }
+    }
+
     TEST_CASE("one part is the column itself, not joined") {
         dstd::Vector<Series> parts;
         parts.push_back(make_large_utf8({"a", "b"}));

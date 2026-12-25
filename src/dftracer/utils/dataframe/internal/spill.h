@@ -64,6 +64,11 @@ std::size_t child_index_bytes(const Series& c);
 /// Buffers for gathering consecutive rows of a decoded run column.
 std::size_t range_gather_bytes(const Series& c, std::int64_t first,
                                std::int64_t count);
+/// What making the rows [first, first + count) of the nested column `c`, which
+/// is not chunked, FLAT allocates. A selection counts the rows that it picks,
+/// in any order and as often as it picks them.
+std::size_t nested_gather_bytes(const Series& c, std::int64_t first,
+                                std::int64_t count);
 /// Child indexes built for one missing row of a fixed-size list or struct.
 std::size_t null_child_index_bytes(const dftu_series& h);
 /// An upper bound on the encoded length of one row key.

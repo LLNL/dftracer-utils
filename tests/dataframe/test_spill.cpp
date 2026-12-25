@@ -4,8 +4,11 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -252,6 +255,83 @@ TEST_SUITE("spill") {
         CHECK(full >=
               empty + CHILDREN * (sizeof(std::int64_t) + sizeof(std::int64_t)));
         CHECK(spill::range_gather_bytes(list, 2, 1) == empty);
+    }
+
+    TEST_CASE("a gather of picked nested rows counts all that it makes") {
+        // `made` is what the gather allocates beside its result.
+        const auto covers = [](const Series& base,
+                               dstd::Span<const std::int64_t> picks,
+                               std::size_t made) {
+            const Series picked = select_rows(base, picks);
+            const Series flat = picked.materialize();
+            REQUIRE(flat.valid());
+            CHECK(spill::nested_gather_bytes(picked, 0, picked.length()) >=
+                  held_bytes(flat) + made);
+        };
+        constexpr std::size_t INDEX = sizeof(std::int64_t);
+        constexpr std::size_t ROWS = 4096;
+        dstd::Vector<std::int64_t> missing(ROWS, -1);
+        const dstd::Vector<dstd::Vector<std::int64_t>> cells{
+            dstd::Vector<std::int64_t>(256, 7)};
+        const Series fixed = test_types::make_fixed_size_list_i64(cells);
+        covers(fixed, missing, ROWS * cells[0].size() * INDEX);
+        // One missing row gives every child of the others a validity bit.
+        dstd::Vector<std::int64_t> one_missing(ROWS, 0);
+        one_missing[1] = -1;
+        covers(fixed, one_missing, ROWS * cells[0].size() * INDEX);
+
+        constexpr std::size_t FIELDS = 20;
+        const std::int64_t value = 1;
+        dstd::Vector<dstd::SharedString> names;
+        dstd::Vector<Series> fields;
+        for (std::size_t f = 0; f < FIELDS; ++f) {
+            names.push_back(dstd::SharedString{dstd::fmt<"f{}">(f)});
+            fields.push_back(Series::flat_i64(&value, 1));
+        }
+        covers(Series::structs(dstd::Span<const dstd::SharedString>(
+                                   names.data(), names.size()),
+                               std::move(fields)),
+               missing, ROWS * INDEX);
+        const dstd::Vector<std::int32_t> offsets{0, 1};
+        covers(Series::list(offsets, Series::flat_i64(&value, 1)), missing,
+               ROWS * INDEX);
+        // A dictionary gathers four-byte codes, also over one-byte values.
+        const auto small_words = [](std::int64_t rows) {
+            const dstd::Vector<std::int32_t> codes(
+                static_cast<std::size_t>(rows), 0);
+            const std::int8_t word = 5;
+            Series words =
+                Series::flat(TypeId::Int32, codes.data(), rows, nullptr);
+            words.handle()->type = TypeId::Int8;
+            words.handle()->encoding = Encoding::Dictionary;
+            words.handle()->set_child(
+                adopt_series(Series::flat(TypeId::Int8, &word, 1).release()));
+            return words;
+        };
+        dstd::Vector<Series> words_of;
+        for (std::size_t f = 0; f < FIELDS; ++f)
+            words_of.push_back(small_words(1));
+        covers(Series::structs(dstd::Span<const dstd::SharedString>(
+                                   names.data(), names.size()),
+                               std::move(words_of)),
+               missing, 0);
+        const Series fixed_words = fixed.share();
+        fixed_words.handle()->set_child(adopt_series(
+            small_words(static_cast<std::int64_t>(cells[0].size())).release()));
+        covers(fixed_words, missing, ROWS * cells[0].size() * INDEX);
+
+        // Rows out of order join a chunked field whole first.
+        constexpr std::int64_t HALF = 50'000;
+        const dstd::Vector<std::int64_t> values(2 * HALF, 3);
+        dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+        for (int c = 0; c < 2; ++c)
+            chunks.push_back(
+                adopt_series(Series::flat_i64(values.data(), HALF).release()));
+        dstd::Vector<Series> chunked;
+        chunked.push_back(Series{make_chunked(std::move(chunks))});
+        const dstd::Vector<std::int64_t> back{HALF, 0};
+        covers(Series::structs({"x"}, std::move(chunked)), back,
+               values.size() * sizeof(std::int64_t));
     }
 
     TEST_CASE("a missing pivot cell builds every fixed list child index") {

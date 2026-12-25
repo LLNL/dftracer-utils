@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/disk_turns.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
@@ -8,8 +9,10 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dataframe/udf.h>
@@ -211,6 +214,18 @@ dstd::Optional<dstd::Vector<std::int64_t>> match_rows(std::int64_t n, Got got,
     return rows;
 }
 
+// Whether two Float64 cells are both null, both NaN or equal but for rounding,
+// which is measured against `least` when the number is smaller.
+bool same_double(const Series& a, std::int64_t r, const Series& b,
+                 std::int64_t q, double least) {
+    if (a.is_null(r) || b.is_null(q)) return a.is_null(r) && b.is_null(q);
+    const double x = a.data<double>()[r];
+    const double y = b.data<double>()[q];
+    if (!std::isfinite(x) || !std::isfinite(y))
+        return x == y || (std::isnan(x) && std::isnan(y));
+    return std::fabs(x - y) <= 1e-12 * std::max(least, std::fabs(y));
+}
+
 // The groups of `want` (keyed by its first column, Int64 or text) in `got`,
 // in any row order, with each Float64 equal to a few units in its last
 // place: a plan that spills adds its parts in another order.
@@ -245,12 +260,7 @@ bool same_to_rounding(const DataFrame& got, const DataFrame& want) {
             if (g.is_null(r) != w.is_null(q)) return false;
             if (g.is_null(r)) continue;
             if (g.type() == TypeId::Float64) {
-                const double a = g.data<double>()[r];
-                const double b = w.data<double>()[q];
-                if (std::isnan(a) != std::isnan(b)) return false;
-                if (!std::isnan(a) &&
-                    std::fabs(a - b) > 1e-12 * std::max(1.0, std::fabs(b)))
-                    return false;
+                if (!same_double(g, r, w, q, 1.0)) return false;
             } else if (g.type() == TypeId::Int64) {
                 if (g.data<std::int64_t>()[r] != w.data<std::int64_t>()[q])
                     return false;
@@ -264,6 +274,89 @@ bool same_to_rounding(const DataFrame& got, const DataFrame& want) {
         }
     }
     return true;
+}
+
+// The result of an eager group-by, and whether a hard cap refused it in memory,
+// so that it went through disk.
+struct Tight {
+    dstd::Result<DataFrame> result;
+    bool on_disk;
+};
+
+#if DFTRACER_UTILS_TEST_PROBES
+void allow_disk(bool allowed) { ops::group_by_probe().no_disk = !allowed; }
+#else
+void allow_disk(bool) {}
+#endif
+
+test_types::DiskTurns disk_turns;
+
+// `run` groups by computed keys, which only the probe keeps off the disk: a
+// build with no probes, such as Valgrind's, takes it at every refusal.
+template <class Run>
+Tight note_disk(Run run) {
+    const std::uint64_t before = ops::group_columns_runs();
+    dstd::Result<DataFrame> result = disk_turns.run([&](bool disk) {
+        allow_disk(disk);
+        dstd::Result<DataFrame> out = run();
+        allow_disk(true);
+        return out;
+    });
+    return {std::move(result), ops::group_columns_runs() != before};
+}
+
+// The room after `room` in a sweep up to `most` whose runs go through
+// `note_disk`. Under Valgrind each refused one takes disk, so the rooms double.
+std::size_t next_room(std::size_t room, std::size_t step, std::size_t most) {
+    if (SHRINK == 1) return room + step;
+    return std::min(2 * room + step, std::max(most, room + step));
+}
+
+Tight run_tight(const DataFrame& frame, dstd::Span<const dstd::String> keys,
+                dstd::Span<const GroupAgg> aggs) {
+    const std::uint64_t before = ops::group_columns_runs();
+    dstd::Result<DataFrame> result = disk_turns.run([&](bool disk) {
+        return disk ? frame.group_by(keys, aggs)
+                    : group_by_in_memory(frame, keys, aggs);
+    });
+    return {std::move(result), ops::group_columns_runs() != before};
+}
+
+Tight run_tight(const DataFrame& frame, dstd::StringView key,
+                dstd::Span<const GroupAgg> aggs) {
+    const dstd::String keys[] = {dstd::String(key)};
+    return run_tight(frame, keys, aggs);
+}
+
+// What the routes in memory gave. A result that went through disk has its
+// groups checked against `free`, in any order, and then counts as the refusal
+// of those routes. Read it when no cap is set.
+dstd::Result<DataFrame> in_memory(Tight tight, const DataFrame& free,
+                                  std::size_t keys = 1) {
+    if (!tight.on_disk || !tight.result) return std::move(tight.result);
+    dstd::Vector<dstd::String> by;
+    for (std::size_t k = 0; k < keys; ++k)
+        by.push_back(dstd::String(free.names[k].view()));
+    const DataFrame got = dftu_utils_test::ok(tight.result->sort_by_multi(by));
+    const DataFrame want = dftu_utils_test::ok(free.sort_by_multi(by));
+    REQUIRE(got.columns.size() == want.columns.size());
+    for (std::size_t c = 0; c < want.columns.size(); ++c) {
+        CAPTURE(c);
+        const Series a = got.columns[c].materialize();
+        const Series b = want.columns[c].materialize();
+        REQUIRE(a.type() == b.type());
+        REQUIRE(a.length() == b.length());
+        if (b.type() != TypeId::Float64) {
+            CHECK(same_bits(a, b));
+            continue;
+        }
+        std::int64_t far = 0;
+        for (std::int64_t r = 0; r < b.length(); ++r)
+            far += same_double(a, r, b, r, 0.0) ? 0 : 1;
+        CHECK(far == 0);
+    }
+    return dstd::Unexpected(dstd::Error::from_format<"it went through disk">(
+        dstd::Condition::OutOfMemory));
 }
 
 }  // namespace
@@ -1480,16 +1573,18 @@ TEST_CASE("integer means of many groups give way under a hard cap") {
     const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
-    for (std::size_t room = std::size_t{1} << 20;
-         room <= (std::size_t{256} << 20); room += std::size_t{4} << 20) {
-        if (folded == FOLDS_PAST) break;
+    const std::size_t step = std::size_t{4} << 20;
+    for (std::size_t room = (std::size_t{1} << 20) + first_step() * step;
+         room <= (std::size_t{256} << 20) && folded == 0;
+         room += SWEEPS * step) {
         CAPTURE(room);
         memory::Config capped;
         capped.hard_cap = base + room;
         capped.budget = capped.hard_cap;
         memory::configure(capped);
-        auto tight = frame.group_by("k", aggs);
+        Tight run = run_tight(frame, "k", aggs);
         memory::configure(memory::Config{});
+        auto tight = in_memory(std::move(run), *free);
         if (!tight) {
             CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
             ++refused;
@@ -1557,8 +1652,9 @@ TEST_CASE("a group by of many long text keys admits their copy first") {
                 capped.hard_cap = base + room;
                 capped.budget = capped.hard_cap;
                 memory::configure(capped);
-                auto tight = frame.group_by("k", aggs);
+                Tight run = run_tight(frame, "k", aggs);
                 memory::configure(memory::Config{});
+                auto tight = in_memory(std::move(run), *free);
                 if (!tight) {
                     CHECK(tight.error().condition() ==
                           dstd::Condition::OutOfMemory);
@@ -1626,8 +1722,9 @@ TEST_CASE("a group by whose groups come late admits a group a row") {
             capped.hard_cap = base + room;
             capped.budget = capped.hard_cap;
             memory::configure(capped);
-            auto tight = frame.group_by("k", aggs);
+            Tight run = run_tight(frame, "k", aggs);
             memory::configure(memory::Config{});
+            auto tight = in_memory(std::move(run), *free);
             if (!tight) {
                 CHECK(tight.error().condition() ==
                       dstd::Condition::OutOfMemory);
@@ -1691,8 +1788,9 @@ TEST_CASE("a group by of long text keys under a selection admits the gather") {
         capped.hard_cap = base + room;
         capped.budget = capped.hard_cap;
         memory::configure(capped);
-        auto tight = frame.group_by("k", aggs);
+        Tight run = run_tight(frame, "k", aggs);
         memory::configure(memory::Config{});
+        auto tight = in_memory(std::move(run), *free);
         if (!tight) {
             CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
             ++refused;
@@ -1774,8 +1872,9 @@ TEST_CASE("a group by of a large text dictionary admits each row's value") {
             capped.hard_cap = base + room;
             capped.budget = capped.hard_cap;
             memory::configure(capped);
-            auto tight = frame.group_by(by, aggs);
+            Tight run = run_tight(frame, by, aggs);
             memory::configure(memory::Config{});
+            auto tight = in_memory(std::move(run), *free);
             if (!tight) {
                 CHECK(tight.error().condition() ==
                       dstd::Condition::OutOfMemory);
@@ -1827,8 +1926,9 @@ void sweep_caps(const DataFrame& frame, dstd::Span<const GroupAgg> aggs,
         capped.hard_cap = base + room;
         capped.budget = capped.hard_cap;
         memory::configure(capped);
-        auto tight = frame.group_by("k", aggs);
+        Tight run = run_tight(frame, "k", aggs);
         memory::configure(memory::Config{});
+        auto tight = in_memory(std::move(run), want);
         if (!tight) {
             CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
             ++refused;
@@ -2110,8 +2210,9 @@ TEST_CASE("a large text dictionary next to another key admits each row") {
         capped.hard_cap = base + room;
         capped.budget = capped.hard_cap;
         memory::configure(capped);
-        auto tight = frame.group_by(by, aggs);
+        Tight run = run_tight(frame, by, aggs);
         memory::configure(memory::Config{});
+        auto tight = in_memory(std::move(run), *free, 2);
         if (!tight) {
             CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
             ++refused;
@@ -2171,8 +2272,9 @@ TEST_CASE("a text view key next to another key admits each row's text") {
         capped.hard_cap = base + room;
         capped.budget = capped.hard_cap;
         memory::configure(capped);
-        auto tight = frame.group_by(by, aggs);
+        Tight run = run_tight(frame, by, aggs);
         memory::configure(memory::Config{});
+        auto tight = in_memory(std::move(run), *free, 2);
         if (!tight) {
             CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
             ++refused;
@@ -2284,15 +2386,17 @@ TEST_CASE("a computed text value or key admits its text") {
             std::size_t folded = 0;
             for (std::size_t room = std::size_t{16} << 20;
                  room <= (std::size_t{2} << 30);
-                 room += std::size_t{64} << 20) {
+                 room = next_room(room, std::size_t{64} << 20,
+                                  std::size_t{2} << 30)) {
                 if (folded == FOLDS_PAST) break;
                 CAPTURE(room);
                 memory::Config capped;
                 capped.hard_cap = base + room;
                 capped.budget = capped.hard_cap;
                 memory::configure(capped);
-                auto tight = run();
+                Tight done = note_disk(run);
                 memory::configure(memory::Config{});
+                auto tight = in_memory(std::move(done), *free);
                 if (!tight) {
                     CHECK(tight.error().condition() ==
                           dstd::Condition::OutOfMemory);
@@ -2428,21 +2532,25 @@ void sweep_expr_caps(dstd::Span<const Expr> keys,
     constexpr std::size_t STEP = std::size_t{64} << 20;
     // The sweeps that miss the last step up to `most` go on to the next one.
     most += (sweeps - 1) * STEP;
-    auto free = group_agg_expr(keys, specs, inputs, names);
+    const auto run = [&] { return group_agg_expr(keys, specs, inputs, names); };
+    auto free = run();
     REQUIRE(free.has_value());
     memory::detail::trim(memory::detail::Mode::All);
     const std::size_t base = memory::detail::backed_total();
     std::size_t refused = 0;
     std::size_t folded = 0;
     for (std::size_t room = (std::size_t{16} << 20) + first * STEP;
-         room <= most && folded < folds; room += sweeps * STEP) {
+         room <= most && folded < folds;
+         room = sweeps == 1 ? next_room(room, STEP, most)
+                            : room + sweeps * STEP) {
         CAPTURE(room);
         memory::Config capped;
         capped.hard_cap = base + room;
         capped.budget = capped.hard_cap;
         memory::configure(capped);
-        auto tight = group_agg_expr(keys, specs, inputs, names);
+        Tight done = note_disk(run);
         memory::configure(memory::Config{});
+        auto tight = in_memory(std::move(done), *free, keys.size());
         if (!tight) {
             CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
             ++refused;
@@ -2720,20 +2828,82 @@ TEST_CASE("a computed op admits what each kernel makes") {
             "n")};
         sweep_expr_caps(keys, hits, inputs, names, std::size_t{3} << 30);
     }
-    SUBCASE("list sum of short integers") {
+    // The gather of a window of lists builds an index of eight bytes an
+    // element.
+    enum class Rows { Flat, Picked, Repeated, Chunked };
+    auto fold_lists = [&](Rows layout, const Expr& value) {
         constexpr std::int64_t ELEMS = 16384;
-        dstd::Vector<std::int8_t> e_v(static_cast<std::size_t>(N * ELEMS), 1);
+        const dstd::Vector<std::int8_t> e_v(static_cast<std::size_t>(N * ELEMS),
+                                            1);
         dstd::Vector<std::int32_t> offsets(static_cast<std::size_t>(N) + 1);
         for (std::size_t r = 0; r < offsets.size(); ++r)
             offsets[r] = static_cast<std::int32_t>(r * ELEMS);
-        const Series l = Series::list(
+        Series l = Series::list(
             dstd::Span<const std::int32_t>(offsets.data(), offsets.size()),
             Series::flat(TypeId::Int8, e_v.data(), N * ELEMS));
+        if (layout == Rows::Picked) {
+            const dstd::Vector<std::int64_t> back(v_k.rbegin(), v_k.rend());
+            l = select_rows(l, back);
+        } else if (layout == Rows::Repeated) {
+            const dstd::Vector<std::int64_t> first(1, 0);
+            const dstd::Vector<std::int64_t> same(v_k.size(), 0);
+            l = select_rows(l.take(first), same);
+        } else if (layout == Rows::Chunked) {
+            constexpr std::int64_t CHUNK = 1500;
+            dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+            for (std::int64_t at = 0; at < N; at += CHUNK) {
+                const dstd::Vector<std::int64_t> part(
+                    v_k.begin() + at, v_k.begin() + std::min(at + CHUNK, N));
+                chunks.push_back(adopt_series(l.take(part).release()));
+            }
+            l = Series{make_chunked(std::move(chunks))};
+        }
         const dstd::Vector<const Series*> inputs{&k, &l};
-        const dstd::Vector<AggExprSpec> specs{
-            agg_sum(expr_list_sum(col(1)), "n")};
+        const dstd::Vector<AggExprSpec> specs{agg_sum(value, "n")};
         sweep_expr_caps(keys, specs, inputs, names);
+    };
+    SUBCASE("list sum of short integers") {
+        fold_lists(Rows::Flat, expr_list_sum(col(1)));
     }
+    SUBCASE("list size of short integers") {
+        fold_lists(Rows::Flat, expr_list_size(col(1)));
+    }
+    SUBCASE("list size of picked rows") {
+        fold_lists(Rows::Picked, expr_list_size(col(1)));
+    }
+    SUBCASE("list size of one row picked many times") {
+        fold_lists(Rows::Repeated, expr_list_size(col(1)));
+    }
+    SUBCASE("list size of chunked rows") {
+        fold_lists(Rows::Chunked, expr_list_size(col(1)));
+    }
+}
+
+TEST_CASE("a null check of picked lists asks for no gather of them") {
+    constexpr std::int32_t LONG = 32 << 20;
+    const dstd::Vector<std::int8_t> e_v(static_cast<std::size_t>(LONG), 1);
+    const dstd::Vector<std::int32_t> offsets{0, LONG, LONG, LONG};
+    const Series l = select_rows(
+        Series::list(offsets, Series::flat(TypeId::Int8, e_v.data(), LONG)),
+        dstd::Vector<std::int64_t>{2, 0, -1});
+    const dstd::Vector<std::int64_t> v_k{0, 1, 2};
+    const Series k = Series::flat_i64(v_k.data(), 3);
+    const dstd::Vector<const Series*> inputs{&k, &l};
+    const dstd::Vector<dstd::String> names{"k"};
+    const dstd::Vector<Expr> keys{col(0)};
+    const dstd::Vector<AggExprSpec> specs{
+        agg_sum(expr_cast(TypeId::Int64, expr_is_null(col(1))), "n")};
+    (void)default_runtime();
+    memory::detail::trim(memory::detail::Mode::All);
+    memory::Config capped;
+    // Room for a copy of the long row, and none for the index of its elements.
+    capped.hard_cap = memory::detail::backed_total() + (std::size_t{96} << 20);
+    capped.budget = capped.hard_cap;
+    memory::configure(capped);
+    const auto got = group_agg_expr(keys, specs, inputs, names);
+    memory::configure(memory::Config{});
+    REQUIRE(got.has_value());
+    CHECK(got->num_rows() == 3);
 }
 
 TEST_CASE("a computed op over a skewed list admits its window's rows") {
@@ -2845,9 +3015,11 @@ struct AwayGroup {
                               false),
                 "n")};
             const dstd::Vector<dstd::String> names{"k"};
-            auto inner = group_agg_expr(keys, specs, inputs, names);
-            AWAY_REFUSED = !inner && inner.error().condition() ==
-                                         dstd::Condition::OutOfMemory;
+            const Tight inner = note_disk(
+                [&] { return group_agg_expr(keys, specs, inputs, names); });
+            AWAY_REFUSED = inner.result ? inner.on_disk
+                                        : inner.result.error().condition() ==
+                                              dstd::Condition::OutOfMemory;
         });
         away.join();
         return Column::from_int64(dstd::Vector<std::int64_t>(
@@ -2859,7 +3031,7 @@ struct AwayGroup {
 TEST_CASE("a group a UDF runs on its own thread ends with a clean refusal") {
     // The thread does not carry the window's mark, so its refused window
     // waits for the outer window, which waits for the thread: the wait ends
-    // after a while and the refusal stands.
+    // after a while and the refusal stands, so the group goes to disk.
     constexpr std::int64_t N = 4096;
     dstd::String text(static_cast<std::size_t>(N) * 8, 's');
     dstd::Vector<dstd::StringView> v_s(static_cast<std::size_t>(N));
@@ -3094,9 +3266,10 @@ TEST_CASE("a group by of a decimal value admits its float copy") {
         capped.hard_cap = base + room;
         capped.budget = capped.hard_cap;
         memory::configure(capped);
-        auto tight = frame.group_by("k", aggs);
+        Tight run = run_tight(frame, "k", aggs);
         auto tight_lazy = lazy();
         memory::configure(memory::Config{});
+        auto tight = in_memory(std::move(run), *free);
         if (tight_lazy) {
             ++lazy_folded;
             CHECK(same_to_rounding(*tight_lazy, *free_lazy));
@@ -3118,4 +3291,18 @@ TEST_CASE("a group by of a decimal value admits its float copy") {
     CHECK(refused > 0);
     CHECK(folded > 0);
     CHECK(lazy_folded > 0);
+}
+
+TEST_CASE("a NaN on disk is no match for a number" * doctest::should_fail()) {
+    const std::int64_t k[] = {1, 2};
+    const double nan[] = {1.0, std::nan("")};
+    const double one[] = {1.0, 2.0};
+    const auto frame = [&](const double* v) {
+        DataFrame f;
+        f.names = dstd::make_shared_strings({"k", "v"});
+        f.columns.push_back(Series::flat_i64(k, 2));
+        f.columns.push_back(Series::flat_f64(v, 2));
+        return f;
+    };
+    CHECK_FALSE(in_memory({frame(nan), true}, frame(one)).has_value());
 }

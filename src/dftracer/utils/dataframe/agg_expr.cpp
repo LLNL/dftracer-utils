@@ -251,6 +251,9 @@ dstd::Result<DataFrame> group_agg_expr(
     dstd::Vector<const Series*> key_ptrs;
     key_ptrs.reserve(key_cols.size());
     for (const Series& c : key_cols) key_ptrs.push_back(&c);
+    if (!keys.empty() && std::none_of(roots.begin(), roots.end(),
+                                      [](const Expr& e) { return e.valid(); }))
+        return group_agg(key_ptrs, values, std::move(col_specs), key_names);
     const AggComputed computed{roots, inputs};
     return group_agg_computed(key_ptrs, values, std::move(col_specs), key_names,
                               computed);

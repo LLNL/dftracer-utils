@@ -320,20 +320,22 @@ struct DataFrame {
     dstd::Result<DataFrame> with_column(dstd::StringView name,
                                         const Series& col) const;
 
-    /// Group rows by column `key` (first-seen order) and compute each
-    /// aggregate. The errors of `dataframe::group_by` (a NotFound error for
-    /// an unknown column or op).
+    /// Group rows by column `key` and compute each aggregate. The groups come
+    /// in first-seen order. When an explicit hard cap has no room for them,
+    /// they go through part files on disk, and then come in no set order. The
+    /// errors of `dataframe::group_by` (a NotFound error for an unknown column
+    /// or op).
     dstd::Result<DataFrame> group_by(dstd::StringView key,
                                      dstd::Span<const GroupAgg> aggs) const;
     /// Group by N key columns (a composite key: hashed and compared
     /// column-by-column, each keeping its own type) and compute each
-    /// aggregate.
+    /// aggregate. The groups come in the order of the one-key form.
     dstd::Result<DataFrame> group_by(dstd::Span<const dstd::String> keys,
                                      dstd::Span<const GroupAgg> aggs) const;
     /// The two-step form: the keys now, the aggregates on the returned
     /// @ref GroupBy (`df.group_by({"k"}).sum()`, `.agg(specs)`). Empty keys
-    /// make the whole frame one group. A key the frame lacks is reported by
-    /// the first aggregate, as a NotFound error.
+    /// make the whole frame one group, which never goes through disk. A key the
+    /// frame lacks is reported by the first aggregate, as a NotFound error.
     GroupBy group_by(dstd::Vector<dstd::String> keys = {}) const;
     /// Group by an expression key and compute each expression aggregate in one
     /// CSE'd, pruned pass (see group_agg_expr). A bare column-ref key uses that

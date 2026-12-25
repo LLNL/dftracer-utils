@@ -315,6 +315,21 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
 /// none. Each partial is released once merged.
 AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials);
 
+/// Whether the drivers and the accumulator read `c` as it is: FLAT, or text
+/// held by reference (a dictionary or a view).
+bool in_place_keep(const Series& c);
+
+/// The rows of `in` as a FLAT column, shared when it is one. A `key` held by
+/// reference stays as it is.
+Series flat_or_ref(const Series& in, bool key);
+
+/// The N-key @ref group_agg that gives its OutOfMemory error under a hard cap
+/// and writes no file.
+dstd::Result<DataFrame> group_agg_in_memory(
+    dstd::Span<const Series* const> keys,
+    dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
+    dstd::Span<const dstd::String> key_names);
+
 /// Whether every key and field of `a` and `b` has one form, so a widen of the
 /// two changes nothing.
 bool same_forms(const AggState& a, const AggState& b);
@@ -816,6 +831,8 @@ class AggState : public dstd::HeapObject {
     // first fold so that a fold of one row does not list them again.
     dstd::Vector<std::int32_t> float_cols;
     bool float_cols_known = false;
+    // The caller of a fold holds the room of the parts of its float columns.
+    bool parts_asked = false;
     // When set, the original row of batch row i is row_ids[i] (a batch that
     // is a gather of rows, agg_set_row_ids); row_base is then not used.
     const std::int64_t* row_ids = nullptr;

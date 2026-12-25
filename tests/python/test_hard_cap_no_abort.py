@@ -82,14 +82,18 @@ def test_a_tight_hard_cap_gives_a_result_or_memory_error(script, mib, threads):
 # flat or as views, with distinct and set_union.
 _LONG_VALUES = """
 import hashlib
+import pandas as pd
 import pyarrow as pa
 from dftracer.utils import DataFrame
+from dftracer.utils import dftracer_utils_ext as ext
 n, g = 300_000, 20_000
 {keys}
 v = [("x" * {length} + str(i)) if i < {long_rows} else "y" for i in range(n)]
 t = pa.table({{"k": k, "v": pa.array(v, type=pa.string())}})
 try:
     r = DataFrame.from_arrow(t).group_by("k", {specs}).to_pandas()
+    if ext._group_by_spills():
+        r = r.set_index("k").loc[pd.unique(t["k"].to_pandas())].reset_index()
     print("OK", len(r), hashlib.sha1(r.to_csv().encode()).hexdigest())
 except MemoryError as e:
     print("MemoryError", e)
@@ -116,10 +120,14 @@ _PROBE_SHAPES = {
 
 # A keyed variance, skew or kurtosis whose first rows show few keys and whose
 # later rows are all new keys, so the groups grow late.
+# A result that went through disk is put in the order of the first rows, which
+# a result in memory has to have by itself.
 _LATE_GROUPS = """
 import hashlib
 import numpy as np
+import pandas as pd
 from dftracer.utils import DataFrame
+from dftracer.utils import dftracer_utils_ext as ext
 n = 2_000_000
 rng = np.random.default_rng(3)
 k = rng.integers(-(1 << 62), 1 << 62, n, dtype=np.int64)
@@ -128,6 +136,8 @@ v = rng.random(n)
 try:
     r = DataFrame({"k": k, "v": v}).group_by("k", "var:v", "std:v", "skew:v", "kurt:v")
     out = r.to_pandas()
+    if ext._group_by_spills():
+        out = out.set_index("k").loc[pd.unique(k)].reset_index()
     cells = np.round(out.iloc[:, 1:].to_numpy(dtype=np.float64), 6)
     print("OK", len(out), hashlib.sha1(cells.tobytes()).hexdigest())
 except MemoryError as e:
@@ -247,6 +257,114 @@ _LAZY_SHAPES = {
 def test_a_lazy_group_by_past_the_hard_cap_gives_the_answer(shape, mib, threads):
     script = _LAZY_SHAPES[shape]
     assert _run(script, mib, threads) == _free(shape, script)
+
+
+# An eager group-by: the rows without their order, the types and how many
+# group-bys of the process went to disk.
+_EAGER_GROUPS = """
+import hashlib
+import numpy as np
+from dftracer.utils import DataFrame, col
+from dftracer.utils import dftracer_utils_ext as ext
+rng = np.random.default_rng(1)
+r = np.arange({rows})
+try:
+    frame = DataFrame({{{columns}}})
+    out = {call}
+    names = list(out.column_names)
+    rows = sorted(zip(*(out[c].to_list() for c in names)), key=repr)
+    digest = hashlib.md5(repr(rows).encode()).hexdigest()
+    print("OK", len(rows), digest, [str(out[c].dtype) for c in names], ext._group_by_spills())
+except MemoryError as e:
+    print("MemoryError", str(e)[:80])
+"""
+_EAGER_TEXTS = _SPREAD + ', "i": r % 13, "t": [f"a text of row {i}" for i in r]'
+# Each shape with the least cap, in MiB, that must give the answer.
+_EAGER_SHAPES = {
+    "numbers": (
+        24,
+        _EAGER_GROUPS.format(
+            rows=200_000,
+            columns=_SPREAD,
+            call='frame.group_by("k", "sum:x:s", "mean:x:m", "quantile:x:z::0.5")',
+        ),
+    ),
+    "texts": (
+        32,
+        _EAGER_GROUPS.format(
+            rows=200_000,
+            columns=_EAGER_TEXTS,
+            call='frame.group_by("k", "sum:x:s", "first:t:z", "last:t:y")',
+        ),
+    ),
+    "text_keys": (
+        48,
+        _EAGER_GROUPS.format(
+            rows=400_000,
+            columns='"k": [f"some-longer-key-{i:07d}" for i in rng.integers(0, 100_000, len(r))], '
+            '"a": rng.integers(0, 9, len(r)).astype(float), "b": rng.integers(0, 9, len(r))',
+            call='frame.group_by("k", "sum:a:s", "max:b:m", "first:b:z", "count")',
+        ),
+    ),
+    "two_keys": (
+        32,
+        _EAGER_GROUPS.format(
+            rows=200_000,
+            columns=_EAGER_TEXTS,
+            call='frame.group_by("k", "i", "sum:x:s", "min:x:m", "count")',
+        ),
+    ),
+    "sorted": (
+        24,
+        _EAGER_GROUPS.format(
+            rows=200_000, columns=_SPREAD, call='frame.group_by("k").agg("sum:x:s", "mean:x:m")'
+        ),
+    ),
+    "expressions": (
+        32,
+        _EAGER_GROUPS.format(
+            rows=200_000,
+            columns=_EAGER_TEXTS,
+            call='frame.group_by("k").agg((col("x") * 2).sum().alias("s"), '
+            '(col("x") + col("i")).max().alias("m"), col("t").first().alias("z"))',
+        ),
+    ),
+    "sets": (
+        32,
+        _EAGER_GROUPS.format(
+            rows=200_000, columns=_EAGER_TEXTS, call='frame.group_by("k", "set_union:t:u")'
+        ),
+    ),
+    # Cells that take several times their bytes once they leave the fold.
+    "many_sums": (
+        24,
+        _EAGER_GROUPS.format(
+            rows=600_000,
+            columns='"k": (r * 7919 + r // 5) % 150_000, '
+            '**{f"v{i}": (r * (31 + i) % 1001).astype(float) for i in range(12)}',
+            call='frame.group_by("k", *(f"sum:v{i}:s{i}" for i in range(12)))',
+        ),
+    ),
+}
+
+
+# In memory each of these needs over 64 MiB.
+@pytest.mark.parametrize("threads", ["1", "8"])
+@pytest.mark.parametrize(
+    ("shape", "mib"),
+    [(shape, mib) for shape in sorted(_EAGER_SHAPES) for mib in (20, 24, 32, 48, 64)],
+)
+def test_an_eager_group_by_past_the_hard_cap_gives_the_answer(shape, mib, threads):
+    least, script = _EAGER_SHAPES[shape]
+    free, unspilled = _free(shape + " eager", script).rsplit(" ", 1)
+    assert unspilled == "0"
+    last = _run(script, mib, threads)
+    if mib < least and last.startswith("MemoryError"):
+        return
+    got, spills = last.rsplit(" ", 1)
+    assert got == free
+    if shape != "sorted" or mib < 64:
+        assert spills == "1"
 
 
 # Each row is a piece of the result, so the lists that join them are large.

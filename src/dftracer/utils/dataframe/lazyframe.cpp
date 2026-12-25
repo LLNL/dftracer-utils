@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/agg.h>        // streaming group-by state
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/batch_ops.h>  // concat_columns, take, concat
+#include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/field_stat.h>  // FieldStat (describe)
 #include <dftracer/utils/dataframe/grace_join.h>  // GraceJoin (join cursor)
 #include <dftracer/utils/dataframe/internal/budget_share.h>
@@ -152,99 +153,17 @@ coro::CoroTask<void> each_column(std::size_t n,
     co_await coro::with_scope(columns_scope);
 }
 
-// Collects parts of one result. Once the parts held in memory pass `budget`,
-// every later part is written to one unlinked spill file and held as mapped
-// columns.
-class PartHolder {
-   public:
-    explicit PartHolder(std::uint64_t budget) : budget_(budget) {}
-
-    dstd::Result<void> add(DataFrame&& df) {
-        if (budget_ != memory::NO_SPILL_BUDGET) {
-            if (held_ > budget_) {
-                if (!file_) {
-                    auto file = spill::PartFile::create();
-                    if (!file) return file.error();
-                    file_ = std::move(*file);
-                }
-                auto spilled = file_->append(df.columns);
-                if (!spilled) return spilled.error();
-                df.columns = std::move(*spilled);
-            } else {
-                held_ += spill::new_buffer_bytes(df.columns, seen_);
-            }
-        }
-        parts_.push_back(std::move(df));
-        return {};
-    }
-    dstd::Vector<DataFrame> take() { return std::move(parts_); }
-
-   private:
-    std::uint64_t budget_;
-    dstd::Vector<DataFrame> parts_;
-    dstd::UniquePtr<spill::PartFile> file_;
-    std::uint64_t held_ = 0;
-    dstd::HashSet<const void*, dstd::PtrHash> seen_;
-};
-
-// The parts reach ConcatPlan as they arrived and it aligns them to the output
-// schema, so a part that needs a type conversion or a null fill is copied back
-// in memory for that column only. At least two parts.
 coro::CoroTask<dstd::Result<DataFrame>> join_parts(
     dstd::Vector<DataFrame> parts) {
-    // Under a hard cap the join is admitted first: a chunk of each part and
-    // column, with its first row, and two lists of the parts for the column at
-    // hand.
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0 && !parts.empty()) {
-        constexpr std::size_t CHUNK_BYTES =
-            sizeof(dftu_series) + SHARE_BLOCK_BYTES + sizeof(dftu_nested) +
-            sizeof(std::int64_t);
-        constexpr std::size_t LISTED_BYTES =
-            sizeof(Series) + sizeof(dstd::SharedPtr<dftu_series>);
-        const std::size_t need = dstd::bits::mul_sat(
-            parts.size(),
-            dstd::bits::add_sat(
-                dstd::bits::mul_sat(parts.front().columns.size(), CHUNK_BYTES),
-                LISTED_BYTES));
-        room = memory::detail::current_pool().try_reserve(need);
-        if (!room)
-            co_return dstd::Unexpected(
-                dstd::Error::from_format<"collect: no memory for {} bytes to "
-                                         "join {} parts">(
-                    dstd::Condition::OutOfMemory, need, parts.size()));
-    }
-    dstd::Vector<const DataFrame*> ptrs;
-    ptrs.reserve(parts.size());
-    for (const DataFrame& p : parts) ptrs.push_back(&p);
-    auto made = ConcatPlan::make(ptrs, concat_how_for(parts));
-    if (!made) co_return made.error();
-    const ConcatPlan& plan = *made;
-    DataFrame out;
-    out.names = plan.names();
-    out.columns.resize(out.names.size());
-    dstd::Vector<dstd::Optional<dstd::Error>> failed(out.columns.size());
-    auto join = [&plan, &out, &failed](std::size_t c) {
-        auto chunks = plan.chunks(c);
-        if (!chunks) {
-            failed[c] = chunks.error();
-            return;
-        }
-        auto column = chunked_column(std::move(*chunks));
-        if (column)
-            out.columns[c] = std::move(*column);
-        else
-            failed[c] = column.error();
-    };
     // Under a hard cap the columns join in turn: a worker's heap pages are not
     // in the room asked.
     if (memory::explicit_hard_cap() != 0)
-        for (std::size_t c = 0; c < out.columns.size(); ++c) join(c);
-    else
-        co_await each_column(out.columns.size(), join);
-    for (auto& f : failed)
-        if (f) co_return *f;
-    co_return out;
+        co_return exec::join_parts_now(std::move(parts));
+    auto made = exec::PartJoin::make(std::move(parts));
+    if (!made) co_return made.error();
+    auto join = [&made](std::size_t c) { made->join(c); };
+    co_await each_column(made->num_columns(), join);
+    co_return made->finish();
 }
 
 // Moves the columns of `f` named in `names` after the others, in that order.
@@ -273,7 +192,7 @@ void columns_to_back(DataFrame& f, dstd::Span<const dstd::String> names) {
 coro::CoroTask<dstd::Result<DataFrame>> drain_stream(
     coro::AsyncGenerator<dstd::Result<DataFrame>> gen,
     std::uint64_t budget = memory::NO_SPILL_BUDGET) {
-    PartHolder holder(budget);
+    exec::PartHolder holder(budget);
     for (;;) {
         auto df = co_await gen.next();
         if (!df) break;
@@ -298,7 +217,7 @@ coro::CoroTask<dstd::Result<DataFrame>> drain_cursor(
     Cursor& c, dstd::Vector<dstd::String> sch, dstd::Vector<Field> fields,
     std::int64_t max_rows, dstd::String who,
     std::uint64_t budget = memory::NO_SPILL_BUDGET) {
-    PartHolder holder(budget);
+    exec::PartHolder holder(budget);
     const dstd::Vector<dstd::SharedString> shared_sch =
         dstd::make_shared_strings(sch);
     for (;;) {
@@ -4058,8 +3977,10 @@ struct PlanAccess {
         return lf.error_;
     }
     static coro::CoroTask<dstd::Result<DataFrame>> run_in_memory(
-        DataFrame df, dstd::Vector<dstd::SharedPtr<const LazyOp>> ops) {
-        return LazyFrame::run_ops_in_memory(std::move(df), std::move(ops));
+        DataFrame df, dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
+        bool streams_next) {
+        return LazyFrame::run_ops_in_memory(std::move(df), std::move(ops),
+                                            streams_next);
     }
 };
 
@@ -6355,7 +6276,8 @@ dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf);
 // try_fuse_map): an op with an eager form runs it; any other runs its own
 // cursor over the frame as one morsel, never spilling.
 coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
-    DataFrame df, dstd::Vector<dstd::SharedPtr<const LazyOp>> ops) {
+    DataFrame df, dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
+    bool streams_next) {
     // A leading pure projection (projection pushdown's) shares the columns it
     // keeps, so the rest of the plan can still fuse.
     std::size_t first = 0;
@@ -6514,7 +6436,10 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                                                o.aggs, o.origin, o.origin_min);
                 },
                 [&](const GroupByOp& o) -> dstd::Result<DataFrame> {
-                    if (o.dyn.empty()) return df.group_by(o.keys, o.aggs);
+                    if (o.dyn.empty())
+                        return streams_next && at + 1 == ops.size()
+                                   ? group_by_in_memory(df, o.keys, o.aggs)
+                                   : df.group_by(o.keys, o.aggs);
                     // DataFrame::group_by drops the dyn side-channel; run the
                     // same AggState path the streaming cursor uses.
                     LoweredGroupAggs lowered = lower_group_aggs(o.aggs);
@@ -9274,16 +9199,6 @@ const DataFrame* whole_frame_source(const PlanParts& plan,
                : nullptr;
 }
 
-// The budget that a group by streams with when its whole-frame run was out of
-// memory: a share of the room left under the hard cap, which the automatic
-// budget ignores. Live bytes count, not the pages the failed run left cached.
-std::uint64_t spill_retry_budget(std::uint64_t memory_budget) {
-    const std::size_t cap = memory::explicit_hard_cap();
-    if (cap == 0) return memory_budget;
-    const std::size_t used = memory::detail::Manager::get().stats().live;
-    return std::max<std::uint64_t>(1, used < cap ? (cap - used) / 4 : 0);
-}
-
 bool ends_in_group_by(const PlanParts& plan) {
     return !plan.ops.empty() &&
            (std::holds_alternative<GroupByOp>(plan.ops.back()->node) ||
@@ -9305,7 +9220,8 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
             // as what it streams, so it keeps the error.
             const bool spills = ends_in_group;
             auto running = detail::PlanAccess::run_in_memory(
-                share_frame(*f), spills ? plan.ops : std::move(plan.ops));
+                share_frame(*f), spills ? plan.ops : std::move(plan.ops),
+                spills);
             auto out = co_await std::move(running);
             if (out || !spills ||
                 out.error().condition() != dstd::Condition::OutOfMemory)
@@ -9344,8 +9260,8 @@ coro::CoroTask<dstd::Result<DataFrame>> analyze_whole_frame(
         StageStats* stage = run.add_stage(describe_op(*op));
         dstd::Vector<dstd::SharedPtr<const LazyOp>> one;
         one.push_back(op);
-        auto running =
-            detail::PlanAccess::run_in_memory(std::move(frame), std::move(one));
+        auto running = detail::PlanAccess::run_in_memory(
+            std::move(frame), std::move(one), &op == &ops.back());
         auto ran = co_await std::move(running);
         stage->ns.store(dstd::steady_now_ns() - start,
                         std::memory_order_relaxed);

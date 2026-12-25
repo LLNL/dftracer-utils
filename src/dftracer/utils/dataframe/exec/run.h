@@ -25,6 +25,12 @@ coro::CoroTask<dstd::Result<void>> run_sink(Cursor& source, SinkOp& op,
                                             std::int64_t morsel_rows,
                                             std::size_t batch_morsels);
 
+/// @ref run_sink on this thread, with no coroutine, for a source that answers
+/// each Cursor::try_next(), such as a frame in memory.
+dstd::Result<void> run_sink_now(Cursor& source, SinkOp& op,
+                                std::int64_t morsel_rows,
+                                std::size_t batch_morsels);
+
 #if DFTRACER_UTILS_TEST_PROBES
 /// What the runs of the process did, and what a test makes each of them do. A
 /// fold is one call of SinkOp::sink(), counted from 0 in each run.
