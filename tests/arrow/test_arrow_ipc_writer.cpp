@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
+#include <dataframe/builders_types.h>
 #include <dftracer/utils/arrow/internal.h>
 #include <dftracer/utils/arrow/ipc.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/error.h>
@@ -12,6 +14,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <task_result.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +28,7 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
+using test_types::make_large_utf8;
 using test_types::sample_frame;
 using test_types::temp_path;
 
@@ -113,6 +117,39 @@ TEST_CASE("ipc: a string slice inside a struct is written with its own bytes") {
         REQUIRE(s.length() == 10);
         for (std::int64_t i = 0; i < 10; ++i)
             CHECK(s.string_at(i) == values[9990 + i]);
+    }
+}
+
+TEST_CASE("ipc: a flat and a joined large_string batch are one schema") {
+    const Series part = make_large_utf8({"a value longer than twelve", "b"});
+    const Series* parts[] = {&part, &part};
+    DataFrame flat;
+    flat.names.push_back(dstd::SharedString{"s"});
+    flat.columns.push_back(part.share());
+    DataFrame joined;
+    joined.names = flat.names;
+    joined.columns.push_back(dftu_utils_test::ok(concat_columns(parts)));
+    for (bool flat_first : {true, false}) {
+        Writer writer = Writer::to_buffer();
+        REQUIRE(writer.write(flat_first ? flat : joined));
+        REQUIRE(writer.write(flat_first ? joined : flat));
+        REQUIRE(writer.finish());
+        auto bytes = writer.take_bytes();
+        auto reader = Reader::from_bytes(
+            dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));
+        REQUIRE(reader.has_value());
+        std::int64_t rows = 0;
+        for (;;) {
+            auto next = reader->next();
+            REQUIRE(next.has_value());
+            if (!next->has_value()) break;
+            const Series& col = (**next).columns[0];
+            CHECK(col.type() == TypeId::LargeString);
+            for (std::int64_t i = 0; i < col.length(); ++i)
+                CHECK(col.string_at(i) == part.string_at(i % 2));
+            rows += col.length();
+        }
+        CHECK(rows == 6);
     }
 }
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
@@ -710,14 +711,13 @@ dftu_series* fillna_bool(const dftu_series* a, dftu_scalar fill) {
     return out;
 }
 
-// fillna over a String column: each null row becomes the fill text. Only the
-// narrow-offset String type is handled; LargeString returns null.
+// fillna over a String or LargeString column with offsets of type `Off`: each
+// null row becomes the fill text.
+template <class Off>
 dftu_series* fillna_string(const dftu_series* a, dftu_scalar fill) {
-    if (fill.kind != DFTU_SCALAR_TAG_STR || a->type != TypeId::String)
-        return nullptr;
+    if (fill.kind != DFTU_SCALAR_TAG_STR) return nullptr;
     const dstd::StringView fv(fill.value.s, fill.len);
-    const auto* off = reinterpret_cast<const std::int32_t*>(
-        offsets_of<std::int32_t>(*a).data());
+    const auto* off = reinterpret_cast<const Off*>(offsets_of<Off>(*a).data());
     const char* text = reinterpret_cast<const char*>(a->data.data());
     const std::uint8_t* valid =
         a->validity.block() ? a->validity.data() : nullptr;
@@ -728,7 +728,8 @@ dftu_series* fillna_string(const dftu_series* a, dftu_scalar fill) {
                 ? dstd::StringView(text + off[i], static_cast<std::size_t>(
                                                       off[i + 1] - off[i]))
                 : fv;
-    return Series::strings(dstd::Span<const dstd::StringView>(views), nullptr)
+    return (sizeof(Off) == sizeof(std::int64_t) ? large_strings(views)
+                                                : Series::strings(views))
         .release();
 }
 
@@ -1171,12 +1172,15 @@ dftu_series* dftu_series_fillna(const dftu_series* a, dftu_scalar fill) {
             a, wide, as_half(dftu_series_fillna(wide, scalar_as_half(fill))));
     if (fill.kind == DFTU_SCALAR_TAG_NULL && a->encoding == Encoding::Flat &&
         (a->type == TypeId::Bool || a->type == TypeId::String ||
-         a->type == TypeId::Float16 || is_numeric(a->type)))
+         a->type == TypeId::LargeString || a->type == TypeId::Float16 ||
+         is_numeric(a->type)))
         return dftu_series_share(a);
     if (a->encoding == Encoding::Flat && a->type == TypeId::Bool)
         return fillna_bool(a, fill);
     if (a->encoding == Encoding::Flat && a->type == TypeId::String)
-        return fillna_string(a, fill);
+        return fillna_string<std::int32_t>(a, fill);
+    if (a->encoding == Encoding::Flat && a->type == TypeId::LargeString)
+        return fillna_string<std::int64_t>(a, fill);
     if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||
         a->type == TypeId::Bool)
         return nullptr;

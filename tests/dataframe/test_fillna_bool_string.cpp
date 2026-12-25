@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/series_bit.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -8,11 +10,13 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <task_result.h>
 
 #include <cstdint>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
 
 namespace {
 
@@ -62,6 +66,26 @@ TEST_CASE("fillna fills a string column") {
     CHECK(r.string_at(0) == "a");
     CHECK(r.string_at(1) == "x");
     CHECK(r.string_at(2) == "c");
+}
+
+TEST_CASE("fillna keeps large_string, flat and joined") {
+    const Series part =
+        make_large_utf8({"a", dstd::nullopt, "longer than twelve"});
+    const Series* parts[] = {&part, &part};
+    const Series both = dftu_utils_test::ok(concat_columns(parts));
+    for (const Series* s : {&part, &both}) {
+        const Series r = s->fillna(str_scalar("a fill longer than twelve"));
+        REQUIRE(r.valid());
+        CHECK(r.type() == TypeId::LargeString);
+        CHECK(r.length() == s->length());
+        CHECK(r.null_count() == 0);
+        for (std::int64_t i = 0; i < r.length(); i += 3) {
+            CHECK(r.string_at(i) == "a");
+            CHECK(r.string_at(i + 1) == "a fill longer than twelve");
+            CHECK(r.string_at(i + 2) == "longer than twelve");
+        }
+    }
+    CHECK_FALSE(part.fillna(i64_scalar(1)).valid());
 }
 
 TEST_CASE("a fill of the wrong kind is refused") {

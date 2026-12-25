@@ -45,6 +45,7 @@ Engine architecture and column encodings
 - **Zero-copy Arrow export**: batches export through the Arrow C Data Interface without rebuilding cells.
   Data crosses into pandas or pyarrow without allocations.
   The one copy is text that ``from_arrow`` read as ``string`` or ``binary``: the engine holds it as views and copies it back into that type.
+  A joined ``large_string`` or ``large_binary`` column is held as views too, and Arrow has no large view type, so its export copies the same way.
   An empty result exports as a valid empty struct.
 - **Operators**: relational and reshape operations are native ``DataFrame`` methods that return ``DataFrame`` objects.
   These include ``join``, ``asof``, ``interval``, ``window``, ``gap_fill``, ``unnest``, ``explode``, ``melt``, ``pivot``, and ``concat``; see :doc:`../api/dataframe`.

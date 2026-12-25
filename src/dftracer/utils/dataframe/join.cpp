@@ -107,7 +107,8 @@ bool has_value_key(const Series& key) {
 // A key column as KeyView reads it: FLAT, or text VIEW kept as it is (a
 // frame filter's view of one too).
 bool reads_flat(const Series& c) {
-    const bool text = c.type() == TypeId::String || c.type() == TypeId::Binary;
+    const TypeId narrow = narrow_varwidth_type(c.type());
+    const bool text = narrow == TypeId::String || narrow == TypeId::Binary;
     return c.encoding() == Encoding::Flat ||
            (text && c.encoding() == Encoding::View);
 }

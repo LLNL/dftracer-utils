@@ -154,8 +154,8 @@ class ConcatPlan {
     dstd::Result<Series> column(std::size_t c) const;
     /// The parts of output column `c` before they are joined, one per part,
     /// each already of the output type (or the String part a LargeString
-    /// output widens).
-    dstd::Vector<Series> chunks(std::size_t c) const;
+    /// output widens). An error when a part cannot become JSON.
+    dstd::Result<dstd::Vector<Series>> chunks(std::size_t c) const;
 
    private:
     explicit ConcatPlan(dstd::Span<const DataFrame* const> parts)
@@ -182,6 +182,10 @@ dstd::Result<Series> concat_flat_columns(dstd::Span<const Series* const> parts);
 /// JSON text; a null, NaN or infinity is null. A JSON column is shared as is.
 /// Nested columns are not supported and give nulls.
 Series to_json_series(const Series& s);
+
+/// A flat LargeString column of `values`: the bytes are copied once, and the
+/// 64-bit offsets do not overflow.
+Series large_strings(dstd::Span<const dstd::StringView> values);
 
 /// Group the rows of `b` by the values of column `key` (first-seen order) and
 /// compute each aggregate. Re-aggregation over a materialized batch (e.g.

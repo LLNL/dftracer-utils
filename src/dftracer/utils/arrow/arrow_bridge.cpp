@@ -200,9 +200,11 @@ void export_flat(const dftu_series& col, ArrowArray* array) {
 }
 
 // Whether a VIEW column exports as plain text: it was plain text at import
-// and its bytes fit int32 offsets. Consumers then get the type the text had,
-// as the views are an engine layout.
+// and its bytes fit int32 offsets, or it has a Large type, which Arrow has no
+// view form of. Consumers then get the type the text had, as the views are an
+// engine layout.
 bool view_exports_plain(const dftu_series& col) {
+    if (is_varwidth_large(col.type)) return true;
     if (!col.view_of_plain()) return false;
     std::uint64_t total = 0;
     const std::uint8_t* views = col.data.data();
@@ -650,6 +652,7 @@ dstd::Result<Series> conform_column(const Series& col,
         if (want_view && c.encoding == Encoding::View) {
             // The views as they are, exported as views.
             auto* copy = new dftu_series(c);
+            copy->type = dataframe::narrow_varwidth_type(c.type);
             copy->params.set_view_of_plain(copy->type, false);
             return Series{copy};
         }

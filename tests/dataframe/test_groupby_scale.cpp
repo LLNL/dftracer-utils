@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>  // agg_lane_starts, agg_packed_runs
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -236,6 +237,7 @@ void expect_equal(const DataFrame& a, const DataFrame& b,
                         ++bad;
                     break;
                 case TypeId::String:
+                case TypeId::LargeString:
                     if (p.string_at(i) != q.string_at(i)) ++bad;
                     break;
                 default:
@@ -295,6 +297,7 @@ bool bit_equal(const DataFrame& a, const DataFrame& b, dstd::String* why) {
                         p.data<std::int32_t>()[i] == q.data<std::int32_t>()[i];
                     break;
                 case TypeId::String:
+                case TypeId::LargeString:
                     same = p.string_at(i) == q.string_at(i);
                     break;
                 default:
@@ -348,6 +351,21 @@ TEST_CASE("many groups on a long string key equal the one-thread fold") {
     DataFrame got = group_equals_fold(in, keys, {"proc", "t"});
     REQUIRE(dataframe::parallel_backend_installed());
     CHECK(got.num_rows() > in.groups * 2 / 3);
+}
+
+TEST_CASE("many groups on large_string keys equal the one-thread fold") {
+    const Input& in = input();
+    for (const Series* key : {&in.skey, &in.nkey}) {
+        const Series flat = key->cast(TypeId::LargeString);
+        const Series* parts[] = {&flat};
+        const Series views = dftu_utils_test::ok(concat_columns(parts));
+        REQUIRE(views.encoding() == Encoding::View);
+        for (const Series* wide : {&flat, &views}) {
+            const dstd::Vector<const Series*> keys{wide, &in.tkey};
+            const DataFrame got = group_equals_fold(in, keys, {"proc", "t"});
+            CHECK(got.columns[0].type() == TypeId::LargeString);
+        }
+    }
 }
 
 TEST_CASE("many groups on an integer key equal the one-thread fold") {
@@ -793,6 +811,8 @@ void expect_in_place_equals_stitch(dstd::Span<const Series* const> keys,
     REQUIRE(got.names == ref.names);
     for (std::size_t c = 0; c < got.columns.size(); ++c)
         CHECK(got.columns[c].null_count() == ref.columns[c].null_count());
+    for (std::size_t k = 0; k < keys.size(); ++k)
+        CHECK(got.columns[k].type() == keys[k]->type());
 }
 
 }  // namespace
@@ -826,6 +846,15 @@ TEST_CASE("the in-place finalize writes the bits of the stitch path") {
         expect_in_place_equals_stitch(
             dftu_utils_test::span_of<const Series*>({&wide}), in, light_specs(),
             dftu_utils_test::span_of<dstd::String>({"proc"}), true);
+    }
+    SUBCASE("large_string keys, one with null keys") {
+        for (const Series* key : {&in.skey, &in.nkey}) {
+            const Series wide = key->cast(TypeId::LargeString);
+            expect_in_place_equals_stitch(
+                dftu_utils_test::span_of<const Series*>({&wide, &in.tkey}), in,
+                light_specs(),
+                dftu_utils_test::span_of<dstd::String>({"proc", "t"}), true);
+        }
     }
     SUBCASE("every aggregate, text and list columns included, falls back") {
         expect_in_place_equals_stitch(

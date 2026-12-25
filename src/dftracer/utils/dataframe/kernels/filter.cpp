@@ -1372,6 +1372,31 @@ dftu_series* materialize_view(const dftu_series& v, TypeId wide_type,
 
 }  // namespace
 
+namespace {
+
+// The rows of its base that `v` picks, with -1 (a null row) where the bitmap of
+// `v` has a null: Arrow lets an index under a null row hold any value, or none.
+// False for an index past the base.
+bool indices_with_own_nulls(const dftu_series& v,
+                            dftracer::utils::dstd::Vector<std::int64_t>& idx) {
+    const std::uint8_t* own = v.validity.block() ? v.validity.data() : nullptr;
+    const bool wide = v.encoding == Encoding::Selection;
+    const std::int64_t rows = v.child()->length;
+    idx.resize(static_cast<std::size_t>(v.length));
+    for (std::int64_t i = 0; i < v.length; ++i) {
+        std::int64_t& at = idx[static_cast<std::size_t>(i)];
+        at = -1;
+        if (own && !((own[i >> 3] >> (i & 7)) & 1)) continue;
+        at = wide ? reinterpret_cast<const std::int64_t*>(v.data.data())[i]
+                  : reinterpret_cast<const std::int32_t*>(v.data.data())[i];
+        // A SELECTION's -1 is a null row as well; a DICTIONARY has none.
+        if (at >= rows || (at < 0 && !wide)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 dftu_series* dftu_series_materialize(const dftu_series* v) {
     if (v->encoding == Encoding::Flat) return new dftu_series(*v);
     if (v->is_chunked()) {
@@ -1401,12 +1426,16 @@ dftu_series* dftu_series_materialize(const dftu_series* v) {
 
     const dftu_series& base = *v->child();
     // The selected views first, then only those rows are flattened.
-    if (base.encoding == Encoding::View && v->encoding == Encoding::Selection &&
-        !v->validity.block() && (v->length == 0 || v->data.block())) {
+    if (base.encoding == Encoding::View &&
+        (v->length == 0 || v->data.block())) {
+        dftracer::utils::dstd::Vector<std::int64_t> own;
+        const auto* idx = reinterpret_cast<const std::int64_t*>(v->data.data());
+        if (v->validity.block() || v->encoding == Encoding::Dictionary) {
+            if (!indices_with_own_nulls(*v, own)) return nullptr;
+            idx = own.data();
+        }
         const dftracer::utils::dstd::SharedPtr<dftu_series> rows =
-            adopt_series(gather_column(
-                base, reinterpret_cast<const std::int64_t*>(v->data.data()),
-                v->length));
+            adopt_series(gather_column(base, idx, v->length));
         if (!rows) return nullptr;
         rows->params = v->params;  // a JSON mark set on the selection
         return dftu_series_materialize(rows.get());
@@ -1441,23 +1470,9 @@ dftu_series* dftu_series_materialize(const dftu_series* v) {
         return out;
     };
 
-    // Arrow lets an index under a null row hold any value, so with own nulls
-    // the indices are copied with -1 (a null row) there before the gather.
     if (v->validity.block() && v->null_count > 0) {
-        const std::uint8_t* own = v->validity.data();
-        const bool wide = v->encoding == Encoding::Selection;
-        dftracer::utils::dstd::Vector<std::int64_t> idx(
-            static_cast<std::size_t>(v->length));
-        for (std::int64_t i = 0; i < v->length; ++i) {
-            const std::int64_t at =
-                wide ? reinterpret_cast<const std::int64_t*>(v->data.data())[i]
-                     : reinterpret_cast<const std::int32_t*>(v->data.data())[i];
-            const bool valid = (own[i >> 3] >> (i & 7)) & 1;
-            // A SELECTION's -1 is a null row as well; a DICTIONARY has none.
-            if (valid && (at >= base.length || (at < 0 && !wide)))
-                return nullptr;
-            idx[static_cast<std::size_t>(i)] = valid ? at : -1;
-        }
+        dftracer::utils::dstd::Vector<std::int64_t> idx;
+        if (!indices_with_own_nulls(*v, idx)) return nullptr;
         // Every own null row is -1 here, so the gather sets those nulls.
         return gather_column(base, idx.data(), v->length);
     }

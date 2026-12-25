@@ -37,6 +37,19 @@ BlockRef Block::allocate(std::size_t bytes, std::size_t align) {
         ::new (base) Block(base + head, bytes, nullptr, nullptr, Kind::Owned));
 }
 
+BlockRef Block::try_allocate(std::size_t bytes, std::size_t align) noexcept {
+    if (align < BLOCK_ALIGN) align = BLOCK_ALIGN;
+    const std::size_t head = header_span(align);
+    if (bytes >
+        std::numeric_limits<std::size_t>::max() - 2 * head - BLOCK_PADDING)
+        return BlockRef();
+    auto* base = static_cast<std::uint8_t*>(
+        detail::try_allocate(owned_bytes(head, bytes), head));
+    if (base == nullptr) return BlockRef();
+    return BlockRef(
+        ::new (base) Block(base + head, bytes, nullptr, nullptr, Kind::Owned));
+}
+
 BlockRef Block::borrow(void* data, std::size_t bytes, Release release,
                        void* context, Kind kind) {
     assert(release != nullptr && kind != Kind::Owned);

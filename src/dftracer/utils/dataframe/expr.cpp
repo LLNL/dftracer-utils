@@ -12,8 +12,9 @@
 #include <dftracer/utils/dataframe/internal/fingerprint.h>
 #include <dftracer/utils/dataframe/internal/float_divmod.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
-#include <dftracer/utils/dataframe/internal/scalar.h>     // scalar_as
+#include <dftracer/utils/dataframe/internal/scalar.h>  // scalar_as
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/string_ops.h>  // str_pattern
 #include <dftracer/utils/dataframe/parallel.h>
@@ -2322,9 +2323,15 @@ class Compiler {
             a = broadcast(a.scalar, t);
             b = broadcast(b.scalar, t);
         } else {
-            const bool str_arm = (!a.is_scalar && a.type == TypeId::String) ||
-                                 (!b.is_scalar && b.type == TypeId::String);
-            if (str_arm) {
+            const auto text = [](const Val& v) {
+                return !v.is_scalar && is_text_type(v.type);
+            };
+            if (text(a) || text(b)) {
+                // Text of both widths meets at the wide one, as in concat.
+                if (text(a) && text(b) && a.type != b.type)
+                    for (Val* v : {&a, &b})
+                        if (v->type == TypeId::String)
+                            *v = cast(*v, TypeId::LargeString);
                 if (a.is_scalar || b.is_scalar || a.type != b.type)
                     return fail(
                         "expr: select needs two text columns of one type");
@@ -4268,6 +4275,18 @@ std::size_t longest_translation(const SlotOp& op) {
     return static_cast<std::size_t>(most);
 }
 
+// Whether a cast of `c` to `to` only writes new offsets, or none, and shares
+// the text.
+bool cast_shares_text(const Series* c, TypeId to) {
+    const dftu_series* h = c != nullptr ? c->handle() : nullptr;
+    if (h == nullptr || !same_offset_family(h->type, to)) return false;
+    if (h->encoding == Encoding::Flat || h->encoding == Encoding::View)
+        return true;
+    return h->is_flat_dictionary() ||
+           (h->encoding == Encoding::Selection && h->child() &&
+            h->child()->encoding == Encoding::View);
+}
+
 // A bound on what op `op` allocates over `len` rows, from its operands and
 // its parameters, taken before its kernel runs. A text output counts three
 // times: the kernels grow their buffers by doubling. A UDF has no bound.
@@ -4338,6 +4357,8 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
         case OpSelect:
             return made(add_bytes(ta, tb));
         case OpCast:
+            if (cast_shares_text(a, static_cast<TypeId>(op.param)))
+                return add_bytes(base, dict_base);
             return add_bytes(
                 made(add_bytes(ta, mul_bytes(values, NUMBER_TEXT))), dict_base);
         case OpConvert:

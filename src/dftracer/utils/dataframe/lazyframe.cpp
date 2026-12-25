@@ -216,7 +216,12 @@ coro::CoroTask<dstd::Result<DataFrame>> join_parts(
     dstd::Vector<dstd::Optional<dstd::Error>> failed(out.columns.size());
     co_await each_column(out.columns.size(),
                          [&plan, &out, &failed](std::size_t c) {
-                             auto column = chunked_column(plan.chunks(c));
+                             auto chunks = plan.chunks(c);
+                             if (!chunks) {
+                                 failed[c] = chunks.error();
+                                 return;
+                             }
+                             auto column = chunked_column(std::move(*chunks));
                              if (column)
                                  out.columns[c] = std::move(*column);
                              else
@@ -739,7 +744,7 @@ class AlignCursor : public MapCursor<AlignCursor> {
     }
 
    private:
-    Morsel apply(Morsel&& m) {
+    MorselResult apply(Morsel&& m) {
         if (m.name_ids().empty()) {
             if (rest_)
                 m.columns.push_back(
@@ -775,10 +780,13 @@ class AlignCursor : public MapCursor<AlignCursor> {
             }
             // A column of no known type and no values here: the concat of
             // the morsels gives it the type of those that have values.
-            const TypeId t = fields_[f].type.id == TypeId::Unknown
-                                 ? TypeId::Int64
-                                 : fields_[f].type.id;
-            out.columns.push_back(Series::nulls(t, m.rows));
+            Field field = fields_[f];
+            if (field.type.id == TypeId::Unknown)
+                field.type = scalar(TypeId::Int64);
+            auto column =
+                null_column_of(field, m.rows, "scan", "a batch lacks it");
+            if (!column) return column.error();
+            out.columns.push_back(std::move(*column));
         }
         if (rest_) {
             dstd::Vector<dstd::String> names;
@@ -7337,6 +7345,33 @@ LazyFrame LazyFrame::interval(LazyFrame other, dstd::String point,
     return std::move(*composed);
 }
 
+namespace {
+
+// `plan`, of the columns `fields`, with column i replaced by `to[i]` when it
+// has one. with_column finds a column by its name, so a plan that has one name
+// twice has the places of its columns as names meanwhile.
+LazyFrame replace_columns(LazyFrame plan, dstd::Span<const Field> fields,
+                          dstd::Span<const dstd::Optional<Expr>> to) {
+    dstd::Vector<dstd::String> names;
+    dstd::HashSet<dstd::StringView> seen;
+    for (const Field& f : fields) {
+        names.push_back(f.name);
+        seen.insert(f.name);
+    }
+    const bool twice = seen.size() != names.size();
+    dstd::Vector<dstd::String> places = names;
+    if (twice) {
+        for (std::size_t i = 0; i < places.size(); ++i)
+            places[i] = dstd::fmt<"{}">(i);
+        plan = plan.rename(places);
+    }
+    for (std::size_t i = 0; i < to.size(); ++i)
+        if (to[i]) plan = plan.with_column(places[i], *to[i]);
+    return twice ? plan.rename(std::move(names)) : plan;
+}
+
+}  // namespace
+
 LazyFrame LazyFrame::concat(LazyFrame other) const {
     if (auto other_status = other.status(); !other_status)
         return failed(other_status.error());
@@ -7366,23 +7401,34 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
             invalid_argument<"concat: column count differs ({} vs {})">(
                 lhs.size(), rhs.size())
                 .error());
+    // As in the eager concat, the narrow side of a column widens, so every
+    // batch has the type of the schema.
+    dstd::Vector<dstd::Optional<Expr>> to_left(lhs.size());
+    dstd::Vector<dstd::Optional<Expr>> to_right(rhs.size());
     for (std::size_t i = 0; i < lhs.size(); ++i) {
         if (lhs[i].name != rhs[i].name)
             return failed(invalid_argument<"concat: column {} is '{}' vs '{}'">(
                               i, lhs[i].name, rhs[i].name)
                               .error());
-        // String and LargeString concatenate (the eager kernel widens).
-        const auto text = [](TypeId x) {
-            return x == TypeId::String || x == TypeId::LargeString;
-        };
-        if (lhs[i].type.id != TypeId::Unknown &&
-            rhs[i].type.id != TypeId::Unknown && lhs[i].type != rhs[i].type &&
-            !(text(lhs[i].type.id) && text(rhs[i].type.id)))
+        const TypeId l = lhs[i].type.id;
+        const TypeId r = rhs[i].type.id;
+        if (l == TypeId::Unknown || r == TypeId::Unknown ||
+            lhs[i].type == rhs[i].type)
+            continue;
+        const TypeId kind = narrow_varwidth_type(l);
+        if (kind != narrow_varwidth_type(r) ||
+            (kind != TypeId::String && kind != TypeId::Binary))
             return failed(invalid_argument<"concat: column '{}' type differs">(
                               lhs[i].name)
                               .error());
+        // Text beside JSON becomes JSON when the batches are joined.
+        if (l == r || lhs[i].type.is_json() || rhs[i].type.is_json()) continue;
+        (l == kind ? to_left : to_right)[i] = expr_cast(
+            l == kind ? r : l, expr_col(static_cast<std::int32_t>(i)));
     }
-    return with_op(LazyOp{make_concat(std::move(other))});
+    return replace_columns(*this, lhs, to_left)
+        .with_op(LazyOp{
+            make_concat(replace_columns(std::move(other), rhs, to_right))});
 }
 
 namespace {

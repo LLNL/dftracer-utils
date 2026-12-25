@@ -268,7 +268,9 @@ DFTU_EXPORT const void* dftu_series_data(const dftu_series* col);
  * NULL when the column has no 32-bit offsets buffer: a fixed-width type, or a
  * LargeString/LargeBinary/LargeList column, which carries its offsets at
  * dftu_series_offsets64 instead. Exactly one of dftu_series_offsets and
- * dftu_series_offsets64 is non-NULL for a variable-width column. */
+ * dftu_series_offsets64 is non-NULL for a FLAT variable-width column of one
+ * row or more. For a column of no rows, and in any other encoding, such as
+ * VIEW or CHUNKED, both can be NULL. */
 DFTU_EXPORT const int32_t* dftu_series_offsets(const dftu_series* col);
 
 /** int64 offset buffer (length+1 entries) of a LargeString/LargeBinary/
@@ -1103,7 +1105,8 @@ DFTU_EXPORT int32_t dftu_series_group_by(
 
 /** Materialize any encoding to a new FLAT column (gather). A VIEW String or
  * Binary column becomes a FLAT one with int32 offsets, or with int64 offsets
- * (LargeString or LargeBinary) when its bytes exceed INT32_MAX. */
+ * (LargeString or LargeBinary) when its bytes exceed INT32_MAX. A VIEW
+ * LargeString or LargeBinary column keeps its type and gets int64 offsets. */
 DFTU_EXPORT dftu_series* dftu_series_materialize(const dftu_series* v);
 
 /** Gather `n` rows of `v` at row indices `idx` into a new FLAT column. Handles

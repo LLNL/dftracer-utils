@@ -136,6 +136,7 @@ dstd::Optional<dstd::String> list_literal(const Series& column) {
             break;
         }
         case TypeId::String:
+        case TypeId::LargeString:
             for (std::int64_t i = 0; i < values.length(); ++i)
                 add(duql::detail::quote_string(values.string_at(i)));
             break;

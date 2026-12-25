@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -354,6 +355,68 @@ dftu_series* bytes_to_text(const dftu_series& v, TypeId text) {
                                        : bytes_to_text_w<std::int32_t>(v, text);
 }
 
+// One is text and the other bytes, and `dst` is not the wider of the two.
+bool text_and_bytes(TypeId src, TypeId dst) {
+    if (is_wide_offset_type(dst) && !is_wide_offset_type(src)) return false;
+    src = narrow_varwidth_type(src);
+    dst = narrow_varwidth_type(dst);
+    return (src == TypeId::String && dst == TypeId::Binary) ||
+           (src == TypeId::Binary && dst == TypeId::String);
+}
+
+// Whether `v` holds its text as views, or picks rows of such a column.
+bool reads_views(const dftu_series& v) {
+    const bool picks = v.encoding == Encoding::Selection && v.child();
+    return (picks ? v.child()->encoding : v.encoding) == Encoding::View;
+}
+
+// Whether 32-bit offsets hold the text of `v`, which reads views.
+bool views_fit_narrow(const dftu_series& v) {
+    constexpr std::size_t VIEW_BYTES = 16;
+    constexpr std::int64_t GRAIN = std::int64_t{1} << 15;
+    constexpr auto MOST =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+    const bool picks = v.encoding == Encoding::Selection;
+    const std::uint8_t* views = (picks ? *v.child() : v).data.data();
+    const auto* rows =
+        picks ? reinterpret_cast<const std::int64_t*>(v.data.data()) : nullptr;
+    const auto text_bytes = [&](bool skip_nulls) {
+        return parallel_reduce<std::uint64_t>(
+            v.length, GRAIN, 0,
+            [&](std::int64_t b, std::int64_t e) {
+                std::uint64_t sum = 0;
+                for (std::int64_t i = b; i < e; ++i) {
+                    if (skip_nulls && dftu_series_is_null(&v, i)) continue;
+                    const std::int64_t row = rows ? rows[i] : i;
+                    if (row < 0) continue;
+                    std::uint32_t size = 0;
+                    std::memcpy(
+                        &size,
+                        views + static_cast<std::size_t>(row) * VIEW_BYTES,
+                        sizeof(size));
+                    sum += size;
+                }
+                return sum;
+            },
+            [](std::uint64_t a, std::uint64_t b) { return a + b; });
+    };
+    // The index of a null row can be past the views. A view of a null row may
+    // name bytes, so else only a sum past the limit reads the nulls.
+    const bool own_nulls = picks && v.validity.block();
+    return (!own_nulls && text_bytes(false) <= MOST) ||
+           text_bytes(true) <= MOST;
+}
+
+// `v`, which reads views, as `dst` of its own offset family: views have no
+// offsets, so only the type changes.
+dftu_series* retype_views(const dftu_series& v, TypeId dst) {
+    const bool picks = v.encoding == Encoding::Selection;
+    dftu_series* out = dftu_series_share(&v);
+    out->type = dst;
+    if (picks) out->set_child(adopt_series(retype_views(*v.child(), dst)));
+    return out;
+}
+
 // `v` with its offsets rewritten at the width of `dst`; the bytes (or the
 // child) are shared. Null when they need offsets wider than 32 bits.
 template <typename From, typename To>
@@ -393,11 +456,7 @@ bool cast_supported(TypeId src, TypeId dst) {
         return cast_supported(TypeId::Int64, dst);
     if (src == dst && !is_numeric(src)) return true;
     if (same_offset_family(src, dst)) return true;
-    if ((src == TypeId::String && dst == TypeId::Binary) ||
-        (src == TypeId::LargeString && dst == TypeId::LargeBinary) ||
-        (src == TypeId::Binary && dst == TypeId::String) ||
-        (src == TypeId::LargeBinary && dst == TypeId::LargeString))
-        return true;
+    if (text_and_bytes(src, dst)) return true;
     if (dst == TypeId::String && (src == TypeId::Bool || is_plain_number(src)))
         return true;
     if (dst == TypeId::Bool && is_plain_number(src)) return true;
@@ -446,6 +505,14 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
         }
         return dftracer::utils::dataframe::make_chunked(std::move(chunks));
     }
+    if (const auto to = static_cast<dftracer::utils::dataframe::TypeId>(target);
+        dftracer::utils::dataframe::same_offset_family(v->type, to) &&
+        dftracer::utils::dataframe::reads_views(*v)) {
+        if (!dftracer::utils::dataframe::is_wide_offset_type(to) &&
+            !dftracer::utils::dataframe::views_fit_narrow(*v))
+            return nullptr;
+        return dftracer::utils::dataframe::retype_views(*v, to);
+    }
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_cast, target);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_cast(flat_v, target));
     using dftracer::utils::dataframe::buffer_bytes;
@@ -490,6 +557,16 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
                    : dftracer::utils::dataframe::rewidth_offsets<std::int32_t,
                                                                  std::int64_t>(
                          *v, dst);
+    if (dftracer::utils::dataframe::text_and_bytes(src, dst) &&
+        dftracer::utils::dataframe::is_wide_offset_type(src) &&
+        !dftracer::utils::dataframe::is_wide_offset_type(dst)) {
+        // To the other kind at the width of `v`, then to the narrow offsets.
+        const TypeId mid = src == TypeId::LargeString ? TypeId::LargeBinary
+                                                      : TypeId::LargeString;
+        const dftracer::utils::dataframe::Series one{
+            dftu_series_cast(v, static_cast<dftu_dtype>(mid))};
+        return one.valid() ? dftu_series_cast(one.handle(), target) : nullptr;
+    }
     // String and Binary share one layout: text to bytes re-tags the buffers,
     // and bytes to text keeps the rows that are valid UTF-8, the rest null.
     if ((src == TypeId::String && dst == TypeId::Binary) ||

@@ -118,7 +118,7 @@ TEST_SUITE("dataframe concat") {
         CHECK(texts(out) == dstd::Vector<S>{"a", "b", "a", "z", "a"});
     }
 
-    TEST_CASE("a dictionary part with a LargeString part gives a String view") {
+    TEST_CASE("a dictionary part with a LargeString part gives wide views") {
         auto* w = new dftu_series();
         w->type = TypeId::LargeString;
         w->encoding = dftracer::utils::dataframe::Encoding::Flat;
@@ -138,7 +138,7 @@ TEST_SUITE("dataframe concat") {
             dftu_utils_test::ok(dftracer::utils::dataframe::concat_columns(
                 dftu_utils_test::span_of<
                     const dftracer::utils::dataframe::Series*>({&a, &wide})));
-        CHECK(out.type() == TypeId::String);
+        CHECK(out.type() == TypeId::LargeString);
         CHECK(out.encoding() == dftracer::utils::dataframe::Encoding::View);
         CHECK(texts(out) == dstd::Vector<S>{"a", "b", "a", "x", "yy"});
     }

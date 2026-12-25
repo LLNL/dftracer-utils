@@ -73,6 +73,82 @@ TEST_SUITE("concat and where edge types") {
         }
     }
 
+    TEST_CASE("a diagonal concat stays wide next to a wide part of nulls") {
+        const auto check = [](const DataFrame& narrow, const DataFrame& nulls,
+                              TypeId wide) {
+            for (bool nulls_first : {true, false}) {
+                CAPTURE(nulls_first);
+                const DataFrame out =
+                    dftu_utils_test::ok(nulls_first ? diagonal(nulls, narrow)
+                                                    : diagonal(narrow, nulls));
+                CHECK(out.columns[0].type() == wide);
+                const Series col = out.columns[0].materialize();
+                CHECK(col.type() == wide);
+                REQUIRE(col.length() == 3);
+                CHECK(col.null_count() == 2);
+                CHECK(col.string_at(nulls_first ? 2 : 0) == "ab");
+            }
+        };
+        check(frame_of(make_string(Cells{dstd::String("ab")})),
+              frame_of(make_large_utf8(Cells{Opt{}, Opt{}})),
+              TypeId::LargeString);
+        check(frame_of(make_binary(Cells{dstd::String("ab")})),
+              frame_of(make_large_binary(Cells{Opt{}, Opt{}})),
+              TypeId::LargeBinary);
+    }
+
+    TEST_CASE("a part of nulls of another type does not change that") {
+        const DataFrame wide = frame_of(make_large_utf8(Cells{Opt{}}));
+        const DataFrame other = frame_of(Series::nulls(TypeId::Int64, 1));
+        const DataFrame text = frame_of(make_string(Cells{dstd::String("ab")}));
+        const DataFrame* orders[][3] = {{&wide, &other, &text},
+                                        {&wide, &text, &other},
+                                        {&other, &wide, &text},
+                                        {&text, &other, &wide}};
+        for (const auto& parts : orders) {
+            const DataFrame out = dftu_utils_test::ok(
+                concat(dstd::Span<const DataFrame* const>(parts, 3),
+                       ConcatHow::Diagonal));
+            CHECK(out.columns[0].type() == TypeId::LargeString);
+            CHECK(out.columns[0].null_count() == 2);
+        }
+    }
+
+    TEST_CASE("a wide part of nulls of the other family does not change that") {
+        const DataFrame text = frame_of(make_string(Cells{dstd::String("ab")}));
+        const DataFrame wide = frame_of(make_large_utf8(Cells{Opt{}}));
+        const DataFrame bytes = frame_of(make_large_binary(Cells{Opt{}}));
+        const DataFrame* orders[][3] = {{&text, &wide, &bytes},
+                                        {&text, &bytes, &wide},
+                                        {&wide, &bytes, &text}};
+        for (const auto& parts : orders)
+            CHECK(dftu_utils_test::ok(
+                      concat(dstd::Span<const DataFrame* const>(parts, 3),
+                             ConcatHow::Diagonal))
+                      .columns[0]
+                      .type() == TypeId::LargeString);
+    }
+
+    TEST_CASE("a struct field stays wide next to a wide part of nulls") {
+        const auto row = [](Series field) {
+            dstd::Vector<Series> fields;
+            fields.push_back(std::move(field));
+            return Series::structs(dstd::Vector<dstd::String>{"s"},
+                                   std::move(fields));
+        };
+        const Series text = row(make_string(Cells{dstd::String("ab")}));
+        const Series null = row(make_large_utf8(Cells{Opt{}}));
+        for (const bool null_first : {true, false}) {
+            CAPTURE(null_first);
+            const Series out = dftu_utils_test::ok(
+                null_first ? joined(null, text) : joined(text, null));
+            const Series field = out.child(0);
+            CHECK(field.type() == TypeId::LargeString);
+            CHECK(field.string_at(null_first ? 1 : 0) == "ab");
+            CHECK(field.is_null(null_first ? 0 : 1));
+        }
+    }
+
     TEST_CASE(
         "a diagonal concat of fixed_size_binary and int64 is a type error") {
         DataFrame a = frame_of(make_fixed_size_binary(

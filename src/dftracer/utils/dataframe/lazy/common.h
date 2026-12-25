@@ -165,11 +165,7 @@ inline dstd::Optional<Series> empty_nested_of(const DataType& dt) {
     const auto empty_of = [&](const DataType& t) -> dstd::Optional<Series> {
         if (leaf(t)) {
             Series s = Series::nulls(t.id, 0);
-            dftu_series* h = s.handle();
-            h->set_time_unit(t.time_unit());
-            h->set_timezone(t.timezone());
-            h->set_decimal(t.decimal_precision(), t.decimal_scale());
-            h->set_fixed_size(t.fixed_size());
+            s.handle()->params = t.params;
             return s;
         }
         return empty_nested_of(t);
@@ -281,11 +277,7 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
                              rows)
             .cast(dt.id);
     Series s = Series::nulls(dt.id, rows);
-    dftu_series* h = s.handle();
-    h->set_time_unit(dt.time_unit());
-    h->set_timezone(dt.timezone());
-    h->set_decimal(dt.decimal_precision(), dt.decimal_scale());
-    h->set_fixed_size(dt.fixed_size());
+    s.handle()->params = dt.params;
     return s;
 }
 
