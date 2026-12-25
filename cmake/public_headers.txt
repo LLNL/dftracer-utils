@@ -109,6 +109,7 @@ dftracer/utils/dstd/const_string.h
 dftracer/utils/dstd/coroutine_traits.h
 dftracer/utils/dstd/cstring_view.h
 dftracer/utils/dstd/deque.h
+dftracer/utils/dstd/detail/erased_storage.h
 dftracer/utils/dstd/detail/narrow_get.h
 dftracer/utils/dstd/dir.h
 dftracer/utils/dstd/either.h

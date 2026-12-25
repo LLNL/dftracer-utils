@@ -19,6 +19,21 @@ namespace {
 constexpr std::size_t COUNT_BYTES = 4;
 constexpr std::size_t SLOT_BYTES = 16;
 
+/// Reads a count of at most @p max_count and that many entries with @p read.
+template <class T, class Read>
+bool read_list(ByteCursor& cursor, std::size_t max_count, dstd::Vector<T>& out,
+               Read read) {
+    std::uint64_t count = 0;
+    if (!cursor.varint(count) || count > max_count) return false;
+    out.reserve(static_cast<std::size_t>(count));
+    for (; count > 0; --count) {
+        T entry;
+        if (!read(entry)) return false;
+        out.push_back(std::move(entry));
+    }
+    return true;
+}
+
 int compare_views(dstd::StringView a, dstd::StringView b) {
     const int cmp = a.compare(b);
     return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
@@ -412,21 +427,17 @@ dstd::Expected<DirectoryKey, dstd::Error> ScopeDirectory::key(
     ByteCursor cursor(slots_.key(index));
     DirectoryKey key;
     std::uint8_t kind = 0;
-    std::uint64_t count = 0;
+    const auto read_path = [&](dstd::StringView& path) {
+        return cursor.text(path);
+    };
     if (!cursor.text(key.name) || !cursor.u32(key.format_version) ||
         !cursor.u8(kind) ||
         kind > static_cast<std::uint8_t>(ScopeKind::Files) ||
-        !cursor.varint(count) || count > slots_.key(index).size()) {
+        !read_list(cursor, slots_.key(index).size(), key.paths, read_path) ||
+        !cursor.done()) {
         return parse_error();
     }
     key.kind = static_cast<ScopeKind>(kind);
-    key.paths.reserve(static_cast<std::size_t>(count));
-    for (std::uint64_t i = 0; i < count; ++i) {
-        dstd::StringView path;
-        if (!cursor.text(path)) return parse_error();
-        key.paths.push_back(path);
-    }
-    if (!cursor.done()) return parse_error();
     return key;
 }
 
@@ -458,7 +469,6 @@ dstd::Expected<DirectoryEntry, dstd::Error> ScopeDirectory::entry(
         DirectoryCopy copy;
         std::uint8_t state = 0;
         std::uint64_t source_count = 0;
-        std::uint64_t commit_count = 0;
         if (!cursor.u32(copy.local_id) || !cursor.u64(copy.generation) ||
             !cursor.u64(copy.params_hash) || !cursor.u8(state) ||
             state > static_cast<std::uint8_t>(CopyState::Building) ||
@@ -477,51 +487,32 @@ dstd::Expected<DirectoryEntry, dstd::Error> ScopeDirectory::entry(
             }
             copy.sources.push_back(source);
         }
-        if (!cursor.varint(commit_count) || commit_count > payload.size()) {
-            return parse_error();
-        }
-        copy.commits.reserve(static_cast<std::size_t>(commit_count));
-        for (std::uint64_t c = 0; c < commit_count; ++c) {
-            DirectoryCommit commit;
+        const auto read_commit = [&](DirectoryCommit& commit) {
             commit.copy_id = copy.local_id;
-            if (!cursor.u64(commit.sequence) ||
-                !cursor.bytes(commit.first_key) ||
-                !cursor.bytes(commit.last_key) ||
-                !read_block_handle(payload, cursor.position(),
-                                   commit.segments)) {
-                return parse_error();
-            }
-            copy.commits.push_back(commit);
-        }
-        std::uint64_t erase_count = 0;
-        if (!cursor.varint(erase_count) || erase_count > payload.size()) {
+            return cursor.u64(commit.sequence) &&
+                   cursor.bytes(commit.first_key) &&
+                   cursor.bytes(commit.last_key) &&
+                   read_block_handle(payload, cursor.position(),
+                                     commit.segments);
+        };
+        const auto read_erase = [&](DirectoryErase& erase) {
+            return cursor.u64(erase.ordinal) && cursor.bytes(erase.begin) &&
+                   cursor.bytes(erase.end) && erase.ordinal != 0;
+        };
+        if (!read_list(cursor, payload.size(), copy.commits, read_commit) ||
+            !read_list(cursor, payload.size(), copy.erases, read_erase)) {
             return parse_error();
-        }
-        copy.erases.reserve(static_cast<std::size_t>(erase_count));
-        for (std::uint64_t e = 0; e < erase_count; ++e) {
-            DirectoryErase erase;
-            if (!cursor.u64(erase.ordinal) || !cursor.bytes(erase.begin) ||
-                !cursor.bytes(erase.end) || erase.ordinal == 0) {
-                return parse_error();
-            }
-            copy.erases.push_back(erase);
         }
         entry.copies.push_back(std::move(copy));
     }
-    std::uint64_t drop_count = 0;
-    if (!cursor.varint(drop_count) || drop_count > payload.size()) {
+    const auto read_drop = [&](DirectoryDrop& drop) {
+        return cursor.u64(drop.generation) && cursor.bytes(drop.begin) &&
+               cursor.bytes(drop.end);
+    };
+    if (!read_list(cursor, payload.size(), entry.drops, read_drop) ||
+        !cursor.done()) {
         return parse_error();
     }
-    entry.drops.reserve(static_cast<std::size_t>(drop_count));
-    for (std::uint64_t i = 0; i < drop_count; ++i) {
-        DirectoryDrop drop;
-        if (!cursor.u64(drop.generation) || !cursor.bytes(drop.begin) ||
-            !cursor.bytes(drop.end)) {
-            return parse_error();
-        }
-        entry.drops.push_back(drop);
-    }
-    if (!cursor.done()) return parse_error();
     return entry;
 }
 

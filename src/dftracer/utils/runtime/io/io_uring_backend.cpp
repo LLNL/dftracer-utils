@@ -487,92 +487,44 @@ unsigned rw_length(const IoOp& op) noexcept {
 }
 
 // The kinds that need a probe, because an old kernel lacks their opcode.
-constexpr IoOpKind PROBED_KINDS[] = {
-    IoOpKind::Ftruncate, IoOpKind::Statx,         IoOpKind::Unlink,
-    IoOpKind::Rename,    IoOpKind::Mkdir,         IoOpKind::Fallocate,
-    IoOpKind::Fadvise,   IoOpKind::SyncFileRange, IoOpKind::Splice,
-    IoOpKind::Openat2,   IoOpKind::Linkat,        IoOpKind::Symlinkat,
-    IoOpKind::Getxattr,  IoOpKind::Setxattr,      IoOpKind::Fgetxattr,
-    IoOpKind::Fsetxattr, IoOpKind::Socket,        IoOpKind::Connect,
-    IoOpKind::Bind,      IoOpKind::Listen,        IoOpKind::Shutdown,
-    IoOpKind::Sendmsg,   IoOpKind::Recvmsg,       IoOpKind::Tee,
-    IoOpKind::Pipe,      IoOpKind::Madvise,       IoOpKind::Waitid,
-    IoOpKind::FutexWait, IoOpKind::FutexWake,     IoOpKind::FutexWaitv,
-    IoOpKind::EpollCtl,  IoOpKind::EpollWait,     IoOpKind::PollAdd,
+constexpr struct {
+    IoOpKind kind;
+    unsigned opcode;
+} PROBED_OPS[] = {
+    {IoOpKind::Ftruncate, uring::OP_FTRUNCATE},
+    {IoOpKind::Statx, uring::OP_STATX},
+    {IoOpKind::Unlink, uring::OP_UNLINKAT},
+    {IoOpKind::Rename, uring::OP_RENAMEAT},
+    {IoOpKind::Mkdir, uring::OP_MKDIRAT},
+    {IoOpKind::Fallocate, uring::OP_FALLOCATE},
+    {IoOpKind::Fadvise, uring::OP_FADVISE},
+    {IoOpKind::SyncFileRange, uring::OP_SYNC_FILE_RANGE},
+    {IoOpKind::Splice, uring::OP_SPLICE},
+    {IoOpKind::Openat2, uring::OP_OPENAT2},
+    {IoOpKind::Linkat, uring::OP_LINKAT},
+    {IoOpKind::Symlinkat, uring::OP_SYMLINKAT},
+    {IoOpKind::Getxattr, uring::OP_GETXATTR},
+    {IoOpKind::Setxattr, uring::OP_SETXATTR},
+    {IoOpKind::Fgetxattr, uring::OP_FGETXATTR},
+    {IoOpKind::Fsetxattr, uring::OP_FSETXATTR},
+    {IoOpKind::Socket, uring::OP_SOCKET},
+    {IoOpKind::Connect, uring::OP_CONNECT},
+    {IoOpKind::Bind, uring::OP_BIND},
+    {IoOpKind::Listen, uring::OP_LISTEN},
+    {IoOpKind::Shutdown, uring::OP_SHUTDOWN},
+    {IoOpKind::Sendmsg, uring::OP_SENDMSG},
+    {IoOpKind::Recvmsg, uring::OP_RECVMSG},
+    {IoOpKind::Tee, uring::OP_TEE},
+    {IoOpKind::Pipe, uring::OP_PIPE},
+    {IoOpKind::Madvise, uring::OP_MADVISE},
+    {IoOpKind::Waitid, uring::OP_WAITID},
+    {IoOpKind::FutexWait, uring::OP_FUTEX_WAIT},
+    {IoOpKind::FutexWake, uring::OP_FUTEX_WAKE},
+    {IoOpKind::FutexWaitv, uring::OP_FUTEX_WAITV},
+    {IoOpKind::EpollCtl, uring::OP_EPOLL_CTL},
+    {IoOpKind::EpollWait, uring::OP_EPOLL_WAIT},
+    {IoOpKind::PollAdd, uring::OP_POLL_ADD},
 };
-
-unsigned probed_opcode(IoOpKind kind) noexcept {
-    switch (kind) {
-        case IoOpKind::Ftruncate:
-            return uring::OP_FTRUNCATE;
-        case IoOpKind::Statx:
-            return uring::OP_STATX;
-        case IoOpKind::Unlink:
-            return uring::OP_UNLINKAT;
-        case IoOpKind::Rename:
-            return uring::OP_RENAMEAT;
-        case IoOpKind::Mkdir:
-            return uring::OP_MKDIRAT;
-        case IoOpKind::Fallocate:
-            return uring::OP_FALLOCATE;
-        case IoOpKind::Fadvise:
-            return uring::OP_FADVISE;
-        case IoOpKind::SyncFileRange:
-            return uring::OP_SYNC_FILE_RANGE;
-        case IoOpKind::Splice:
-            return uring::OP_SPLICE;
-        case IoOpKind::Openat2:
-            return uring::OP_OPENAT2;
-        case IoOpKind::Linkat:
-            return uring::OP_LINKAT;
-        case IoOpKind::Symlinkat:
-            return uring::OP_SYMLINKAT;
-        case IoOpKind::Getxattr:
-            return uring::OP_GETXATTR;
-        case IoOpKind::Setxattr:
-            return uring::OP_SETXATTR;
-        case IoOpKind::Fgetxattr:
-            return uring::OP_FGETXATTR;
-        case IoOpKind::Fsetxattr:
-            return uring::OP_FSETXATTR;
-        case IoOpKind::Socket:
-            return uring::OP_SOCKET;
-        case IoOpKind::Connect:
-            return uring::OP_CONNECT;
-        case IoOpKind::Bind:
-            return uring::OP_BIND;
-        case IoOpKind::Listen:
-            return uring::OP_LISTEN;
-        case IoOpKind::Shutdown:
-            return uring::OP_SHUTDOWN;
-        case IoOpKind::Sendmsg:
-            return uring::OP_SENDMSG;
-        case IoOpKind::Recvmsg:
-            return uring::OP_RECVMSG;
-        case IoOpKind::Tee:
-            return uring::OP_TEE;
-        case IoOpKind::Pipe:
-            return uring::OP_PIPE;
-        case IoOpKind::Madvise:
-            return uring::OP_MADVISE;
-        case IoOpKind::Waitid:
-            return uring::OP_WAITID;
-        case IoOpKind::FutexWait:
-            return uring::OP_FUTEX_WAIT;
-        case IoOpKind::FutexWake:
-            return uring::OP_FUTEX_WAKE;
-        case IoOpKind::FutexWaitv:
-            return uring::OP_FUTEX_WAITV;
-        case IoOpKind::EpollCtl:
-            return uring::OP_EPOLL_CTL;
-        case IoOpKind::EpollWait:
-            return uring::OP_EPOLL_WAIT;
-        case IoOpKind::PollAdd:
-            return uring::OP_POLL_ADD;
-        default:
-            return uring::PROBE_OPS;
-    }
-}
 
 constexpr std::uint64_t kind_bit(IoOpKind kind) noexcept {
     return std::uint64_t{1} << static_cast<unsigned>(kind);
@@ -820,14 +772,16 @@ void prepare(struct io_uring_sqe* sqe, IoOp& op) noexcept {
             uring::prep_waitid(sqe, op.idtype, op.handle, op.info, op.flags, 0);
             break;
         case IoOpKind::FutexWait:
-            uring::prep_futex_wait(
-                sqe, op.futex, static_cast<std::uint32_t>(op.offset),
-                op.futex_mask, static_cast<std::uint32_t>(op.flags), 0);
+            uring::prep_futex_op(sqe, uring::OP_FUTEX_WAIT, op.futex,
+                                 static_cast<std::uint32_t>(op.offset),
+                                 op.futex_mask,
+                                 static_cast<std::uint32_t>(op.flags), 0);
             break;
         case IoOpKind::FutexWake:
-            uring::prep_futex_wake(
-                sqe, op.futex, static_cast<std::uint32_t>(op.offset),
-                op.futex_mask, static_cast<std::uint32_t>(op.flags), 0);
+            uring::prep_futex_op(sqe, uring::OP_FUTEX_WAKE, op.futex,
+                                 static_cast<std::uint32_t>(op.offset),
+                                 op.futex_mask,
+                                 static_cast<std::uint32_t>(op.flags), 0);
             break;
         case IoOpKind::FutexWaitv:
             uring::prep_futex_waitv(sqe, op.futex_waitv,
@@ -941,8 +895,8 @@ void IoUringBackend::read_opcodes(uring::Ring& ring) noexcept {
     probed_kinds_ = 0;
     uring::Probe probe;
     if (!ring.probe(probe)) return;
-    for (const IoOpKind kind : PROBED_KINDS) {
-        if (probe.has(probed_opcode(kind))) probed_kinds_ |= kind_bit(kind);
+    for (const auto& op : PROBED_OPS) {
+        if (probe.has(op.opcode)) probed_kinds_ |= kind_bit(op.kind);
     }
 }
 
@@ -964,47 +918,9 @@ bool IoUringBackend::has_opcode(IoOpKind kind) const noexcept {
         case IoOpKind::Preadv:
         case IoOpKind::Pwritev:
             return true;
-        case IoOpKind::Ftruncate:
-        case IoOpKind::Statx:
-        case IoOpKind::Unlink:
-        case IoOpKind::Rename:
-        case IoOpKind::Mkdir:
-        case IoOpKind::Fallocate:
-        case IoOpKind::Fadvise:
-        case IoOpKind::SyncFileRange:
-        case IoOpKind::Splice:
-        case IoOpKind::Openat2:
-        case IoOpKind::Linkat:
-        case IoOpKind::Symlinkat:
-        case IoOpKind::Getxattr:
-        case IoOpKind::Setxattr:
-        case IoOpKind::Fgetxattr:
-        case IoOpKind::Fsetxattr:
-        case IoOpKind::Socket:
-        case IoOpKind::Connect:
-        case IoOpKind::Bind:
-        case IoOpKind::Listen:
-        case IoOpKind::Shutdown:
-        case IoOpKind::Sendmsg:
-        case IoOpKind::Recvmsg:
-        case IoOpKind::Tee:
-        case IoOpKind::Pipe:
-        case IoOpKind::Madvise:
-        case IoOpKind::Waitid:
-        case IoOpKind::FutexWait:
-        case IoOpKind::FutexWake:
-        case IoOpKind::FutexWaitv:
-        case IoOpKind::EpollCtl:
-        case IoOpKind::EpollWait:
-        case IoOpKind::PollAdd:
+        default:
             return (probed_kinds_ & kind_bit(kind)) != 0;
-        case IoOpKind::Fstat:
-        case IoOpKind::Lseek:
-        case IoOpKind::Sendfile:
-        case IoOpKind::Call:
-            return false;
     }
-    return false;
 }
 
 dstd::Result<void> IoUringBackend::start() {

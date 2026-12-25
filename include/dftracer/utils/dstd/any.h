@@ -2,12 +2,12 @@
 #ifndef DFTRACER_UTILS_DSTD_ANY_H
 #define DFTRACER_UTILS_DSTD_ANY_H
 
+#include <dftracer/utils/dstd/detail/erased_storage.h>
 #include <dftracer/utils/dstd/fatal.h>
-#include <dftracer/utils/memory/detail/heap.h>
 
 #include <any>
 #include <cstddef>
-#include <new>
+#include <memory>
 #include <type_traits>
 #include <typeinfo>
 #include <utility>
@@ -24,7 +24,7 @@ namespace dftracer::utils::dstd {
  */
 class Any {
    public:
-    static constexpr std::size_t BUFFER_SIZE = 3 * sizeof(void*);
+    static constexpr std::size_t BUFFER_SIZE = detail::ERASED_SIZE;
 
     Any() noexcept = default;
 
@@ -71,19 +71,10 @@ class Any {
         static_assert(std::is_copy_constructible_v<U>,
                       "Any holds only copy constructible values");
         reset();
-        if constexpr (fits_inline<U>()) {
-            U* p = ::new (static_cast<void*>(buffer_))
-                U(std::forward<Args>(args)...);
-            ops_ = &INLINE_OPS<U>;
-            return *p;
-        } else {
-            void* raw = memory::detail::allocate(sizeof(U), alignof(U));
-            U* p;
-            p = ::new (raw) U(std::forward<Args>(args)...);
-            ::new (static_cast<void*>(buffer_)) void*(raw);
-            ops_ = &HEAP_OPS<U>;
-            return *p;
-        }
+        U& value =
+            detail::erased_emplace<U>(buffer_, std::forward<Args>(args)...);
+        ops_ = &OPS<U>;
+        return value;
     }
 
     void reset() noexcept {
@@ -121,54 +112,17 @@ class Any {
     };
 
     template <class T>
-    static constexpr bool fits_inline() noexcept {
-        return sizeof(T) <= BUFFER_SIZE && alignof(T) <= alignof(void*) &&
-               std::is_nothrow_move_constructible_v<T>;
-    }
-
-    template <class T>
-    static T& inline_target(void* storage) noexcept {
-        return *std::launder(static_cast<T*>(storage));
-    }
-
-    static void* heap_slot(const void* storage) noexcept {
-        return *std::launder(static_cast<void* const*>(storage));
-    }
-
-    template <class T>
     static const std::type_info& type_of() noexcept {
         return typeid(T);
     }
 
     template <class T>
-    static constexpr Ops INLINE_OPS{
+    static constexpr Ops OPS{
         [](void* dst, const void* src) {
-            ::new (dst) T(inline_target<T>(const_cast<void*>(src)));
+            const T& from = detail::erased_target<T>(const_cast<void*>(src));
+            detail::erased_emplace<T>(dst, from);
         },
-        [](void* dst, void* src) noexcept {
-            T& from = inline_target<T>(src);
-            ::new (dst) T(std::move(from));
-            from.~T();
-        },
-        [](void* s) noexcept { inline_target<T>(s).~T(); }, &type_of<T>};
-
-    template <class T>
-    static constexpr Ops HEAP_OPS{
-        [](void* dst, const void* src) {
-            const T& from = *static_cast<const T*>(heap_slot(src));
-            void* raw = memory::detail::allocate(sizeof(T), alignof(T));
-            ::new (raw) T(from);
-            ::new (dst) void*(raw);
-        },
-        [](void* dst, void* src) noexcept {
-            ::new (dst) void*(heap_slot(src));
-        },
-        [](void* s) noexcept {
-            T* target = static_cast<T*>(heap_slot(s));
-            target->~T();
-            memory::detail::deallocate(target, sizeof(T));
-        },
-        &type_of<T>};
+        &detail::erased_relocate<T>, &detail::erased_destroy<T>, &type_of<T>};
 
     // A table copied into another shared library has another address, so
     // type() decides.
@@ -178,22 +132,13 @@ class Any {
             return false;
         } else {
             if (ops_ == nullptr) return false;
-            if constexpr (fits_inline<T>()) {
-                if (ops_ == &INLINE_OPS<T>) return true;
-            } else {
-                if (ops_ == &HEAP_OPS<T>) return true;
-            }
-            return ops_->type() == typeid(T);
+            return ops_ == &OPS<T> || ops_->type() == typeid(T);
         }
     }
 
     template <class T>
     T* target() noexcept {
-        if constexpr (fits_inline<T>()) {
-            return &inline_target<T>(buffer_);
-        } else {
-            return static_cast<T*>(heap_slot(buffer_));
-        }
+        return std::addressof(detail::erased_target<T>(buffer_));
     }
 
     void take(Any& other) noexcept {

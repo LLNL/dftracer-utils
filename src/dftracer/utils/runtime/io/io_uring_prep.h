@@ -10,7 +10,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #ifndef IOSQE_FIXED_FILE
 #define IOSQE_FIXED_FILE (1U << 0)
@@ -136,11 +135,6 @@ constexpr std::size_t SQE_PERSONALITY_OFFSET = 42;
 constexpr std::size_t SQE_OPTLEN_OFFSET = 44;
 constexpr std::size_t SQE_CMD_OFFSET = 48;
 
-template <typename T>
-inline void put_sqe_field(struct io_uring_sqe* sqe, std::size_t at, T value) {
-    std::memcpy(reinterpret_cast<char*>(sqe) + at, &value, sizeof(value));
-}
-
 inline void set_buf_index(struct io_uring_sqe* sqe, unsigned index) {
     put_sqe_field(sqe, SQE_BUF_INDEX_OFFSET, static_cast<std::uint16_t>(index));
 }
@@ -176,29 +170,25 @@ inline unsigned cqe_buffer_id(const struct io_uring_cqe* cqe) {
 // Fixed buffers
 // ============================================================================
 
+inline void prep_fixed_rw(struct io_uring_sqe* sqe, unsigned opcode, int fd,
+                          const void* addr, unsigned len, std::uint64_t offset,
+                          unsigned rw_flags, unsigned buf_index) {
+    prep_op(sqe, opcode, fd, ptr_word(addr), len, offset);
+    set_op_flags(sqe, rw_flags);
+    set_buf_index(sqe, buf_index);
+}
+
 // `buf` must lie in the registered buffer at `buf_index`.
 inline void prep_read_fixed(struct io_uring_sqe* sqe, int fd, void* buf,
                             unsigned nbytes, std::uint64_t offset,
                             unsigned buf_index) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_READ_FIXED);
-    sqe->fd = fd;
-    sqe->off = offset;
-    sqe->addr = reinterpret_cast<__u64>(buf);
-    sqe->len = nbytes;
-    set_buf_index(sqe, buf_index);
+    prep_fixed_rw(sqe, OP_READ_FIXED, fd, buf, nbytes, offset, 0, buf_index);
 }
 
 inline void prep_write_fixed(struct io_uring_sqe* sqe, int fd, const void* buf,
                              unsigned nbytes, std::uint64_t offset,
                              unsigned buf_index) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_WRITE_FIXED);
-    sqe->fd = fd;
-    sqe->off = offset;
-    sqe->addr = reinterpret_cast<__u64>(buf);
-    sqe->len = nbytes;
-    set_buf_index(sqe, buf_index);
+    prep_fixed_rw(sqe, OP_WRITE_FIXED, fd, buf, nbytes, offset, 0, buf_index);
 }
 
 // The vectors must lie in the registered buffer at `buf_index`. `rw_flags` are
@@ -207,28 +197,16 @@ inline void prep_readv_fixed(struct io_uring_sqe* sqe, int fd,
                              const struct iovec* iov, unsigned nr_vecs,
                              std::uint64_t offset, unsigned rw_flags,
                              unsigned buf_index) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_READV_FIXED);
-    sqe->fd = fd;
-    sqe->off = offset;
-    sqe->addr = reinterpret_cast<__u64>(iov);
-    sqe->len = nr_vecs;
-    set_op_flags(sqe, rw_flags);
-    set_buf_index(sqe, buf_index);
+    prep_fixed_rw(sqe, OP_READV_FIXED, fd, iov, nr_vecs, offset, rw_flags,
+                  buf_index);
 }
 
 inline void prep_writev_fixed(struct io_uring_sqe* sqe, int fd,
                               const struct iovec* iov, unsigned nr_vecs,
                               std::uint64_t offset, unsigned rw_flags,
                               unsigned buf_index) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_WRITEV_FIXED);
-    sqe->fd = fd;
-    sqe->off = offset;
-    sqe->addr = reinterpret_cast<__u64>(iov);
-    sqe->len = nr_vecs;
-    set_op_flags(sqe, rw_flags);
-    set_buf_index(sqe, buf_index);
+    prep_fixed_rw(sqe, OP_WRITEV_FIXED, fd, iov, nr_vecs, offset, rw_flags,
+                  buf_index);
 }
 
 // ============================================================================
@@ -239,20 +217,13 @@ inline void prep_writev_fixed(struct io_uring_sqe* sqe, int fd,
 // the count updated. `fds` must live until the request ends.
 inline void prep_files_update(struct io_uring_sqe* sqe, const int* fds,
                               unsigned nr_fds, unsigned offset) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FILES_UPDATE);
-    sqe->fd = -1;
-    sqe->addr = reinterpret_cast<__u64>(fds);
-    sqe->len = nr_fds;
-    sqe->off = offset;
+    prep_op(sqe, OP_FILES_UPDATE, -1, ptr_word(fds), nr_fds, offset);
 }
 
 // `fixed_index` is a registered file. The result is a new ordinary descriptor.
 inline void prep_fixed_fd_install(struct io_uring_sqe* sqe, int fixed_index,
                                   unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FIXED_FD_INSTALL);
-    sqe->fd = fixed_index;
+    prep_op(sqe, OP_FIXED_FD_INSTALL, fixed_index);
     sqe->flags = static_cast<__u8>(IOSQE_FIXED_FILE);
     set_op_flags(sqe, flags);
 }
@@ -267,21 +238,15 @@ inline void prep_fixed_fd_install(struct io_uring_sqe* sqe, int fixed_index,
 inline void prep_provide_buffers(struct io_uring_sqe* sqe, void* addr,
                                  unsigned len, unsigned nr, unsigned bgid,
                                  unsigned bid) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_PROVIDE_BUFFERS);
-    sqe->fd = static_cast<__s32>(nr);
-    sqe->addr = reinterpret_cast<__u64>(addr);
-    sqe->len = len;
-    sqe->off = bid;
+    prep_op(sqe, OP_PROVIDE_BUFFERS, static_cast<__s32>(nr), ptr_word(addr),
+            len, bid);
     set_buf_group(sqe, bgid);
 }
 
 // The result is the count removed.
 inline void prep_remove_buffers(struct io_uring_sqe* sqe, unsigned nr,
                                 unsigned bgid) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_REMOVE_BUFFERS);
-    sqe->fd = static_cast<__s32>(nr);
+    prep_op(sqe, OP_REMOVE_BUFFERS, static_cast<__s32>(nr));
     set_buf_group(sqe, bgid);
 }
 
@@ -290,11 +255,7 @@ inline void prep_remove_buffers(struct io_uring_sqe* sqe, unsigned nr,
 inline void prep_read_multishot(struct io_uring_sqe* sqe, int fd,
                                 unsigned nbytes, std::uint64_t offset,
                                 unsigned buf_group) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_READ_MULTISHOT);
-    sqe->fd = fd;
-    sqe->off = offset;
-    sqe->len = nbytes;
+    prep_op(sqe, OP_READ_MULTISHOT, fd, 0, nbytes, offset);
     sqe->flags = static_cast<__u8>(IOSQE_BUFFER_SELECT);
     set_buf_group(sqe, buf_group);
 }
@@ -307,11 +268,7 @@ inline void prep_read_multishot(struct io_uring_sqe* sqe, int fd,
 // IORING_CQE_F_NOTIF. `buf` must live until the notification.
 inline void prep_send_zc(struct io_uring_sqe* sqe, int fd, const void* buf,
                          unsigned len, int flags, unsigned zc_flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SEND_ZC);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(buf);
-    sqe->len = len;
+    prep_op(sqe, OP_SEND_ZC, fd, ptr_word(buf), len);
     sqe->msg_flags = static_cast<__u32>(flags);
     sqe->ioprio = static_cast<__u16>(zc_flags);
 }
@@ -327,11 +284,7 @@ inline void prep_send_zc_fixed(struct io_uring_sqe* sqe, int fd,
 
 inline void prep_sendmsg_zc(struct io_uring_sqe* sqe, int fd,
                             const struct msghdr* msg, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SENDMSG_ZC);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(msg);
-    sqe->len = 1;
+    prep_op(sqe, OP_SENDMSG_ZC, fd, ptr_word(msg), 1);
     sqe->msg_flags = flags;
 }
 
@@ -347,10 +300,7 @@ inline void prep_sendmsg_zc_fixed(struct io_uring_sqe* sqe, int fd,
 // `zcrx_ifq_idx`. It is a multishot request.
 inline void prep_recv_zc(struct io_uring_sqe* sqe, int fd, unsigned len,
                          unsigned zcrx_ifq_idx) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_RECV_ZC);
-    sqe->fd = fd;
-    sqe->len = len;
+    prep_op(sqe, OP_RECV_ZC, fd, 0, len);
     sqe->ioprio = static_cast<__u16>(IORING_RECV_MULTISHOT);
     put_sqe_field(sqe, SQE_FILE_INDEX_OFFSET,
                   static_cast<std::uint32_t>(zcrx_ifq_idx));
@@ -364,10 +314,7 @@ inline void prep_recv_zc(struct io_uring_sqe* sqe, int fd, unsigned len,
 // -ECANCELED.
 inline void prep_timeout_remove(struct io_uring_sqe* sqe, std::uint64_t target,
                                 unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_TIMEOUT_REMOVE);
-    sqe->fd = -1;
-    sqe->addr = target;
+    prep_op(sqe, OP_TIMEOUT_REMOVE, -1, target);
     set_op_flags(sqe, flags);
 }
 
@@ -376,11 +323,7 @@ inline void prep_timeout_remove(struct io_uring_sqe* sqe, std::uint64_t target,
 inline void prep_timeout_update(struct io_uring_sqe* sqe,
                                 const KernelTimespec* ts, std::uint64_t target,
                                 unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_TIMEOUT_REMOVE);
-    sqe->fd = -1;
-    sqe->addr = target;
-    sqe->off = reinterpret_cast<__u64>(ts);
+    prep_op(sqe, OP_TIMEOUT_REMOVE, -1, target, 0, ptr_word(ts));
     set_op_flags(sqe, flags | IORING_TIMEOUT_UPDATE);
 }
 
@@ -388,21 +331,14 @@ inline void prep_timeout_update(struct io_uring_sqe* sqe,
 // until the kernel takes the request.
 inline void prep_link_timeout(struct io_uring_sqe* sqe,
                               const KernelTimespec* ts, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_LINK_TIMEOUT);
-    sqe->fd = -1;
-    sqe->addr = reinterpret_cast<__u64>(ts);
-    sqe->len = 1;
+    prep_op(sqe, OP_LINK_TIMEOUT, -1, ptr_word(ts), 1);
     set_op_flags(sqe, flags);
 }
 
 // Cancels the poll whose user_data is `target`, which then ends with
 // -ECANCELED.
 inline void prep_poll_remove(struct io_uring_sqe* sqe, std::uint64_t target) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_POLL_REMOVE);
-    sqe->fd = -1;
-    sqe->addr = target;
+    prep_op(sqe, OP_POLL_REMOVE, -1, target);
 }
 
 // ============================================================================
@@ -412,12 +348,7 @@ inline void prep_poll_remove(struct io_uring_sqe* sqe, std::uint64_t target) {
 // Posts a CQE with user_data `data` and res `len` to the ring `ring_fd`.
 inline void prep_msg_ring(struct io_uring_sqe* sqe, int ring_fd, unsigned len,
                           std::uint64_t data, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_MSG_RING);
-    sqe->fd = ring_fd;
-    sqe->off = data;
-    sqe->addr = MSG_DATA;
-    sqe->len = len;
+    prep_op(sqe, OP_MSG_RING, ring_fd, MSG_DATA, len, data);
     set_op_flags(sqe, flags);
 }
 
@@ -436,11 +367,7 @@ inline void prep_msg_ring_cqe_flags(struct io_uring_sqe* sqe, int ring_fd,
 inline void prep_msg_ring_fd(struct io_uring_sqe* sqe, int ring_fd,
                              int source_fixed, unsigned target_fixed,
                              std::uint64_t data, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_MSG_RING);
-    sqe->fd = ring_fd;
-    sqe->off = data;
-    sqe->addr = MSG_SEND_FD;
+    prep_op(sqe, OP_MSG_RING, ring_fd, MSG_SEND_FD, 0, data);
     set_op_flags(sqe, flags);
     set_sqe_addr3(sqe, static_cast<std::uint64_t>(source_fixed));
     set_target_fixed_file(sqe, target_fixed);
@@ -458,9 +385,7 @@ inline std::uint8_t* uring_cmd_data(struct io_uring_sqe* sqe) {
 
 inline void prep_uring_cmd_op(struct io_uring_sqe* sqe, unsigned opcode,
                               std::uint32_t cmd_op, int fd) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(opcode);
-    sqe->fd = fd;
+    prep_op(sqe, opcode, fd);
     put_sqe_field(sqe, SQE_CMD_OP_OFFSET, cmd_op);
 }
 
@@ -490,9 +415,7 @@ inline void prep_cmd_sock(struct io_uring_sqe* sqe, std::uint32_t cmd_op,
 // A NOP in a 128 byte entry from Ring::get_sqe128. It clears the first 64 bytes
 // only.
 inline void prep_nop128(struct io_uring_sqe* sqe) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_NOP128);
-    sqe->fd = -1;
+    prep_op(sqe, OP_NOP128, -1);
 }
 
 }  // namespace dftracer::utils::runtime::io::uring

@@ -210,41 +210,17 @@ class AsyncGenerator {
     };
 
    private:
-    std::coroutine_handle<promise_type> handle_;
+    detail::FrameOwner<promise_type> frame_;
 
    public:
     explicit AsyncGenerator(std::coroutine_handle<promise_type> handle)
-        : handle_(handle) {}
-
-    ~AsyncGenerator() {
-        if (handle_) {
-            handle_.destroy();
-        }
-    }
-
-    AsyncGenerator(const AsyncGenerator&) = delete;
-    AsyncGenerator& operator=(const AsyncGenerator&) = delete;
-
-    AsyncGenerator(AsyncGenerator&& other) noexcept : handle_(other.handle_) {
-        other.handle_ = nullptr;
-    }
-
-    AsyncGenerator& operator=(AsyncGenerator&& other) noexcept {
-        if (this != &other) {
-            if (handle_) {
-                handle_.destroy();
-            }
-            handle_ = other.handle_;
-            other.handle_ = nullptr;
-        }
-        return *this;
-    }
+        : frame_(handle) {}
 
     NextAwaitable next() {
-        if (!handle_) {
+        if (!frame_) {
             return NextAwaitable{nullptr};
         }
-        return NextAwaitable{handle_};
+        return NextAwaitable{frame_.get()};
     }
 
     /// The read of @ref next that gives how it ended and never ends the reader:
@@ -291,19 +267,19 @@ class AsyncGenerator {
         std::coroutine_handle<promise_type> handle_;
     };
 
-    SettledNext settled_next() { return SettledNext{handle_}; }
+    SettledNext settled_next() { return SettledNext{frame_.get()}; }
 
-    bool done() const { return !handle_ || handle_.done(); }
+    bool done() const { return !frame_ || frame_->done(); }
 
     bool has_error() const {
-        return handle_ && handle_.promise().error.has_value();
+        return frame_ && frame_->promise().error.has_value();
     }
 
     /// Ends a wait inside this generator once @p flag is set, for a reader that
     /// is not a task. Wake the waiter with Executor::wake_cancelled. The flag
     /// must outlive the generator.
     void stop_on(const std::atomic<bool>* flag) noexcept {
-        if (handle_) handle_.promise().cancel_source = flag;
+        if (frame_) frame_->promise().cancel_source = flag;
     }
 };
 

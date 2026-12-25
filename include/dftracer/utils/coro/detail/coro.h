@@ -33,32 +33,10 @@ class Coro {
    public:
     using promise_type = CoroPromise;
 
-    explicit Coro(std::coroutine_handle<CoroPromise> h) : handle_(h) {}
+    explicit Coro(std::coroutine_handle<CoroPromise> h) : frame_(h) {}
 
-    ~Coro() {
-        if (handle_) {
-            auto h = handle_;
-            handle_ = nullptr;
-            h.destroy();
-        }
-    }
-
-    Coro(Coro&& o) noexcept : handle_(o.handle_) { o.handle_ = nullptr; }
-
-    Coro& operator=(Coro&& o) noexcept {
-        if (this != &o) {
-            if (handle_) handle_.destroy();
-            handle_ = o.handle_;
-            o.handle_ = nullptr;
-        }
-        return *this;
-    }
-
-    Coro(const Coro&) = delete;
-    Coro& operator=(const Coro&) = delete;
-
-    std::coroutine_handle<CoroPromise> handle() const { return handle_; }
-    bool done() const { return handle_ && handle_.done(); }
+    std::coroutine_handle<CoroPromise> handle() const { return frame_.get(); }
+    bool done() const { return frame_ && frame_->done(); }
 
     /// Release ownership of the coroutine handle.
     /// After this call, the Coro no longer owns the handle.
@@ -68,7 +46,7 @@ class Coro {
     inline std::coroutine_handle<CoroPromise> release();
 
    private:
-    std::coroutine_handle<CoroPromise> handle_;
+    FrameOwner<CoroPromise> frame_;
 };
 
 /// What a task the runtime tracks reports to, filled in when that task is
@@ -147,10 +125,8 @@ struct CoroPromise : FrameAllocation {
 
 /// Out-of-line: needs @ref CoroPromise to be complete.
 inline std::coroutine_handle<CoroPromise> Coro::release() {
-    auto h = handle_;
-    h.promise().released = true;
-    handle_ = nullptr;
-    return h;
+    frame_->promise().released = true;
+    return frame_.release();
 }
 
 }  // namespace dftracer::utils::coro::detail
