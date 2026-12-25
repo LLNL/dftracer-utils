@@ -25,6 +25,12 @@ dftu_status denied(::dftu_ctx* ctx, BuildHost& host, dstd::StringView what) {
                      "registration only");
 }
 
+// The table entry of a call `What` that a factory may not make.
+template <dstd::FixedString What, class... Args>
+dftu_status refused(::dftu_ctx* ctx, void* h, Args...) {
+    return denied(ctx, self_of(h), What.v);
+}
+
 // Runs `register_it(host, name)`; a name it registered is kept for the loader
 // to undo.
 template <class Register>
@@ -36,92 +42,43 @@ dftu_status record_registration(void* h, Registry kind, dstd::StringView name,
     return status;
 }
 
-dftu_status build_ops_run(::dftu_ctx* ctx, void* h, const char*,
-                          const ::dftu_series* const*, std::uint32_t,
-                          const ::dftu_op_arg*, ::dftu_series**) {
-    return denied(ctx, self_of(h), DFTU_SVC_OPS "::run");
-}
-
-dftu_status build_ops_run_aggregate(::dftu_ctx* ctx, void* h, const char*,
-                                    const ::dftu_series* const*, std::uint32_t,
-                                    const ::dftu_op_arg*, ::dftu_scalar*) {
-    return denied(ctx, self_of(h), DFTU_SVC_OPS "::run_aggregate");
-}
-
-dftu_status build_ops_run_frame(::dftu_ctx* ctx, void* h, const char*,
-                                const ::dftu_dataframe* const*, std::uint32_t,
-                                const ::dftu_op_arg*, ::dftu_dataframe**) {
-    return denied(ctx, self_of(h), DFTU_SVC_OPS "::run_frame");
-}
-
 // Registering an op means checking the name is free, so find() is part of the
 // registration surface rather than an escape from it.
 const ::dftu_op_desc* build_ops_find(void*, const char* name) {
     return ::dftu_op_find(name);
 }
 
-dftu_status build_ops_register(::dftu_ctx* ctx, void* h,
-                               const ::dftu_op_desc* desc) {
-    return record_registration(
-        h, Registry::Op, view_of(desc ? desc->name : nullptr),
-        [&](BuildHost& bh, dstd::StringView) {
-            return detail::register_plugin_op(ctx, desc, bh.library());
-        });
-}
-
-dftu_status build_ops_run_lazy(::dftu_ctx* ctx, void* h, const char*,
-                               const ::dftu_lazyframe* const*, std::uint32_t,
-                               const ::dftu_op_arg*, ::dftu_lazyframe**) {
-    return denied(ctx, self_of(h), DFTU_SVC_OPS "::run_lazy");
-}
-
-dftu_status build_ops_register_udf(::dftu_ctx* ctx, void* h,
-                                   const ::dftu_udf_desc* desc, void* self) {
-    return record_registration(
-        h, Registry::Udf, view_of(desc ? desc->name : nullptr),
-        [&](BuildHost& bh, dstd::StringView) {
-            return detail::register_plugin_udf(ctx, desc, self, bh.library());
-        });
-}
-
-dftu_status build_ops_register_udaf(::dftu_ctx* ctx, void* h,
-                                    const ::dftu_udaf_desc* desc, void* self) {
-    return record_registration(
-        h, Registry::Udaf, view_of(desc ? desc->name : nullptr),
-        [&](BuildHost& bh, dstd::StringView) {
-            return detail::register_plugin_udaf(ctx, desc, self, bh.library());
-        });
+// Registers an op, a UDF or a UDAF under the name in its descriptor.
+template <Registry Kind, auto Register, class Desc, class... Self>
+dftu_status build_ops_register(::dftu_ctx* ctx, void* h, const Desc* desc,
+                               Self... self) {
+    return record_registration(h, Kind, view_of(desc ? desc->name : nullptr),
+                               [&](BuildHost& bh, dstd::StringView) {
+                                   return Register(ctx, desc, self...,
+                                                   bh.library());
+                               });
 }
 
 const ::dftu_svc_ops g_build_ops = {
-    sizeof(::dftu_svc_ops), build_ops_run,          build_ops_run_aggregate,
-    build_ops_run_frame,    build_ops_find,         build_ops_register,
-    build_ops_run_lazy,     build_ops_register_udf, build_ops_register_udaf};
-
-dftu_status build_agg_new(::dftu_ctx* ctx, void* h, const char*,
-                          const char* const*, std::uint32_t,
-                          const ::dftu_agg_col*, std::uint32_t, ::dftu_agg**) {
-    return denied(ctx, self_of(h), DFTU_SVC_AGG "::agg_new");
-}
-
-dftu_status build_agg_accumulate(::dftu_ctx* ctx, void* h, ::dftu_agg*,
-                                 const ::dftu_dataframe*) {
-    return denied(ctx, self_of(h), DFTU_SVC_AGG "::agg_accumulate");
-}
-
-dftu_status build_agg_result(::dftu_ctx* ctx, void* h, const char*,
-                             ::dftu_dataframe**) {
-    return denied(ctx, self_of(h), DFTU_SVC_AGG "::agg_result");
-}
+    sizeof(::dftu_svc_ops),
+    refused<DFTU_SVC_OPS "::run">,
+    refused<DFTU_SVC_OPS "::run_aggregate">,
+    refused<DFTU_SVC_OPS "::run_frame">,
+    build_ops_find,
+    build_ops_register<Registry::Op, detail::register_plugin_op>,
+    refused<DFTU_SVC_OPS "::run_lazy">,
+    build_ops_register<Registry::Udf, detail::register_plugin_udf>,
+    build_ops_register<Registry::Udaf, detail::register_plugin_udaf>};
 
 dftu_status build_register_state(::dftu_ctx* ctx, void* h,
                                  const ::dftu_state_desc* desc, void* self) {
     return register_state_into(self_of(h).states(), ctx, desc, self);
 }
 
-const ::dftu_svc_agg g_build_agg = {sizeof(::dftu_svc_agg), build_agg_new,
-                                    build_agg_accumulate, build_agg_result,
-                                    build_register_state};
+const ::dftu_svc_agg g_build_agg = {
+    sizeof(::dftu_svc_agg), refused<DFTU_SVC_AGG "::agg_new">,
+    refused<DFTU_SVC_AGG "::agg_accumulate">,
+    refused<DFTU_SVC_AGG "::agg_result">, build_register_state};
 
 // A port key is a pure hash of the name, so wiring a port up is available at
 // load; moving bytes through one needs a batch that does not exist yet.
@@ -138,18 +95,6 @@ const void* build_port_consume(void* h, std::uint64_t,
     self_of(h).deny(DFTU_SVC_PORTS "::consume");
     if (out_size) *out_size = 0;
     return nullptr;
-}
-
-dftu_status build_port_try_publish(::dftu_ctx* ctx, void* h, std::uint64_t,
-                                   const void*, std::uint32_t,
-                                   ::dftu_port_status*) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::try_publish");
-}
-
-dftu_status build_port_try_consume(::dftu_ctx* ctx, void* h, std::uint64_t,
-                                   void*, std::uint32_t, std::uint32_t*,
-                                   ::dftu_port_status*) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::try_consume");
 }
 
 dftu_status build_channel_open(::dftu_ctx* ctx, void* h,
@@ -201,45 +146,6 @@ dftu_status build_channel_open(::dftu_ctx* ctx, void* h,
     *out = dstd::hash::fnv1a_hash(decl.name);
     bh.ports().channels.push_back(std::move(decl));
     return DFTU_OK;
-}
-
-dftu_status build_channel_send(::dftu_ctx* ctx, void* h, std::uint64_t,
-                               const void*, std::uint32_t, ::dftu_port_status*,
-                               ::dftu_task**) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::channel_send");
-}
-
-dftu_status build_channel_recv(::dftu_ctx* ctx, void* h, std::uint64_t, void*,
-                               std::uint32_t, std::uint32_t*,
-                               ::dftu_port_status*, ::dftu_task**) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::channel_recv");
-}
-
-dftu_status build_channel_recv_exact(::dftu_ctx* ctx, void* h, std::uint64_t,
-                                     void*, std::uint32_t, std::uint32_t*,
-                                     ::dftu_port_status*, ::dftu_task**) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::channel_recv_exact");
-}
-
-dftu_status build_channel_try_send(::dftu_ctx* ctx, void* h, std::uint64_t,
-                                   const void*, std::uint32_t,
-                                   ::dftu_port_status*) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::channel_try_send");
-}
-
-dftu_status build_channel_close(::dftu_ctx* ctx, void* h, std::uint64_t) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::channel_close");
-}
-
-dftu_status build_latest_set(::dftu_ctx* ctx, void* h, const char*, const void*,
-                             std::uint32_t, std::uint64_t*) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::latest_set");
-}
-
-dftu_status build_latest_get(::dftu_ctx* ctx, void* h, const char*, void*,
-                             std::uint32_t, std::uint32_t*, std::uint64_t*,
-                             ::dftu_port_status*) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::latest_get");
 }
 
 // The qualified name of a phase result this plugin owns, or the failure.
@@ -302,24 +208,6 @@ dftu_status build_phase_declare(::dftu_ctx* ctx, void* h, const char* name,
     return DFTU_OK;
 }
 
-dftu_status build_phase_contribute(::dftu_ctx* ctx, void* h, const char*,
-                                   std::uint64_t, ::dftu_merge_op, ::dftu_type,
-                                   const void*, std::uint32_t,
-                                   ::dftu_port_status*) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::phase_contribute");
-}
-
-dftu_status build_phase_seal(::dftu_ctx* ctx, void* h, const char*,
-                             std::uint64_t) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::phase_seal");
-}
-
-dftu_status build_phase_result(::dftu_ctx* ctx, void* h, const char*,
-                               std::uint64_t, void*, std::uint32_t,
-                               std::uint32_t*, ::dftu_port_status*) {
-    return denied(ctx, self_of(h), DFTU_SVC_PORTS "::phase_result");
-}
-
 dftu_status build_phase_seed(::dftu_ctx* ctx, void* h, const char* name,
                              std::uint64_t generation, ::dftu_phase_seed seed) {
     BuildHost& bh = self_of(h);
@@ -378,12 +266,24 @@ dftu_status build_phase_seed(::dftu_ctx* ctx, void* h, const char* name,
 }
 
 const ::dftu_svc_ports g_build_ports = {
-    sizeof(::dftu_svc_ports), build_port_key,         build_port_publish,
-    build_port_consume,       build_port_try_publish, build_port_try_consume,
-    build_channel_open,       build_channel_send,     build_channel_recv,
-    build_channel_try_send,   build_channel_close,    build_latest_set,
-    build_latest_get,         build_phase_declare,    build_phase_contribute,
-    build_phase_seal,         build_phase_result,     build_channel_recv_exact,
+    sizeof(::dftu_svc_ports),
+    build_port_key,
+    build_port_publish,
+    build_port_consume,
+    refused<DFTU_SVC_PORTS "::try_publish">,
+    refused<DFTU_SVC_PORTS "::try_consume">,
+    build_channel_open,
+    refused<DFTU_SVC_PORTS "::channel_send">,
+    refused<DFTU_SVC_PORTS "::channel_recv">,
+    refused<DFTU_SVC_PORTS "::channel_try_send">,
+    refused<DFTU_SVC_PORTS "::channel_close">,
+    refused<DFTU_SVC_PORTS "::latest_set">,
+    refused<DFTU_SVC_PORTS "::latest_get">,
+    build_phase_declare,
+    refused<DFTU_SVC_PORTS "::phase_contribute">,
+    refused<DFTU_SVC_PORTS "::phase_seal">,
+    refused<DFTU_SVC_PORTS "::phase_result">,
+    refused<DFTU_SVC_PORTS "::channel_recv_exact">,
     build_phase_seed};
 
 dftu_status build_register_provider(::dftu_ctx* ctx, void* h, const char* name,
@@ -451,69 +351,29 @@ const ::dftu_svc_index g_build_index = {
     detail::index_hash_version(), detail::index_hash_value,
     detail::index_hash_series};
 
-dftu_status build_task_job(::dftu_ctx* ctx, void* h, const ::dftu_job_desc*,
-                           ::dftu_job**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::job");
-}
-
-dftu_status build_task_sleep(::dftu_ctx* ctx, void* h, std::uint64_t,
-                             ::dftu_job**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::sleep");
-}
-
-dftu_status build_task_then(::dftu_ctx* ctx, void* h, ::dftu_job*, ::dftu_job*,
-                            ::dftu_job**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::then");
-}
-
-dftu_status build_task_all(::dftu_ctx* ctx, void* h, ::dftu_job* const*,
-                           std::uint32_t, ::dftu_job**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::all");
-}
-
-dftu_status build_task_any(::dftu_ctx* ctx, void* h, ::dftu_job* const*,
-                           std::uint32_t, ::dftu_job**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::any");
-}
-
-dftu_status build_task_map(::dftu_ctx* ctx, void* h, ::dftu_job*, std::uint32_t,
-                           ::dftu_job**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::map");
-}
-
-dftu_status build_task_start(::dftu_ctx* ctx, void* h, ::dftu_job*, const void*,
-                             void*, ::dftu_task**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::start");
-}
-
-dftu_status build_task_spawn(::dftu_ctx* ctx, void* h,
-                             dftu_status (*)(::dftu_ctx*, void*), void*,
-                             ::dftu_job_where, ::dftu_task**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::spawn");
-}
-
-dftu_status build_task_drive(::dftu_ctx* ctx, void* h, ::dftu_step_fn, void*,
-                             void (*)(void*), ::dftu_task**) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::drive");
-}
-
-dftu_status build_task_status(::dftu_ctx* ctx, void* h, const ::dftu_task*) {
-    return denied(ctx, self_of(h), DFTU_SVC_TASK "::status");
-}
-
 void build_task_discard(void* h, ::dftu_task*) {
     self_of(h).deny(DFTU_SVC_TASK "::discard");
 }
 
 // run uses no host state, so a plugin may keep it past the factory: a node's
 // cursor pulls its input with it long after the build host is gone.
-const ::dftu_svc_task g_build_task = {
-    sizeof(::dftu_svc_task), build_task_job,      build_task_sleep,
-    build_task_then,         build_task_all,      build_task_any,
-    build_task_map,          build_task_start,    build_task_spawn,
-    build_task_drive,        build_task_status,   build_task_discard,
-    detail::task_run,        detail::task_test,   detail::task_cancel,
-    detail::task_retain,     detail::task_release};
+const ::dftu_svc_task g_build_task = {sizeof(::dftu_svc_task),
+                                      refused<DFTU_SVC_TASK "::job">,
+                                      refused<DFTU_SVC_TASK "::sleep">,
+                                      refused<DFTU_SVC_TASK "::then">,
+                                      refused<DFTU_SVC_TASK "::all">,
+                                      refused<DFTU_SVC_TASK "::any">,
+                                      refused<DFTU_SVC_TASK "::map">,
+                                      refused<DFTU_SVC_TASK "::start">,
+                                      refused<DFTU_SVC_TASK "::spawn">,
+                                      refused<DFTU_SVC_TASK "::drive">,
+                                      refused<DFTU_SVC_TASK "::status">,
+                                      build_task_discard,
+                                      detail::task_run,
+                                      detail::task_test,
+                                      detail::task_cancel,
+                                      detail::task_retain,
+                                      detail::task_release};
 
 const void* build_get_service(void* h, const char* ext_id) {
     if (!ext_id) return nullptr;

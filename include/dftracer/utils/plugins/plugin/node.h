@@ -139,12 +139,8 @@ struct TaskRunner {
     void* h = nullptr;
 
     TaskRunner() = default;
-    explicit TaskRunner(const dftu_plugin_host* host) noexcept {
-        if (!host || !host->get_service) return;
-        svc = static_cast<const dftu_svc_task*>(
-            host->get_service(host->h, DFTU_SVC_TASK));
-        h = host->h;
-    }
+    explicit TaskRunner(const dftu_plugin_host* host) noexcept
+        : svc(task_service(host)), h(host ? host->h : nullptr) {}
 
     dftu_status run(dftu_ctx* ctx, dftu_task* t) const {
         if (!svc || !svc->run)

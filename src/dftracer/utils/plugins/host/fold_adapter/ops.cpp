@@ -127,30 +127,22 @@ const ::dftu_op_desc* host_ops_find(void*, const char* name) {
 // settle_order, settle_prune and the planner, so it cannot be ordered, pruned
 // or planned, and whether a peer sees it depends on which worker claimed which
 // morsel first. Talk to a peer during the scan through ports instead.
-dftu_status host_ops_register(::dftu_ctx* ctx, void*,
-                              const ::dftu_op_desc* desc) {
-    return refuse_scan_time_register(ctx, "op",
+template <dstd::FixedString Kind, class Desc, class... Self>
+dftu_status host_ops_register(::dftu_ctx* ctx, void*, const Desc* desc,
+                              Self...) {
+    return refuse_scan_time_register(ctx, Kind.v,
                                      view_of(desc ? desc->name : nullptr));
 }
 
-// A UDF registered mid-scan reaches no plan that was lowered before it, for
-// the same reason.
-dftu_status host_ops_register_udf(::dftu_ctx* ctx, void*,
-                                  const ::dftu_udf_desc* desc, void*) {
-    return refuse_scan_time_register(ctx, "udf",
-                                     view_of(desc ? desc->name : nullptr));
-}
-
-dftu_status host_ops_register_udaf(::dftu_ctx* ctx, void*,
-                                   const ::dftu_udaf_desc* desc, void*) {
-    return refuse_scan_time_register(ctx, "udaf",
-                                     view_of(desc ? desc->name : nullptr));
-}
-
-const ::dftu_svc_ops g_ops = {
-    sizeof(::dftu_svc_ops), host_ops_run,          host_ops_run_aggregate,
-    host_ops_run_frame,     host_ops_find,         host_ops_register,
-    host_ops_run_lazy,      host_ops_register_udf, host_ops_register_udaf};
+const ::dftu_svc_ops g_ops = {sizeof(::dftu_svc_ops),
+                              host_ops_run,
+                              host_ops_run_aggregate,
+                              host_ops_run_frame,
+                              host_ops_find,
+                              host_ops_register<"op">,
+                              host_ops_run_lazy,
+                              host_ops_register<"udf">,
+                              host_ops_register<"udaf">};
 
 }  // namespace
 

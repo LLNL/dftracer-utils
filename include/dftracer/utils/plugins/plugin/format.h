@@ -149,11 +149,7 @@ class Format {
    protected:
     /// `id` names the service, such as DFTU_SVC_JSON.
     Format(const dftu_plugin_host* h, dftu_ctx* ctx, dstd::CStringView id)
-        : h_(h),
-          ctx_(ctx),
-          e_(h && h->get_service ? static_cast<const dftu_svc_format*>(
-                                       h->get_service(h->h, id.c_str()))
-                                 : nullptr) {}
+        : h_(h), ctx_(ctx), e_(detail::service_table<dftu_svc_format>(h, id)) {}
 
    private:
     static dstd::Error unsupported() noexcept {

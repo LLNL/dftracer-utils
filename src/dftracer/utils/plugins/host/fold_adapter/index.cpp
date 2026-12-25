@@ -28,14 +28,6 @@ dstd::Error callback_failure(::dftu_status status, dstd::StringView message) {
         .error();
 }
 
-dstd::Result<void> callback_result(dftu_status status,
-                                   const plugins::AbiContext& ctx) {
-    if (status < 0)
-        return dstd::Unexpected<dstd::Error>(
-            callback_failure(status, ctx.message()));
-    return {};
-}
-
 void append_out(void* self, const void* data, std::uint64_t len) {
     if (!data) return;
     static_cast<trace::index::extensions::ExtensionOut*>(self)->append(
@@ -62,31 +54,22 @@ class PluginIndexBuilder final
         lines_.reserve(lines.size());
         for (dstd::StringView l : lines)
             lines_.push_back({l.data(), l.size(), nullptr, nullptr});
-        plugins::AbiContext ctx;
-        const dftu_status status =
-            vt_.step(ctx.get(), builder_, lines_.data(), lines_.size());
-        return callback_result(status, ctx);
+        return call(vt_.step, lines_.data(), lines_.size());
     }
 
     dstd::Result<void> step_column(dstd::StringView name,
                                    const dataframe::Series& column) override {
         if (!vt_.step_column) return {};
         const dstd::String path(name);
-        plugins::AbiContext ctx;
-        const dftu_status status = vt_.step_column(
-            ctx.get(), builder_, path.c_str(),
-            static_cast<std::uint32_t>(path.size()), column.handle());
-        return callback_result(status, ctx);
+        return call(vt_.step_column, path.c_str(),
+                    static_cast<std::uint32_t>(path.size()), column.handle());
     }
 
     dstd::Result<void> finish_granule(
         std::uint64_t granule,
         trace::index::extensions::ExtensionOut& out) override {
         const ::dftu_index_out sink = index_sink(out);
-        plugins::AbiContext ctx;
-        const dftu_status status =
-            vt_.finish_granule(ctx.get(), builder_, granule, &sink);
-        return callback_result(status, ctx);
+        return call(vt_.finish_granule, granule, &sink);
     }
 
     bool has_finish_file() const override { return vt_.finish_file != nullptr; }
@@ -94,12 +77,20 @@ class PluginIndexBuilder final
     dstd::Result<void> finish_file(
         trace::index::extensions::ExtensionOut& out) override {
         const ::dftu_index_out sink = index_sink(out);
-        plugins::AbiContext ctx;
-        const dftu_status status = vt_.finish_file(ctx.get(), builder_, &sink);
-        return callback_result(status, ctx);
+        return call(vt_.finish_file, &sink);
     }
 
    private:
+    template <class Callback, class... Args>
+    dstd::Result<void> call(Callback callback, Args... args) const {
+        plugins::AbiContext ctx;
+        const dftu_status status = callback(ctx.get(), builder_, args...);
+        if (status < 0)
+            return dstd::Unexpected<dstd::Error>(
+                callback_failure(status, ctx.message()));
+        return {};
+    }
+
     // First, so it is released after destroy_builder has run.
     dstd::SharedPtr<PluginLibrary> library_;
     const ::dftu_index_extension& vt_;

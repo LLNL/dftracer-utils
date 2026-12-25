@@ -45,43 +45,72 @@ inline dstd::Result<void> ok() noexcept { return {}; }
 
 namespace detail {
 
-/// Owns one handle of a service table `Table` and frees it through the slot
-/// `Free` of that table. Move only, and a moved-from handle holds nothing.
-template <class Table, class T, void (*Table::*Free)(T*)>
-class OwnedHandle {
+/// Owns one handle and frees it with a `Free`, which also keeps what the free
+/// needs. Move only, and a moved-from handle holds nothing.
+template <class T, class Free>
+class Owned {
    public:
-    OwnedHandle() = default;
-    OwnedHandle(const Table* e, T* p) noexcept : e_(e), p_(p) {}
-    OwnedHandle(OwnedHandle&& other) noexcept
-        : e_(other.e_), p_(std::exchange(other.p_, nullptr)) {}
-    OwnedHandle& operator=(OwnedHandle&& other) noexcept {
+    Owned() = default;
+    explicit Owned(T* p, Free free = {}) noexcept
+        : free_(std::move(free)), p_(p) {}
+    Owned(Owned&& other) noexcept
+        : free_(other.free_), p_(std::exchange(other.p_, nullptr)) {}
+    Owned& operator=(Owned&& other) noexcept {
         if (this != &other) {
             reset();
-            e_ = other.e_;
+            free_ = other.free_;
             p_ = std::exchange(other.p_, nullptr);
         }
         return *this;
     }
-    OwnedHandle(const OwnedHandle&) = delete;
-    OwnedHandle& operator=(const OwnedHandle&) = delete;
-    ~OwnedHandle() { reset(); }
+    Owned(const Owned&) = delete;
+    Owned& operator=(const Owned&) = delete;
+    ~Owned() { reset(); }
 
     T* get() const noexcept { return p_; }
     T* release() noexcept { return std::exchange(p_, nullptr); }
     /// The slot a call fills; it must outlive the call's task.
     T** slot() noexcept { return &p_; }
-    const Table* service() const noexcept { return e_; }
+    const Free& deleter() const noexcept { return free_; }
     explicit operator bool() const noexcept { return p_ != nullptr; }
-
-   private:
     void reset() noexcept {
-        if (p_ != nullptr && e_ != nullptr) (e_->*Free)(p_);
+        if (p_ != nullptr) free_(p_);
         p_ = nullptr;
     }
 
-    const Table* e_ = nullptr;
+   private:
+    [[no_unique_address]] Free free_{};
     T* p_ = nullptr;
 };
+
+template <class Table, class T, void (*Table::*Free)(T*)>
+struct ServiceFree {
+    const Table* e = nullptr;
+    void operator()(T* p) const noexcept {
+        if (e != nullptr) (e->*Free)(p);
+    }
+};
+
+/// An @ref Owned handle of a service table `Table`, freed through the slot
+/// `Free` of that table.
+template <class Table, class T, void (*Table::*Free)(T*)>
+class OwnedHandle : public Owned<T, ServiceFree<Table, T, Free>> {
+   public:
+    OwnedHandle() = default;
+    OwnedHandle(const Table* e, T* p) noexcept
+        : Owned<T, ServiceFree<Table, T, Free>>(p, {e}) {}
+    const Table* service() const noexcept { return this->deleter().e; }
+};
+
+/// The table of the service `id` of `host`, or null when it has none.
+template <class Table>
+const Table* service_table(const dftu_plugin_host* host,
+                           dstd::CStringView id) noexcept {
+    return host != nullptr && host->get_service != nullptr
+               ? static_cast<const Table*>(
+                     host->get_service(host->h, id.c_str()))
+               : nullptr;
+}
 
 /// The ctx of the SDK callback this thread is inside, or null.
 inline thread_local dftu_ctx* t_current_ctx = nullptr;

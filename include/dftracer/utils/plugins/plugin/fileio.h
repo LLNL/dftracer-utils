@@ -382,9 +382,7 @@ class Fileio {
     Fileio(const dftu_plugin_host* h, dftu_ctx* ctx)
         : h_(h),
           ctx_(ctx),
-          e_(h && h->get_service ? static_cast<const dftu_svc_fileio*>(
-                                       h->get_service(h->h, DFTU_SVC_FILEIO))
-                                 : nullptr) {}
+          e_(detail::service_table<dftu_svc_fileio>(h, DFTU_SVC_FILEIO)) {}
 
     static dstd::Error unsupported() noexcept {
         return make_error(dstd::Condition::Unsupported,

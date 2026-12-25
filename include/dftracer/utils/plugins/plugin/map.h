@@ -552,8 +552,7 @@ class Host {
     /// group stays null.
     template <class T>
     const T* ext(dstd::CStringView id, const T*& slot) const {
-        if (!slot && h_->get_service)
-            slot = static_cast<const T*>(h_->get_service(h_->h, id.c_str()));
+        if (!slot) slot = detail::service_table<T>(h_, id);
         return slot;
     }
     template <class T>
@@ -728,38 +727,29 @@ inline dstd::Result<void> Host::register_op(const OpSpec& spec) const {
 /// Construct from a Host (`Sketch s{host};`) or via Host::make_sketch().
 class Sketch {
    public:
-    explicit Sketch(Host host) : host_(host), s_(host_.sketch_create()) {}
-    Sketch(Sketch&& o) noexcept : host_(o.host_), s_(o.s_) { o.s_ = nullptr; }
-    Sketch& operator=(Sketch&& o) noexcept {
-        if (this != &o) {
-            reset();
-            host_ = o.host_;
-            s_ = o.s_;
-            o.s_ = nullptr;
-        }
-        return *this;
-    }
-    Sketch(const Sketch&) = delete;
-    Sketch& operator=(const Sketch&) = delete;
-    ~Sketch() { reset(); }
+    // Braces, so the create fills the service slot of `host` before the copy.
+    explicit Sketch(Host host) : s_{host.sketch_create(), Free{host}} {}
 
     void add(double value, double weight = 1.0) const {
-        host_.sketch_add(s_, value, weight);
+        host().sketch_add(s_.get(), value, weight);
     }
-    void merge(const Sketch& other) const { host_.sketch_merge(s_, other.s_); }
+    void merge(const Sketch& other) const {
+        host().sketch_merge(s_.get(), other.s_.get());
+    }
     Quantiles result() const {
-        return detail::quantiles_from_raw(host_.sketch_result(s_));
+        return detail::quantiles_from_raw(host().sketch_result(s_.get()));
     }
 
-    explicit operator bool() const noexcept { return s_ != nullptr; }
+    explicit operator bool() const noexcept { return static_cast<bool>(s_); }
 
    private:
-    void reset() {
-        if (s_) host_.sketch_free(s_);
-        s_ = nullptr;
-    }
-    Host host_;
-    dftu_sketch* s_ = nullptr;
+    struct Free {
+        Host host;
+        void operator()(dftu_sketch* s) const { host.sketch_free(s); }
+    };
+    const Host& host() const noexcept { return s_.deleter().host; }
+
+    detail::Owned<dftu_sketch, Free> s_;
 };
 
 inline Sketch Host::make_sketch() const { return Sketch{*this}; }
@@ -1337,46 +1327,35 @@ inline dstd::Result<Query> Host::compile(const Expr& e) const {
 class TraceWriter {
    public:
     TraceWriter() = default;
-    TraceWriter(TraceWriter&& o) noexcept : host_(o.host_), w_(o.w_) {
-        o.w_ = nullptr;
-    }
-    TraceWriter& operator=(TraceWriter&& o) noexcept {
-        if (this != &o) {
-            release();
-            host_ = o.host_;
-            w_ = o.w_;
-            o.w_ = nullptr;
-        }
-        return *this;
-    }
-    TraceWriter(const TraceWriter&) = delete;
-    TraceWriter& operator=(const TraceWriter&) = delete;
-    ~TraceWriter() { release(); }
 
-    explicit operator bool() const noexcept { return w_ != nullptr; }
+    explicit operator bool() const noexcept { return static_cast<bool>(w_); }
 
     dstd::Result<void> write(dataframe::FrameView df) const {
-        return host_.trace_write(w_, dataframe::detail::frame_pointer(df));
+        return host().trace_write(w_.get(),
+                                  dataframe::detail::frame_pointer(df));
     }
     dstd::Result<void> write(const Batch& b) const { return write(b.frame()); }
     /// Idempotent: a no-op once already closed. The writer is closed even if
     /// the host reports an error.
     dstd::Result<void> close() {
-        dftu_trace_writer* w = w_;
-        w_ = nullptr;
+        dftu_trace_writer* w = w_.release();
         if (!w) return {};
-        return host_.trace_close(w);
+        return host().trace_close(w);
     }
 
    private:
     friend class Host;
+    struct Close {
+        Host host;
+        void operator()(dftu_trace_writer* w) const noexcept {
+            host.trace_close(w).discard();
+        }
+    };
     TraceWriter(Host host, dftu_trace_writer* w) noexcept
-        : host_(host), w_(w) {}
+        : w_(w, Close{host}) {}
+    const Host& host() const noexcept { return w_.deleter().host; }
 
-    void release() noexcept { close().discard(); }
-
-    Host host_;
-    dftu_trace_writer* w_ = nullptr;
+    detail::Owned<dftu_trace_writer, Close> w_;
 };
 
 inline dstd::Result<TraceWriter> Host::trace_writer(
