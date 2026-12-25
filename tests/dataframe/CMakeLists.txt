@@ -97,11 +97,32 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
 
   # These two run in parts, below.
   set(cap_sweeps test_group_kept test_cap_gaps)
+  # The slowest cases of test_join_spill run beside the others, since they are
+  # too slow under a sanitizer for one time limit. They need the test probes.
+  set(slow_cases)
+  if(bin_exec STREQUAL "test_join_spill" AND DFTRACER_UTILS_TEST_PROBES)
+    set(slow_cases "a nest block by block under*" "a nest of mostly null text*"
+                   "a spilled join equals the nested loop*"
+                   "one key that most rows of both sides*")
+  endif()
   if(NOT bin_exec IN_LIST cap_sweeps)
-    add_test(NAME dataframe/${bin_exec} COMMAND ${target_name})
+    list(JOIN slow_cases "," other_than)
+    if(slow_cases)
+      set(other_than "--test-case-exclude=${other_than}")
+    endif()
+    add_test(NAME dataframe/${bin_exec} COMMAND ${target_name} ${other_than})
     set_tests_properties(dataframe/${bin_exec} PROPERTIES
                          WORKING_DIRECTORY "${test_working_directory}")
   endif()
+  set(part 0)
+  foreach(slow_case IN LISTS slow_cases)
+    set(part_name dataframe/${bin_exec}_part${part})
+    add_test(NAME ${part_name} COMMAND ${target_name} "--test-case=${slow_case}")
+    set(part_dir "${test_working_directory}/part${part}")
+    file(MAKE_DIRECTORY "${part_dir}")
+    set_tests_properties(${part_name} PROPERTIES WORKING_DIRECTORY "${part_dir}")
+    math(EXPR part "${part} + 1")
+  endforeach()
   if(bin_exec STREQUAL "test_tz" OR bin_exec STREQUAL "test_tz_kernels")
     target_compile_definitions(
       ${target_name} PRIVATE

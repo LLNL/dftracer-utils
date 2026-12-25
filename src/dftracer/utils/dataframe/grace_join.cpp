@@ -4,12 +4,16 @@
 #include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
+#include <dftracer/utils/dataframe/internal/key_view.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/partition.h>
+#include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
 
@@ -22,6 +26,10 @@
 
 namespace dftracer::utils::dataframe {
 
+#if DFTRACER_UTILS_TEST_PROBES
+std::atomic<std::uint64_t> g_grace_rows_read{0};
+#endif
+
 namespace {
 
 constexpr std::size_t MIN_PARTS = 2;
@@ -29,6 +37,15 @@ constexpr std::size_t MAX_PARTS = 32;
 constexpr int MAX_LEVEL = 4;
 // Left rows probed before the first probe has shown how many a row makes.
 constexpr std::int64_t FIRST_PROBE_ROWS = 8;
+constexpr std::size_t NEST_BUCKETS = 1024;
+// To find the group of a row once more costs about what a write of this many
+// bytes does. A run of narrow rows is thus written to a file a group, and one
+// of wide rows is read again for each group while there are few.
+constexpr std::uint64_t ROW_COST_BYTES = 64;
+constexpr std::uint32_t MOST_REREADS = 20;
+// The most a list of picked rows takes a row while it grows: its old array and
+// one of twice the size.
+constexpr std::size_t PICK_BYTES = 3 * sizeof(std::int64_t);
 
 std::atomic<std::uint64_t> g_blocks{0};
 
@@ -78,14 +95,76 @@ dstd::Vector<Series> flat_keys(const DataFrame& f,
     return out;
 }
 
-// The value key of row `r`; false when a part has none.
-bool row_key(dstd::String& text, dstd::Span<const Series> keys,
-             std::int64_t r) {
-    text.clear();
-    for (const Series& k : keys)
-        if (!dataframe::query::append_cell_key(text, k, r)) return false;
-    return true;
+// What flat_keys allocates.
+std::size_t flat_key_bytes(const DataFrame& f,
+                           dstd::Span<const std::size_t> key) {
+    if (memory::explicit_hard_cap() == 0) return 0;
+    std::size_t need = 0;
+    for (const std::size_t k : key)
+        if (f.columns[k].encoding() != Encoding::Flat)
+            need += spill::flat_bytes(f.columns[k]);
+    return need;
 }
+
+// The keys of a side's rows, equal where a probe finds two rows equal: a probe
+// of two columns of one type compares the values, any other one the value keys.
+// JSON text against plain text is the exception.
+class RowKeys {
+   public:
+    // `columns` are FLAT.
+    explicit RowKeys(dstd::Vector<Series> columns)
+        : columns_(std::move(columns)) {
+        for (const Series& c : columns_) {
+            const TypeId t = c.type();
+            const bool is_float = t == TypeId::Float16 ||
+                                  t == TypeId::Float32 || t == TypeId::Float64;
+            views_.push_back(is_orderable_type(t) && !is_float
+                                 ? dstd::Optional<KeyView>(KeyView(c))
+                                 : dstd::nullopt);
+        }
+    }
+    // The hash of the key of row `r`; none for a row that no key matches.
+    dstd::Optional<std::uint64_t> hash(std::int64_t r) {
+        if (!put(r, false)) return dstd::nullopt;
+        return dstd::hash::xxh3_64(text_);
+    }
+    // The key of row `r` as text; null for a row that no key matches.
+    const dstd::String* text(std::int64_t r) {
+        return put(r, true) ? &text_ : nullptr;
+    }
+
+   private:
+    // A value without a value key (a time, bytes, a JSON object or array) gives
+    // its bytes, or for long ones their hash when not `whole`.
+    bool put(std::int64_t r, bool whole) {
+        text_.clear();
+        for (std::size_t c = 0; c < columns_.size(); ++c) {
+            if (dataframe::query::append_cell_key(text_, columns_[c], r))
+                continue;
+            const auto& view = views_[c];
+            if (!view || view->is_null(r)) return false;
+            const bool fixed = view->kind == KeyView::Fixed;
+            const dstd::StringView cell =
+                fixed ? dstd::StringView(
+                            reinterpret_cast<const char*>(view->data) +
+                                static_cast<std::size_t>(r) * view->width,
+                            view->width)
+                      : view->bytes(r);
+            text_ += dstd::fmt<"b{}:">(cell.size());
+            if (whole || cell.size() <= sizeof(std::uint64_t)) {
+                text_ += cell;
+            } else {
+                const std::uint64_t h = dstd::hash::xxh3_64(cell);
+                text_.append(reinterpret_cast<const char*>(&h), sizeof(h));
+            }
+        }
+        return true;
+    }
+
+    dstd::Vector<Series> columns_;
+    dstd::Vector<dstd::Optional<KeyView>> views_;
+    dstd::String text_;
+};
 
 DataFrame morsel_rows(dstd::Span<const dstd::SharedString> names, Morsel&& m) {
     DataFrame f;
@@ -114,19 +193,76 @@ dstd::Result<dstd::Vector<Series>> take_rows(
     return out;
 }
 
-// Reads `spool` from the start, calls `body(frame)` on each morsel named
+// What concat_columns allocates to join `chunks`: text becomes views of the
+// bytes that are there.
+std::size_t joined_chunk_bytes(dstd::Span<const Series> chunks) {
+    if (memory::explicit_hard_cap() == 0) return 0;
+    constexpr std::size_t VIEW_BYTES = 16;
+    // The list of null rows, and its old copy as it grows.
+    constexpr std::size_t NULL_ROW_BYTES = 3 * sizeof(std::int64_t);
+    const TypeId t = narrow_varwidth_type(chunks.front().type());
+    const bool is_text = (t == TypeId::String || t == TypeId::Binary) &&
+                         std::ranges::all_of(chunks, [&](const Series& c) {
+                             return c.is_json() == chunks.front().is_json() &&
+                                    fits_view(*c.handle());
+                         });
+    std::size_t rows = 0;
+    std::size_t nulls = 0;
+    for (const Series& c : chunks) {
+        rows += static_cast<std::size_t>(c.length());
+        nulls +=
+            static_cast<std::size_t>(std::max<std::int64_t>(c.null_count(), 0));
+    }
+    return rows + (is_text ? rows * VIEW_BYTES + nulls * NULL_ROW_BYTES
+                           : spill::columns_bytes(chunks));
+}
+
+// As merge_morsels, and asks for the room first. Parts of the same types lose
+// each column once it is joined, so the rows are not in memory twice.
+dstd::Result<DataFrame> join_rows(dstd::Vector<DataFrame>& parts) {
+    if (parts.size() < 2 || concat_how_for(parts) != ConcatHow::Vertical) {
+        std::size_t need = 0;
+        if (parts.size() > 1 && memory::explicit_hard_cap() != 0)
+            for (const DataFrame& p : parts)
+                need += spill::columns_bytes(p.columns);
+        auto room = join_room(need);
+        if (!room) return room.error();
+        return merge_morsels(parts);
+    }
+    DataFrame out;
+    out.names = parts.front().names;
+    for (std::size_t c = 0; c < out.names.size(); ++c) {
+        dstd::Vector<Series> chunks;
+        dstd::Vector<const Series*> ptrs;
+        chunks.reserve(parts.size());
+        for (DataFrame& p : parts) chunks.push_back(std::move(p.columns[c]));
+        for (const Series& chunk : chunks) ptrs.push_back(&chunk);
+        auto room = join_room(joined_chunk_bytes(chunks));
+        if (!room) return room.error();
+        auto column = concat_columns(ptrs);
+        if (!column) return column.error();
+        out.columns.push_back(std::move(*column));
+    }
+    return out;
+}
+
+// Reads the rows of `opened`, calls `body(frame)` on each morsel named
 // `names`, and stops at the first error `body` gives.
 template <class Body>
 coro::CoroTask<dstd::Result<void>> for_each_morsel(
-    spill::Spool& spool, dstd::Span<const dstd::SharedString> names,
-    std::int64_t max_rows, Body body) {
-    auto opened = spool.reader();
+    dstd::Result<dstd::UniquePtr<Cursor>> opened,
+    dstd::Span<const dstd::SharedString> names, std::int64_t max_rows,
+    Body body) {
     if (!opened) co_return opened.error();
     auto reader = std::move(*opened);
     for (;;) {
         auto task = reader->next(max_rows);
         auto m = co_await std::move(task).or_fail();
         if (!m) break;
+#if DFTRACER_UTILS_TEST_PROBES
+        g_grace_rows_read.fetch_add(static_cast<std::uint64_t>(m->rows),
+                                    std::memory_order_relaxed);
+#endif
         auto each = body(morsel_rows(names, std::move(*m)));
         if (!each) co_return each.error();
     }
@@ -223,19 +359,13 @@ dstd::Result<void> GraceJoin::split(const DataFrame& rows, bool right_side,
     static_assert(MAX_PARTS <= std::numeric_limits<std::uint8_t>::max());
     dstd::Vector<std::uint8_t> part(static_cast<std::size_t>(n));
     dstd::Vector<std::size_t> counts(into.size());
-    dstd::String text;
+    dstd::Vector<Series> key_columns;
+    for (const std::size_t k : key) key_columns.push_back(flats[k].share());
+    RowKeys keys(std::move(key_columns));
     for (std::int64_t r = 0; r < n; ++r) {
-        text.clear();
-        bool keyed = true;
-        for (const std::size_t k : key)
-            if (!dataframe::query::append_cell_key(text, flats[k], r)) {
-                keyed = false;
-                break;
-            }
+        const auto hash = keys.hash(r);
         const std::size_t p =
-            keyed ? dstd::hash::partition_of(dstd::StringView(text),
-                                             into.size(), level)
-                  : 0;
+            hash ? dstd::hash::partition_of(*hash, into.size(), level) : 0;
         part[static_cast<std::size_t>(r)] = static_cast<std::uint8_t>(p);
         ++counts[p];
     }
@@ -298,11 +428,12 @@ coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::right_rows(
         parts.push_back(std::move(f));
         return {};
     };
-    auto reading = for_each_morsel(part.right, right_names_, max_rows, collect);
+    auto reading =
+        for_each_morsel(part.right.reader(), right_names_, max_rows, collect);
     auto read_ok = co_await std::move(reading);
     if (!read_ok) co_return read_ok.error();
     if (parts.empty()) co_return empty_right();
-    co_return merge_morsels(parts);
+    co_return join_rows(parts);
 }
 
 DataFrame GraceJoin::empty_right() const {
@@ -322,12 +453,12 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::split_part(
     const int level = work.level + 1;
     auto split_right = [&](DataFrame f) { return split(f, true, level, subs); };
     auto split_left = [&](DataFrame f) { return split(f, false, level, subs); };
-    auto right_task =
-        for_each_morsel(work.part->right, right_names_, max_rows, split_right);
+    auto right_task = for_each_morsel(work.part->right.reader(), right_names_,
+                                      max_rows, split_right);
     auto right_ok = co_await std::move(right_task);
     if (!right_ok) co_return right_ok;
-    auto left_task =
-        for_each_morsel(work.part->left, left_names_, max_rows, split_left);
+    auto left_task = for_each_morsel(work.part->left.reader(), left_names_,
+                                     max_rows, split_left);
     auto left_ok = co_await std::move(left_task);
     if (!left_ok) co_return left_ok;
     // One key holds the rows when a split leaves them all in one part: that
@@ -379,19 +510,19 @@ coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::lookup_heads(
         if (std::find(right_key_.begin(), right_key_.end(), c) ==
             right_key_.end())
             values.push_back(c);
-    dstd::String text;
     for (;;) {
         auto block_task = right_block(max_rows);
         auto block = co_await std::move(block_task).or_fail();
         if (!block) break;
-        const dstd::Vector<Series> keys = flat_keys(*block, right_key_);
+        RowKeys keys(flat_keys(*block, right_key_));
         const std::int64_t n = block->num_rows();
         const std::size_t part = frames.size();
         dstd::Vector<std::int64_t> picks;
         dstd::Vector<std::int64_t> at(static_cast<std::size_t>(n), -1);
         for (std::int64_t r = 0; r < n; ++r) {
-            if (!row_key(text, keys, r)) continue;
-            const auto [it, fresh] = index.try_emplace(text, heads.size());
+            const dstd::String* const text = keys.text(r);
+            if (!text) continue;
+            const auto [it, fresh] = index.try_emplace(*text, heads.size());
             if (fresh) {
                 heads.push_back(
                     Head{part, static_cast<std::int64_t>(picks.size())});
@@ -428,80 +559,253 @@ coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::lookup_heads(
     co_return merge_morsels(frames);
 }
 
-// Nest over a partition joined block by block: reads the right side once,
-// totals the bytes of each key from the average row of its morsel, and packs
-// the keys into groups of about a block; a key past a block is a group alone.
+void GraceJoin::NestGroups::reset(int seed) {
+    level = seed;
+    rows = 0;
+    bytes = 0;
+    buckets.assign(NEST_BUCKETS, Bucket{});
+    mixed.clear();
+}
+
+void GraceJoin::NestGroups::add(std::uint64_t hash, std::uint64_t row_bytes) {
+    ++rows;
+    bytes += row_bytes;
+    Bucket& b = buckets[dstd::hash::partition_of(hash, NEST_BUCKETS, level)];
+    b.bytes += row_bytes;
+    if (b.hash == hash) {
+        b.votes += row_bytes;
+    } else if (b.votes >= row_bytes) {
+        b.votes -= row_bytes;
+    } else {
+        b.hash = hash;
+        b.votes = row_bytes - b.votes;
+    }
+}
+
+void GraceJoin::NestGroups::pack(std::uint64_t limit) {
+    std::uint32_t open = NONE;
+    std::uint64_t used = 0;
+    const auto new_group = [this](bool is_mixed) {
+        mixed.push_back(is_mixed);
+        return count() - 1;
+    };
+    for (Bucket& b : buckets) {
+        std::uint64_t rest = b.bytes;
+        if (b.bytes > limit && b.votes >= limit) {
+            b.alone = new_group(false);
+            rest -= b.votes;
+        }
+        if (rest == 0) continue;
+        if (rest > limit) {
+            b.group = new_group(true);
+            continue;
+        }
+        if (open == NONE || used + rest > limit) {
+            open = new_group(false);
+            used = 0;
+        }
+        used += rest;
+        b.group = open;
+    }
+}
+
+bool GraceJoin::NestGroups::is_reread() const {
+    if (std::find(mixed.begin(), mixed.end(), 1) != mixed.end()) return false;
+    const std::uint32_t n = count();
+    return n < 2 ||
+           (n <= MOST_REREADS && (n - 1) * ROW_COST_BYTES * rows <= bytes);
+}
+
+std::uint32_t GraceJoin::NestGroups::of(std::uint64_t hash) const {
+    const Bucket& b =
+        buckets[dstd::hash::partition_of(hash, NEST_BUCKETS, level)];
+    return b.alone != NONE && b.hash == hash ? b.alone : b.group;
+}
+
+dstd::Result<dstd::UniquePtr<Cursor>> GraceJoin::open_run() const {
+    if (cur_->run.file.empty()) return cur_->part->right.reader();
+    auto opened = spill::Reader::open(cur_->run.file);
+    if (!opened) return opened.error();
+    return dstd::UniquePtr<Cursor>(std::move(*opened));
+}
+
+void GraceJoin::drop_run() {
+    if (!cur_->run.file.empty()) dir_->remove_run(cur_->run.file);
+    cur_->run = {};
+}
+
+// Reads the current run once and packs its keys into groups. A row with a
+// null key is in no list, so it has no group.
 coro::CoroTask<dstd::Result<void>> GraceJoin::assign_groups(
     std::int64_t max_rows) {
     Current& c = *cur_;
-    dstd::String text;
-    auto total_bytes = [&](DataFrame f) -> dstd::Result<void> {
+    c.groups.reset(c.run.level);
+    c.group = 0;
+    auto add = [&](DataFrame f) -> dstd::Result<void> {
         const std::int64_t n = f.num_rows();
-        if (n == 0) return {};
-        const std::uint64_t row_bytes = std::max<std::uint64_t>(
-            spill::columns_bytes(f.columns) / static_cast<std::uint64_t>(n), 1);
-        const dstd::Vector<Series> keys = flat_keys(f, right_key_);
+        auto room =
+            join_room(static_cast<std::size_t>(n) * sizeof(std::size_t) +
+                      flat_key_bytes(f, right_key_));
+        if (!room) return room.error();
+        const dstd::Vector<std::size_t> bytes =
+            gathered_row_bytes(f.columns, n);
+        RowKeys keys(flat_keys(f, right_key_));
         for (std::int64_t r = 0; r < n; ++r)
-            if (row_key(text, keys, r)) c.group_of[text] += row_bytes;
+            if (const auto hash = keys.hash(r))
+                c.groups.add(*hash, bytes[static_cast<std::size_t>(r)]);
         return {};
     };
-    auto reading =
-        for_each_morsel(c.part->right, right_names_, max_rows, total_bytes);
+    auto reading = for_each_morsel(open_run(), right_names_, max_rows, add);
     auto read_ok = co_await std::move(reading);
     if (!read_ok) co_return read_ok.error();
-    const std::uint64_t limit = block_bytes(budget_);
-    std::uint64_t used = 0;
-    std::uint64_t group = 0;
-    for (auto& entry : c.group_of) {
-        if (used > 0 && used + entry.second > limit) {
-            ++group;
-            used = 0;
-        }
-        used += entry.second;
-        entry.second = group;
-    }
-    c.group = 0;
-    c.groups = c.group_of.empty() ? 0 : group + 1;
+    c.groups.pack(block_bytes(budget_));
     co_return dstd::Result<void>{};
 }
 
-// The right rows of the next key group, in right order; nothing after the
-// last group.
+// Writes the rows of the current run to files that hold one group each, or
+// some groups that follow each other when there are more groups than files, and
+// makes the files the next runs.
+coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
+    std::int64_t max_rows) {
+    Current& c = *cur_;
+    const std::size_t groups = c.groups.count();
+    const std::size_t files = std::min(groups, MAX_PARTS);
+    auto made = spill::HashPartitions::make(*dir_, files);
+    if (!made) co_return made.error();
+    spill::HashPartitions& out = *made;
+    auto write = [&](const DataFrame& f) -> dstd::Result<void> {
+        const std::int64_t n = f.num_rows();
+        auto room = join_room(static_cast<std::size_t>(n) * PICK_BYTES +
+                              flat_key_bytes(f, right_key_));
+        if (!room) return room.error();
+        RowKeys keys(flat_keys(f, right_key_));
+        dstd::Vector<dstd::Vector<std::int64_t>> picks(files);
+        for (std::int64_t r = 0; r < n; ++r)
+            if (const auto hash = keys.hash(r))
+                picks[c.groups.of(*hash) * files / groups].push_back(r);
+        room->release();
+        for (std::size_t p = 0; p < files; ++p) {
+            if (picks[p].empty()) continue;
+            auto rows = take_rows(f.columns, picks[p]);
+            if (!rows) return rows.error();
+            auto wrote =
+                out.write(p, *rows, static_cast<std::int64_t>(picks[p].size()));
+            if (!wrote) return wrote;
+        }
+        return {};
+    };
+    // Small morsels are joined first, so a file is not made of tiny pieces.
+    const std::uint64_t limit = block_bytes(budget_);
+    dstd::Vector<DataFrame> parts;
+    std::uint64_t held = 0;
+    auto write_held = [&]() -> dstd::Result<void> {
+        if (parts.size() > 1 && concat_how_for(parts) == ConcatHow::Vertical) {
+            auto joined = join_rows(parts);
+            if (!joined) return joined.error();
+            parts.clear();
+            parts.push_back(std::move(*joined));
+        }
+        for (const DataFrame& f : parts) {
+            auto wrote = write(f);
+            if (!wrote) return wrote;
+        }
+        parts.clear();
+        held = 0;
+        return {};
+    };
+    auto hold = [&](DataFrame f) -> dstd::Result<void> {
+        held += spill::columns_bytes(f.columns);
+        parts.push_back(std::move(f));
+        return held < limit ? dstd::Result<void>{} : write_held();
+    };
+    auto reading = for_each_morsel(open_run(), right_names_, max_rows, hold);
+    auto read_ok = co_await std::move(reading);
+    if (!read_ok) co_return read_ok.error();
+    auto rest = write_held();
+    if (!rest) co_return rest.error();
+    auto closed = out.close();
+    if (!closed) co_return closed.error();
+    std::size_t end = groups;
+    for (std::size_t p = files; p-- > 0;) {
+        std::size_t first = end;
+        while (first > 0 && (first - 1) * files / groups == p) --first;
+        const bool is_group = end - first == 1 && !c.groups.mixed[first];
+        c.runs.push_back(
+            NestRun{dstd::Path(out.path(p)), c.run.level + 1, is_group});
+        end = first;
+    }
+    co_return dstd::Result<void>{};
+}
+
+// The rows of `group` of the current run, or all of them for NONE, in right
+// order.
+coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::read_group(
+    std::uint32_t group, std::int64_t max_rows) {
+    const NestGroups& groups = cur_->groups;
+    dstd::Vector<DataFrame> parts;
+    auto pick = [&](DataFrame f) -> dstd::Result<void> {
+        if (group == NestGroups::NONE) {
+            parts.push_back(std::move(f));
+            return {};
+        }
+        const std::int64_t n = f.num_rows();
+        auto room = join_room(static_cast<std::size_t>(n) * PICK_BYTES +
+                              flat_key_bytes(f, right_key_));
+        if (!room) return room.error();
+        RowKeys keys(flat_keys(f, right_key_));
+        dstd::Vector<std::int64_t> picks;
+        for (std::int64_t r = 0; r < n; ++r)
+            if (const auto hash = keys.hash(r);
+                hash && groups.of(*hash) == group)
+                picks.push_back(r);
+        room->release();
+        if (picks.empty()) return {};
+        if (static_cast<std::int64_t>(picks.size()) == n) {
+            parts.push_back(std::move(f));
+            return {};
+        }
+        auto rows = take_rows(f.columns, picks);
+        if (!rows) return rows.error();
+        f.columns = std::move(*rows);
+        parts.push_back(std::move(f));
+        return {};
+    };
+    auto reading = for_each_morsel(open_run(), right_names_, max_rows, pick);
+    auto read_ok = co_await std::move(reading);
+    if (!read_ok) co_return read_ok.error();
+    co_return join_rows(parts);
+}
+
+// The right rows of the next key group of a nest; nothing after the last one.
 coro::CoroTask<FrameResult> GraceJoin::next_group(std::int64_t max_rows) {
     Current& c = *cur_;
-    if (c.group >= c.groups) co_return dstd::nullopt;
-    const std::uint64_t want = c.group++;
-    g_blocks.fetch_add(1, std::memory_order_relaxed);
-    auto opened = c.part->right.reader();
-    if (!opened) co_return opened.error();
-    c.right = std::move(*opened);
-    dstd::Vector<DataFrame> parts;
-    dstd::String text;
     for (;;) {
-        auto task = c.right->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) break;
-        DataFrame f = morsel_rows(right_names_, std::move(*m));
-        const std::int64_t n = f.num_rows();
-        const dstd::Vector<Series> keys = flat_keys(f, right_key_);
-        dstd::Vector<std::int64_t> picks;
-        for (std::int64_t r = 0; r < n; ++r) {
-            if (!row_key(text, keys, r)) continue;
-            const auto it = c.group_of.find(text);
-            if (it != c.group_of.end() && it->second == want)
-                picks.push_back(r);
+        std::uint32_t group = NestGroups::NONE;
+        if (c.group < c.groups.count()) {
+            group = c.group++;
+        } else {
+            drop_run();
+            if (c.runs.empty()) co_return dstd::nullopt;
+            c.run = std::move(c.runs.back());
+            c.runs.pop_back();
+            c.groups.mixed.clear();
         }
-        if (picks.empty()) continue;
-        DataFrame g;
-        g.names = right_names_;
-        for (const Series& col : f.columns)
-            g.columns.push_back(col.take(picks));
-        parts.push_back(std::move(g));
+        if (group != NestGroups::NONE || c.run.is_group) {
+            g_blocks.fetch_add(1, std::memory_order_relaxed);
+            auto reading = read_group(group, max_rows);
+            DataFrame rows = co_await std::move(reading).or_fail();
+            co_return dstd::Optional<DataFrame>(std::move(rows));
+        }
+        auto assigning = assign_groups(max_rows);
+        auto assigned = co_await std::move(assigning);
+        if (!assigned) co_return assigned.error();
+        if (!c.groups.is_reread()) {
+            auto writing = write_groups(max_rows);
+            auto wrote = co_await std::move(writing);
+            if (!wrote) co_return wrote.error();
+            c.groups.mixed.clear();
+        }
     }
-    if (parts.empty()) co_return dstd::Optional<DataFrame>(empty_right());
-    auto merged = merge_morsels(parts);
-    if (!merged) co_return merged.error();
-    co_return dstd::Optional<DataFrame>(std::move(*merged));
 }
 
 dstd::Result<void> GraceJoin::start_join(DataFrame right) {
@@ -527,6 +831,8 @@ dstd::Result<void> GraceJoin::start_join(DataFrame right) {
 // used up.
 coro::CoroTask<dstd::Result<bool>> GraceJoin::next_block(
     std::int64_t max_rows) {
+    // The last block is not held while the next one is read.
+    cur_->join.reset();
     dstd::Optional<DataFrame> block;
     if (how_ == JoinHow::Nest) {
         auto group_task = next_group(max_rows);
@@ -608,13 +914,23 @@ coro::CoroTask<FrameResult> GraceJoin::deferred_left(std::int64_t max_rows) {
         if (!m) break;
         DataFrame f = morsel_rows(left_names_, std::move(*m));
         const std::int64_t n = f.num_rows();
-        dstd::Vector<std::int64_t> picks;
-        for (std::int64_t i = 0; i < n; ++i)
-            if (c.matched[static_cast<std::size_t>(c.left_base + i)] == keep)
-                picks.push_back(i);
+        const auto flags = dstd::Span<const std::uint8_t>(c.matched).subspan(
+            static_cast<std::size_t>(c.left_base), static_cast<std::size_t>(n));
         c.left_base += n;
-        if (picks.empty()) continue;
-        auto probed = c.join->probe(f.take(picks));
+        const auto kept = static_cast<std::size_t>(
+            std::count(flags.begin(), flags.end(), keep));
+        if (kept == 0) continue;
+        auto room = join_room(kept * sizeof(std::int64_t));
+        if (!room) co_return room.error();
+        dstd::Vector<std::int64_t> picks;
+        picks.reserve(kept);
+        for (std::int64_t i = 0; i < n; ++i)
+            if (flags[static_cast<std::size_t>(i)] == keep) picks.push_back(i);
+        room->release();
+        auto rows = take_rows(f.columns, picks);
+        if (!rows) co_return rows.error();
+        f.columns = std::move(*rows);
+        auto probed = c.join->probe(f);
         if (!probed) co_return probed.error();
         co_return dstd::Optional<DataFrame>(std::move(*probed));
     }
@@ -677,14 +993,16 @@ coro::CoroTask<FrameResult> GraceJoin::next(std::int64_t max_rows) {
                 auto right = cur_->part->right.reader();
                 if (!right) co_return right.error();
                 cur_->right = std::move(*right);
-                if (defers_left(how_))
-                    cur_->matched.assign(
-                        static_cast<std::size_t>(cur_->part->left_rows), 0);
-                if (how_ == JoinHow::Nest) {
-                    auto grouping = assign_groups(max_rows);
-                    auto grouped = co_await std::move(grouping);
-                    if (!grouped) co_return grouped.error();
+                if (defers_left(how_)) {
+                    const auto rows =
+                        static_cast<std::size_t>(cur_->part->left_rows);
+                    auto room = join_room(rows);
+                    if (!room) co_return room.error();
+                    cur_->matched.assign(rows, 0);
                 }
+                if (how_ == JoinHow::Nest)
+                    cur_->runs.push_back(
+                        NestRun{dstd::Path{}, MAX_LEVEL + 1, false});
                 auto block_task = next_block(max_rows);
                 auto next_block_ok = co_await std::move(block_task);
                 if (!next_block_ok.has_value()) co_return next_block_ok.error();

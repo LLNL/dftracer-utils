@@ -164,6 +164,8 @@ class Writer {
     std::size_t max_compressed_bytes() const noexcept {
         return max_compressed_;
     }
+    /// Frees each write buffer that holds more than `most` bytes.
+    void drop_scratch(std::size_t most);
     /// The bytes written so far: where the next morsel starts.
     std::uint64_t bytes() const noexcept { return written_; }
 
@@ -204,7 +206,8 @@ class HashPartitions {
     /// An Io error when a partition file cannot be opened.
     static dstd::Result<HashPartitions> make(Dir& dir, std::size_t parts);
     std::size_t size() const noexcept { return paths_.size(); }
-    /// Appends one morsel to partition `p`.
+    /// Appends one morsel to partition `p`. A large morsel leaves no buffer
+    /// behind, as each partition has its own.
     dstd::Result<void> write(std::size_t p, dstd::Span<const Series> cols,
                              std::int64_t rows);
     /// Flushes and closes every partition's file.

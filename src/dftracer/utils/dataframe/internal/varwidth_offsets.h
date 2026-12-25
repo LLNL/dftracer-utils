@@ -14,6 +14,12 @@
 // entry point, on the column's type - not per row.
 namespace dftracer::utils::dataframe {
 
+// String and LargeString, Binary and LargeBinary, List and LargeList differ
+// only in the width of their offsets.
+constexpr bool same_offset_family(TypeId a, TypeId b) noexcept {
+    return a != b && narrow_varwidth_type(a) == narrow_varwidth_type(b);
+}
+
 /// The offsets buffer of `c`, read at width `Off`.
 template <class Off>
 inline const BufferView& offsets_of(const dftu_series& c) {

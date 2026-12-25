@@ -354,12 +354,6 @@ dftu_series* bytes_to_text(const dftu_series& v, TypeId text) {
                                        : bytes_to_text_w<std::int32_t>(v, text);
 }
 
-// String and LargeString, Binary and LargeBinary, List and LargeList differ
-// only in the width of their offsets.
-bool same_offset_family(TypeId a, TypeId b) {
-    return a != b && narrow_varwidth_type(a) == narrow_varwidth_type(b);
-}
-
 // `v` with its offsets rewritten at the width of `dst`; the bytes (or the
 // child) are shared. Null when they need offsets wider than 32 bits.
 template <typename From, typename To>

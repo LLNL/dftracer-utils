@@ -17,6 +17,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
@@ -81,6 +82,30 @@ dstd::Result<void> drain_run(dstd::CStringView path) {
 }  // namespace
 
 TEST_SUITE("spill") {
+    TEST_CASE("partitions keep no buffer of a large morsel") {
+        constexpr std::int64_t ROWS = 1 << 19;
+        constexpr std::size_t PARTS = 16;
+        const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS),
+                                              1);
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::flat_i64(ones.data(), ROWS));
+        const dstd::SharedPtr<spill::Dir> dir = make_dir();
+        auto parts =
+            dftu_utils_test::ok(spill::HashPartitions::make(*dir, PARTS));
+        const auto live = [] {
+            return dftracer::utils::memory::detail::Manager::get()
+                .root()
+                .live();
+        };
+        const std::size_t before = live();
+        for (std::size_t p = 0; p < PARTS; ++p)
+            dftu_utils_test::ok(parts.write(p, cols, ROWS));
+        // Each morsel has 4 MiB.
+        CHECK(live() - before < std::size_t{16} << 20);
+        dftu_utils_test::ok(parts.close());
+        for (std::size_t p = 0; p < PARTS; ++p) CHECK(parts.rows(p) == ROWS);
+    }
+
     TEST_CASE("a string slice is zero copy and spills only its own bytes") {
         constexpr std::int64_t ROWS = 10000;
         dstd::Vector<dstd::String> values;

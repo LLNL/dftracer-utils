@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_GRACE_JOIN_H
 #define DFTRACER_UTILS_DATAFRAME_GRACE_JOIN_H
 
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -11,12 +12,14 @@
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -39,6 +42,11 @@ std::uint64_t cross_join_spooled_rows();
 /// tests: a partition that one key fills raises it.
 std::uint64_t grace_join_blocks();
 
+#if DFTRACER_UTILS_TEST_PROBES
+/// The spooled rows that a split or a nest has read back.
+extern std::atomic<std::uint64_t> g_grace_rows_read;
+#endif
+
 /// A join whose right side does not fit the memory budget. Both sides are
 /// split on the join key into partitions on disk; each partition then joins
 /// in memory with a HashJoin, so the rows and columns equal the in-memory
@@ -57,14 +65,16 @@ std::uint64_t grace_join_blocks();
 /// the in-memory join gives. That state is held in memory: it is one row and
 /// the key text per distinct key of the partition, and a partition that no
 /// split could cut holds few keys. A Nest join reads the right side once to
-/// total the bytes of each key, packs the keys into groups of about a block,
-/// and joins one group per pass over the right side: a left row whose key is in
-/// the group leaves with its list, the others at the end with an empty list.
-/// A list holds the key's right rows in their right order, as in memory. One
-/// key whose rows pass the budget makes one list that passes it, since a
-/// list cell is as large as its key's rows. A probe takes as many left rows
-/// as the output share allows from what the last ones made, and stops when the
-/// share is full, to go on from there at the next call.
+/// total the bytes of its rows by a hash of their key, and packs the keys into
+/// groups of about a block. A few groups of wide rows are read out of the right
+/// side one by one. Others are written to files first, so each reads only its
+/// rows. Each group is one pass over the left partition: a left row whose key
+/// is in it leaves with its list, the others at the end with an empty list. A
+/// list holds the key's right rows in their right order, as in memory. One key
+/// whose rows pass the budget is a group alone, and its one list passes it,
+/// since a list cell is as large as its key's rows. A probe takes as many left
+/// rows as the output share allows from what the last ones made, and stops when
+/// the share is full, to go on from there at the next call.
 ///
 /// Call add_right() for every right morsel, add_left() for every left
 /// morsel, start(), then next() until it gives nothing. Not thread-safe.
@@ -117,6 +127,47 @@ class GraceJoin {
         int level = 0;
         bool blocks = false;  // a split cannot cut it: join it block by block
     };
+    /// Right rows of a nest: the right side of the partition, or a file of
+    /// some of its key groups.
+    struct NestRun {
+        dstd::Path file;        // empty for the right side of the partition
+        int level = 0;          // the seed that splits its keys
+        bool is_group = false;  // one group: all its rows are joined at once
+    };
+    /// The key groups of a run, about a block each, by the hash of the key.
+    struct NestGroups {
+        static constexpr std::uint32_t NONE =
+            std::numeric_limits<std::uint32_t>::max();
+        // `votes` is the majority vote of Boyer and Moore, weighted by bytes:
+        // the rows of `hash` hold at least `votes`, all others at most
+        // `bytes - votes`. The algorithm only, no code is taken:
+        // https://www.cs.utexas.edu/~moore/best-ideas/mjrty/
+        struct Bucket {
+            std::uint64_t bytes = 0;
+            std::uint64_t hash = 0;
+            std::uint64_t votes = 0;
+            std::uint32_t group = NONE;  // of the rows of every other hash
+            std::uint32_t alone = NONE;  // of the rows of `hash`
+        };
+        dstd::Vector<Bucket> buckets;
+        // Per group: some keys that are over a block only together, to be
+        // split again.
+        dstd::Vector<std::uint8_t> mixed;
+        int level = 0;
+        std::uint64_t rows = 0;
+        std::uint64_t bytes = 0;
+
+        void reset(int seed);
+        void add(std::uint64_t hash, std::uint64_t row_bytes);
+        void pack(std::uint64_t limit);
+        // Whether each group is read out of the run, or is written to a file
+        // first.
+        bool is_reread() const;
+        std::uint32_t count() const {
+            return static_cast<std::uint32_t>(mixed.size());
+        }
+        std::uint32_t of(std::uint64_t hash) const;
+    };
     struct Current {
         dstd::UniquePtr<Part> part;
         dstd::Optional<HashJoin> join;
@@ -133,11 +184,13 @@ class GraceJoin {
         bool blocks = false;
         dstd::UniquePtr<Cursor> right;       // the right spool, read in blocks
         dstd::Vector<std::uint8_t> matched;  // per left row: a block matched
-        // Nest only: the group of each key, and the group joined now.
-        dstd::StringViewMap<std::uint64_t> group_of;
-        std::uint64_t group = 0;
-        std::uint64_t groups = 0;
-        bool last_pass = false;  // probing done: the deferred left rows leave
+        // Nest only: the right rows left to join, the last ones next, and the
+        // run whose groups are joined now.
+        dstd::Vector<NestRun> runs;
+        NestRun run;
+        NestGroups groups;
+        std::uint32_t group = 0;  // its next group
+        bool last_pass = false;   // probing done: the deferred left rows leave
     };
 
     using Parts = dstd::Vector<dstd::UniquePtr<Part>>;
@@ -153,7 +206,12 @@ class GraceJoin {
     coro::CoroTask<FrameResult> right_block(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<DataFrame>> lookup_heads(
         dstd::Vector<std::int64_t>& conflicts, std::int64_t max_rows);
+    dstd::Result<dstd::UniquePtr<Cursor>> open_run() const;
+    void drop_run();
     coro::CoroTask<dstd::Result<void>> assign_groups(std::int64_t max_rows);
+    coro::CoroTask<dstd::Result<void>> write_groups(std::int64_t max_rows);
+    coro::CoroTask<dstd::Result<DataFrame>> read_group(std::uint32_t group,
+                                                       std::int64_t max_rows);
     coro::CoroTask<FrameResult> next_group(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<bool>> next_block(std::int64_t max_rows);
     dstd::Result<void> start_join(DataFrame right);

@@ -2655,8 +2655,8 @@ class JoinCursor : public Cursor {
                dstd::Vector<Field> left_fields, LazyFrame other,
                dstd::Vector<dstd::String> left_on,
                dstd::Vector<dstd::String> right_on, JoinHow how,
-               dstd::String suffix, std::uint64_t budget, bool nulls_equal,
-               bool suffix_extras,
+               dstd::String suffix, dstd::Vector<Field> out_fields,
+               std::uint64_t budget, bool nulls_equal, bool suffix_extras,
                dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held = {},
                bool ordered_right = false)
         : in_(std::move(in)),
@@ -2667,6 +2667,7 @@ class JoinCursor : public Cursor {
           right_on_(std::move(right_on)),
           how_(how),
           suffix_(std::move(suffix)),
+          out_fields_(std::move(out_fields)),
           nulls_equal_(nulls_equal),
           budget_(budget),
           probe_share_(probe_share(budget)),
@@ -2806,6 +2807,10 @@ class JoinCursor : public Cursor {
     MorselResult finish_morsel(DataFrame f) const {
         auto done = finish(std::move(f));
         if (!done) return done.error();
+        // The right side is text of the narrow type once its morsels are
+        // joined, so every batch gets the types of the plan here.
+        const auto typed = match_offsets(*done, out_fields_);
+        if (!typed) return typed.error();
         return MorselResult(morsel_of(std::move(*done)));
     }
 
@@ -3245,6 +3250,8 @@ class JoinCursor : public Cursor {
     dstd::Vector<dstd::String> right_on_;
     JoinHow how_;
     dstd::String suffix_;
+    // What the plan declares for the output.
+    dstd::Vector<Field> out_fields_;
     bool nulls_equal_ = false;
     dstd::Optional<HashJoin> join_;
     dstd::UniquePtr<GraceJoin> grace_;
@@ -3649,6 +3656,15 @@ struct JoinOp {
     bool right_named = false;
     bool right_rest = false;
 };
+
+// The columns of `join` as its plan declares them, or none when a side learns
+// its columns from the data.
+dstd::Result<dstd::Vector<Field>> join_fields(const JoinOp& join) {
+    if (join.left_fields.empty() || join.right_fields.empty())
+        return dstd::Vector<Field>{};
+    return join_out_fields(join.left_fields, join.right_fields, join.left_on,
+                           join.right_on, join.how, join.suffix);
+}
 
 // Reads what `join` keeps of its right plan.
 void read_right(JoinOp& join) {
@@ -5896,12 +5912,14 @@ CursorResult make_cursor(
                                                            o.mask.share());
             },
             [&](const JoinOp& o) -> CursorResult {
+                auto fields = join_fields(o);
+                if (!fields) return fields.error();
                 LazyFrame other = detail::PlanAccess::with_run(
                     within_budget(o.other, budget), counters);
                 return dstd::make_unique<JoinCursor>(
                     std::move(in), own_sch(), o.left_fields, std::move(other),
-                    o.left_on, o.right_on, o.how, o.suffix, budget,
-                    o.nulls_equal, own_rest, left_held, order_after);
+                    o.left_on, o.right_on, o.how, o.suffix, std::move(*fields),
+                    budget, o.nulls_equal, own_rest, left_held, order_after);
             },
             [&](const ConcatOp& o) -> CursorResult {
                 return dstd::make_unique<ConcatCursor>(
@@ -6137,6 +6155,10 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
             auto joined = df.join(*right, j->left_on, j->right_on, j->how,
                                   j->suffix, j->nulls_equal);
             if (!joined) co_return joined.error();
+            const auto fields = join_fields(*j);
+            if (!fields) co_return fields.error();
+            const auto typed = match_offsets(*joined, *fields);
+            if (!typed) co_return typed.error();
             df = std::move(*joined);
             continue;
         }
