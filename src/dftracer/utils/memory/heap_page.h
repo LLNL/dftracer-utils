@@ -114,6 +114,9 @@ void page_flush_remote() noexcept;
 /// Heaps ever created. A heap is never unmapped and an exited thread's heap is
 /// reused by the next thread.
 std::size_t page_heap_count() noexcept;
+/// True while a fatal request that the hard cap refused waits for the idle
+/// pages of other heaps.
+bool page_room_asked() noexcept;
 bool page_checks_enabled() noexcept;
 
 std::size_t page_class_count() noexcept;

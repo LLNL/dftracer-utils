@@ -341,6 +341,13 @@ CapSnapshot::CapSnapshot() noexcept : nested_(t_snapshot != nullptr) {
     if (!nested_) t_snapshot = this;
 }
 
+CapSnapshot::CapSnapshot(std::size_t hard) noexcept : CapSnapshot() {
+    if (nested_) return;
+    hard_ = hard;
+    fallible_ = limit_of(hard, true).fallible;
+    taken_ = true;
+}
+
 CapSnapshot::~CapSnapshot() {
     if (!nested_) t_snapshot = nullptr;
 }

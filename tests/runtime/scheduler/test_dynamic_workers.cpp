@@ -4,6 +4,7 @@
 // task, no crash, no UB. Run under the asan/tsan presets for the real value:
 // worker churn while the shared run queue is being drained.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/cpu_limits.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/task.h>
@@ -13,9 +14,11 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/heap_system.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <doctest/doctest.h>
+#include <memory/fresh_process.h>
 #include <runtime/scheduler/gated_tasks.h>
 #include <task_result.h>
 
@@ -35,26 +38,92 @@ using scheduler_test::gated;
 constexpr std::size_t HALF_RUN = memory::detail::HEAP_PAGE_SIZE + 5000;
 constexpr int HALF_BLOCKS = 64;
 
+enum class Hold : int { No, Still, Busy };
+
 // Holds its worker until *go, then leaves that worker's heap with idle pages:
-// every other block is freed, so its spans stay in the heap.
+// every other block is freed, so its spans stay in the heap. It then stays as
+// long as `hold` says, and takes and frees a block all the time with Busy.
 coro::CoroTask<void> hold_half(std::atomic<int>* started, std::atomic<bool>* go,
                                std::atomic<int>* done,
-                               dstd::Vector<void*>* kept) {
+                               dstd::Vector<void*>* kept,
+                               int count = HALF_BLOCKS,
+                               std::atomic<Hold>* hold = nullptr) {
     started->fetch_add(1, std::memory_order_acq_rel);
     while (!go->load(std::memory_order_acquire)) std::this_thread::yield();
     void* blocks[HALF_BLOCKS];
-    for (void*& b : blocks) {
-        b = memory::detail::page_allocate(HALF_RUN, 16);
-        std::memset(b, 1, HALF_RUN);
+    for (int i = 0; i < count; ++i) {
+        blocks[i] = memory::detail::page_allocate(HALF_RUN, 16);
+        std::memset(blocks[i], 1, HALF_RUN);
     }
-    for (int i = 0; i < HALF_BLOCKS; ++i) {
+    for (int i = 0; i < count; ++i) {
         if (i % 2 == 0)
             memory::detail::page_deallocate(blocks[i], HALF_RUN);
         else
             kept->push_back(blocks[i]);
     }
     done->fetch_add(1, std::memory_order_release);
+    while (hold != nullptr) {
+        const Hold now = hold->load(std::memory_order_acquire);
+        if (now == Hold::No) break;
+        if (now == Hold::Still)
+            std::this_thread::yield();
+        else
+            memory::detail::page_deallocate(
+                memory::detail::page_allocate(HALF_RUN, 16), HALF_RUN);
+    }
     co_return;
+}
+
+// Leaves idle pages in the heap of each of up to `most` workers and then asks
+// for most of them at a cap that is full, as a step in memory does after one
+// that went through disk. Meanwhile the workers park, or free with Hold::Busy.
+// A refusal ends the process.
+void take_idle_pages_of(int most, Hold meanwhile) {
+    constexpr std::size_t PAGE = memory::detail::HEAP_PAGE_SIZE;
+    // Below the bound past which a heap purges as it frees.
+    constexpr int IDLE_PAGES = 256;
+    // The first block of this thread maps nothing at the full cap.
+    memory::detail::deallocate(memory::detail::allocate(HALF_RUN, 16));
+    Runtime rt(ExecutorConfig{
+        .thread_count = common::default_worker_threads(
+            static_cast<std::size_t>(most), common::thread_room()),
+        .io_pool_size = 1});
+    // A limit of the host or DFTRACER_UTILS_THREADS can give another count.
+    const std::size_t count =
+        static_cast<ThreadPoolExecutor*>(rt.executor())->live_workers();
+    const int workers = static_cast<int>(count);
+    REQUIRE(workers > 0);
+    const int blocks = std::clamp(IDLE_PAGES / workers, 2, HALF_BLOCKS);
+    std::atomic<int> started{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> done{0};
+    dstd::Vector<dstd::Vector<void*>> kept(count);
+    for (auto& k : kept) k.reserve(HALF_BLOCKS);
+    // Still until the cap is set, so no worker parks and purges before that.
+    std::atomic<Hold> hold{Hold::Still};
+    for (auto& k : kept)
+        rt.submit(hold_half(&started, &go, &done, &k, blocks, &hold));
+    while (started.load(std::memory_order_acquire) < workers)
+        std::this_thread::yield();
+    go.store(true, std::memory_order_release);
+    while (done.load(std::memory_order_acquire) < workers)
+        std::this_thread::yield();
+    const std::size_t idle = memory::detail::page_idle_backed();
+    memory::detail::set_hard_cap(memory::detail::backed_total() + PAGE);
+    CHECK(idle >= static_cast<std::size_t>(workers * blocks) * PAGE / 2);
+    hold.store(meanwhile, std::memory_order_release);
+    // Half of what is idle, in runs that no worker's heap can hand over.
+    dstd::Vector<void*> got;
+    const std::size_t runs = idle / 2 / (8 * PAGE);
+    got.reserve(runs);
+    for (std::size_t i = 0; i < runs; ++i)
+        got.push_back(memory::detail::allocate(8 * PAGE, 16));
+    hold.store(Hold::No, std::memory_order_release);
+    rt.wait_all();
+    memory::configure(memory::Config{});
+    for (void* p : got) memory::detail::deallocate(p);
+    for (auto& k : kept)
+        for (void* b : k) memory::detail::page_deallocate(b, HALF_RUN);
 }
 
 // Submits a gated burst and returns the largest pool seen before the release.
@@ -307,6 +376,34 @@ TEST_SUITE("DynamicWorkers") {
             for (void* b : k) memory::detail::page_deallocate(b, HALF_RUN);
         CHECK(idle_after_work >= WORKERS * memory::detail::HEAP_PAGE_SIZE);
         CHECK(idle < idle_before + 32 * memory::detail::HEAP_PAGE_SIZE);
+    }
+
+    TEST_CASE("idle pages of 4 parked workers" * doctest::skip()) {
+        fresh_process::announce_abort();
+        take_idle_pages_of(4, Hold::No);
+    }
+
+    TEST_CASE("idle pages of 96 parked workers" * doctest::skip()) {
+        fresh_process::announce_abort();
+        take_idle_pages_of(96, Hold::No);
+    }
+
+    TEST_CASE("idle pages of 4 busy workers" * doctest::skip()) {
+        fresh_process::announce_abort();
+        take_idle_pages_of(4, Hold::Busy);
+    }
+
+    // Only its own thread may purge a heap, so a request at a full cap waits
+    // for the workers to do it.
+    TEST_CASE("a request at a full cap takes the idle pages of workers") {
+        if (memory::config().backend != memory::Backend::PageHeap) return;
+        constexpr int LIMIT_MS = 60'000;
+        for (const char* held : {"idle pages of 4 parked workers",
+                                 "idle pages of 96 parked workers",
+                                 "idle pages of 4 busy workers"}) {
+            CAPTURE(doctest::String(held));
+            CHECK(fresh_process::run(held, LIMIT_MS).ok());
+        }
     }
 
     TEST_CASE("a parked driver gives its permit to a worker leaving a block") {

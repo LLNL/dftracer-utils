@@ -11,8 +11,8 @@
 namespace memory_test {
 
 /// The wait status of a forked child that runs @p body with its output
-/// discarded. The child leaves with _exit, so the exit check does not run
-/// there.
+/// discarded, or -1 when the fork fails. The child leaves with _exit, so the
+/// exit check does not run there.
 inline int run_in_child(void (*body)()) {
     pid_t pid = ::fork();
     if (pid == 0) {
@@ -24,7 +24,7 @@ inline int run_in_child(void (*body)()) {
         body();
         ::_exit(0);
     }
-    int status = 0;
+    int status = -1;
     ::waitpid(pid, &status, 0);
     return status;
 }
