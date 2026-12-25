@@ -1711,8 +1711,8 @@ TEST_CASE("a group by of long text keys under a selection admits the gather") {
 TEST_CASE("a group by of a large text dictionary admits each row's value") {
     // A LargeString dictionary of a few long values over many rows. As a key
     // the group by keeps it by reference and folds in far less room than its
-    // rows' text. As a value it is expanded to one value a row, which the
-    // group by admits first.
+    // rows' text. As a value it is expanded to one value a row, a window of
+    // rows at a time when the whole copy is refused.
     constexpr std::int64_t N = std::int64_t{1} << 16;
     constexpr std::int64_t VALUES = 16;
     constexpr std::size_t KEY_BYTES = std::size_t{4} << 10;
@@ -1764,7 +1764,6 @@ TEST_CASE("a group by of a large text dictionary admits each row's value") {
         }
         memory::detail::trim(memory::detail::Mode::All);
         const std::size_t base = memory::detail::backed_total();
-        std::size_t refused = 0;
         std::size_t folded = 0;
         std::size_t first_fold = 0;
         for (std::size_t room = std::size_t{16} << 20;
@@ -1780,7 +1779,6 @@ TEST_CASE("a group by of a large text dictionary admits each row's value") {
             if (!tight) {
                 CHECK(tight.error().condition() ==
                       dstd::Condition::OutOfMemory);
-                ++refused;
                 continue;
             }
             if (first_fold == 0) first_fold = room;
@@ -1790,15 +1788,9 @@ TEST_CASE("a group by of a large text dictionary admits each row's value") {
                 CHECK(same_bits(tight->columns[c].materialize(),
                                 free->columns[c].materialize()));
         }
-        // A key kept by reference folds in far less room than its rows'
-        // text; a value is expanded, and refused until it fits.
-        if (shape == 1) {
-            CHECK(refused > 0);
-            CHECK(folded > 0);
-        } else {
-            CHECK(first_fold != 0);
-            CHECK(first_fold < static_cast<std::size_t>(N) * KEY_BYTES / 2);
-        }
+        // Both fold in far less room than the rows' text.
+        CHECK(first_fold != 0);
+        CHECK(first_fold < static_cast<std::size_t>(N) * KEY_BYTES / 2);
     }
 }
 

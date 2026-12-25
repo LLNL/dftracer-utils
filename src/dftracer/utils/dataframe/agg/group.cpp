@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/batch_ops.h>     // concat, take
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/expr_windows.h>
@@ -36,6 +37,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -82,6 +84,13 @@ std::uint64_t agg_packed_runs() {
 std::size_t agg_packed_pages() {
     return packed_pages.load(std::memory_order_relaxed);
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+AggWindowProbe& agg_window_probe() {
+    static AggWindowProbe probe;
+    return probe;
+}
+#endif
 
 // No route folds in fixed lanes by id now; the count stays for callers.
 std::uint64_t agg_lane_folds(LaneRoute) { return 0; }
@@ -270,9 +279,9 @@ std::size_t expanded_text(const dftu_series& h) {
                : rows * most;
 }
 
-// The text of rows [b, b + len) of a column once FLAT: exact over FLAT, VIEW
-// and the chunks a chunked column holds there, else the rows times the
-// longest value.
+// The text of rows [b, b + len) of a column once FLAT: exact over FLAT, VIEW,
+// a selection or dictionary of one, and the chunks a chunked column holds
+// there, else the rows times the longest value.
 std::size_t range_text(const dftu_series& h, std::int64_t b, std::int64_t len) {
     if (len <= 0) return 0;
     if (h.encoding == Encoding::Chunked) {
@@ -298,6 +307,17 @@ std::size_t range_text(const dftu_series& h, std::int64_t b, std::int64_t len) {
         std::size_t text = 0;
         for (std::int64_t r = b; r < b + len; ++r) text += t.at(r);
         return text;
+    }
+    if (h.child() && h.data.block()) {
+        const TextRows leaf = text_rows(*h.child());
+        if (leaf.ok && h.encoding == Encoding::Selection)
+            return rows_text(
+                leaf, reinterpret_cast<const std::int64_t*>(h.data.data()) + b,
+                len);
+        if (leaf.ok && h.encoding == Encoding::Dictionary)
+            return rows_text(
+                leaf, reinterpret_cast<const std::int32_t*>(h.data.data()) + b,
+                len);
     }
     const std::size_t most = longest_text(h);
     const auto rows = static_cast<std::size_t>(len);
@@ -394,6 +414,57 @@ Series held_input(const Series& c, bool key) {
     return c.encoding() == Encoding::Chunked ? c.share() : flat_or_ref(c, key);
 }
 
+// A SELECTION with no bitmap of its own over a FLAT column: its rows are the
+// base's rows at its indices.
+bool gathers_with_base(const Series* c) {
+    if (c == nullptr) return false;
+    const dftu_series& h = *c->handle();
+    return h.encoding == Encoding::Selection && h.child() &&
+           h.child()->encoding == Encoding::Flat && !h.validity.block() &&
+           (h.length == 0 || h.data.block());
+}
+
+// What a gather of the rows of `h`, a SELECTION over a FLAT nested column,
+// copies: each run of neighbouring rows on its own.
+std::size_t picked_nested_bytes(const dftu_series& h) {
+    const Series base{dftu_series_share(h.child().get())};
+    const auto* idx = reinterpret_cast<const std::int64_t*>(h.data.data());
+    std::size_t bytes = static_cast<std::size_t>(h.length) * 16;
+    for (std::int64_t i = 0; i < h.length;) {
+        std::int64_t e = i + 1;
+        // A null row, -1, is no part of the run that starts at row 0.
+        if (idx[i] < 0) {
+            i = e;
+            continue;
+        }
+        while (e < h.length && idx[e] == idx[e - 1] + 1) ++e;
+        bytes = dstd::bits::add_sat(
+            bytes, spill::range_gather_bytes(base, idx[i], e - i));
+        i = e;
+    }
+    return bytes;
+}
+
+// Whether a window of `c`, neither FLAT nor chunked, is made FLAT from the
+// window's rows alone. A view over any other layout joins its whole child.
+bool windowed_view(const Series& c) {
+    const dftu_series& h = *c.handle();
+    const dftu_series* child = h.child().get();
+    switch (h.encoding) {
+        case Encoding::View:
+        case Encoding::Constant:
+            return true;
+        case Encoding::Dictionary:
+            return child != nullptr && child->encoding == Encoding::Flat;
+        case Encoding::Selection:
+            return child != nullptr &&
+                   (child->encoding == Encoding::Flat ||
+                    (child->encoding == Encoding::View && !h.validity.block()));
+        default:
+            return false;
+    }
+}
+
 // What the rows [b, b + len) of `c` copy as one flat column, `s` their slice:
 // nothing for a flat slice, else a row index, the 16-byte views a gather
 // joins first, offsets, bits and the text, a size class over; at most the
@@ -402,11 +473,19 @@ std::size_t window_bytes(const Series& c, const Series& s, std::int64_t b,
                          std::int64_t len) {
     if (s.valid() && s.encoding() == Encoding::Flat) return 0;
     const auto rows = static_cast<std::size_t>(len);
+    if (c.encoding() == Encoding::Constant)
+        return dstd::bits::mul_sat(
+            rows, dstd::bits::add_sat(held_bytes(c), std::size_t{16}));
     if (byte_text(c.type()))
         return dstd::bits::add_sat(
             rows * 32 + (rows + 7) / 8,
             dstd::bits::mul_sat(range_text(*c.handle(), b, len) / 4,
                                 std::size_t{5}));
+    if (s.valid() && is_nested(c.type()) && gathers_with_base(&s))
+        return picked_nested_bytes(*s.handle());
+    if (!s.valid() && c.encoding() == Encoding::Flat)
+        return dstd::bits::add_sat(rows * 24,
+                                   spill::range_gather_bytes(c, b, len));
     return !s.valid() ? rows * 8 + held_bytes(c) : gather_bytes(s, false);
 }
 
@@ -422,23 +501,119 @@ Series window_rows(const Series& c, Series s, std::int64_t b,
     return flat_or_ref(c.take(idx), false);
 }
 
-// As window_rows. Under a hard cap a gather is admitted first; the heap
-// counts it once made.
+dstd::Unexpected<dstd::Error> window_out_of_memory(std::size_t bytes) {
+    return dstd::Unexpected(
+        dstd::Error::from_format<"group by: no memory for {} bytes of a row "
+                                 "window">(dstd::Condition::OutOfMemory,
+                                           bytes));
+}
+
+// Whether the slice `s` of a text key stays by reference in its window, so
+// text that many rows share is not copied a row. The accumulator makes a view
+// of each entry of a dictionary once a window, so one longer than the window is
+// gathered when the text of the rows takes less than those views.
+bool window_by_ref(const Series& s) {
+    if (!s.valid()) return false;
+    if (ref_row_bytes(s) != 0) return true;
+    if (!by_ref(s)) return false;
+    if (s.encoding() == Encoding::View || !s.handle()->child()) return true;
+    const std::int64_t entries = s.handle()->child()->length;
+    return entries <= s.length() ||
+           range_text(*s.handle(), 0, s.length()) >
+               static_cast<std::size_t>(entries) * sizeof(dstd::StringView);
+}
+
+// As window_rows, and a `key` may stay by reference. Under a hard cap a gather
+// is admitted first; the heap counts it once made.
 dstd::Result<Series> window_slice(const Series& c, std::int64_t b,
-                                  std::int64_t len) {
+                                  std::int64_t len, bool key = false) {
     Series s = c.slice(b, len);
+    const bool ref = key && window_by_ref(s);
+#if DFTRACER_UTILS_TEST_PROBES
+    if (ref) agg_window_probe().ref_keys.fetch_add(1);
+#endif
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
-        const std::size_t need = window_bytes(c, s, b, len);
+        const std::size_t need =
+            ref ? static_cast<std::size_t>(len) * ref_row_bytes(s)
+                : window_bytes(c, s, b, len);
         room = memory::detail::current_pool().try_reserve(need);
-        if (!room)
-            return dstd::Unexpected(
-                dstd::Error::from_format<"group by: no memory for {} bytes "
-                                         "of a row window">(
-                    dstd::Condition::OutOfMemory, need));
+        if (!room) return window_out_of_memory(need);
     }
-    return window_rows(c, std::move(s), b, len);
+    return ref ? flat_or_ref(s, true) : window_rows(c, std::move(s), b, len);
 }
+
+// SELECTION inputs over one index buffer (the columns of one frame filter),
+// two at least: they are gathered together, the indices scanned once.
+using IndexGroups = dstd::Vector<dstd::Vector<const Series*>>;
+
+// The index groups of the inputs. With `views`, a value that is a SELECTION
+// over views joins them; such a key stays by reference (see window_slice).
+IndexGroups index_groups(dstd::Span<const Series* const> keys,
+                         dstd::Span<const Series* const> values, bool views) {
+    dstd::Vector<const Series*> sel;
+    auto add = [&](dstd::Span<const Series* const> in, bool refs) {
+        for (const Series* c : in)
+            if ((gathers_with_base(c) || (refs && c && ref_row_bytes(*c))) &&
+                std::find(sel.begin(), sel.end(), c) == sel.end())
+                sel.push_back(c);
+    };
+    add(keys, false);
+    add(values, views);
+    IndexGroups out;
+    dstd::Vector<bool> done(sel.size(), false);
+    for (std::size_t i = 0; i < sel.size(); ++i) {
+        if (done[i]) continue;
+        const dftu_series& h = *sel[i]->handle();
+        dstd::Vector<const Series*> group;
+        for (std::size_t j = i; j < sel.size(); ++j) {
+            const dftu_series& o = *sel[j]->handle();
+            if (done[j] || o.data.data() != h.data.data() ||
+                o.length != h.length)
+                continue;
+            done[j] = true;
+            group.push_back(sel[j]);
+        }
+        if (group.size() > 1) out.push_back(std::move(group));
+    }
+    return out;
+}
+
+// Inputs gathered together: rows[i] holds the rows of cols[i].
+struct Picked {
+    dstd::Vector<const Series*> cols;
+    dstd::Vector<Series> rows;
+
+    // The gathered rows of `c`, or null when no group held it.
+    const Series* find(const Series* c) const {
+        const auto at = std::find(cols.begin(), cols.end(), c);
+        return at == cols.end()
+                   ? nullptr
+                   : &rows[static_cast<std::size_t>(at - cols.begin())];
+    }
+
+    // The rows [b, b + len) of an index group, made FLAT.
+    void take(dstd::Span<const Series* const> group, std::int64_t b,
+              std::int64_t len) {
+        dstd::Vector<Series> bases;
+        for (const Series* c : group)
+            bases.emplace_back(dftu_series_share(c->handle()->child().get()));
+        dstd::Vector<Series> got =
+            take_all(bases,
+                     reinterpret_cast<const std::int64_t*>(
+                         group.front()->handle()->data.data()) +
+                         b,
+                     len);
+        for (std::size_t g = 0; g < group.size(); ++g) {
+            if (got[g].valid() && got[g].encoding() == Encoding::View) {
+                got[g].handle()->params = group[g]->handle()->params;
+                got[g] = got[g].materialize();
+            }
+            cols.push_back(group[g]);
+            rows.push_back(std::move(got[g]));
+        }
+    }
+};
 
 // The rows `idx` of `f`, which rise with no null slot (a partition's rows of
 // a morsel), so the gather skips the scan of the row list.
@@ -594,6 +769,7 @@ const Computed NO_COMPUTED{};
 // computed values evaluated for those rows alone.
 struct Window {
     dstd::Vector<Series> owned;
+    Picked picked;
     dstd::Vector<const Series*> keys;
     dstd::Vector<const Series*> values;
 };
@@ -601,9 +777,11 @@ struct Window {
 dstd::Result<void> load_window(dstd::Span<const Series* const> keys,
                                dstd::Span<const Series* const> values,
                                const Computed& cw, std::int64_t b,
-                               std::int64_t e, Window& w) {
+                               std::int64_t e, Window& w,
+                               const IndexGroups& groups = {}) {
     // The last window's columns go first, so they hold no room meanwhile.
     w.owned.clear();
+    w.picked = {};
     w.keys.clear();
     w.values.clear();
     dstd::Vector<Series> made;
@@ -613,10 +791,29 @@ dstd::Result<void> load_window(dstd::Span<const Series* const> keys,
         if (!eval) return eval.error();
         made = std::move(*eval);
     }
+    for (const dstd::Vector<const Series*>& group : groups) {
+        memory::Reservation room;
+        if (memory::explicit_hard_cap() != 0) {
+            std::size_t need = 0;
+            for (const Series* c : group)
+                need = dstd::bits::add_sat(
+                    need, window_bytes(*c, c->slice(b, e - b), b, e - b));
+            room = memory::detail::current_pool().try_reserve(need);
+            if (!room) return window_out_of_memory(need);
+        }
+        w.picked.take(group, b, e - b);
+#if DFTRACER_UTILS_TEST_PROBES
+        agg_window_probe().shared_takes.fetch_add(1);
+#endif
+    }
     w.owned.reserve(keys.size() + values.size());
     w.values.assign(values.size(), nullptr);
     for (const Series* k : keys) {
-        dstd::Result<Series> k_rows = window_slice(*k, b, e - b);
+        if (const Series* rows = w.picked.find(k)) {
+            w.keys.push_back(rows);
+            continue;
+        }
+        dstd::Result<Series> k_rows = window_slice(*k, b, e - b, true);
         if (!k_rows) return k_rows.error();
         w.owned.push_back(std::move(*k_rows));
         w.keys.push_back(&w.owned.back());
@@ -627,6 +824,10 @@ dstd::Result<void> load_window(dstd::Span<const Series* const> keys,
     }
     for (std::size_t i = 0; i < values.size(); ++i)
         if (w.values[i] == nullptr && values[i] != nullptr) {
+            if (const Series* rows = w.picked.find(values[i])) {
+                w.values[i] = rows;
+                continue;
+            }
             dstd::Result<Series> v_rows = window_slice(*values[i], b, e - b);
             if (!v_rows) return v_rows.error();
             w.owned.push_back(std::move(*v_rows));
@@ -634,19 +835,179 @@ dstd::Result<void> load_window(dstd::Span<const Series* const> keys,
         }
     return {};
 }
+
+// Under a hard cap, room for `bytes` of group tables before they grow; with no
+// cap, an empty room.
+dstd::Result<memory::Reservation> admit_tables(std::size_t bytes) {
+    if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
+    memory::Reservation room =
+        memory::detail::current_pool().try_reserve(bytes);
+    if (!room)
+        return dstd::Unexpected(
+            dstd::Error::from_format<"group by: no memory for {} bytes of "
+                                     "group tables">(
+                dstd::Condition::OutOfMemory, bytes));
+    return room;
+}
+
+// The small blocks a fold by window makes and no window counts: the objects of
+// each column and spec.
+std::size_t object_bytes(dstd::Span<const Series* const> keys,
+                         dstd::Span<const Series* const> values,
+                         dstd::Span<const AggSpec> specs) {
+    constexpr std::size_t OBJECT_BYTES = std::size_t{4} << 10;
+    return (keys.size() + values.size() + specs.size()) * OBJECT_BYTES;
+}
+
+// Room to fold a window of `rows` rows into `st`: a table that grows holds its
+// old and new arrays at once, and a dictionary key gets a view, a group and a
+// null byte for each of its entries.
+std::size_t fold_room(const AggState& st, std::int64_t rows, const Window& w) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    constexpr std::size_t ENTRY_BYTES =
+        sizeof(dstd::StringView) + sizeof(std::int32_t) + 1;
+    std::size_t entries = 0;
+    for (const Series* k : w.keys)
+        if (k->encoding() == Encoding::Dictionary && k->handle()->child())
+            entries += static_cast<std::size_t>(k->handle()->child()->length);
+    return add_sat(add_sat(spill::fold_bytes(st, rows, w.keys, w.values, 0, 0),
+                           mul_sat(agg_approx_bytes(st), std::size_t{2})),
+                   mul_sat(entries, ENTRY_BYTES));
+}
+
+// A lane whose windows are admitted one by one: its state, its next row and
+// the most rows of a window.
+struct AdmittedLane {
+    AggStatePtr st;
+    std::int64_t row = 0;
+    std::int64_t step = AGG_GRAIN;
+};
+
+// Folds the rest of a lane, which takes every `lanes`-th chunk. A refused
+// window has changed no state: the lane then stops at its row, or with
+// `in_turn` halves its window down to one row.
+dstd::Result<void> fold_admitted(AdmittedLane& lane,
+                                 dstd::Span<const Series* const> keys,
+                                 dstd::Span<const Series* const> values,
+                                 const IndexGroups& groups, std::int64_t n,
+                                 std::int64_t lanes, bool in_turn) {
+    using dstd::bits::add_sat;
+    Window w;
+    while (lane.row < n) {
+        const std::int64_t chunk_end =
+            std::min(n, (lane.row / AGG_GRAIN + 1) * AGG_GRAIN);
+        const std::int64_t e = std::min(chunk_end, lane.row + lane.step);
+        const std::int64_t rows = e - lane.row;
+        memory::Reservation room;
+        dstd::Result<void> ready =
+            load_window(keys, values, NO_COMPUTED, lane.row, e, w, groups);
+        if (ready) {
+            dstd::Result<memory::Reservation> admitted =
+                admit_tables(fold_room(*lane.st, rows, w));
+            if (admitted)
+                room = std::move(*admitted);
+            else
+                ready = admitted.error();
+        }
+        if (!ready) {
+            if (ready.error().condition() != dstd::Condition::OutOfMemory ||
+                (in_turn && rows < 2))
+                return ready.error();
+#if DFTRACER_UTILS_TEST_PROBES
+            (in_turn ? agg_window_probe().halvings
+                     : agg_window_probe().stopped_lanes)
+                .fetch_add(1);
+#endif
+            if (!in_turn) return {};
+            w = {};
+            lane.step = rows / 2;
+            continue;
+        }
+        agg_set_row_base(*lane.st, lane.row);
+        if (dstd::Result<void> done =
+                agg_accumulate(*lane.st, w.keys, w.values);
+            !done)
+            return done.error();
+        lane.row = e == chunk_end ? e + (lanes - 1) * AGG_GRAIN : e;
+    }
+    agg_set_row_base(*lane.st, 0);
+    return {};
+}
+
+// The lanes of group_agg_lanes under a hard cap, with room for their merge:
+// all at once, then the lanes a refusal stopped one after the other.
+dstd::Result<dstd::Vector<AggStatePtr>> fold_lanes_admitted(
+    dstd::Span<const Series* const> keys,
+    dstd::Span<const Series* const> values, dstd::Span<const AggSpec> specs,
+    const IndexGroups& groups, std::int64_t n, std::int64_t lanes,
+    memory::Reservation& merge_room) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    const auto count = static_cast<std::size_t>(lanes);
+    const dstd::Result<memory::Reservation> state_room =
+        admit_tables(mul_sat(agg_empty_bytes(specs), count));
+    if (!state_room) return state_room.error();
+    dstd::Vector<AdmittedLane> work(count);
+    for (std::size_t l = 0; l < work.size(); ++l) {
+        work[l].st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+        work[l].row = static_cast<std::int64_t>(l) * AGG_GRAIN;
+    }
+    const std::size_t threads = std::min(count, parallel_threads());
+    if (threads > 1) {
+        // A thread's own heap takes a page for each block size it uses.
+        constexpr std::size_t THREAD_PAGE_BYTES = std::size_t{2} << 20;
+        const dstd::Result<memory::Reservation> side_by_side = admit_tables(
+            mul_sat(THREAD_PAGE_BYTES + object_bytes(keys, values, specs),
+                    threads));
+        FirstError failed;
+        if (side_by_side)
+            parallel_for(lanes, 1, [&](std::int64_t l0, std::int64_t l1) {
+                for (std::int64_t l = l0; l < l1; ++l)
+                    failed.note(fold_admitted(work[static_cast<std::size_t>(l)],
+                                              keys, values, groups, n, lanes,
+                                              false));
+            });
+        if (failed.error) return *failed.error;
+    }
+    // A merge holds the tables of the lanes, and grows its own twice over. It
+    // is asked after each lane, as the next ones only add to it.
+    constexpr std::size_t MERGE_COPIES = 4;
+    dstd::Vector<AggStatePtr> out;
+    std::size_t bytes = 0;
+    for (AdmittedLane& lane : work) {
+        merge_room.release();
+        if (dstd::Result<void> done =
+                fold_admitted(lane, keys, values, groups, n, lanes, true);
+            !done)
+            return done.error();
+        bytes = add_sat(
+            bytes, add_sat(mul_sat(agg_approx_bytes(*lane.st), MERGE_COPIES),
+                           agg_sketch_growth_bytes(*lane.st)));
+        out.push_back(std::move(lane.st));
+        if (lanes == 1) break;
+        dstd::Result<memory::Reservation> admitted = admit_tables(bytes);
+        if (!admitted) return admitted.error();
+        merge_room = std::move(*admitted);
+    }
+    return out;
+}
 }  // namespace
 
+// With `by_window`, a view that windowed_view takes is not gathered here: each
+// window makes its own rows of it FLAT, and a hard cap admits each window.
 static dstd::Result<AggStatePtr> group_agg_lanes(
     dstd::Span<const Series* const> in_keys,
     dstd::Span<const Series* const> in_values, dstd::Vector<AggSpec> specs,
-    const Computed* cw = nullptr) {
+    const Computed* cw = nullptr, bool by_window = false) {
     // The accumulator reads FLAT columns and text keys held by reference (a
     // dictionary or views); any other layout is materialized once here.
     dstd::Vector<Series> owned;
     owned.reserve(in_keys.size() + in_values.size());
-    auto kept = [](const Series* c, bool key) {
+    auto kept = [by_window](const Series* c, bool key) {
         return c == nullptr || c->encoding() == Encoding::Flat ||
-               c->encoding() == Encoding::Chunked || (key && by_ref(*c));
+               c->encoding() == Encoding::Chunked || (key && by_ref(*c)) ||
+               (by_window && windowed_view(*c));
     };
     // The bound reads each row of a text column, so it runs under a cap only.
     memory::Reservation gather_room;
@@ -658,8 +1019,9 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
         for (const Series* c : in_values)
             if (!kept(c, false))
                 need = dstd::bits::add_sat(need, gather_bytes(*c, false));
-        need = dstd::bits::add_sat(need,
-                                   decimal_cast_bytes(specs, in_values, true));
+        if (!by_window)
+            need = dstd::bits::add_sat(
+                need, decimal_cast_bytes(specs, in_values, true));
         if (need != 0) {
             gather_room = memory::detail::current_pool().try_reserve(need);
             if (!gather_room)
@@ -684,10 +1046,11 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
     };
     const dstd::Vector<const Series*> keys = flat(in_keys, true);
     dstd::Vector<const Series*> values = flat(in_values, false);
-    // Cast once here, not in each piece the lanes fold.
+    // Cast once here, not in each piece the lanes fold; by window, the
+    // accumulator casts the window's rows.
     dstd::Vector<Series> as_f64;
     as_f64.reserve(values.size());
-    for (std::size_t i = 0; i < values.size(); ++i)
+    for (std::size_t i = 0; !by_window && i < values.size(); ++i)
         if (values[i] != nullptr &&
             agg_decimal_as_f64(specs, static_cast<std::int32_t>(i),
                                values[i]->type())) {
@@ -696,10 +1059,26 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
         }
     gather_room.release();
     // Computed values and chunked columns are folded a window at a time.
-    const bool computed = (cw != nullptr && cw->any()) || any_chunked(keys) ||
-                          any_chunked(values);
+    const bool computed = by_window || (cw != nullptr && cw->any()) ||
+                          any_chunked(keys) || any_chunked(values);
     const Computed& windows = cw != nullptr ? *cw : NO_COMPUTED;
     const std::int64_t n = fold_rows(keys, values, cw);
+    const IndexGroups groups =
+        by_window ? index_groups(keys, values, true) : IndexGroups{};
+    if (by_window && memory::explicit_hard_cap() != 0) {
+        const std::int64_t lanes =
+            agg_specs_serial(specs)
+                ? 1
+                : std::min(LANES, (n + AGG_GRAIN - 1) / AGG_GRAIN);
+        memory::Reservation merge_room;
+        dstd::Result<dstd::Vector<AggStatePtr>> folded = fold_lanes_admitted(
+            keys, values, specs, groups, n, lanes, merge_room);
+        if (!folded) return folded.error();
+        AggStatePtr merged = agg_in_first_seen_order(agg_merge_many(*folded));
+        if (dstd::Result<void> checked = agg_check(*merged); !checked)
+            return checked.error();
+        return merged;
+    }
     // A UDAF that two threads must not feed at once takes this single state.
     if (n <= AGG_GRAIN || agg_specs_serial(specs)) {
         auto st = agg_new(std::move(specs));
@@ -714,7 +1093,7 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
         do {
             const std::int64_t e = std::min(n, b + AGG_GRAIN);
             if (dstd::Result<void> ok =
-                    load_window(keys, values, windows, b, e, w);
+                    load_window(keys, values, windows, b, e, w, groups);
                 !ok)
                 return ok.error();
             agg_set_row_base(*st, b);
@@ -753,7 +1132,7 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
                 const std::int64_t at = computed ? b : 0;
                 if (computed) {
                     dstd::Result<void> ok =
-                        load_window(keys, values, windows, b, e, w);
+                        load_window(keys, values, windows, b, e, w, groups);
                     if (!ok) {
                         failed.note(std::move(ok));
                         return;
@@ -3630,14 +4009,117 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     return Maybe(std::move(out));
 }
 
-// A SELECTION with no bitmap of its own over a FLAT column: its rows are the
-// base's rows at its indices.
-bool gathers_with_base(const Series* c) {
-    if (c == nullptr) return false;
-    const dftu_series& h = *c->handle();
-    return h.encoding == Encoding::Selection && h.child() &&
-           h.child()->encoding == Encoding::Flat && !h.validity.block() &&
-           (h.length == 0 || h.data.block());
+// The bytes `c` made FLAT takes, about: from the mean row of what it reads,
+// with no row read.
+double flat_estimate(const Series& c) {
+    const dftu_series& h = *c.handle();
+    const auto rows = static_cast<double>(h.length);
+    if (const dstd::Optional<std::size_t> w =
+            byte_width(h.type, h.fixed_size()))
+        return rows * static_cast<double>(*w);
+    if (h.encoding == Encoding::Constant)
+        return rows * static_cast<double>(held_bytes(c));
+    const dftu_series& from = h.child() ? *h.child() : h;
+    return rows *
+           static_cast<double>(held_bytes(Series{dftu_series_share(&from)})) /
+           static_cast<double>(std::max<std::int64_t>(from.length, 1));
+}
+
+// The flat copies of a group-by's inputs past this many bytes are made a
+// window at a time.
+std::uint64_t whole_copy_limit() {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const std::uint64_t set = agg_window_probe().copy_limit.load())
+        return set;
+#endif
+    return memory::resolve_spill_budget(0) / share::SPILL_STATE;
+}
+
+// Whether windows are worth it over a flat copy of `copy` bytes. A copy that
+// fits the budget is the faster way, so the lanes must hold less than half of
+// it. A fold of rows from all over the frame shows the size of a group and how
+// many come; its first rows alone can all be of one group.
+bool windows_pay(dstd::Span<const Series* const> keys,
+                 dstd::Span<const Series* const> values,
+                 dstd::Span<const AggSpec> specs, double copy) {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (agg_window_probe().any_state.load()) return true;
+#endif
+    const bool fits =
+        copy <= static_cast<double>(memory::resolve_spill_budget(0));
+    // A view that no window can cut joins its whole child at each window.
+    auto whole_child = [](const Series* c) {
+        return c != nullptr && c->encoding() != Encoding::Flat &&
+               c->encoding() != Encoding::Chunked && !windowed_view(*c);
+    };
+    if (std::any_of(keys.begin(), keys.end(), whole_child) ||
+        std::any_of(values.begin(), values.end(), whole_child))
+        return false;
+    // An exact quantile sends every column of a window through the row loop.
+    if (fits && std::any_of(specs.begin(), specs.end(), [](const AggSpec& s) {
+            return s.op == AggOp::Quantile;
+        }))
+        return false;
+    constexpr std::int64_t PROBE_ROWS = AGG_GRAIN / 8;
+    const std::int64_t n = keys.front()->length();
+    if (n <= PROBE_ROWS || agg_specs_serial(specs)) return true;
+    constexpr std::int64_t PROBE_PARTS = 8;
+    constexpr std::int64_t PART_ROWS = PROBE_ROWS / PROBE_PARTS;
+    // Uneven steps, as even ones can meet the same keys of a repeated pattern.
+    constexpr double GOLDEN_STEP = 0.6180339887498949;
+    Window w;
+    const dstd::Result<memory::Reservation> state_room =
+        admit_tables(agg_empty_bytes(specs));
+    if (!state_room) return true;
+    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+    for (std::int64_t p = 0; p < PROBE_PARTS; ++p) {
+        const double at = static_cast<double>(p) * GOLDEN_STEP;
+        const auto b = static_cast<std::int64_t>(
+            (at - std::floor(at)) * static_cast<double>(n - PART_ROWS));
+        agg_set_row_base(*st, b);
+        // The fold itself reports an error of these rows.
+        if (!load_window(keys, values, NO_COMPUTED, b, b + PART_ROWS, w))
+            return true;
+        const dstd::Result<memory::Reservation> room =
+            admit_tables(fold_room(*st, PART_ROWS, w));
+        if (!room || !agg_accumulate(*st, w.keys, w.values)) return true;
+    }
+    if (st->ngroups() == 0) return true;
+    const double group = static_cast<double>(agg_approx_bytes(*st)) /
+                         static_cast<double>(st->ngroups());
+    const auto groups = static_cast<double>(
+        LANES * lane_groups(estimate_groups(*st, n), n / LANES));
+    // An exact quantile keeps each row's value, in arrays up to twice as long.
+    const double kept = 2.0 * sizeof(double) * static_cast<double>(st->n_qv) *
+                        static_cast<double>(n);
+    return groups * group + kept < (fits ? copy / 2 : copy);
+}
+
+// The group-by in the lanes, the views made FLAT a window at a time.
+dstd::Result<DataFrame> group_agg_by_window(
+    dstd::Span<const Series* const> keys,
+    dstd::Span<const Series* const> values, dstd::Span<const AggSpec> specs,
+    dstd::Span<const dstd::String> key_names) {
+#if DFTRACER_UTILS_TEST_PROBES
+    agg_window_probe().runs.fetch_add(1);
+#endif
+    const dstd::Result<memory::Reservation> object_room =
+        admit_tables(object_bytes(keys, values, specs));
+    if (!object_room) return object_room.error();
+    dstd::Result<AggStatePtr> state = group_agg_lanes(
+        keys, values, dstd::Vector<AggSpec>(specs.begin(), specs.end()),
+        nullptr, true);
+    if (!state) return state.error();
+    // The output, and the copy a column of it may be joined from.
+    const dstd::Result<memory::Reservation> room = admit_tables(
+        memory::explicit_hard_cap() == 0
+            ? 0
+            : dstd::bits::mul_sat(agg_approx_bytes(**state), std::size_t{2}));
+    if (!room) return room.error();
+    DataFrame out = agg_finalize(**state, key_names);
+    if (dstd::Result<void> checked = agg_check(**state); !checked)
+        return checked.error();
+    return out;
 }
 
 dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
@@ -3663,72 +4145,72 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
         if (!q) return q.error();
         if (*q) return std::move(**q);
     }
-    // The views gathered below are admitted first.
-    memory::Reservation gather_room;
-    if (memory::explicit_hard_cap() != 0) {
+    // The views gathered below are admitted first. Copies that are large, or
+    // that a hard cap refuses, are made a window at a time where they can be.
+    bool can_window = false;
+    double about = 0;
+    auto each_view = [&](auto&& visit) {
+        for (const Series* c : keys)
+            if (!stays_whole(c, true)) visit(*c, true);
+        for (const Series* c : values)
+            if (!stays_whole(c, false)) visit(*c, false);
+    };
+    auto gathered = [&] {
         std::size_t need = 0;
-        auto add_bytes = [&](dstd::Span<const Series* const> in, bool key) {
-            for (const Series* c : in)
-                if (!stays_whole(c, key))
-                    need = dstd::bits::add_sat(need, gather_bytes(*c, key));
-        };
-        add_bytes(keys, true);
-        add_bytes(values, false);
-        need =
-            dstd::bits::add_sat(need, decimal_cast_bytes(specs, values, true));
+        each_view([&](const Series& c, bool key) {
+            need = dstd::bits::add_sat(need, gather_bytes(c, key));
+        });
+        return need;
+    };
+    if (no_roots && !keys.empty() && keys.front()->length() > 0)
+        each_view([&](const Series& c, bool key) {
+            can_window = can_window || windowed_view(c);
+            const std::size_t ref = key ? ref_row_bytes(c) : 0;
+            about += ref != 0 ? static_cast<double>(c.length()) *
+                                    static_cast<double>(ref)
+                              : flat_estimate(c);
+        });
+    const bool capped = memory::explicit_hard_cap() != 0;
+    auto large = [&] {
+        const std::uint64_t limit = whole_copy_limit();
+        return about > static_cast<double>(limit) && gathered() > limit &&
+               windows_pay(keys, values, specs, about);
+    };
+    if (can_window && large()) {
+        dstd::Result<DataFrame> out =
+            group_agg_by_window(keys, values, specs, key_names);
+        // Many groups can take more in the lanes than the copy does.
+        if (out || !capped ||
+            out.error().condition() != dstd::Condition::OutOfMemory)
+            return out;
+#if DFTRACER_UTILS_TEST_PROBES
+        agg_window_probe().fallbacks.fetch_add(1);
+#endif
+        can_window = false;
+    }
+    memory::Reservation gather_room;
+    if (capped) {
+        const std::size_t need = dstd::bits::add_sat(
+            gathered(), decimal_cast_bytes(specs, values, true));
         gather_room = memory::detail::current_pool().try_reserve(need);
-        if (!gather_room) return by_ids_out_of_memory(need);
+        if (!gather_room)
+            return can_window
+                       ? group_agg_by_window(keys, values, specs, key_names)
+                       : by_ids_out_of_memory(need);
     }
     dstd::Vector<Series> joined;
     joined.reserve(keys.size() + values.size());
-    // The SELECTION inputs over one index buffer (the columns of one frame
-    // filter) are gathered together, the indices scanned once.
-    dstd::Vector<const Series*> picked;
-    dstd::Vector<Series> picked_rows;
-    {
-        dstd::Vector<const Series*> sel;
-        auto add = [&](dstd::Span<const Series* const> in) {
-            for (const Series* c : in)
-                if (gathers_with_base(c) &&
-                    std::find(sel.begin(), sel.end(), c) == sel.end())
-                    sel.push_back(c);
-        };
-        add(keys);
-        add(values);
-        dstd::Vector<bool> done(sel.size(), false);
-        for (std::size_t i = 0; i < sel.size(); ++i) {
-            if (done[i]) continue;
-            const dftu_series& h = *sel[i]->handle();
-            dstd::Vector<const Series*> group;
-            dstd::Vector<Series> bases;
-            for (std::size_t j = i; j < sel.size(); ++j) {
-                const dftu_series& o = *sel[j]->handle();
-                if (done[j] || o.data.data() != h.data.data() ||
-                    o.length != h.length)
-                    continue;
-                done[j] = true;
-                group.push_back(sel[j]);
-                bases.emplace_back(dftu_series_share(o.child().get()));
-            }
-            if (group.size() < 2) continue;
-            dstd::Vector<Series> rows = take_all(
-                bases, reinterpret_cast<const std::int64_t*>(h.data.data()),
-                h.length);
-            for (std::size_t g = 0; g < group.size(); ++g) {
-                picked.push_back(group[g]);
-                picked_rows.push_back(std::move(rows[g]));
-            }
-        }
-    }
+    Picked picked;
+    for (const dstd::Vector<const Series*>& group :
+         index_groups(keys, values, false))
+        picked.take(group, 0, group.front()->length());
     auto flat = [&](dstd::Span<const Series* const> in,
                     bool key) -> dstd::Result<dstd::Vector<const Series*>> {
         dstd::Vector<const Series*> out;
         out.reserve(in.size());
         for (const Series* c : in) {
-            const auto at = std::find(picked.begin(), picked.end(), c);
-            if (at != picked.end()) {
-                out.push_back(&picked_rows[static_cast<std::size_t>(
-                    at - picked.begin())]);
+            if (const Series* rows = picked.find(c)) {
+                out.push_back(rows);
                 continue;
             }
             // A chunked column stays in its chunks: the drivers fold it a

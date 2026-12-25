@@ -24,6 +24,7 @@
 #include <dftracer/utils/memory/config.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -146,6 +147,29 @@ std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs);
 /// How many group-bys began a fold in the fixed lanes since the process
 /// began. For tests.
 std::uint64_t agg_lane_starts();
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// What the group-bys that make their views FLAT a window at a time did since
+/// the process began.
+struct AggWindowProbe {
+    std::atomic<std::uint64_t> runs{0};
+    /// Takes of several columns by one scan of their shared indices.
+    std::atomic<std::uint64_t> shared_takes{0};
+    /// Windows of a text key that stayed by reference.
+    std::atomic<std::uint64_t> ref_keys{0};
+    /// Lanes that a hard cap stopped while they ran side by side.
+    std::atomic<std::uint64_t> stopped_lanes{0};
+    /// Windows cut in half after a refusal.
+    std::atomic<std::uint64_t> halvings{0};
+    /// Runs that a cap refused and that then made the flat copy.
+    std::atomic<std::uint64_t> fallbacks{0};
+    /// The flat copy above which the windows are taken; 0 for the default.
+    std::atomic<std::uint64_t> copy_limit{0};
+    /// Take the windows also when the lanes hold more than the copy.
+    std::atomic<bool> any_state{false};
+};
+AggWindowProbe& agg_window_probe();
+#endif
 
 /// How many group-bys the packed driver folded since the process began. For
 /// tests.
