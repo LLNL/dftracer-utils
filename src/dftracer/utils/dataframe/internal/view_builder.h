@@ -16,7 +16,7 @@ struct dftu_series;
 
 namespace dftracer::utils::dataframe {
 
-/// Builds a VIEW String or Binary column row by row. A long value (more than
+/// Builds a VIEW text or binary column row by row. A long value (more than
 /// 12 bytes) is a view into a buffer the column keeps alive; only inline
 /// values are copied. Buffers are deduplicated by data pointer.
 ///
@@ -29,7 +29,7 @@ class ViewBuilder {
     void reserve(std::int64_t rows);
 
     /// The buffer's index; a buffer already added (same data pointer) returns
-    /// its index.
+    /// its index and keeps the larger size of the two.
     std::int32_t add_buffer(BufferView buffer);
 
     /// A row viewing `bytes`, which must lie inside buffer `buffer_index`.
@@ -52,8 +52,8 @@ class ViewBuilder {
         return static_cast<std::int64_t>(views_.size() / 16);
     }
 
-    /// The column; the builder is empty afterwards. `type` is String or
-    /// Binary.
+    /// The column; the builder is empty afterwards. `type` is String, Binary
+    /// or the Large type of either.
     Series finish(TypeId type, bool json);
 
    private:
@@ -67,6 +67,7 @@ class ViewBuilder {
     dstd::HashMap<const std::uint8_t*, std::int32_t> index_of_;
     dstd::Vector<std::int64_t> null_rows_;
     const std::uint8_t* last_data_ = nullptr;
+    std::size_t last_size_ = 0;
     std::int32_t last_index_ = 0;
 };
 

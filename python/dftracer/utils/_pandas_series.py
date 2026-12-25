@@ -334,7 +334,7 @@ def replace_in(
     from ._series import Series
 
     dtype = s.dtype
-    if dtype == DType.STRING:
+    if dtype.is_text:
         is_str = True
     elif dtype.is_numeric:
         is_str = False

@@ -240,7 +240,8 @@ dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
     if (values.null_count() != 0) return dstd::nullopt;
     if (dstd::Optional<dstd::Vector<std::int64_t>> v = int_values(values))
         return Pushable{duql::field_in(*field, *v), true};
-    if (values.type() == dataframe::TypeId::String) {
+    if (values.type() == dataframe::TypeId::String ||
+        values.type() == dataframe::TypeId::LargeString) {
         dstd::Vector<dstd::String> v;
         v.reserve(static_cast<std::size_t>(values.length()));
         for (std::int64_t i = 0; i < values.length(); ++i)

@@ -45,6 +45,9 @@ class Block {
      */
     static BlockRef allocate(std::size_t bytes,
                              std::size_t align = BLOCK_ALIGN);
+    /// Like @ref allocate, but empty when the memory is not available.
+    static BlockRef try_allocate(std::size_t bytes,
+                                 std::size_t align = BLOCK_ALIGN) noexcept;
 
     /**
      * @brief A borrowed block over @p bytes at @p data.

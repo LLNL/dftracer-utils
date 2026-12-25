@@ -247,11 +247,7 @@ TEST_SUITE("dataframe_types_reshape") {
             REQUIRE(value.valid());
             const bool large =
                 row.id == TypeId::LargeString || row.id == TypeId::LargeBinary;
-            // Large text parts concatenate into a narrow view column.
-            CHECK(value.type() ==
-                  (row.id == TypeId::LargeString   ? TypeId::String
-                   : row.id == TypeId::LargeBinary ? TypeId::Binary
-                                                   : row.id));
+            CHECK(value.type() == row.id);
             if (row.id == TypeId::LargeList ||
                 row.id == TypeId::FixedSizeList || row.id == TypeId::Map) {
                 // A sum of nested values is refused; the joined child is the

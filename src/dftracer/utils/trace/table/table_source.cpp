@@ -334,7 +334,8 @@ dstd::Optional<duql::Expr> as_leaf(const dataframe::Expr& e,
                 values.data<std::int64_t>() + values.length());
             return duql::field_in(field, v);
         }
-        if (values.type() == TypeId::String) {
+        if (values.type() == TypeId::String ||
+            values.type() == TypeId::LargeString) {
             dstd::Vector<dstd::String> v;
             v.reserve(static_cast<std::size_t>(values.length()));
             for (std::int64_t i = 0; i < values.length(); ++i)

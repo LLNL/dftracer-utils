@@ -128,6 +128,16 @@ bool flat_or_flat_chunks(const dftu_series& col) {
                        });
 }
 
+// An invalid Series stands for a part that could not be converted.
+dstd::Result<void> all_converted(dstd::Span<const Series> parts) {
+    for (const Series& p : parts)
+        if (!p.valid())
+            return invalid_argument<
+                "concat: a dictionary part has a code out of range, or a part "
+                "does not fit the type of the column">();
+    return {};
+}
+
 }  // namespace
 
 // The parts of one column as a CHUNKED column, or joined when they do not
@@ -135,6 +145,7 @@ bool flat_or_flat_chunks(const dftu_series& col) {
 // types (children and field names included) are equal, and every chunk of a
 // nested column is FLAT; concat reconciles the rest.
 dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
+    if (auto ok = all_converted(parts); !ok) return ok.error();
     if (parts.size() == 1) return std::move(parts.front());
     for (Series& p : parts) {
         if (!is_nested(p.type()) || flat_or_flat_chunks(*p.handle())) continue;
@@ -640,19 +651,25 @@ struct ColumnKind {
     bool json;
 };
 
+// The wide type of two that differ only in it: String and LargeString are one
+// family, Binary and LargeBinary another.
+dstd::Optional<ColumnKind> wide_type_of(ColumnKind a, ColumnKind b) {
+    if (a.json || b.json) return dstd::nullopt;
+    const auto differ_in = [&](TypeId narrow, TypeId wide) {
+        return (a.type == narrow && b.type == wide) ||
+               (a.type == wide && b.type == narrow);
+    };
+    if (differ_in(TypeId::String, TypeId::LargeString))
+        return ColumnKind{TypeId::LargeString, false};
+    if (differ_in(TypeId::Binary, TypeId::LargeBinary))
+        return ColumnKind{TypeId::LargeBinary, false};
+    return dstd::nullopt;
+}
+
 dstd::Result<ColumnKind> promote_type(ColumnKind a, ColumnKind b,
                                       dstd::StringView name) {
     if (a.type == b.type && a.json == b.json) return a;
-    // String and LargeString are one family: the wider one holds both.
-    if (!a.json && !b.json &&
-        (a.type == TypeId::String || a.type == TypeId::LargeString) &&
-        (b.type == TypeId::String || b.type == TypeId::LargeString))
-        return ColumnKind{TypeId::LargeString, false};
-    // Binary and LargeBinary are one family, as the two text types are.
-    if (!a.json && !b.json &&
-        (a.type == TypeId::Binary || a.type == TypeId::LargeBinary) &&
-        (b.type == TypeId::Binary || b.type == TypeId::LargeBinary))
-        return ColumnKind{TypeId::LargeBinary, false};
+    if (const auto wide = wide_type_of(a, b)) return *wide;
     if (!a.json && !b.json && is_numeric(a.type) && is_numeric(b.type))
         return ColumnKind{TypeId::Float64, false};
     const bool a_json = a.json || has_json_form(a.type);
@@ -854,31 +871,6 @@ bool all_text_dictionaries(dstd::Span<const Series* const> parts) {
     });
 }
 
-// A flat LargeString column of `values`: the bytes are copied once, and the
-// 64-bit offsets do not overflow.
-Series large_strings(dstd::Span<const dstd::StringView> values) {
-    std::size_t bytes = 0;
-    for (const dstd::StringView& v : values) bytes += v.size();
-    auto* out = new dftu_series();
-    out->type = TypeId::LargeString;
-    out->encoding = Encoding::Flat;
-    out->length = static_cast<std::int64_t>(values.size());
-    out->offsets = new_buffer((values.size() + 1) * sizeof(std::int64_t));
-    auto* off = reinterpret_cast<std::int64_t*>(writable(out->offsets));
-    off[0] = 0;
-    if (bytes != 0) out->data = new_buffer(bytes);
-    char* at =
-        bytes != 0 ? reinterpret_cast<char*>(writable(out->data)) : nullptr;
-    std::int64_t end = 0;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (!values[i].empty())
-            std::memcpy(at + end, values[i].data(), values[i].size());
-        end += static_cast<std::int64_t>(values[i].size());
-        off[i + 1] = end;
-    }
-    return Series{out};
-}
-
 // Whether two dictionary value columns are one column: the same object, or
 // views over the same buffers (slices of one Arrow dictionary array import as
 // separate objects over them).
@@ -1004,7 +996,8 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
 
 // Text parts (String/LargeString, or Binary/LargeBinary) concatenate into a
 // view column over the parts' buffers, or into one dictionary when every part
-// is a dictionary. An invalid Series means the parts need the flat path.
+// is a dictionary. The result has the Large type when any part has it. An
+// invalid Series means the parts need the flat path.
 dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts) {
     auto family = [](TypeId x) {
         return x == TypeId::String || x == TypeId::LargeString ? TypeId::String
@@ -1017,10 +1010,12 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts) {
     const bool json = std::any_of(parts.begin(), parts.end(),
                                   [](const Series* p) { return p->is_json(); });
     std::int64_t total = 0;
+    TypeId type = fam;
     for (const Series* p : parts) {
         if (family(p->type()) != fam || (json && !p->is_json()) ||
             !fits_view(*p->handle()))
             return Series{};
+        if (is_wide_offset_type(p->type())) type = p->type();
         total += p->length();
     }
 
@@ -1031,7 +1026,7 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts) {
     ViewBuilder builder;
     builder.reserve(total);
     for (const Series* p : parts) builder.append_column(*p->handle());
-    Series out = builder.finish(fam, json);
+    Series out = builder.finish(type, json);
     // Imported text joined with imported or flat plain text exports as plain
     // text too.
     const bool plain =
@@ -1079,23 +1074,113 @@ dstd::Result<Series> concat_dictionaries(
     return join_dictionaries(parts, rows, true);
 }
 
-// `child`: the parts are the children of nested parts. Their text then keeps
-// its own type (a copy of the bytes) in place of the view a top-level text
-// concat gives, since the parent's type names its children's. Children that
-// are all String or Binary views already keep that type as views, so their
-// bytes stay shared and are not copied for each view.
+namespace {
+
+bool is_text(TypeId t) {
+    return t == TypeId::String || t == TypeId::LargeString;
+}
+
+bool codes_in_range(const dftu_series& h) {
+    if (h.is_chunked())
+        return std::all_of(
+            h.nested.begin(), h.nested.end(),
+            [](const dftu_nested& n) { return codes_in_range(*n.series); });
+    if (h.encoding == Encoding::Selection && h.child())
+        return codes_in_range(*h.child());
+    return h.encoding != Encoding::Dictionary ||
+           dftu_dictionary_codes_in_range(h);
+}
+
+constexpr std::size_t JSON_QUOTES = 2;
+
+std::size_t json_text_bytes(const Series& s) {
+    std::size_t bytes = 0;
+    for (std::int64_t i = 0; i < s.length(); ++i)
+        if (!s.is_null(i))
+            bytes += JSON_QUOTES + json::escaped_json_size(s.string_at(i));
+    return bytes;
+}
+
+std::size_t offset_bytes(std::int64_t rows) {
+    return (static_cast<std::size_t>(rows) + 1) * sizeof(std::int32_t);
+}
+
+// The text column `s` as JSON, written once into `data`, a new buffer of its
+// json_text_bytes, and `offsets`, one of its offset_bytes.
+Series json_text(const Series& s, BufferView data, BufferView offsets) {
+    const std::int64_t n = s.length();
+    auto* col = new dftu_series();
+    col->type = TypeId::String;
+    col->encoding = Encoding::Flat;
+    col->length = n;
+    col->data = std::move(data);
+    col->offsets = std::move(offsets);
+    char* const begin = reinterpret_cast<char*>(writable(col->data));
+    auto* off = reinterpret_cast<std::int32_t*>(writable(col->offsets));
+    char* at = begin;
+    off[0] = 0;
+    for (std::int64_t i = 0; i < n; ++i) {
+        if (!s.is_null(i)) {
+            *at++ = '"';
+            at = json::escape_json_to(at, s.string_at(i));
+            *at++ = '"';
+        }
+        off[i + 1] = static_cast<std::int32_t>(at - begin);
+    }
+    if (const std::int64_t nulls = s.null_count(); nulls > 0) {
+        const std::size_t bytes = static_cast<std::size_t>((n + 7) / 8);
+        col->validity = new_buffer(bytes);
+        col->null_count = nulls;
+        std::uint8_t* bits = writable(col->validity);
+        std::memset(bits, 0, bytes);
+        for (std::int64_t i = 0; i < n; ++i)
+            if (!s.is_null(i))
+                bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    }
+    return Series{col}.as_json();
+}
+
+dstd::Unexpected<dstd::Error> no_room_for_json(std::size_t bytes) {
+    return dstd::Unexpected(
+        dstd::Error::from_format<"concat: no memory for {} bytes of JSON">(
+            dstd::Condition::OutOfMemory, bytes));
+}
+
+// `s` as JSON. An error when its text does not fit a JSON column (a control
+// byte takes six bytes there) or the memory.
+dstd::Result<Series> json_part(const Series& s) {
+    if (s.is_json() || !is_text(s.type())) return to_json_series(s);
+    if (!codes_in_range(*s.handle()))
+        return invalid_argument<
+            "concat: a dictionary part has a code out of range">();
+    const std::size_t bytes = json_text_bytes(s);
+    if (bytes >
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+        return invalid_argument<
+            "concat: {} bytes of JSON do not fit one column">(bytes);
+    BufferView data = try_new_buffer(bytes);
+    BufferView offsets = try_new_buffer(offset_bytes(s.length()));
+    if (!data.block() || !offsets.block()) return no_room_for_json(bytes);
+    return json_text(s, std::move(data), std::move(offsets));
+}
+
+}  // namespace
+
+// `child`: the parts are the children of nested parts. Their text then stays
+// flat (a copy of the bytes), since the parent's Arrow type names its
+// children's. Children that are all views stay views, so their shared bytes
+// are not copied for each view.
 dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
                                   bool child) {
     if (parts.empty()) return Series{};
     for (const Series* p : parts)
         if (!p->valid())
             return invalid_argument<
-                "concat: a part of a nested column has rows this type cannot "
-                "slice or gather">();
+                "concat: a part has rows that the type of the column cannot "
+                "slice, gather or hold">();
     const bool child_views =
         child && std::all_of(parts.begin(), parts.end(), [](const Series* p) {
-            return p->encoding() == Encoding::View &&
-                   (p->type() == TypeId::String || p->type() == TypeId::Binary);
+            return p->encoding() == Encoding::View;
         });
     if (!child || child_views) {
         dstd::Result<Series> views = concat_text_views(parts);
@@ -1116,17 +1201,15 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     }
     dstd::Vector<Series> mats;
     mats.reserve(parts.size());
-    for (const Series* p : parts)
-        mats.emplace_back(
-            !json && p->encoding() == Encoding::Flat ? p->share() : [&] {
-                Series s = json ? to_json_series(*p) : p->share();
-                if (s.encoding() == Encoding::Flat) return s;
-                return Series{dftu_series_materialize(s.handle())};
-            }());
-    for (const Series& m : mats)
-        if (!m.valid())
-            return invalid_argument<
-                "concat: a dictionary part has a code out of range">();
+    for (const Series* p : parts) {
+        dstd::Result<Series> m = json ? json_part(*p) : p->share();
+        if (!m) return m.error();
+        if (m->encoding() == Encoding::Flat)
+            mats.push_back(std::move(*m));
+        else
+            mats.emplace_back(dftu_series_materialize(m->handle()));
+    }
+    if (auto ok = all_converted(mats); !ok) return ok.error();
 
     // A part with no values takes the type of the parts that have some.
     auto all_null = [](const Series& m) {
@@ -1162,7 +1245,8 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     const bool nested = is_nested(t);
     if (typed != mats.end() && !nested && !typed->is_json())
         for (Series& m : mats)
-            if (m.type() != t && all_null(m)) {
+            if (m.type() != t && all_null(m) &&
+                !wide_type_of({m.type(), m.is_json()}, {t, false})) {
                 m = null_column_like(*typed, m.length());
                 if (!m.valid())
                     return invalid_argument<
@@ -1172,9 +1256,6 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     // String and LargeString (64-bit offsets, as Dask writes its strings) are
     // one family: a column may hold either, alone or mixed. Binary and
     // LargeBinary are the other one.
-    auto is_text = [](TypeId x) {
-        return x == TypeId::String || x == TypeId::LargeString;
-    };
     auto is_binary = [](TypeId x) {
         return x == TypeId::Binary || x == TypeId::LargeBinary;
     };
@@ -1298,15 +1379,24 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
         // what 32-bit offsets address; otherwise String.
         const bool wide =
             any_wide || bytes > std::numeric_limits<std::int32_t>::max();
+        if (json && wide)
+            return invalid_argument<
+                "concat: {} bytes of JSON do not fit one column">(bytes);
+        const std::size_t offset_size =
+            (static_cast<std::size_t>(total) + 1) *
+            (wide ? sizeof(std::int64_t) : sizeof(std::int32_t));
+        // Text made JSON can be many times its size, so that asks first.
+        BufferView offsets =
+            json ? try_new_buffer(offset_size) : new_buffer(offset_size);
+        BufferView values = json ? try_new_buffer(bytes) : new_buffer(bytes);
+        if (!offsets.block() || !values.block()) return no_room_for_json(bytes);
         auto* w = new dftu_series();
         w->type = text ? (wide ? TypeId::LargeString : TypeId::String)
                        : (wide ? TypeId::LargeBinary : TypeId::Binary);
         w->encoding = Encoding::Flat;
         w->length = total;
-        w->offsets =
-            new_buffer((static_cast<std::size_t>(total) + 1) *
-                       (wide ? sizeof(std::int64_t) : sizeof(std::int32_t)));
-        w->data = new_buffer(static_cast<std::size_t>(bytes));
+        w->offsets = std::move(offsets);
+        w->data = std::move(values);
         char* out_data = reinterpret_cast<char*>(writable(w->data));
         auto* out32 = reinterpret_cast<std::int32_t*>(writable(w->offsets));
         auto* out64 = reinterpret_cast<std::int64_t*>(writable(w->offsets));
@@ -1456,6 +1546,9 @@ std::uint64_t hash_cell(const Series& c, std::int64_t i) {
     if (c.is_null(i)) return 0;
     switch (c.type()) {
         case TypeId::String:
+        case TypeId::LargeString:
+        case TypeId::Binary:
+        case TypeId::LargeBinary:
             return dstd::hash::xxh3_64(c.string_at(i));
         case TypeId::Bool: {
             const std::uint8_t* b = c.data<std::uint8_t>();
@@ -1643,14 +1736,43 @@ Series to_string_series(const Series& s) {
 
 }  // namespace
 
+Series large_strings(dstd::Span<const dstd::StringView> values) {
+    std::size_t bytes = 0;
+    for (const dstd::StringView& v : values) bytes += v.size();
+    auto* out = new dftu_series();
+    out->type = TypeId::LargeString;
+    out->encoding = Encoding::Flat;
+    out->length = static_cast<std::int64_t>(values.size());
+    out->offsets = new_buffer((values.size() + 1) * sizeof(std::int64_t));
+    auto* off = reinterpret_cast<std::int64_t*>(writable(out->offsets));
+    off[0] = 0;
+    if (bytes != 0) out->data = new_buffer(bytes);
+    char* at =
+        bytes != 0 ? reinterpret_cast<char*>(writable(out->data)) : nullptr;
+    std::int64_t end = 0;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (!values[i].empty())
+            std::memcpy(at + end, values[i].data(), values[i].size());
+        end += static_cast<std::int64_t>(values[i].size());
+        off[i + 1] = end;
+    }
+    return Series{out};
+}
+
 Series to_json_series(const Series& s) {
     if (s.is_json()) return s.share();
+    if (is_text(s.type())) {
+        const std::size_t bytes = json_text_bytes(s);
+        Series::check_string_bytes(bytes);
+        return json_text(s, new_buffer(bytes),
+                         new_buffer(offset_bytes(s.length())));
+    }
     const Series flat = s.encoding() == Encoding::Flat
                             ? s.share()
                             : Series{dftu_series_materialize(s.handle())};
     const TypeId t = flat.type();
     const std::int64_t n = flat.length();
-    const bool scalar = t == TypeId::String || t == TypeId::Bool ||
+    const bool scalar = t == TypeId::Bool ||
                         (t >= TypeId::Int8 && t <= TypeId::Float64) ||
                         t == TypeId::Float16;
     if (!scalar) return Series::nulls(TypeId::String, n).as_json();
@@ -1658,12 +1780,6 @@ Series to_json_series(const Series& s) {
                n,
                [&](std::int64_t i, dstd::String& cell) {
                    if (flat.is_null(i)) return false;
-                   if (t == TypeId::String) {
-                       cell += '"';
-                       json::append_json_escaped(cell, flat.string_at(i));
-                       cell += '"';
-                       return true;
-                   }
                    const bool real =
                        t == TypeId::Float64 || t == TypeId::Float32;
                    // NaN and infinities have no JSON form.
@@ -1686,7 +1802,8 @@ struct DiagonalSchema {
     dstd::Vector<bool> json;
 };
 
-// A column with no values in a part does not decide its type.
+// A column with no values in a part does not decide its type, but a wide one
+// keeps text or binary wide.
 dstd::Result<DiagonalSchema> diagonal_schema(
     dstd::Span<const DataFrame* const> parts) {
     dstd::Vector<ColumnKind> kinds;
@@ -1716,6 +1833,12 @@ dstd::Result<DiagonalSchema> diagonal_schema(
                 kinds[it->second] = *promoted;
             }
         }
+    for (const DataFrame* p : parts)
+        for (std::size_t c = 0; c < p->names.size(); ++c) {
+            const Series& col = p->columns[c];
+            ColumnKind& k = kinds[idx.find(p->names[c])->second];
+            k = wide_type_of(k, {col.type(), col.is_json()}).value_or(k);
+        }
     for (const ColumnKind& k : kinds) {
         out.types.push_back(k.type);
         out.json.push_back(k.json);
@@ -1723,7 +1846,7 @@ dstd::Result<DiagonalSchema> diagonal_schema(
     return out;
 }
 
-dstd::Vector<Series> diagonal_parts(
+dstd::Result<dstd::Vector<Series>> diagonal_parts(
     dstd::Span<const DataFrame* const> parts, dstd::StringView name,
     TypeId target, bool json,
     const dstd::Vector<std::int64_t>* rows = nullptr) {
@@ -1757,9 +1880,11 @@ dstd::Vector<Series> diagonal_parts(
                                    ? null_column_like(*like, src.length())
                                    : Series::nulls(target, src.length());
                 owned.push_back(json ? nulls.as_json() : std::move(nulls));
-            } else if (json)
-                owned.push_back(to_json_series(src));
-            else if (src.type() == target)
+            } else if (json) {
+                dstd::Result<Series> part = json_part(src);
+                if (!part) return part.error();
+                owned.push_back(std::move(*part));
+            } else if (src.type() == target)
                 owned.push_back(src.share());
             else if (target == TypeId::LargeString &&
                      src.type() == TypeId::String)
@@ -1809,10 +1934,10 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
     DiagonalSchema schema = std::move(*found);
     dstd::Vector<Series> fields;
     for (std::size_t c = 0; c < schema.names.size(); ++c) {
-        dstd::Result<Series> field =
-            concat_owned(diagonal_parts(parts, schema.names[c], schema.types[c],
-                                        schema.json[c], &rows),
-                         true);
+        const auto owned = diagonal_parts(
+            parts, schema.names[c], schema.types[c], schema.json[c], &rows);
+        if (!owned) return owned.error();
+        dstd::Result<Series> field = concat_owned(*owned, true);
         if (!field) return field.error();
         fields.push_back(std::move(*field));
     }
@@ -1857,10 +1982,12 @@ dstd::Result<ConcatPlan> ConcatPlan::make(
 
 dstd::Result<Series> ConcatPlan::column(std::size_t c) const {
     if (parts_.size() == 1) return parts_.front()->columns[c].share();
-    return concat_owned(chunks(c));
+    const auto owned = chunks(c);
+    if (!owned) return owned.error();
+    return concat_owned(*owned);
 }
 
-dstd::Vector<Series> ConcatPlan::chunks(std::size_t c) const {
+dstd::Result<dstd::Vector<Series>> ConcatPlan::chunks(std::size_t c) const {
     if (diagonal_)
         return diagonal_parts(parts_, names_[c], types_[c], json_[c]);
     dstd::Vector<Series> out;

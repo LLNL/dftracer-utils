@@ -24,6 +24,12 @@ inline BufferView new_buffer(std::size_t bytes,
     return BufferView(memory::Block::allocate(bytes, align));
 }
 
+/// @ref new_buffer, or an empty view when the memory is not available.
+inline BufferView try_new_buffer(std::size_t bytes) {
+    memory::BlockRef block = memory::Block::try_allocate(bytes);
+    return block ? BufferView(std::move(block)) : BufferView();
+}
+
 /// The bytes of `view` for writing while the column that holds it is being
 /// built. The view must be the only reference to an owned block, so no
 /// reader sees the bytes change. Debug builds assert.

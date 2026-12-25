@@ -695,8 +695,7 @@ TEST_SUITE("string view concat") {
                    Row("{\"k\":\"a long json object value\"}")});
     }
 
-    TEST_CASE(
-        "LargeString and LargeBinary parts become String and Binary views") {
+    TEST_CASE("LargeString and LargeBinary parts keep the type as views") {
         const Rows rows = {Row("wide value longer than twelve"), Row(),
                            Row("w")};
         Series w = make_large(rows);
@@ -704,7 +703,7 @@ TEST_SUITE("string view concat") {
         Series out = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&w, &f})));
-        CHECK(out.type() == TypeId::String);
+        CHECK(out.type() == TypeId::LargeString);
         CHECK(out.encoding() == Encoding::View);
         CHECK(blobs_hold(out, w.handle()->data));
         CHECK(rows_of(out) == join({rows, Rows{Row("narrow")}}));
@@ -713,7 +712,7 @@ TEST_SUITE("string view concat") {
         Series bin = dftu_utils_test::ok(concat_columns(
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&wb, &wb})));
-        CHECK(bin.type() == TypeId::Binary);
+        CHECK(bin.type() == TypeId::LargeBinary);
         CHECK(bin.encoding() == Encoding::View);
         CHECK(bin.length() == 6);
         CHECK(bin.null_count() == 2);

@@ -349,6 +349,17 @@ Series Series::where(const Series& mask, const Series& other) const {
         (mask.has_index() && has_index() && !same_labels(*this, mask)) ||
         (mask.has_index() && other.has_index() && !same_labels(other, mask)))
         return Series{};
+    // Text of both widths meets at the wide one, as in concat.
+    const TypeId kind = narrow_varwidth_type(type());
+    if (type() != other.type() && kind == narrow_varwidth_type(other.type()) &&
+        (kind == TypeId::String || kind == TypeId::Binary)) {
+        if (type() == kind) {
+            const Series wide = cast(other.type());
+            return wide.valid() ? wide.where(mask, other) : Series{};
+        }
+        const Series wide = other.cast(type());
+        return wide.valid() ? where(mask, wide) : Series{};
+    }
     Series out =
         derived(dftu_series_where(mask.handle_, handle_, other.handle_));
     if (out.valid() && !out.has_index()) {

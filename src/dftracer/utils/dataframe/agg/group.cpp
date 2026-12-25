@@ -910,17 +910,23 @@ std::size_t scatter_width(TypeId t) {
     }
 }
 
-// A key column the in-place finalize writes from the states: a String, or an
+// A key column the in-place finalize writes from the states: text, or an
 // integer that finalize writes as Int64 or Uint64. Other keys (temporal,
 // decimal, binary, json) take the stitch path.
-enum class KeyKind { None, Str, I64, U64 };
+enum class KeyKind { None, Str, LargeStr, I64, U64 };
+
+bool is_text_key(KeyKind k) {
+    return k == KeyKind::Str || k == KeyKind::LargeStr;
+}
 
 KeyKind key_kind(const AggState& st, std::size_t k) {
     if (st.key_is_bytes[k]) {
         const TypeId kt =
             k < st.key_type.size() ? st.key_type[k] : TypeId::String;
         const bool json = k < st.key_json.size() && st.key_json[k];
-        return kt == TypeId::String && !json ? KeyKind::Str : KeyKind::None;
+        if (json) return KeyKind::None;
+        if (kt == TypeId::LargeString) return KeyKind::LargeStr;
+        return kt == TypeId::String ? KeyKind::Str : KeyKind::None;
     }
     const FieldStatDomain kd =
         k < st.key_domain.size() ? st.key_domain[k] : FieldStatDomain::I64;
@@ -941,7 +947,7 @@ KeyKind key_kind(const AggState& st, std::size_t k) {
 // not every partition's columns at once, and there is no concat or reorder
 // copy. The values are the ones finalize writes: a partition's columns come
 // from the same code, only their destination differs. Nullopt, with the
-// states untouched, for a shape it does not write: a key that is not a string
+// states untouched, for a shape it does not write: a key that is not text
 // or a plain integer, a column that is not a flat number, dynamic columns.
 dstd::Optional<DataFrame> finalize_in_place(
     dstd::Vector<AggStatePtr>& states, dstd::Span<const dstd::String> key_names,
@@ -979,7 +985,7 @@ dstd::Optional<DataFrame> finalize_in_place(
                 const AggState& st = *states[p];
                 if (st.nkeys != s0.nkeys || key_kind(st, k) != kk)
                     return dstd::nullopt;
-                if (kk == KeyKind::Str)
+                if (is_text_key(kk))
                     for (const dstd::String& v : st.skey_cols[k])
                         bytes += v.size();
             }
@@ -1077,7 +1083,7 @@ dstd::Optional<DataFrame> finalize_in_place(
             st = states[live[li]].get();
             g = idx - base[li];
         };
-        if (kinds[k] == KeyKind::Str) {
+        if (is_text_key(kinds[k])) {
             h->type = TypeId::String;
             h->offsets = new_buffer(static_cast<std::size_t>(G + 1) *
                                     sizeof(std::int32_t));
@@ -1136,7 +1142,9 @@ dstd::Optional<DataFrame> finalize_in_place(
             h->null_count = nulls;
         }
         out.names.push_back(dstd::SharedString{key_names[k]});
-        out.columns.push_back(std::move(col));
+        out.columns.push_back(kinds[k] == KeyKind::LargeStr
+                                  ? col.cast(TypeId::LargeString)
+                                  : std::move(col));
     }
 
     // The fold reserved each partition's cells from a group estimate; give
@@ -1301,6 +1309,7 @@ bool by_key_eligible(dstd::Span<const Series* const> in_keys,
     for (const Series* c : in_keys) {
         switch (c->type()) {
             case TypeId::String:
+            case TypeId::LargeString:
             case TypeId::Int8:
             case TypeId::Int16:
             case TypeId::Int32:

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -70,6 +71,20 @@ TEST_CASE(
 TEST_CASE("a larger alignment is kept") {
     BlockRef block = Block::allocate(100, 4096);
     CHECK(aligned(block.data(), 4096));
+}
+
+TEST_CASE("a try gives a block, or an empty one when there is no memory") {
+    PoolHandle pool = root().child("tried");
+    REQUIRE(pool);
+    Scope s{*pool};
+    BlockRef block = Block::try_allocate(100);
+    REQUIRE(block);
+    CHECK(block.size() == 100);
+    CHECK(aligned(block.data(), BLOCK_ALIGN));
+    CHECK(pool->blocks() == 1);
+    CHECK_FALSE(Block::try_allocate(std::numeric_limits<std::size_t>::max()));
+    CHECK_FALSE(Block::try_allocate(std::size_t{1} << 60));
+    CHECK(pool->blocks() == 1);
 }
 
 TEST_CASE("copy adds a reference, move transfers it, the last drop frees") {

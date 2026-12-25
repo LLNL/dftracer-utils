@@ -16,6 +16,7 @@
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -51,6 +52,24 @@ Series view_of(const Strings& rows) {
     ViewBuilder builder;
     builder.append_column(*flat.handle());
     return builder.finish(TypeId::String, false);
+}
+
+/// `a` and `b` joined by the eager concat.
+Series joined(const Series& a, const Series& b) {
+    const Series* parts[] = {&a, &b};
+    return dftu_utils_test::ok(concat_columns(parts));
+}
+
+/// Whether each long value of the string_view `array` ends inside the size
+/// that the array gives for its data buffer.
+bool views_end_inside_buffers(const ArrowArray& array) {
+    const auto* view = static_cast<const std::int32_t*>(array.buffers[1]);
+    const auto* sizes =
+        static_cast<const std::int64_t*>(array.buffers[array.n_buffers - 1]);
+    for (std::int64_t i = 0; i < array.length; ++i, view += 4)
+        if (view[0] > 12 && std::int64_t{view[3]} + view[0] > sizes[view[2]])
+            return false;
+    return true;
 }
 
 Series list_of(dstd::Vector<std::int32_t> offsets, Series child) {
@@ -673,5 +692,80 @@ TEST_SUITE("chunked nested export") {
         LazyFrame both = first.concat(std::move(second));
         dstd::Vector<Series> batches = stream_lazy(std::move(both));
         CHECK(child_text(batches) == Strings{LONG_A, LONG_B});
+    }
+
+    TEST_CASE("a lazy concat of flat and joined wide text has one schema") {
+        const Cells want{LONG_A, "x", dstd::nullopt, LONG_B, "y", LONG_A};
+        for (TypeId wide : {TypeId::LargeString, TypeId::LargeBinary}) {
+            const TypeId narrow = narrow_varwidth_type(wide);
+            auto flat = [](TypeId t) {
+                return make_varwidth(t, Cells{LONG_A, "x", dstd::nullopt});
+            };
+            auto views = [](TypeId t) {
+                return joined(make_varwidth(t, Cells{LONG_B}),
+                              make_varwidth(t, Cells{"y", LONG_A}));
+            };
+            const dstd::Pair<TypeId, TypeId> mixes[] = {
+                {wide, wide}, {narrow, wide}, {wide, narrow}};
+            for (const auto& mix : mixes) {
+                const TypeId first = mix.first;
+                const TypeId second = mix.second;
+                CAPTURE(type_name(first));
+                CAPTURE(type_name(second));
+                LazyFrame a =
+                    LazyFrame::scan(dstd::make_shared<const InMemorySource>(
+                        test_types::frame({"s"}, flat(first))));
+                LazyFrame b =
+                    LazyFrame::scan(dstd::make_shared<const InMemorySource>(
+                        test_types::frame({"s"}, views(second))));
+                const dstd::Vector<Series> batches =
+                    stream_lazy(a.concat(std::move(b)));
+                Cells got;
+                for (const Series& batch : batches) {
+                    const Series col = batch.child(0);
+                    CHECK(col.type() == wide);
+                    for (std::int64_t i = 0; i < col.length(); ++i)
+                        got.push_back(col.is_null(i)
+                                          ? dstd::Optional<dstd::String>{}
+                                          : dstd::String(col.string_at(i)));
+                }
+                CHECK(got == want);
+            }
+        }
+    }
+
+    TEST_CASE("joined wide text exports as flat text of 64-bit offsets") {
+        const dstd::Pair<TypeId, dstd::StringView> forms[] = {
+            {TypeId::LargeString, "U"}, {TypeId::LargeBinary, "Z"}};
+        for (const auto& [type, format] : forms) {
+            const Series col =
+                joined(make_varwidth(type, Cells{LONG_A, dstd::nullopt}),
+                       make_varwidth(type, Cells{"x", LONG_B}));
+            REQUIRE(col.encoding() == Encoding::View);
+            arrow::Batch batch = exported(col);
+            CHECK(dstd::StringView{batch.schema()->format} == format);
+            const Series back = round_trip(col);
+            CHECK(back.type() == type);
+            CHECK(back.string_at(0) == LONG_A);
+            CHECK(back.is_null(1));
+            CHECK(back.string_at(2) == "x");
+            CHECK(back.string_at(3) == LONG_B);
+        }
+    }
+
+    TEST_CASE("joined slices of one text column export every byte they view") {
+        const Series whole = make_varwidth(
+            TypeId::String, Cells{LONG_A, LONG_B, "a third long string"});
+        for (bool rising : {true, false}) {
+            const Series a = whole.slice(rising ? 0 : 2, 1);
+            const Series b = whole.slice(rising ? 2 : 0, 1);
+            const Series both = joined(a, b);
+            const arrow::Batch batch = exported(both);
+            REQUIRE(dstd::StringView{batch.schema()->format} == "vu");
+            CHECK(views_end_inside_buffers(*batch.array()));
+            const Series back = round_trip(both);
+            CHECK(back.string_at(0) == a.string_at(0));
+            CHECK(back.string_at(1) == b.string_at(0));
+        }
     }
 }

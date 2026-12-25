@@ -45,14 +45,19 @@ std::int32_t ViewBuilder::add_buffer(BufferView buffer) {
         if (buffers_.size() >= static_cast<std::size_t>(INT32_LIMIT))
             dstd::fatal("view column: too many buffers");
         buffers_.push_back(std::move(buffer));
+    } else if (auto& held = buffers_[static_cast<std::size_t>(it->second)];
+               held.size() < buffer.size()) {
+        // Slices of one text buffer share its start but not its size.
+        held = std::move(buffer);
     }
     return it->second;
 }
 
 std::int32_t ViewBuilder::cached_buffer(const BufferView& buffer) {
-    if (buffer.data() != last_data_) {
+    if (buffer.data() != last_data_ || buffer.size() > last_size_) {
         last_index_ = add_buffer(buffer);
         last_data_ = buffer.data();
+        last_size_ = buffer.size();
     }
     return last_index_;
 }
@@ -261,6 +266,7 @@ Series ViewBuilder::finish(TypeId type, bool json) {
     index_of_.clear();
     null_rows_.clear();
     last_data_ = nullptr;
+    last_size_ = 0;
     return Series{out};
 }
 

@@ -516,12 +516,12 @@ std::int32_t dftu_series_is_null(const dftu_series* col, std::int64_t i) {
     // own bitmap (set by an Arrow import) says so, or the base row is null.
     if (col->encoding == dftracer::utils::dataframe::Encoding::Selection &&
         col->child()) {
-        const std::int64_t idx =
-            reinterpret_cast<const std::int64_t*>(col->data.data())[i];
-        if (idx < 0) return 1;
         if (col->validity.block() &&
             !((col->validity.data()[i >> 3] >> (i & 7)) & 1))
             return 1;
+        const std::int64_t idx =
+            reinterpret_cast<const std::int64_t*>(col->data.data())[i];
+        if (idx < 0) return 1;
         return dftu_series_is_null(col->child().get(), idx);
     }
     if (col->validity.block() &&
@@ -609,7 +609,10 @@ const char* dftu_series_string_at(const dftu_series* col, std::int64_t i,
                 return text.data();
             }
             case Encoding::Selection: {
-                if (!col->child() || !col->data.block()) return nullptr;
+                if (!col->child() || !col->data.block() ||
+                    (col->validity.block() &&
+                     !((col->validity.data()[i >> 3] >> (i & 7)) & 1)))
+                    return nullptr;
                 const std::int64_t idx =
                     reinterpret_cast<const std::int64_t*>(col->data.data())[i];
                 if (idx < 0) return nullptr;

@@ -689,9 +689,10 @@ constexpr bool is_nested(TypeId t) noexcept {
 
 /// FLAT: values contiguous. CONSTANT: one value, logical length N. DICTIONARY:
 /// value[i] = base[codes[i]]. SELECTION: value[i] = base[sel[i]], a view over a
-/// base with no data movement. VIEW: a String or Binary column of 16-byte
-/// Arrow views over data buffers the column keeps alive. CHUNKED: the rows of
-/// several columns of the same type, each in any other encoding, in order.
+/// base with no data movement. VIEW: a String or Binary column, or the Large
+/// type of either, of 16-byte Arrow views over data buffers the column keeps
+/// alive. CHUNKED: the rows of several columns of the same type, each in any
+/// other encoding, in order.
 enum class Encoding : std::int32_t {
     Flat,
     Constant,

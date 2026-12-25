@@ -70,7 +70,7 @@ _R = TypeVar("_R")
 if TYPE_CHECKING:
     _P = ParamSpec("_P")
 
-_STRING = {DType.STRING}
+_STRING = {DType.STRING, DType.LARGE_STRING}
 _REFLECTED = {
     "__add__": "__radd__",
     "__sub__": "__rsub__",
