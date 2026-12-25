@@ -2595,7 +2595,7 @@ class TakeCursor : public Cursor {
 
 // Hash join: collects the right plan on the first pull (the build side), then
 // streams each left morsel through it. A Right / Outer join emits the
-// unmatched right rows as one final morsel once the left is drained. A right
+// unmatched right rows in pieces once the left is drained. A right
 // side that outgrows the plan's memory budget is joined by GraceJoin instead,
 // partition by partition, in no particular row order.
 // Whether `lf` can return columns beyond its schema: its source can, or a
@@ -2669,7 +2669,8 @@ class JoinCursor : public Cursor {
           suffix_(std::move(suffix)),
           nulls_equal_(nulls_equal),
           budget_(budget),
-          gov_(output_share(budget)),
+          probe_share_(probe_share(budget)),
+          gov_(probe_share_),
           right_rest_(has_rest(sch_) && how_ != JoinHow::Semi &&
                       how_ != JoinHow::Anti && how_ != JoinHow::Nest &&
                       can_carry_rest(other_)),
@@ -2696,65 +2697,88 @@ class JoinCursor : public Cursor {
             co_return co_await std::move(crossing);
         }
         // A left morsel can match many right rows, so the probe takes as many
-        // left rows as the output share allows from what the last ones made.
+        // left rows as the output share allows from what the last ones made,
+        // and stops when the share is full. The next pull goes on from there.
         while (in_) {
-            auto fill_task = feed_.fill(*in_, max_rows);
-            const auto fill_ok = co_await std::move(fill_task).or_fail();
-            if (!fill_ok) {
-                in_.reset();
-                break;
+            if (!part_) {
+                auto fill_task = feed_.fill(*in_, max_rows);
+                const auto fill_ok = co_await std::move(fill_task).or_fail();
+                if (!fill_ok) {
+                    in_.reset();
+                    break;
+                }
+                auto taken = feed_.try_take(gov_.rows(max_rows));
+                if (!taken) co_return taken.error();
+                Morsel part = std::move(*taken);
+                if (!numbered_) numbered_ = part.numbered;
+                renumbered_ = renumbered_ || !part.numbered;
+                part_id_ = part.row_id();
+                if (part.numbered)
+                    left_end_ = std::max(left_end_, part_id_ + part.rows);
+                part_ = frame_of(std::move(part.columns), sch_names_);
+                place_ = {};
+                if (templates_.empty())
+                    for (const Series& c : part_->columns)
+                        templates_.push_back(c.share());
             }
-            auto taken = feed_.try_take(gov_.rows(max_rows));
-            if (!taken) co_return taken.error();
-            Morsel part = std::move(*taken);
-            const std::int64_t part_rows = part.rows;
-            const bool part_numbered = part.numbered;
-            const std::int64_t part_id = part.row_id();
-            if (part_numbered)
-                left_end_ = std::max(left_end_, part_id + part_rows);
-            else
-                left_numbered_ = false;
-            DataFrame left = frame_of(std::move(part.columns), sch_names_);
-            if (templates_.empty())
-                for (const Series& c : left.columns)
-                    templates_.push_back(c.share());
-            auto probed = join_->probe(left);
+            const std::int64_t from = place_.left;
+            auto probed = join_->probe_some(*part_, place_, probe_share_);
             if (!probed) co_return probed.error();
             DataFrame out = std::move(*probed);
-            gov_.observe(part_rows, out.num_rows(),
+            const std::int64_t through = place_.left - from;
+            if (place_.left >= part_->num_rows()) part_.reset();
+            gov_.observe(std::max<std::int64_t>(through, 1), out.num_rows(),
                          spill::columns_bytes(flat_columns(out)));
             if (out.num_rows() > 0) {
-                const bool keeps_place =
-                    part_numbered && out.num_rows() <= part_rows;
+                const std::int64_t id =
+                    output_id(part_id_ + from, through, out.num_rows());
                 auto done = finish_morsel(std::move(out));
-                // The rows come out in the order of the left rows, so within
-                // the id range of the left part. A part that grows past its
-                // range would meet the ids of the next one, so it keeps none.
-                if (done && *done && keeps_place) (*done)->set_row_id(part_id);
+                if (done && *done && *numbered_) (*done)->set_row_id(id);
                 co_return done;
             }
         }
-        if (!flushed_) {
-            flushed_ = true;
+        if (flush_.empty()) {
             if (templates_.empty()) {
                 auto made = null_templates();
                 if (!made) co_return made.error();
                 templates_ = std::move(*made);
             }
-            DataFrame rest = join_->flush(sch_names_, templates_);
-            if (rest.num_rows() > 0) {
-                auto done = finish_morsel(std::move(rest));
-                if (!done) co_return done.error();
-                // Right rows with no left match come after every left row.
-                if (left_numbered_) (**done).set_row_id(left_end_);
-                flush_.set(std::move(**done));
-            }
+            auto rest = join_->flush_some(sch_names_, templates_, flushed_,
+                                          probe_share_);
+            if (!rest) co_return rest.error();
+            const std::int64_t rows = rest->num_rows();
+            if (rows == 0) co_return MorselResult(dstd::nullopt);
+            auto done = finish_morsel(std::move(*rest));
+            if (!done) co_return done.error();
+            // Right rows with no left match come after every left row.
+            const std::int64_t id = std::max(left_end_, out_end_);
+            if (numbered_.value_or(true)) (**done).set_row_id(id);
+            out_end_ = id + rows;
+            flush_.set(std::move(**done));
         }
-        if (flush_.empty()) co_return MorselResult(dstd::nullopt);
         co_return MorselResult(flush_.next(max_rows, output_share(budget_)));
     }
 
    private:
+    // The row id of `rows` output rows of the `through` left rows from `id`.
+    // The rows come out in left order, so that is the id of the first left
+    // row. Once rows outgrew their left rows, or a part had no id, the ids go
+    // on from the last one given, else they would meet those of later parts.
+    std::int64_t output_id(std::int64_t id, std::int64_t through,
+                           std::int64_t rows) {
+        renumbered_ = renumbered_ || rows > through;
+        if (renumbered_) id = out_end_;
+        out_end_ = std::max(out_end_, id + rows);
+        return id;
+    }
+
+    // The bytes one probe may gather. Without a budget a hard cap the caller
+    // set still limits it.
+    static std::uint64_t probe_share(std::uint64_t budget) {
+        const std::uint64_t cap = memory::explicit_hard_cap();
+        return output_share(has_cap(budget) || cap == 0 ? budget : cap);
+    }
+
     // Reads the right plan into memory, or into a GraceJoin once its rows pass
     // the budget.
     // The right plan's frames. With a right rest column they keep it, as
@@ -2842,6 +2866,9 @@ class JoinCursor : public Cursor {
             if (!empty) co_return empty.error();
             parts.push_back(std::move(*empty));
         }
+        // The right side stays in memory from here on. Under a hard cap the
+        // heap already counts it, so its reservation would count it twice.
+        if (memory::explicit_hard_cap() != 0) governor_.spilled(0);
         auto merged = merge_morsels(parts);
         if (!merged) co_return merged.error();
         auto starting = start_in_memory(std::move(*merged));
@@ -2849,7 +2876,7 @@ class JoinCursor : public Cursor {
     }
 
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
-        if (how_ == JoinHow::Cross && has_cap(budget_) && !right_rest_) {
+        if (how_ == JoinHow::Cross && has_cap(budget_)) {
             auto crossing = build_cross(max_rows);
             co_return co_await std::move(crossing);
         }
@@ -2929,14 +2956,17 @@ class JoinCursor : public Cursor {
     // blocks of an eighth of the budget: each block meets the right side one
     // chunk at a time, in slices of the block that make an output share. The
     // spool is read once per block, so the rows of a block come out by right
-    // chunk, not by left row.
+    // chunk, not by left row. A block is one left row, which keeps the order of
+    // the join in memory, when a later op takes rows by their place, or the
+    // right side can carry undeclared columns, whose place in the output
+    // follows the row that first holds them.
     coro::CoroTask<dstd::Result<void>> build_cross(std::int64_t max_rows) {
         const std::uint64_t chunk_bytes =
             std::max<std::uint64_t>(budget_ / share::SPOOL, 1);
         dstd::Vector<DataFrame> parts;
         std::uint64_t bytes = 0;
         std::int64_t rows = 0;
-        auto gen = other_.stream(max_rows);
+        auto gen = right_frames(max_rows);
         for (;;) {
             auto next_df = co_await gen.next();
             if (!next_df) break;
@@ -3001,15 +3031,17 @@ class JoinCursor : public Cursor {
     coro::CoroTask<dstd::Result<bool>> next_left_block(std::int64_t max_rows) {
         dstd::Vector<DataFrame> parts;
         std::uint64_t bytes = 0;
+        const bool one_row = ordered_right_ || right_rest_;
         for (;;) {
             if (bytes >= cross_block_bytes_ || !in_) break;
             auto fill_task = feed_.fill(*in_, max_rows);
             const bool filled = co_await std::move(fill_task).or_fail();
             if (!filled) break;
-            auto taken = feed_.try_take(feed_.remaining());
+            auto taken = feed_.try_take(one_row ? 1 : feed_.remaining());
             if (!taken) co_return taken.error();
             Morsel part = std::move(*taken);
             parts.push_back(frame_of(std::move(part.columns), sch_names_));
+            if (one_row) break;
             bytes += spill::columns_bytes(flat_columns(parts.back()));
         }
         if (parts.empty()) {
@@ -3026,15 +3058,23 @@ class JoinCursor : public Cursor {
     coro::CoroTask<MorselResult> next_cross(std::int64_t max_rows) {
         while (true) {
             if (pair_ && block_at_ < block_->num_rows()) {
-                const std::int64_t k = std::min(gov_.rows(max_rows),
-                                                block_->num_rows() - block_at_);
-                const DataFrame slice = block_->slice(block_at_, k);
-                block_at_ += k;
-                auto probed = pair_->probe(slice);
+                if (!part_) {
+                    part_ = block_->slice(
+                        block_at_, std::min(gov_.rows(max_rows),
+                                            block_->num_rows() - block_at_));
+                    place_ = {};
+                }
+                const std::int64_t from = place_.left;
+                auto probed = pair_->probe_some(*part_, place_, probe_share_);
                 if (!probed) co_return probed.error();
                 DataFrame out = std::move(*probed);
-                gov_.observe(k, out.num_rows(),
+                gov_.observe(std::max<std::int64_t>(place_.left - from, 1),
+                             out.num_rows(),
                              spill::columns_bytes(flat_columns(out)));
+                if (place_.left >= part_->num_rows()) {
+                    block_at_ += part_->num_rows();
+                    part_.reset();
+                }
                 if (out.num_rows() > 0) co_return finish_morsel(std::move(out));
                 continue;
             }
@@ -3140,6 +3180,15 @@ class JoinCursor : public Cursor {
             const Series& keys =
                 right
                     .columns[static_cast<std::size_t>(r - right.names.begin())];
+            // The filter only saves work, so under a hard cap it is left out
+            // when its copies of the keys and its table have no room.
+            memory::Reservation room;
+            if (memory::explicit_hard_cap() != 0) {
+                room = memory::detail::current_pool().try_reserve(
+                    2 * spill::columns_bytes({&keys, 1}) +
+                    static_cast<std::size_t>(keys.length()) * NARROW_ROW_BYTES);
+                if (!room) continue;
+            }
             const Expr col =
                 expr_col(static_cast<std::int32_t>(l - sch_.begin()));
             Series values = keys.drop_nulls().unique();
@@ -3162,6 +3211,10 @@ class JoinCursor : public Cursor {
         return pred;
     }
     static constexpr std::int64_t NARROW_MAX_KEYS = 1 << 16;
+    // What drop_nulls and unique take a key at most, next to the copies of the
+    // keys: a mask byte and a row index, then a hash, a 16-byte table entry
+    // that doubles as it grows, its buckets and the row it stands for.
+    static constexpr std::size_t NARROW_ROW_BYTES = 1 + 8 + 8 + 2 * 16 + 16 + 8;
 
     // A typed empty column per left field, for a flush with no left morsel to
     // borrow types from. Refuses a type it cannot rebuild rather than emit a
@@ -3196,13 +3249,24 @@ class JoinCursor : public Cursor {
     dstd::Optional<HashJoin> join_;
     dstd::UniquePtr<GraceJoin> grace_;
     std::uint64_t budget_;
+    std::uint64_t probe_share_;
     ExpansionGovernor gov_;
     Governor governor_{"join"};
     MorselFeed feed_;
+    // A piece of the unmatched right rows, and where the next one starts.
     ResultChunks flush_;
-    // The end of the left row ids, and whether every left part had one.
+    FlushPlace flushed_;
+    // The left rows being probed, and where the probe goes on.
+    dstd::Optional<DataFrame> part_;
+    ProbePlace place_;
+    std::int64_t part_id_ = -1;
+    // Whether the outputs have row ids: all of them when the first left part
+    // has one, else none, since a reader takes a row by its id or its place.
+    dstd::Optional<bool> numbered_;
     std::int64_t left_end_ = 0;
-    bool left_numbered_ = true;
+    // The end of the output row ids, and whether they left those of the parts.
+    std::int64_t out_end_ = 0;
+    bool renumbered_ = false;
     // A cross join whose right side is spooled.
     bool cross_ = false;
     dstd::UniquePtr<spill::Spool> cross_right_;
@@ -3214,7 +3278,6 @@ class JoinCursor : public Cursor {
     std::int64_t block_at_ = 0;
     dstd::Optional<HashJoin> pair_;
     dstd::Vector<Series> templates_;
-    bool flushed_ = false;
     bool started_ = false;
     bool right_rest_;
     bool suffix_extras_;

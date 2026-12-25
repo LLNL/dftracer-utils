@@ -34,6 +34,11 @@ Series null_column_like(const Series& like, std::int64_t n);
 /// or dictionary column); any other column is shared. The error of
 /// `concat_columns` when the chunks cannot be joined.
 dstd::Result<Series> join_chunks(const Series& c);
+/// Whether every value and offset of the column can be a 32-bit view field.
+bool fits_view(const dftu_series& c);
+/// Whether text dictionaries over the values `one` and `other` join with only
+/// their codes copied.
+bool keeps_dictionary(const dftu_series& one, const dftu_series& other);
 /// The parts joined into one dictionary column, when every part is a text
 /// dictionary and their values merge: the values keep the type of the parts
 /// (never a view) and only the codes are copied. An invalid Series otherwise.

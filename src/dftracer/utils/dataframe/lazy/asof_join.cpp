@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
+#include <dftracer/utils/dataframe/internal/null_row.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/ops/ops_common.h>
@@ -101,32 +102,6 @@ void count_bytes(Seg& s, dstd::Span<const Series> cols) {
     s.values = spill::columns_bytes(cols);
     s.bytes = s.values + sizeof(Seg) + SHARE_BLOCK_BYTES +
               cols.size() * COLUMN_AND_VIEW * COLUMN_OBJECT_BYTES;
-}
-
-// The bytes a null row of `dt` takes once gathered: its value, or each child a
-// struct or fixed-size list fills for it, and a validity bit.
-std::size_t null_row_bytes(const DataType& dt) {
-    constexpr std::size_t OFFSET_ROW_BYTES = 16;
-    if (const auto w = byte_width(dt)) return *w + 1;
-    if (dt.id == TypeId::Struct) {
-        std::size_t row = 1;
-        for (const Field& f : dt.fields)
-            row = dstd::bits::add_sat(row, null_row_bytes(f.type));
-        return row;
-    }
-    if (dt.id == TypeId::FixedSizeList && !dt.fields.empty())
-        return dstd::bits::add_sat(
-            dstd::bits::mul_sat(
-                static_cast<std::size_t>(std::max(dt.fixed_size(), 0)),
-                null_row_bytes(dt.fields.front().type)),
-            std::size_t{1});
-    return OFFSET_ROW_BYTES + 1;
-}
-
-// As null_row_bytes of the type of `c`, and the child index its gather makes.
-std::size_t null_gather_bytes(const Series& c) {
-    return dstd::bits::add_sat(null_row_bytes(c.data_type()),
-                               spill::null_child_index_bytes(*c.handle()));
 }
 
 // Whether spill::range_gather_bytes() tells what each row of `h` takes: a FLAT
@@ -321,8 +296,8 @@ class RightFeed {
     }
 
     void add_proto(Series c) {
-        null_row_ =
-            dstd::bits::add_sat<std::uint64_t>(null_row_, null_gather_bytes(c));
+        null_row_ = dstd::bits::add_sat<std::uint64_t>(
+            null_row_, null_row_bytes(c.data_type()));
         proto_.push_back(std::move(c));
     }
 
@@ -699,7 +674,8 @@ class OrderedJoin : public Cursor {
             const std::size_t k = cols[at];
             const Series& like =
                 g.segs.empty() ? feed_.proto()[at] : g.segs.front()->cols[k];
-            std::size_t col = mul_sat(null_gather_bytes(like), g.nulls);
+            std::size_t col =
+                mul_sat(null_row_bytes(like.data_type()), g.nulls);
             if (is_bytes_type(like.type())) {
                 dstd::Vector<ColumnReader> text;
                 text.reserve(g.segs.size());

@@ -255,7 +255,12 @@ dstd::Result<Series> join_chunks(const Series& c) {
     dstd::Vector<const Series*> parts;
     parts.reserve(c.handle()->nested.size());
     for (const dftu_nested& n : c.handle()->nested) {
-        owned.emplace_back(dftu_series_share(n.series.get()));
+        // The text join reads no CONSTANT layer, so such a chunk is expanded.
+        owned.emplace_back(has_constant_layer(*n.series)
+                               ? dftu_series_materialize(n.series.get())
+                               : dftu_series_share(n.series.get()));
+        if (!owned.back().valid())
+            return invalid_argument<"concat: a chunk cannot be expanded">();
         parts.push_back(&owned.back());
     }
     return concat_columns(parts);
@@ -814,9 +819,6 @@ void text_part_fill(const OffIn* off, dstd::StringView data,
     }
 }
 
-namespace {
-
-// Every value and offset of the column can be a 32-bit view field.
 bool fits_view(const dftu_series& c) {
     switch (c.encoding) {
         case Encoding::Flat:
@@ -837,6 +839,8 @@ bool fits_view(const dftu_series& c) {
             return true;
     }
 }
+
+namespace {
 
 // Whether every part is a dictionary over text and none is JSON.
 bool all_text_dictionaries(dstd::Span<const Series* const> parts) {
@@ -911,9 +915,8 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
     // rows) is kept as it is: only the codes are copied.
     const dftu_series* const one = parts[0]->handle()->child().get();
     const bool shared =
-        one->null_count == 0 && !one->validity.block() &&
         std::all_of(parts.begin(), parts.end(), [one](const Series* p) {
-            return same_values(*one, *p->handle()->child());
+            return keeps_dictionary(*one, *p->handle()->child());
         });
     std::size_t merged_bytes = 0;
     ViewBuilder builder;
@@ -1055,6 +1058,11 @@ dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts) {
 dstd::Result<Series> concat_flat_columns(
     dstd::Span<const Series* const> parts) {
     return concat_parts(parts, true);
+}
+
+bool keeps_dictionary(const dftu_series& one, const dftu_series& other) {
+    return one.null_count == 0 && !one.validity.block() &&
+           same_values(one, other);
 }
 
 dstd::Result<Series> concat_dictionaries(

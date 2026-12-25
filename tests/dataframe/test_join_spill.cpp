@@ -3,12 +3,23 @@
 // and gives the rows of the in-memory join, checked against a nested loop.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
+#include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/morsel_stream.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/grace_join.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/reshape.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
@@ -17,8 +28,12 @@
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <instrumentation.h>
 #include <mmix_lcg.h>
 #include <task_result.h>
+#if DFTRACER_UTILS_TEST_PROBES
+#include <runtime/cap_wait.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -216,6 +231,192 @@ dstd::String error_of(const DataFrame& l, const DataFrame& r, JoinHow how,
     dftu_utils_test::expect_error(
         result, dftracer::utils::common::ErrorCode::InvalidArgument);
     return result.error().c_str();
+}
+
+// Cell `r` of the flat column `c` as text, a list or struct value by value.
+dstd::String cell_text(const Series& c, std::int64_t r) {
+    if (c.is_null(r)) return "null";
+    dstd::String out;
+    if (c.type() == TypeId::List) {
+        const Series values = c.child(0).materialize();
+        for (std::int32_t j = c.offsets()[r]; j < c.offsets()[r + 1]; ++j)
+            out += dstd::fmt<"[{}]">(cell_text(values, j));
+        return out;
+    }
+    if (c.type() == TypeId::Struct) {
+        for (std::int64_t f = 0; f < c.num_children(); ++f)
+            out += dstd::fmt<"{};">(cell_text(c.child(f).materialize(), r));
+        return out;
+    }
+    return repr(c, r);
+}
+
+// Every row of `parts` as text, in the order they came.
+dstd::Vector<dstd::String> texts_of(dstd::Span<const DataFrame> parts) {
+    dstd::Vector<dstd::String> out;
+    for (const DataFrame& f : parts) {
+        dstd::Vector<Series> flat;
+        for (const Series& c : f.columns) flat.push_back(c.materialize());
+        for (std::int64_t r = 0; r < f.num_rows(); ++r) {
+            dstd::String row;
+            for (const Series& c : flat)
+                row += dstd::fmt<"{}|">(cell_text(c, r));
+            out.push_back(std::move(row));
+        }
+    }
+    return out;
+}
+
+std::int64_t most_rows(dstd::Span<const DataFrame> parts) {
+    std::int64_t most = 0;
+    for (const DataFrame& f : parts) most = std::max(most, f.num_rows());
+    return most;
+}
+
+// The outputs of a probe of `left` cut at `bytes`, and of the flush after it.
+dstd::Vector<DataFrame> probe_in_parts(HashJoin& join, const DataFrame& left,
+                                       std::uint64_t bytes) {
+    dstd::Vector<DataFrame> out;
+    ProbePlace at;
+    do {
+        out.push_back(dftu_utils_test::ok(join.probe_some(left, at, bytes)));
+    } while (at.left < left.num_rows());
+    FlushPlace rest;
+    for (;;) {
+        DataFrame part = dftu_utils_test::ok(
+            join.flush_some(left.names, left.columns, rest, bytes));
+        if (part.num_rows() == 0) return out;
+        out.push_back(std::move(part));
+    }
+}
+
+// `rows` keys in [0, keys), one row in seven null.
+Series key_column(Rng& rng, int rows, std::uint64_t keys, TypeId type) {
+    dstd::Vector<std::int64_t> v;
+    dstd::Vector<double> d;
+    dstd::Vector<dstd::String> s;
+    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(rows + 7) / 8, 0);
+    for (int i = 0; i < rows; ++i) {
+        // Wide steps, so an integer key is hashed when there are many.
+        const std::uint64_t k = rng.next(keys);
+        v.push_back(static_cast<std::int64_t>(k * (keys > 20 ? 100'003 : 1)));
+        d.push_back(static_cast<double>(k) / 2);
+        s.push_back(dstd::fmt<"key {}">(k));
+        if (i % 7 != 0)
+            valid[static_cast<std::size_t>(i) >> 3] |=
+                static_cast<std::uint8_t>(1U << (i & 7));
+    }
+    if (type == TypeId::Float64)
+        return Series::flat_f64(d.data(), rows, valid.data());
+    if (type == TypeId::String) return Series::strings(s);
+    return Series::flat_i64(v.data(), rows, valid.data());
+}
+
+// `rows` rows whose text is a few bytes, and `wide` bytes in one row of ten.
+Series text_column(int rows, int wide, char fill) {
+    dstd::Vector<dstd::String> s;
+    for (int i = 0; i < rows; ++i)
+        s.push_back(dstd::String(
+            static_cast<std::size_t>(i % 10 == 3 ? wide : i % 5), fill));
+    return Series::strings(s);
+}
+
+Series row_numbers(std::int64_t rows, std::int64_t from) {
+    dstd::Vector<std::int64_t> v;
+    for (std::int64_t i = 0; i < rows; ++i) v.push_back(from + i);
+    return Series::flat_i64(v.data(), rows);
+}
+
+// Gives each frame as one morsel, and declares only the first column.
+class UndeclaredParts : public Source {
+   public:
+    explicit UndeclaredParts(dstd::Vector<DataFrame> parts)
+        : parts_(dstd::make_shared<const dstd::Vector<DataFrame>>(
+              std::move(parts))) {}
+    Schema schema() const override {
+        Schema s;
+        s.fields.push_back(Field{dstd::String(parts_->front().names[0].view()),
+                                 scalar(TypeId::Int64), true});
+        return s;
+    }
+    bool undeclared_columns() const override { return true; }
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ScanResult r;
+        r.cursor = dstd::make_unique<test_types::FramePartsCursor>(parts_);
+        r.filters.assign(req.filters.size(), Pushed::No);
+        return r;
+    }
+
+   private:
+    dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
+};
+
+// Gives each frame as one morsel, its row id from `ids`, or none for -1.
+class PartsWithIds : public Source {
+   public:
+    PartsWithIds(dstd::Vector<DataFrame> parts, dstd::Vector<std::int64_t> ids)
+        : parts_(dstd::make_shared<const dstd::Vector<DataFrame>>(
+              std::move(parts))),
+          ids_(std::move(ids)) {}
+    Schema schema() const override {
+        const DataFrame& f = parts_->front();
+        Schema s;
+        for (std::size_t c = 0; c < f.columns.size(); ++c)
+            s.fields.push_back(Field{dstd::String(f.names[c].view()),
+                                     f.columns[c].data_type(), true});
+        return s;
+    }
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ScanResult r;
+        r.cursor = dstd::make_unique<Rows>(parts_, ids_);
+        r.filters.assign(req.filters.size(), Pushed::No);
+        return r;
+    }
+
+   private:
+    class Rows : public Cursor {
+       public:
+        Rows(dstd::SharedPtr<const dstd::Vector<DataFrame>> parts,
+             dstd::Vector<std::int64_t> ids)
+            : parts_(std::move(parts)), ids_(std::move(ids)) {}
+        coro::CoroTask<MorselResult> next(std::int64_t rows) override {
+            auto m = co_await parts_.next(rows);
+            if (m && *m && ids_[at_++] >= 0) (*m)->set_row_id(ids_[at_ - 1]);
+            co_return m;
+        }
+
+       private:
+        test_types::FramePartsCursor parts_;
+        dstd::Vector<std::int64_t> ids_;
+        std::size_t at_ = 0;
+    };
+
+    dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
+    dstd::Vector<std::int64_t> ids_;
+};
+
+// `rows` keys from `from` on, and a text of `width` bytes a row.
+DataFrame wide_rows(std::int64_t rows, std::int64_t from, std::int64_t step,
+                    std::size_t width, dstd::StringView name) {
+    dstd::Vector<std::int64_t> k;
+    dstd::Vector<dstd::String> t;
+    for (std::int64_t i = 0; i < rows; ++i) {
+        k.push_back(from + i * step);
+        t.push_back(dstd::String(width, static_cast<char>('a' + i % 26)));
+    }
+    return test_types::frame({"k", dstd::String(name)},
+                             Series::flat_i64(k.data(), rows),
+                             Series::strings(t));
+}
+
+HashJoin make_join(const DataFrame& right, JoinHow how) {
+    return dftu_utils_test::ok(HashJoin::make(right.slice(0, right.num_rows()),
+                                              {"k"}, {"k"}, how, "_r"));
+}
+
+DataFrame collected(const LazyFrame& plan, std::int64_t rows = 1000) {
+    return dftu_utils_test::ok(
+        default_runtime().submit(plan.collect(rows)).get());
 }
 
 const JoinHow HOWS[] = {JoinHow::Inner, JoinHow::Left, JoinHow::Right,
@@ -454,4 +655,914 @@ TEST_SUITE("join spill") {
             CHECK(tags.child(0).data<std::int64_t>()[tags.offsets()[i]] ==
                   rv.data<std::int64_t>()[i]);
     }
+
+    TEST_CASE("a probe that stops when it is full goes on in the same order") {
+        Rng rng{17};
+        const int rows = instrumentation::active() ? 60 : 200;
+        const JoinHow hows[] = {JoinHow::Inner, JoinHow::Left,   JoinHow::Right,
+                                JoinHow::Outer, JoinHow::Semi,   JoinHow::Anti,
+                                JoinHow::Cross, JoinHow::Lookup, JoinHow::Nest};
+        struct Keys {
+            TypeId type;
+            std::uint64_t count;
+            bool two;
+            bool nulls_equal;
+        };
+        const Keys cases[] = {{TypeId::Int64, 6, false, false},
+                              {TypeId::Int64, 40, false, false},
+                              {TypeId::Float64, 6, false, false},
+                              {TypeId::String, 6, false, false},
+                              {TypeId::Int64, 3, true, false},
+                              {TypeId::Int64, 6, false, true}};
+        for (const Keys& keys : cases) {
+            // Some left keys have no match, so an anti join has rows too.
+            DataFrame left = test_types::frame(
+                {"k", "j", "lt"},
+                key_column(rng, rows, keys.count + 2, keys.type),
+                key_column(rng, rows, 3, TypeId::Int64),
+                text_column(rows, 300, 'l'));
+            // A list column, as the left side of a second nest has.
+            dstd::Vector<std::int32_t> ends{0};
+            for (int i = 0; i < rows; ++i) ends.push_back(ends.back() + i % 3);
+            left.names.push_back(dstd::SharedString{"ll"});
+            left.columns.push_back(
+                Series::list(ends, row_numbers(ends.back(), 0)));
+            DataFrame right = test_types::frame(
+                {"k", "j", "rt"}, key_column(rng, rows, keys.count, keys.type),
+                key_column(rng, rows, 3, TypeId::Int64),
+                text_column(rows, 300, 'r'));
+            dstd::Vector<dstd::String> on{"k"};
+            if (keys.two) on.push_back("j");
+            for (const JoinHow how : hows) {
+                CAPTURE(static_cast<int>(how));
+                CAPTURE(static_cast<int>(keys.type));
+                CAPTURE(keys.count);
+                if (keys.nulls_equal &&
+                    (how == JoinHow::Cross || how == JoinHow::Lookup ||
+                     how == JoinHow::Nest))
+                    continue;
+                // A lookup needs one set of values a key.
+                dstd::Vector<dstd::String> names = on;
+                names.push_back("rt");
+                const DataFrame side =
+                    how == JoinHow::Lookup
+                        ? dftu_utils_test::ok(
+                              dftu_utils_test::ok(right.unique(on))
+                                  .select(names))
+                        : right.slice(0, rows);
+                auto make = [&] {
+                    return dftu_utils_test::ok(
+                        HashJoin::make(side.slice(0, side.num_rows()), on, on,
+                                       how, "_r", keys.nulls_equal));
+                };
+                HashJoin whole_join = make();
+                dstd::Vector<DataFrame> whole;
+                whole.push_back(dftu_utils_test::ok(whole_join.probe(left)));
+                DataFrame rest = dftu_utils_test::ok(
+                    whole_join.flush(left.names, left.columns));
+                if (rest.num_rows() > 0) whole.push_back(std::move(rest));
+                const auto want = texts_of(whole);
+                for (const std::uint64_t bytes :
+                     {std::uint64_t{1}, std::uint64_t{700},
+                      std::uint64_t{20'000}}) {
+                    CAPTURE(bytes);
+                    HashJoin join = make();
+                    const std::uint64_t before = join_probe_pauses();
+                    const auto got = probe_in_parts(join, left, bytes);
+                    CHECK(texts_of(got) == want);
+                    CHECK(got.front().names == whole.front().names);
+                    if (bytes == 1) {
+                        CHECK(join_probe_pauses() > before);
+                        CHECK(most_rows(got) == 1);
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_CASE("a join of a few left rows with very many matches is cut") {
+        // Every left row meets every right row, in memory and block by block.
+        const std::int64_t right_rows =
+            instrumentation::active() ? 2000 : 50'000;
+        constexpr std::int64_t LEFT_ROWS_HELD = 8;
+        const std::uint64_t right_bytes =
+            static_cast<std::uint64_t>(right_rows) * 16;
+        const dstd::Vector<std::int64_t> zeros(
+            static_cast<std::size_t>(right_rows), 0);
+        const DataFrame left = test_types::frame(
+            {"k", "l"}, Series::flat_i64(zeros.data(), LEFT_ROWS_HELD),
+            row_numbers(LEFT_ROWS_HELD, 0));
+        const DataFrame right = test_types::frame(
+            {"k", "r"}, Series::flat_i64(zeros.data(), right_rows),
+            row_numbers(right_rows, 0));
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
+            CAPTURE(static_cast<int>(how));
+            const std::uint64_t budget = 2 * right_bytes;
+            const std::uint64_t blocks = grace_join_blocks();
+            const std::uint64_t pauses = join_probe_pauses();
+            const auto cut =
+                test_types::morsels(left.lazy().memory_budget(budget).join(
+                    right.lazy(), {"k"}, how));
+            CHECK(grace_join_blocks() == blocks);
+            CHECK(join_probe_pauses() > pauses);
+            // An output row is 24 bytes, and the share a quarter of the budget.
+            CHECK(static_cast<std::uint64_t>(most_rows(cut)) * 24 <=
+                  budget / 4);
+            std::int64_t at = 0;
+            bool same = true;
+            for (const DataFrame& f : cut) {
+                const Series l = f.column("l").materialize();
+                const Series r = f.column("r").materialize();
+                for (std::int64_t i = 0; i < f.num_rows(); ++i, ++at)
+                    same = same &&
+                           l.data<std::int64_t>()[i] == at / right_rows &&
+                           r.data<std::int64_t>()[i] == at % right_rows;
+            }
+            CHECK(at == LEFT_ROWS_HELD * right_rows);
+            CHECK(same);
+        }
+    }
+
+    TEST_CASE(
+        "a wide left row that meets a spilled block is cut by its bytes") {
+        // One left row in four is 4 KiB of text, and the last left rows meet
+        // many right rows, so the rows seen before say little of their size.
+        constexpr std::int64_t LEFTS = 40;
+        constexpr std::int64_t RIGHTS = 2000;
+        constexpr std::size_t WIDE = 4096;
+        constexpr std::uint64_t BUDGET = 16 << 10;
+        dstd::Vector<std::int64_t> lk, rk(RIGHTS, 7);
+        dstd::Vector<dstd::String> text;
+        for (std::int64_t i = 0; i < LEFTS; ++i) {
+            lk.push_back(i < LEFTS - 4 ? 1000 + i : 7);
+            text.push_back(
+                dstd::String(i % 4 == 3 ? WIDE : std::size_t{3}, 'x'));
+        }
+        const DataFrame left =
+            test_types::frame({"k", "t"}, Series::flat_i64(lk.data(), LEFTS),
+                              Series::strings(text));
+        const DataFrame right =
+            test_types::frame({"k", "r"}, Series::flat_i64(rk.data(), RIGHTS),
+                              row_numbers(RIGHTS, 0));
+        const std::uint64_t blocks = grace_join_blocks();
+        const std::uint64_t pauses = join_probe_pauses();
+        const auto cut = test_types::morsels(
+            left.lazy().memory_budget(BUDGET).join(right.lazy(), {"k"}));
+        CHECK(grace_join_blocks() > blocks);
+        CHECK(join_probe_pauses() > pauses);
+        std::uint64_t most = 0;
+        std::int64_t rows = 0;
+        for (const DataFrame& f : cut) {
+            std::uint64_t bytes = 0;
+            const Series t = f.column("t").materialize();
+            for (std::int64_t i = 0; i < f.num_rows(); ++i)
+                bytes += t.string_at(i).size();
+            if (f.num_rows() > 1) most = std::max(most, bytes);
+            rows += f.num_rows();
+        }
+        CHECK(rows == 4 * RIGHTS);
+        CHECK(most <= BUDGET / 4);
+    }
+
+    TEST_CASE("the first row of a group is the first output row of the join") {
+        // The first left rows make many rows each, the later ones one each.
+        constexpr std::int64_t LEFTS = 400;
+        constexpr std::int64_t HOT = 100;
+        dstd::Vector<std::int64_t> lk, rk, g;
+        for (std::int64_t i = 0; i < LEFTS; ++i) lk.push_back(i < 8 ? 0 : i);
+        for (std::int64_t i = 0; i < HOT; ++i) rk.push_back(0);
+        for (std::int64_t i = 8; i < LEFTS; ++i) rk.push_back(i);
+        const auto rights = static_cast<std::int64_t>(rk.size());
+        // Groups 0 to 49 hold rows of the first left rows only, and the others
+        // meet a later left row whose place is below that of their first row.
+        for (std::int64_t i = 0; i < rights; ++i)
+            g.push_back(i < HOT ? i : 99 - (i - HOT) % 50);
+        const DataFrame left =
+            test_types::frame({"k", "l"}, Series::flat_i64(lk.data(), LEFTS),
+                              row_numbers(LEFTS, 0));
+        const DataFrame right = test_types::frame(
+            {"k", "g", "r"}, Series::flat_i64(rk.data(), rights),
+            Series::flat_i64(g.data(), rights), row_numbers(rights, 0));
+        const auto firsts = [&](std::uint64_t budget) {
+            const DataFrame f =
+                collected(left.slice(0, 200)
+                              .lazy()
+                              // A concat gives each morsel its place.
+                              .concat(left.slice(200, LEFTS - 200).lazy())
+                              .memory_budget(budget)
+                              .join(right.lazy(), {"k"})
+                              .group_by("g", {GroupAgg{Agg::First, "l", "fl"},
+                                              GroupAgg{Agg::First, "r", "fr"},
+                                              GroupAgg{Agg::Last, "r", "lr"}}));
+            return rows_of(f);
+        };
+        const std::uint64_t pauses = join_probe_pauses();
+        const auto cut = firsts(32 << 10);
+        CHECK(join_probe_pauses() > pauses);
+        CHECK(cut == firsts(dftracer::utils::memory::NO_SPILL_BUDGET));
+    }
+
+    TEST_CASE("a cross join with undeclared right columns spools them") {
+        const std::int64_t rows = instrumentation::active() ? 300 : 1500;
+        dstd::Vector<DataFrame> parts;
+        for (int p = 0; p < 4; ++p) {
+            // Parts 0 and 2 hold `x`, parts 1 and 3 hold `y`.
+            parts.push_back(test_types::frame(
+                {"c", p % 2 ? "y" : "x"}, row_numbers(rows / 4, p * rows),
+                row_numbers(rows / 4, p * rows + 7)));
+        }
+        const LazyFrame right = LazyFrame::scan(
+            dstd::make_shared<UndeclaredParts>(std::move(parts)));
+        const DataFrame left = test_types::frame({"a"}, row_numbers(20, 100));
+        const std::uint64_t budget = static_cast<std::uint64_t>(rows) * 16;
+        const LazyFrame whole = left.lazy().join(right, {}, JoinHow::Cross);
+        const DataFrame want = collected(
+            whole.memory_budget(dftracer::utils::memory::NO_SPILL_BUDGET));
+        const std::uint64_t before = cross_join_spooled_rows();
+        const auto cut = test_types::morsels(whole.memory_budget(budget), 1000);
+        CHECK(cross_join_spooled_rows() - before ==
+              static_cast<std::uint64_t>(rows));
+        CHECK(most_rows(cut) < rows);
+        const DataFrame got = collected(whole.memory_budget(budget));
+        CHECK(got.names == want.names);
+        CHECK(got.num_rows() == 20 * rows);
+        CHECK(texts_of({&got, 1}) == texts_of({&want, 1}));
+        // A right side that fits is not spooled.
+        const std::uint64_t mid = cross_join_spooled_rows();
+        const DataFrame held = collected(whole.memory_budget(budget * 64));
+        CHECK(cross_join_spooled_rows() == mid);
+        CHECK(texts_of({&held, 1}) == texts_of({&want, 1}));
+    }
+
+    TEST_CASE("a slice of a spooled cross join takes the rows it takes whole") {
+        const DataFrame left = test_types::frame({"a"}, row_numbers(30, 0));
+        const DataFrame right = test_types::frame(
+            {"c", "d"}, row_numbers(1500, 0), row_numbers(1500, 9));
+        const auto part = [&](std::uint64_t budget) {
+            return collected(left.lazy()
+                                 .memory_budget(budget)
+                                 .join(right.lazy(), {}, JoinHow::Cross)
+                                 .slice(1000, 1200));
+        };
+        const std::uint64_t before = cross_join_spooled_rows();
+        const DataFrame got = part(16 << 10);
+        CHECK(cross_join_spooled_rows() > before);
+        const DataFrame want = part(dftracer::utils::memory::NO_SPILL_BUDGET);
+        CHECK(texts_of({&got, 1}) == texts_of({&want, 1}));
+    }
+
+    TEST_CASE("a cut counts the left rows that it copies") {
+        constexpr std::size_t WIDE = 64 << 10;
+        const DataFrame left = wide_rows(3, 1, 1, WIDE, "lt");
+        // In another order than the left rows, so both sides are copied.
+        const DataFrame right = wide_rows(3, 3, -1, 1000, "rt");
+        HashJoin join = make_join(right, JoinHow::Inner);
+        const auto cut = probe_in_parts(join, left, 2400);
+        CHECK(cut.size() == 3);
+        CHECK(most_rows(cut) == 1);
+        // A filter copies the rows it keeps too.
+        HashJoin semi = make_join(wide_rows(2, 1, 2, 1, "rt"), JoinHow::Semi);
+        CHECK(most_rows(probe_in_parts(semi, left, 2400)) == 1);
+    }
+
+    TEST_CASE("sides that leave whole are shared and count nothing") {
+        const DataFrame left = wide_rows(3, 1, 1, 4096, "lt");
+        const DataFrame right = wide_rows(3, 1, 1, 4096, "rt");
+        for (const JoinHow how :
+             {JoinHow::Inner, JoinHow::Outer, JoinHow::Lookup, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            HashJoin join = make_join(right, how);
+            CHECK(probe_in_parts(join, left, 2400).size() == 1);
+        }
+    }
+
+    TEST_CASE("the right rows with no match leave in pieces, in right order") {
+        constexpr std::int64_t RIGHTS = 1000;
+        constexpr std::uint64_t SHARE = 4096;
+        const auto left_rows = [](std::int64_t rows, std::int64_t from) {
+            return test_types::frame({"k", "l"}, row_numbers(rows, from),
+                                     row_numbers(rows, 0));
+        };
+        // Two right rows match, or none does.
+        const DataFrame lefts[] = {left_rows(2, 499), left_rows(2, RIGHTS),
+                                   left_rows(0, 0)};
+        const DataFrame narrow = test_types::frame(
+            {"k", "r"}, row_numbers(RIGHTS, 0), row_numbers(RIGHTS, 7));
+        const DataFrame texts =
+            test_types::frame({"k", "r"}, row_numbers(RIGHTS, 0),
+                              text_column(static_cast<int>(RIGHTS), 9000, 'w'));
+        const auto check = [&](const DataFrame& left, const DataFrame& right,
+                               JoinHow how) {
+            HashJoin once = make_join(right, how);
+            dstd::Vector<DataFrame> whole;
+            whole.push_back(dftu_utils_test::ok(once.probe(left)));
+            whole.push_back(
+                dftu_utils_test::ok(once.flush(left.names, left.columns)));
+            CHECK(whole[1].num_rows() == RIGHTS - (&left == lefts ? 2 : 0));
+            HashJoin join = make_join(right, how);
+            const auto cut = probe_in_parts(join, left, SHARE);
+            CHECK(texts_of(cut) == texts_of(whole));
+            CHECK(cut.size() > 4);
+            for (const DataFrame& f : cut)
+                CHECK((f.num_rows() <= 1 ||
+                       spill::columns_bytes(f.columns) <= SHARE));
+        };
+        for (const DataFrame& left : lefts)
+            for (const DataFrame* right : {&narrow, &texts})
+                for (const JoinHow how : {JoinHow::Right, JoinHow::Outer}) {
+                    CAPTURE(&left - lefts);
+                    CAPTURE(static_cast<int>(how));
+                    check(left, *right, how);
+                }
+    }
+
+    TEST_CASE("the right rows with no match keep their order across pieces") {
+        // The budget holds the right side, and a piece holds a part of it.
+        constexpr std::int64_t RIGHTS = 500'000;
+        dstd::Vector<DataFrame> left;
+        left.push_back(test_types::frame({"k"}, row_numbers(1, 0)));
+        const DataFrame right = test_types::frame(
+            {"k", "g", "r"}, row_numbers(RIGHTS, 0),
+            Series::flat_i64(dstd::Vector<std::int64_t>(RIGHTS, 0).data(),
+                             RIGHTS),
+            row_numbers(RIGHTS, 0));
+        const LazyFrame plan =
+            LazyFrame::scan(dstd::make_shared<PartsWithIds>(
+                                std::move(left), dstd::Vector<std::int64_t>{7}))
+                .memory_budget(32 << 20)
+                .join(right.lazy(), {"k"}, JoinHow::Outer);
+        CHECK(test_types::morsels(plan).size() > 2);
+        // This fold reads the row ids of the pieces.
+        const auto state = dftu_utils_test::ok(
+            default_runtime()
+                .submit(plan.collect_group_state(
+                    {"g"}, {GroupAgg{Agg::First, "r", "first"},
+                            GroupAgg{Agg::Last, "r", "last"}}))
+                .get());
+        CHECK(rows_of(agg_finalize(*state, "g")) ==
+              dstd::Vector<dstd::String>{"0,0,499999,"});
+    }
+
+    TEST_CASE("nest lists in right order that do not all fit are cut") {
+        // The lists are right rows 0, 1, 2 ... in order until the last left
+        // row lists the first key again, so no output can share them.
+        constexpr std::int64_t KEYS = 40;
+        dstd::Vector<std::int64_t> lk;
+        dstd::Vector<std::int64_t> rk;
+        for (std::int64_t k = 0; k < KEYS; ++k) {
+            lk.push_back(k);
+            for (int i = 0; i < 3; ++i) rk.push_back(k);
+        }
+        lk.push_back(0);
+        const auto lefts = static_cast<std::int64_t>(lk.size());
+        const auto rights = static_cast<std::int64_t>(rk.size());
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(lk.data(), lefts));
+        const DataFrame right =
+            test_types::frame({"k", "r"}, Series::flat_i64(rk.data(), rights),
+                              row_numbers(rights, 0));
+        HashJoin once = make_join(right, JoinHow::Nest);
+        dstd::Vector<DataFrame> whole;
+        whole.push_back(dftu_utils_test::ok(once.probe(left)));
+        // 18 bytes a right row, so ten lists of three rows.
+        HashJoin join = make_join(right, JoinHow::Nest);
+        const auto cut = probe_in_parts(join, left, 540);
+        CHECK(texts_of(cut) == texts_of(whole));
+        CHECK(most_rows(cut) == 10);
+        // With no such left row the lists are the right side, which is shared.
+        HashJoin shared = make_join(right, JoinHow::Nest);
+        CHECK(probe_in_parts(shared, left.slice(0, KEYS), 1000).size() == 1);
+    }
+
+    TEST_CASE("a null fixed-size list counts the child rows it fills") {
+        constexpr std::size_t WIDTH = 1024;
+        const dstd::Vector<std::int64_t> zeros[] = {
+            dstd::Vector<std::int64_t>(WIDTH, 0)};
+        const std::int64_t other = 9;
+        const DataFrame right =
+            test_types::frame({"k", "f"}, Series::flat_i64(&other, 1),
+                              test_types::make_fixed_size_list_i64(zeros));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(8, 0));
+        for (const JoinHow how : {JoinHow::Left, JoinHow::Lookup}) {
+            CAPTURE(static_cast<int>(how));
+            HashJoin join = make_join(right, how);
+            CHECK(most_rows(probe_in_parts(join, left, 4096)) == 1);
+            // A null list holds 1024 values with a validity bit and an index.
+            HashJoin more = make_join(right, how);
+            CHECK(most_rows(probe_in_parts(more, left, 4 * WIDTH * 17)) == 3);
+        }
+    }
+
+    TEST_CASE(
+        "rows keep the order of the stream when some morsels have no id") {
+        const auto part = [](std::int64_t k) {
+            return test_types::frame({"k"}, row_numbers(1, k));
+        };
+        // Key 1 meets one right row, or two so that its morsel grows.
+        const std::int64_t rk[] = {1, 1, 2, 3, 4};
+        const std::int64_t same[] = {0, 0, 0, 0, 0};
+        const auto check = [&](std::int64_t twice, JoinHow how) {
+            // An outer join gives the right row of key 4 after every left row.
+            const std::int64_t rows = 3 + twice + (how == JoinHow::Outer);
+            const DataFrame right = test_types::frame(
+                {"k", "g"}, Series::flat_i64(rk + 1 - twice, rows),
+                Series::flat_i64(same, rows));
+            for (const dstd::Vector<std::int64_t>& ids :
+                 {dstd::Vector<std::int64_t>{100, -1, -1},
+                  dstd::Vector<std::int64_t>{100, -1, 200},
+                  dstd::Vector<std::int64_t>{100, 101, -1},
+                  dstd::Vector<std::int64_t>{-1, 0, 1},
+                  dstd::Vector<std::int64_t>{-1, -1, 0}}) {
+                CAPTURE(twice);
+                CAPTURE(ids[0]);
+                CAPTURE(ids[1]);
+                CAPTURE(ids[2]);
+                dstd::Vector<DataFrame> parts;
+                for (std::int64_t k = 1; k <= 3; ++k) parts.push_back(part(k));
+                const DataFrame f = collected(
+                    LazyFrame::scan(
+                        dstd::make_shared<PartsWithIds>(std::move(parts), ids))
+                        .join(right.lazy(), {"k"}, how)
+                        .group_by("g", {GroupAgg{Agg::First, "k", "first"},
+                                        GroupAgg{Agg::Last, "k", "last"}}));
+                CHECK(rows_of(f) ==
+                      dstd::Vector<dstd::String>{
+                          how == JoinHow::Outer ? "0,1,4," : "0,1,3,"});
+            }
+        };
+        for (const std::int64_t twice : {0, 1})
+            for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer})
+                check(twice, how);
+    }
+
+    TEST_CASE("the left rows of a chunk are sized once") {
+        const DataFrame left = wide_rows(4, 1, 0, 4096, "lt");
+        const DataFrame right = wide_rows(4, 1, 0, 1, "rt");
+        HashJoin join = make_join(right, JoinHow::Inner);
+        ProbePlace at;
+        CHECK(dftu_utils_test::ok(join.probe_some(left, at, 1000)).num_rows() ==
+              1);
+        REQUIRE(at.kept.widest.has_value());
+        // A probe that reads the kept size lets both pairs through.
+        at.kept.widest = 1;
+        CHECK(dftu_utils_test::ok(join.probe_some(left, at, 1000)).num_rows() ==
+              2);
+        while (at.left < left.num_rows())
+            (void)dftu_utils_test::ok(join.probe_some(left, at, 1 << 20));
+        // Nothing of the chunk stays alive once it is through.
+        CHECK(at.kept.keys.columns.empty());
+    }
+
+    TEST_CASE("left rows join the same after some of another key type") {
+        const double floats[] = {3, 20};
+        const DataFrame ints = test_types::frame(
+            {"lk", "lv"}, row_numbers(3, 7), row_numbers(3, 0));
+        const DataFrame others = test_types::frame(
+            {"lk", "lv"}, Series::flat_f64(floats, 2), row_numbers(2, 0));
+        for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            HashJoin join = dftu_utils_test::ok(HashJoin::make(
+                test_types::frame({"rk", "rv"}, row_numbers(9, 0),
+                                  row_numbers(9, 5)),
+                {"lk"}, {"rk"}, how, "m"));
+            const auto rows = [&] {
+                const DataFrame out = dftu_utils_test::ok(join.probe(ints));
+                return how == JoinHow::Nest ? nest_rows_of(out) : rows_of(out);
+            };
+            const auto before = rows();
+            CHECK(before.size() == 3);
+            const DataFrame out = dftu_utils_test::ok(join.probe(others));
+            CHECK(out.num_rows() == 2);
+            CHECK(rows() == before);
+        }
+    }
+
+    TEST_CASE("half precision keys match by value") {
+        const double at[] = {0.5, 2, 30};
+        const std::int64_t twos[] = {2, 3, 30};
+        const Series wide = Series::flat_f64(at, 3);
+        const Series half = wide.cast(TypeId::Float16);
+        for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            HashJoin join = dftu_utils_test::ok(
+                HashJoin::make(test_types::frame({"rk", "rv"}, half.share(),
+                                                 row_numbers(3, 5)),
+                               {"lk"}, {"rk"}, how, "m"));
+            const auto matched = [&](const Series& key) {
+                const DataFrame out =
+                    dftu_utils_test::ok(join.probe(test_types::frame(
+                        {"lk", "lv"}, key.share(), row_numbers(3, 0))));
+                const Series v = out.columns.back().materialize();
+                if (how == JoinHow::Nest) return v.child(0).length();
+                return v.length() - v.null_count();
+            };
+            CHECK(matched(half) == 3);
+            CHECK(matched(wide) == 3);
+            CHECK(matched(Series::flat_i64(twos, 3)) == 2);
+        }
+    }
+
+    TEST_CASE("left rows of a key type with no value key keep their matches") {
+        const std::int64_t at[] = {10, 20, 30};
+        const DataFrame ints = test_types::frame(
+            {"lk", "lv"}, row_numbers(2, 10), row_numbers(2, 0));
+        const Series keys[] = {
+            test_types::make_timestamp(at),
+            test_types::make_string({"1", "[1,2]", "1.0"}).as_json()};
+        for (const Series& key : keys) {
+            CAPTURE(static_cast<int>(key.type()));
+            const DataFrame left =
+                test_types::frame({"lk", "lv"}, key.share(), row_numbers(3, 0));
+            for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
+                CAPTURE(static_cast<int>(how));
+                HashJoin join = dftu_utils_test::ok(
+                    HashJoin::make(test_types::frame({"rk", "rv"}, key.share(),
+                                                     row_numbers(3, 5)),
+                                   {"lk"}, {"rk"}, how, "m"));
+                // The right value of each left row.
+                const auto values = [&] {
+                    const DataFrame out = dftu_utils_test::ok(join.probe(left));
+                    Series v = out.columns.back().materialize();
+                    if (how == JoinHow::Nest)
+                        v = v.child(0).child(1).materialize();
+                    const std::int64_t* data = v.data<std::int64_t>();
+                    return dstd::Vector<std::int64_t>(data, data + v.length());
+                };
+                const dstd::Vector<std::int64_t> all{5, 6, 7};
+                CHECK(values() == all);
+                CHECK(dftu_utils_test::ok(join.probe(ints)).num_rows() == 2);
+                CHECK(values() == all);
+            }
+        }
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a side that is shared asks for no room") {
+        // The one value is twice the room, and no copy of it is made.
+        constexpr std::size_t VALUE = 16 << 20;
+        const DataFrame one = wide_rows(1, 1, 1, 8, "lt");
+        const DataFrame text = wide_rows(1, 1, 1, VALUE, "rt");
+        for (const JoinHow how :
+             {JoinHow::Inner, JoinHow::Lookup, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            HashJoin join = make_join(text, how);
+            const cap_wait::CapRoom cap(VALUE / 2);
+            ProbePlace at;
+            const auto out = join.probe_some(one, at, 1 << 20);
+            CHECK(out.has_value());
+            CHECK(at.left == 1);
+        }
+        // Two left rows would copy the value twice, and one shares it. The
+        // first left row meets no match, so the left side is never whole.
+        const std::int64_t keys[] = {5, 1, 1};
+        const DataFrame some =
+            test_types::frame({"k"}, Series::flat_i64(keys, 3));
+        HashJoin join = make_join(text, JoinHow::Inner);
+        const cap_wait::CapRoom cap(VALUE / 2);
+        ProbePlace at;
+        for (int row = 1; row < 3; ++row) {
+            CAPTURE(row);
+            const auto out = join.probe_some(some, at, 1 << 20);
+            REQUIRE(out.has_value());
+            CHECK(out->num_rows() == 1);
+        }
+        CHECK(at.left == 3);
+    }
+
+    TEST_CASE("right rows that all have no match are shared") {
+        constexpr std::size_t VALUE = 16 << 20;
+        const DataFrame text = wide_rows(1, 1, 1, VALUE, "rt");
+        for (const std::int64_t rows : {0, 1}) {
+            for (const JoinHow how : {JoinHow::Right, JoinHow::Outer}) {
+                CAPTURE(rows);
+                CAPTURE(static_cast<int>(how));
+                const DataFrame left =
+                    test_types::frame({"k"}, row_numbers(rows, 7));
+                HashJoin join = make_join(text, how);
+                const cap_wait::CapRoom cap(VALUE / 2);
+                FlushPlace at;
+                const auto out =
+                    join.flush_some(left.names, left.columns, at, 1 << 30);
+                REQUIRE(out.has_value());
+                CHECK(out->num_rows() == 1);
+            }
+        }
+    }
+
+    TEST_CASE("the index by value has its room before the left rows do") {
+        constexpr std::int64_t RIGHTS = 200'000;
+        constexpr std::int64_t LEFTS = 1'000'000;
+        dstd::Vector<double> keys;
+        for (std::int64_t i = 0; i < LEFTS; ++i)
+            keys.push_back(static_cast<double>(i));
+        const auto left = [&](std::int64_t rows) {
+            return test_types::frame({"k"},
+                                     Series::flat_f64(keys.data(), rows));
+        };
+        const DataFrame right =
+            test_types::frame({"k", "r"}, Series::flat_f64(keys.data(), RIGHTS),
+                              row_numbers(RIGHTS, 0));
+        // The table grows by a copy, and each key has a row list.
+        const auto table = [](std::size_t entries) {
+            return dstd::hash_map_bytes<dstd::String,
+                                        dstd::Vector<std::int64_t>>(entries);
+        };
+        const std::size_t index =
+            table(1 << 17) + table(RIGHTS) + std::size_t{16} * RIGHTS;
+        const std::size_t typed =
+            dstd::hash_map_bytes<std::uint64_t, std::int64_t>(RIGHTS);
+        const auto check = [&](JoinHow how, std::int64_t rows,
+                               std::size_t room) {
+            CAPTURE(static_cast<int>(how));
+            CAPTURE(rows);
+            const DataFrame some = left(rows);
+            HashJoin join = make_join(right, how);
+            const cap_wait::CapRoom cap(room);
+            ProbePlace at;
+            const auto out = join.probe_some(some, at, 256 << 20);
+            REQUIRE(out.has_value());
+            CHECK(out->num_rows() == at.left);
+            CHECK(at.left > 0);
+        };
+        for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
+            check(how, LEFTS, index);
+            // The index by type that it replaces gives its bytes back.
+            check(how, 3, index - typed);
+        }
+    }
+
+    TEST_CASE("the index by value grows by less when twice has no room") {
+        // One key more than a table of FULL entries holds, and each key twice,
+        // so that the row count does not bound the step.
+        constexpr std::size_t FULL = 1 << 17;
+        constexpr std::size_t ROWS = 2 * (FULL + 1);
+        using RowList = dstd::Vector<std::int64_t>;
+        RowList keys;
+        for (std::size_t i = 0; i < ROWS; ++i)
+            keys.push_back(static_cast<std::int64_t>(i % (FULL + 1)));
+        const DataFrame right = test_types::frame(
+            {"k"}, Series::flat_i64(keys.data(), std::int64_t{ROWS}));
+        const double floats[] = {0, 1, -1};
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_f64(floats, 3));
+        const std::size_t held =
+            dstd::hash_map_bytes<dstd::String, RowList>(FULL) + 16 * FULL;
+        const std::size_t half =
+            sizeof(dstd::Pair<dstd::String, RowList>) * (FULL / 2);
+        // The index by type, a slot a key and a link a row, gives its bytes.
+        const std::size_t typed = 8 * (FULL + 1 + ROWS);
+        HashJoin join = make_join(right, JoinHow::Nest);
+        const cap_wait::CapRoom cap(held + 3 * half + half / 2 - typed);
+        ProbePlace at;
+        const auto out = join.probe_some(left, at, 1 << 20);
+        REQUIRE(out.has_value());
+        CHECK(out->num_rows() == 3);
+    }
+
+    TEST_CASE("a nest that goes on shares a right side it takes whole") {
+        constexpr std::size_t VALUE = 16 << 20;
+        const DataFrame text = wide_rows(1, 1, 1, VALUE, "rt");
+        const std::int64_t keys[] = {0, 1};
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys, 2));
+        HashJoin join = make_join(text, JoinHow::Nest);
+        const cap_wait::CapRoom cap(VALUE / 2);
+        ProbePlace at;
+        // The empty list of key 0 fills the share.
+        REQUIRE(join.probe_some(left, at, 1).has_value());
+        REQUIRE(at.left == 1);
+        CHECK(join.probe_some(left, at, 1).has_value());
+        CHECK(at.left == 2);
+    }
+
+    TEST_CASE(
+        "a few rows of a chunked column with a constant chunk ask first") {
+        // A gather out of order joins the chunks when one is not FLAT.
+        constexpr std::int64_t SAME = std::int64_t{2} << 20;
+        constexpr std::int64_t ROWS = SAME + 1;
+        Series same = Series::flat_i64(&SAME, 1);
+        same.handle()->encoding = Encoding::Constant;
+        same.handle()->length = SAME;
+        dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+        chunks.push_back(adopt_series(same.release()));
+        chunks.push_back(adopt_series(Series::flat_i64(&ROWS, 1).release()));
+        const DataFrame right =
+            test_types::frame({"k", "r"}, row_numbers(ROWS, 0),
+                              Series{make_chunked(std::move(chunks))});
+        const std::int64_t keys[] = {SAME, 0};
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys, 2));
+        HashJoin join = make_join(right, JoinHow::Inner);
+        HashJoin left_join = make_join(right, JoinHow::Left);
+        const cap_wait::CapRoom cap(8 << 20);
+        ProbePlace at;
+        // One row at a time is in order and joins nothing.
+        for (const std::int64_t value : {ROWS, SAME}) {
+            const auto out = join.probe_some(left, at, 1 << 20);
+            REQUIRE(out.has_value());
+            REQUIRE(out->num_rows() == 1);
+            CHECK(out->columns[1].data<std::int64_t>()[0] == value);
+        }
+        CHECK(at.left == 2);
+        // A left row with no match reads no chunk.
+        const std::int64_t missing[] = {-5, 0, -5};
+        const DataFrame some =
+            test_types::frame({"k"}, Series::flat_i64(missing, 3));
+        ProbePlace from;
+        const auto out = left_join.probe_some(some, from, 1 << 20);
+        REQUIRE(out.has_value());
+        CHECK(out->num_rows() == 3);
+        CHECK(out->columns[1].null_count() == 2);
+    }
+
+    TEST_CASE("text chunks that a gather joins ask for their room") {
+        constexpr std::int64_t PART = 1'000'000;
+        constexpr std::int64_t LEFTS = 1000;
+        const dstd::Vector<dstd::String> same(static_cast<std::size_t>(PART),
+                                              dstd::String("x"));
+        const Series text = Series::strings(same);
+        const auto constant = [&] {
+            Series one = text.slice(0, 1).materialize();
+            one.handle()->encoding = Encoding::Constant;
+            one.handle()->length = PART;
+            return one;
+        };
+        // Right rows from the last one down.
+        dstd::Vector<std::int64_t> keys;
+        for (std::int64_t i = 0; i < LEFTS; ++i)
+            keys.push_back((2 * PART - 1) - i * 1999);
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys.data(), LEFTS));
+        const auto check = [&](Series a, Series b, std::size_t room,
+                               JoinHow how, bool joins) {
+            CAPTURE(room);
+            CAPTURE(static_cast<int>(how));
+            dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+            chunks.push_back(adopt_series(a.release()));
+            chunks.push_back(adopt_series(b.release()));
+            const DataFrame right =
+                test_types::frame({"k", "r"}, row_numbers(2 * PART, 0),
+                                  Series{make_chunked(std::move(chunks))});
+            HashJoin join = make_join(right, how);
+            const cap_wait::CapRoom cap(room);
+            ProbePlace at;
+            std::int64_t rows = 0;
+            std::int64_t morsels = 0;
+            std::int64_t wrong = 0;
+            while (at.left < LEFTS) {
+                const auto out = join.probe_some(left, at, 1 << 20);
+                REQUIRE(out.has_value());
+                const auto* k = out->columns[0].data<std::int64_t>();
+                for (std::int64_t r = 0; r < out->num_rows(); ++r)
+                    wrong += k[r] != keys[static_cast<std::size_t>(rows + r)];
+                if (how != JoinHow::Nest) wrong += out->columns[1].null_count();
+                rows += out->num_rows();
+                ++morsels;
+            }
+            CHECK(wrong == 0);
+            CHECK(rows == LEFTS);
+            CHECK(morsels <= (joins ? 4 : LEFTS));
+            CHECK((joins || morsels == LEFTS));
+        };
+        const Series binary = text.cast(TypeId::Binary);
+        for (const std::size_t mib : {4, 12, 400}) {
+            const std::size_t room = mib << 20;
+            for (const JoinHow how :
+                 {JoinHow::Inner, JoinHow::Lookup, JoinHow::Nest}) {
+                const bool joins = mib == 400;
+                check(text.dictionary_encode(), text.dictionary_encode(), room,
+                      how, joins);
+                check(binary.dictionary_encode(), binary.dictionary_encode(),
+                      room, how, joins);
+                check(text.share(), constant(), room, how, joins);
+            }
+        }
+        // Chunks over one dictionary keep it: only their codes are copied.
+        dstd::Vector<dstd::String> names;
+        for (std::int64_t i = 0; i < PART; ++i)
+            names.push_back(dstd::fmt<"name-{}">(i));
+        const Series shared = Series::strings(names).dictionary_encode();
+        const Series shared_wide = Series::strings(names)
+                                       .cast(TypeId::LargeString)
+                                       .dictionary_encode();
+        REQUIRE(shared_wide.type() == TypeId::LargeString);
+        REQUIRE(shared_wide.encoding() == Encoding::Dictionary);
+        // A list behind a code is copied for each row, here one long list and
+        // many short ones that no row picks.
+        const dstd::Vector<std::int64_t> wide(128, 7);
+        dstd::Vector<std::int32_t> ends{0, 512};
+        while (ends.size() < 1025) ends.push_back(ends.back() + 1);
+        const Series uneven = Series::list(ends, row_numbers(ends.back(), 0));
+        const dstd::Vector<std::int32_t> zeros(static_cast<std::size_t>(PART),
+                                               0);
+        const Series even = test_types::make_fixed_size_list_i64(
+            dstd::Span<const dstd::Vector<std::int64_t>>(&wide, 1));
+        const auto lists = [&](const Series& entries) {
+            auto out = dictionary_of(
+                Series::flat(TypeId::Int32, zeros.data(), PART, nullptr),
+                entries);
+            REQUIRE(out.has_value());
+            return std::move(*out);
+        };
+        for (const JoinHow how :
+             {JoinHow::Inner, JoinHow::Lookup, JoinHow::Nest}) {
+            check(shared.share(), shared.share(), std::size_t{100} << 20, how,
+                  true);
+            check(shared_wide.share(), shared_wide.share(),
+                  std::size_t{100} << 20, how, true);
+            check(lists(even), lists(even), std::size_t{100} << 20, how, false);
+            check(lists(uneven), lists(uneven), std::size_t{400} << 20, how,
+                  false);
+        }
+    }
+
+    TEST_CASE("a join whose dense index has no room uses the hash table") {
+        // The hash table holds as many entries as its buckets can, so the
+        // index by value, 8 bytes for each of 4 values a row, is larger.
+        constexpr std::int64_t ROWS = 419'430;
+        dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(ROWS), 0);
+        keys.back() = 4 * ROWS;
+        const DataFrame right =
+            test_types::frame({"k", "r"}, Series::flat_i64(keys.data(), ROWS),
+                              Series::flat_i64(keys.data(), ROWS));
+        const std::int64_t probes[] = {0, 5, 4 * ROWS};
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(probes, 3));
+        const std::size_t table =
+            dstd::hash_map_bytes<std::uint64_t, std::int64_t>(
+                static_cast<std::size_t>(ROWS));
+        const std::size_t dense = static_cast<std::size_t>(4 * ROWS + 1) * 8;
+        REQUIRE(dense > table + (2 << 20));
+        // A hash, a null flag and a link a row stay beside the index.
+        const std::size_t rest = static_cast<std::size_t>(ROWS) * 17;
+        const cap_wait::CapRoom cap(rest + (table + dense) / 2);
+        auto join = HashJoin::make(right.slice(0, ROWS), {"k"}, {"k"},
+                                   JoinHow::Semi, "_r");
+        REQUIRE(join.has_value());
+        CHECK(dftu_utils_test::ok(join->probe(left)).num_rows() == 2);
+    }
+
+    TEST_CASE("a probe lists about as many pairs as it gives") {
+        // The first left row is wider than the share and meets every right
+        // row, so a probe gives one pair. The second one is narrow and meets
+        // them too, and the other left rows meet none.
+        constexpr std::int64_t MATCHES = 500;
+        constexpr std::int64_t LEFTS = 4096;
+        constexpr std::uint64_t SHARE = 16 << 10;
+        dstd::Vector<std::int64_t> lk;
+        dstd::Vector<dstd::String> text;
+        for (std::int64_t i = 0; i < LEFTS; ++i) {
+            lk.push_back(i < 2 ? 0 : 7);
+            text.push_back(dstd::String(i == 0 ? 2 * SHARE : 1, 'x'));
+        }
+        const DataFrame left =
+            test_types::frame({"k", "lt"}, Series::flat_i64(lk.data(), LEFTS),
+                              Series::strings(text));
+        const dstd::Vector<std::int64_t> zeros(MATCHES, 0);
+        const DataFrame right = test_types::frame(
+            {"k", "r"}, Series::flat_i64(zeros.data(), MATCHES),
+            row_numbers(MATCHES, 0));
+        const std::uint64_t before = g_join_pairs_listed.load();
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
+            HashJoin join = make_join(right, how);
+            ProbePlace at;
+            std::int64_t rows = 0;
+            std::int64_t narrow = 0;
+            while (at.left < LEFTS) {
+                narrow += at.left == 1;
+                rows += dftu_utils_test::ok(join.probe_some(left, at, SHARE))
+                            .num_rows();
+            }
+            CHECK(rows ==
+                  2 * MATCHES + (how == JoinHow::Outer ? LEFTS - 2 : 0));
+            // The list grows again once the pairs fit.
+            CHECK(narrow < 12);
+        }
+        // The first probe of each join lists a full share.
+        const std::uint64_t given = 4 * MATCHES + LEFTS;
+        CHECK(g_join_pairs_listed.load() - before <=
+              3 * given + 2 * SHARE / 16);
+    }
+
+    TEST_CASE("the pair lists of a probe stay within its share") {
+        install_runtime_parallel_backend();
+        constexpr std::int64_t LEFTS = std::int64_t{4} << 15;
+        constexpr std::int64_t RIGHTS = 100'000;
+        constexpr std::uint64_t SHARE = 4'800'000;
+        const dstd::Vector<std::int64_t> ones(LEFTS, 1);
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(ones.data(), LEFTS));
+        const DataFrame right =
+            test_types::frame({"k"}, Series::flat_i64(ones.data(), RIGHTS));
+        HashJoin join = make_join(right, JoinHow::Inner);
+        ProbePlace at;
+        g_join_list_bytes.store(0);
+        const DataFrame out =
+            dftu_utils_test::ok(join.probe_some(left, at, SHARE));
+        CHECK(out.num_rows() > 0);
+        CHECK(g_join_list_bytes.load() > 0);
+        CHECK(g_join_list_bytes.load() <= SHARE);
+        set_parallel_backend(nullptr, nullptr);
+    }
+#endif
 }

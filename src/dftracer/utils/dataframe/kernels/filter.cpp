@@ -755,22 +755,8 @@ static dftu_series* gather_constant(const dftu_series& v, const Idx* idx,
 // The chunks of a CHUNKED column joined into one column: FLAT, or for text the
 // view or dictionary layout concat gives.
 static dftu_series* rechunk(const dftu_series& v) {
-    using dftracer::utils::dataframe::Series;
-    dftracer::utils::dstd::Vector<Series> owned;
-    owned.reserve(v.nested.size());
-    dftracer::utils::dstd::Vector<const Series*> parts;
-    parts.reserve(v.nested.size());
-    for (const dftu_nested& c : v.nested) {
-        // The text join reads no CONSTANT layer, so such a chunk is expanded.
-        owned.emplace_back(
-            dftracer::utils::dataframe::has_constant_layer(*c.series)
-                ? dftu_series_materialize(c.series.get())
-                : dftu_series_share(c.series.get()));
-        if (!owned.back().valid()) return nullptr;
-        parts.push_back(&owned.back());
-    }
-    dftracer::utils::dstd::Result<dftracer::utils::dataframe::Series> joined =
-        dftracer::utils::dataframe::concat_columns(parts);
+    auto joined = dftracer::utils::dataframe::join_chunks(
+        dftracer::utils::dataframe::Series{dftu_series_share(&v)});
     return joined ? joined->release() : nullptr;
 }
 
