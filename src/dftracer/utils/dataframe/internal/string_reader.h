@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -185,43 +186,145 @@ inline bool str_at(const dftu_series* c, std::int64_t i,
     }
 }
 
+/// Whether `rows` rows of a DICTIONARY of `entries` values, as a filter leaves
+/// them, are so few that finding the entries they use costs less than reading
+/// every entry.
+inline bool few_dictionary_rows(std::int64_t rows, std::int64_t entries) {
+    return rows < entries / 16;
+}
+
+/// The entries of a DICTIONARY that a kernel reads, each once.
+struct DictionaryEntries {
+    /// `codes[i]` is the place of row `i` in the list; a row whose code is not
+    /// below `size` has no entry.
+    const std::int32_t* codes = nullptr;
+    std::int64_t size = 0;
+    /// Whether a row that is not null has no entry. Known only for `used`.
+    bool missing = false;
+    /// The entries of the rows in first-seen order with each row's place, -1
+    /// for a null row or one with no entry. Empty when the list is every entry.
+    dstd::Vector<std::int32_t> used, places;
+
+    /// Calls `fn(k, text)` for the places [begin, end) of the list whose entry
+    /// in `dict`, the values of the column, is not null.
+    template <class Fn>
+    void for_each_text(const dftu_series& dict, std::int64_t begin,
+                       std::int64_t end, Fn&& fn) const {
+        auto read = [&](auto entry) {
+            dstd::StringView s;
+            for (std::int64_t k = begin; k < end; ++k)
+                if (str_at(&dict, entry(k), s))
+                    fn(static_cast<std::size_t>(k), s);
+        };
+        if (places.empty())
+            read([](std::int64_t k) { return k; });
+        else
+            read([at = used.data()](std::int64_t k) { return at[k]; });
+    }
+};
+
+/// Every entry of the DICTIONARY `v`.
+inline DictionaryEntries every_entry(const dftu_series& v) {
+    DictionaryEntries out;
+    out.codes = reinterpret_cast<const std::int32_t*>(v.data.data());
+    out.size = v.child()->length;
+    return out;
+}
+
+/// The entries that the rows [begin, end) of the DICTIONARY `v` use, where
+/// `codes[0]` is row `begin`. Time and memory follow the rows.
+inline DictionaryEntries used_entries(const dftu_series& v, std::int64_t begin,
+                                      std::int64_t end) {
+    DictionaryEntries out;
+    const auto rows = static_cast<std::size_t>(end - begin);
+    const auto entries = static_cast<std::uint32_t>(v.child()->length);
+    const auto* codes = reinterpret_cast<const std::int32_t*>(v.data.data());
+    const std::uint8_t* validity =
+        v.validity.block() ? v.validity.data() : nullptr;
+    out.places.assign(rows, -1);
+    out.used.reserve(rows);
+    // Open addressing at most half full: a slot is a place, -1 when free.
+    dstd::Vector<std::int32_t> slots(std::bit_ceil(rows * 2), -1);
+    const std::size_t mask = slots.size() - 1;
+    for (std::size_t j = 0; j < rows; ++j) {
+        const std::int64_t i = begin + static_cast<std::int64_t>(j);
+        if (validity && !((validity[i >> 3] >> (i & 7)) & 1)) continue;
+        const std::int32_t code = codes[i];
+        if (static_cast<std::uint32_t>(code) >= entries) {
+            out.missing = true;
+            continue;
+        }
+        std::size_t at = dstd::Hash<std::int32_t>{}(code)&mask;
+        while (slots[at] >= 0 &&
+               out.used[static_cast<std::size_t>(slots[at])] != code)
+            at = (at + 1) & mask;
+        if (slots[at] < 0) {
+            slots[at] = static_cast<std::int32_t>(out.used.size());
+            out.used.push_back(code);
+        }
+        out.places[j] = slots[at];
+    }
+    out.codes = out.places.data();
+    out.size = static_cast<std::int64_t>(out.used.size());
+    return out;
+}
+
+/// The entries of the DICTIONARY `v` for a kernel with one cheap value per
+/// entry: the used ones when the rows are few, else all.
+inline DictionaryEntries dictionary_entries(const dftu_series& v) {
+    return few_dictionary_rows(v.length, v.child()->length)
+               ? used_entries(v, 0, v.length)
+               : every_entry(v);
+}
+
+/// Sorts `order`, positions in `text`, by the bytes of their text.
+inline void sort_by_text(dstd::Span<std::int32_t> order,
+                         dstd::Span<const dstd::StringView> text) {
+    std::sort(order.begin(), order.end(), [&](std::int32_t a, std::int32_t b) {
+        return text[static_cast<std::size_t>(a)] <
+               text[static_cast<std::size_t>(b)];
+    });
+}
+
 /// Rank of each row of a Dictionary string column in byte order: equal
 /// values share a rank, a null row (own bitmap, null entry, bad code) is -1.
-/// `nranks` is the number of distinct values. False when `v` is not a
-/// Dictionary with a child.
+/// `nranks` is one past the highest rank. Time and memory follow the rows when
+/// they are fewer than the entries. False when `v` is not a Dictionary with a
+/// child.
 inline bool dictionary_ranks(const dftu_series* v,
                              dstd::Vector<std::int32_t>& per_row,
                              std::int32_t& nranks) {
     if (v->encoding != Encoding::Dictionary || !v->child()) return false;
     const dftu_series* dict = v->child().get();
-    const auto k = static_cast<std::size_t>(dict->length);
+    // A sort of the entries costs far more than reading them, so half is few.
+    const DictionaryEntries e = v->length < dict->length / 2
+                                    ? used_entries(*v, 0, v->length)
+                                    : every_entry(*v);
+    const auto k = static_cast<std::size_t>(e.size);
     dstd::Vector<dstd::StringView> vals(k);
     dstd::Vector<std::int32_t> live;
     live.reserve(k);
-    for (std::size_t j = 0; j < k; ++j)
-        if (str_at(dict, static_cast<std::int64_t>(j), vals[j]))
-            live.push_back(static_cast<std::int32_t>(j));
-    std::sort(live.begin(), live.end(), [&](std::int32_t a, std::int32_t b) {
-        return vals[static_cast<std::size_t>(a)] <
-               vals[static_cast<std::size_t>(b)];
+    e.for_each_text(*dict, 0, e.size, [&](std::size_t j, dstd::StringView s) {
+        vals[j] = s;
+        live.push_back(static_cast<std::int32_t>(j));
     });
-    dstd::Vector<std::int32_t> code_rank(k, -1);
+    sort_by_text(live, vals);
+    dstd::Vector<std::int32_t> entry_rank(k, -1);
     nranks = 0;
     for (std::size_t j = 0; j < live.size(); ++j) {
         if (j > 0 && vals[static_cast<std::size_t>(live[j])] !=
                          vals[static_cast<std::size_t>(live[j - 1])])
             ++nranks;
-        code_rank[static_cast<std::size_t>(live[j])] = nranks;
+        entry_rank[static_cast<std::size_t>(live[j])] = nranks;
     }
     if (!live.empty()) ++nranks;
-    const auto* codes = reinterpret_cast<const std::int32_t*>(v->data.data());
     per_row.resize(static_cast<std::size_t>(v->length));
     for (std::int64_t i = 0; i < v->length; ++i) {
         const bool valid = !v->validity.block() ||
                            ((v->validity.data()[i >> 3] >> (i & 7)) & 1);
         per_row[static_cast<std::size_t>(i)] =
-            valid && static_cast<std::uint32_t>(codes[i]) < k
-                ? code_rank[static_cast<std::size_t>(codes[i])]
+            valid && static_cast<std::uint32_t>(e.codes[i]) < k
+                ? entry_rank[static_cast<std::size_t>(e.codes[i])]
                 : -1;
     }
     return true;
@@ -260,11 +363,7 @@ inline bool string_ranks(const dftu_series* v,
     }
     dstd::Vector<std::int32_t> by_bytes(vals.size());
     std::iota(by_bytes.begin(), by_bytes.end(), 0);
-    std::sort(by_bytes.begin(), by_bytes.end(),
-              [&](std::int32_t a, std::int32_t b) {
-                  return vals[static_cast<std::size_t>(a)] <
-                         vals[static_cast<std::size_t>(b)];
-              });
+    sort_by_text(by_bytes, vals);
     dstd::Vector<std::int32_t> code_rank(vals.size());
     for (std::size_t j = 0; j < by_bytes.size(); ++j)
         code_rank[static_cast<std::size_t>(by_bytes[j])] =
@@ -321,7 +420,8 @@ inline void adopt_string_nulls(dftu_series& out, const dftu_series& v) {
 
 /// Rows of `v` (a string column in any encoding) where `pred(string_view)`
 /// holds, as a Bool column carrying `v`'s nulls. A Dictionary runs `pred` once
-/// per entry. Null on a non-string input.
+/// per entry, or per used entry when it has few rows. Null on a non-string
+/// input.
 template <class Pred>
 dftu_series* string_mask(const dftu_series* v, Pred pred) {
     DFTU_PER_CHUNK(v, string_mask, pred);
@@ -335,15 +435,19 @@ dftu_series* string_mask(const dftu_series* v, Pred pred) {
     constexpr std::int64_t GRAIN = std::int64_t{1} << 15;
     if (v->encoding == Encoding::Dictionary && v->child()) {
         const dftu_series* dict = v->child().get();
-        dstd::Vector<char> hit(static_cast<std::size_t>(dict->length), 0);
-        dstd::StringView s;
-        for (std::int64_t k = 0; k < dict->length; ++k)
-            hit[static_cast<std::size_t>(k)] = str_at(dict, k, s) && pred(s);
-        const auto* codes =
-            reinterpret_cast<const std::int32_t*>(v->data.data());
+        const DictionaryEntries e = dictionary_entries(*v);
+        dstd::Vector<char> hit(static_cast<std::size_t>(e.size), 0);
+        parallel_for(e.size, GRAIN, [&](std::int64_t b, std::int64_t end) {
+            e.for_each_text(
+                *dict, b, end,
+                [&](std::size_t k, dstd::StringView s) { hit[k] = pred(s); });
+        });
+        // Locals, as a store of a bit may change what the lambda refers to.
+        const std::int32_t* const codes = e.codes;
+        const dstd::Span<const char> hits(hit);
         for (std::int64_t i = 0; i < v->length; ++i)
-            if (static_cast<std::uint32_t>(codes[i]) < hit.size() &&
-                hit[static_cast<std::size_t>(codes[i])])
+            if (static_cast<std::uint32_t>(codes[i]) < hits.size() &&
+                hits[static_cast<std::size_t>(codes[i])])
                 set(i);
     } else if (v->encoding == Encoding::Flat && v->offsets.block() &&
                !v->wide_offsets()) {
@@ -549,7 +653,8 @@ inline dftu_series* string_equals_mask(const dftu_series* v, dstd::StringView r,
 }
 
 /// An Int64 column of `fn(string_view)` per row of `v`, null where `v` is
-/// null; a Dictionary runs `fn` once per entry.
+/// null; a Dictionary runs `fn` once per entry, or per used entry when it has
+/// few rows.
 template <class Fn>
 dftu_series* string_int64(const dftu_series* v, Fn fn) {
     DFTU_PER_CHUNK(v, string_int64, fn);
@@ -563,15 +668,14 @@ dftu_series* string_int64(const dftu_series* v, Fn fn) {
     dstd::StringView s;
     if (v->encoding == Encoding::Dictionary && v->child()) {
         const dftu_series* dict = v->child().get();
-        dstd::Vector<std::int64_t> per(static_cast<std::size_t>(dict->length),
-                                       0);
-        for (std::int64_t k = 0; k < dict->length; ++k)
-            if (str_at(dict, k, s)) per[static_cast<std::size_t>(k)] = fn(s);
-        const auto* codes =
-            reinterpret_cast<const std::int32_t*>(v->data.data());
+        const DictionaryEntries e = dictionary_entries(*v);
+        dstd::Vector<std::int64_t> per(static_cast<std::size_t>(e.size), 0);
+        e.for_each_text(
+            *dict, 0, e.size,
+            [&](std::size_t k, dstd::StringView text) { per[k] = fn(text); });
         for (std::int64_t i = 0; i < v->length; ++i)
-            vals[i] = static_cast<std::uint32_t>(codes[i]) < per.size()
-                          ? per[static_cast<std::size_t>(codes[i])]
+            vals[i] = static_cast<std::uint32_t>(e.codes[i]) < per.size()
+                          ? per[static_cast<std::size_t>(e.codes[i])]
                           : 0;
     } else {
         for (std::int64_t i = 0; i < v->length; ++i)

@@ -183,24 +183,26 @@ Series is_in_strings(const dftu_series& v, const dftu_series& values) {
     const std::int64_t n = v.length;
     dstd::Vector<char> flags(static_cast<std::size_t>(n), 0);
     dstd::Vector<char> entry_hit;
-    const std::int32_t* codes = nullptr;
+    DictionaryEntries entries;
     const bool dict = v.encoding == Encoding::Dictionary && v.child();
     if (dict) {
-        const dftu_series* d = v.child().get();
-        entry_hit.assign(static_cast<std::size_t>(d->length), 0);
-        for (std::int64_t j = 0; j < d->length; ++j)
-            entry_hit[static_cast<std::size_t>(j)] =
-                str_at(d, j, s) && set.count(s) > 0;
-        codes = reinterpret_cast<const std::int32_t*>(v.data.data());
+        entries = dictionary_entries(v);
+        entry_hit.assign(static_cast<std::size_t>(entries.size), 0);
+        entries.for_each_text(*v.child(), 0, entries.size,
+                              [&](std::size_t j, dstd::StringView text) {
+                                  entry_hit[j] = set.count(text) > 0;
+                              });
     }
     constexpr std::int64_t GRAIN = 1 << 15;
     auto probe = [&](std::int64_t b, std::int64_t e) {
         dstd::StringView t;
+        const std::int32_t* const codes = entries.codes;
+        const dstd::Span<const char> hits(entry_hit);
         for (std::int64_t i = b; i < e; ++i) {
             bool hit;
             if (dict) {
                 const auto code = static_cast<std::uint32_t>(codes[i]);
-                hit = code < entry_hit.size() && entry_hit[code] &&
+                hit = code < hits.size() && hits[code] &&
                       (!v.validity.block() ||
                        ((v.validity.data()[i >> 3] >> (i & 7)) & 1));
             } else {

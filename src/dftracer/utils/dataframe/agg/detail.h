@@ -151,6 +151,10 @@ std::uint64_t agg_lane_starts();
 /// tests.
 std::uint64_t agg_packed_runs();
 
+/// How many rows a fold of plain columns gave a group by a hash and compare of
+/// the whole key since the process began. For tests.
+std::uint64_t agg_group_lookups();
+
 /// The pages the last packed fold could hold at once: its packers times its
 /// partitions. For tests.
 std::size_t agg_packed_pages();

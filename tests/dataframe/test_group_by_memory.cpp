@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
-#include <dftracer/utils/common/platform_compat.h>
+#include <dataframe/peak_sampler.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -11,15 +11,12 @@
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -40,35 +37,6 @@ constexpr std::int64_t MANY = 15;
 // A word is what one group keeps per aggregation and the result takes
 // another; the rest is a state row's header word and the rows in flight.
 constexpr std::size_t BYTES_PER_AGG = 24;
-
-std::size_t live() { return memory::detail::Manager::get().root().live(); }
-
-// The highest live() a thread polling it sees while the object exists.
-class PeakSampler {
-   public:
-    PeakSampler() : peak_(live()), thread_([this] { run(); }) {}
-    ~PeakSampler() { stop(); }
-    std::size_t stop() {
-        if (thread_.joinable()) {
-            stop_.store(true, std::memory_order_release);
-            thread_.join();
-        }
-        return peak_.load(std::memory_order_acquire);
-    }
-
-   private:
-    void run() {
-        std::size_t high = peak_.load(std::memory_order_relaxed);
-        while (!stop_.load(std::memory_order_acquire)) {
-            high = std::max(high, live());
-            peak_.store(high, std::memory_order_release);
-            DFTRACER_UTILS_CPU_PAUSE();
-        }
-    }
-    std::atomic<bool> stop_{false};
-    std::atomic<std::size_t> peak_;
-    dstd::Thread thread_;
-};
 
 struct Peak {
     std::size_t held;    // the most live bytes beyond the input
