@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dataframe/agg.h>        // streaming group-by state
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/batch_ops.h>  // concat_columns, take, concat
 #include <dftracer/utils/dataframe/exec/parts.h>
@@ -78,9 +79,6 @@
 
 #include <algorithm>
 #include <atomic>
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -2024,17 +2022,16 @@ class RunFlagCursor : public Cursor {
 // Two-pass per-row mask: pass 1 counts each row key while spooling the input
 // (RAM up to the budget, overflow to disk); pass 2 replays the spool in order,
 // emitting count>1 (is_duplicated) or count==1 (is_unique) as one Bool column
-// per morsel. Reads the upstream once; order-preserving; state is the count map
+// per morsel. Reads the upstream once; order-preserving; state is the counts
 // plus the spool.
 //
 // Pass 1 is DISTINCT == GROUP BY all columns: it reuses the mergeable agg IR
 // (AggOp::Count keyed by the row-key column) through the same bounded parallel
 // sink as GroupByCursor - a batch of morsels, one partial AggState per morsel
 // in parallel, merged serially - instead of a single hash map fed one row at a
-// time. Pass 2's per-row lookup against the finalized (key, count) map is
-// independent per row, so it fans out too; the output Bool column is bit-
-// packed, so each parallel task owns whole bytes (8 rows) to avoid a shared-
-// byte write race.
+// time. Pass 2 asks that state for each row's count, which is independent per
+// row, so it fans out too; the output Bool column is bit-packed, so each
+// parallel task owns whole bytes (8 rows) to avoid a shared-byte write race.
 class IsDupCursor : public Cursor {
    public:
     IsDupCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget, bool unique)
@@ -2067,18 +2064,38 @@ class IsDupCursor : public Cursor {
                 nbytes, std::int64_t{1} << 10,
                 [&](std::int64_t bb, std::int64_t be) {
                     KeyRefusal local;
+                    // Hashing a key just after it is written waits for the
+                    // write, so the keys of a byte are made before any lookup.
+                    // A long key is looked up and freed at once.
+                    constexpr std::size_t LONG_KEY = std::size_t{1} << 12;
+                    dstd::String keys[8];
                     for (std::int64_t byte = bb; byte < be; ++byte) {
                         const std::int64_t base = byte * 8;
-                        const std::int64_t lim = std::min(base + 8, n);
+                        const auto rows = static_cast<std::size_t>(
+                            std::min<std::int64_t>(8, n - base));
                         std::uint8_t v = 0;
-                        for (std::int64_t i = base; i < lim; ++i) {
-                            auto it = counts_.find(row_key(cols, i, local));
-                            const std::int64_t c =
-                                it != counts_.end() ? it->second : 0;
+                        const auto flag = [&](std::size_t r) {
+                            const std::uint64_t c =
+                                counts_->rows_of_text_key(keys[r]);
                             if (unique_ ? c == 1 : c > 1)
-                                v |=
-                                    static_cast<std::uint8_t>(1u << (i - base));
+                                v |= static_cast<std::uint8_t>(1u << r);
+                        };
+                        unsigned done = 0;
+                        for (std::size_t r = 0; r < rows; ++r) {
+                            keys[r].clear();
+                            TypeId refused = TypeId::Unknown;
+                            if (!try_row_key(
+                                    cols, base + static_cast<std::int64_t>(r),
+                                    keys[r], refused))
+                                local.set(refused);
+                            if (keys[r].size() < LONG_KEY) continue;
+                            flag(r);
+                            done |= 1u << r;
+                            // An assignment would keep the buffer.
+                            dstd::String().swap(keys[r]);
                         }
+                        for (std::size_t r = 0; r < rows; ++r)
+                            if (!(done >> r & 1u)) flag(r);
                         bits[static_cast<std::size_t>(byte)] = v;
                     }
                     if (local.refused()) {
@@ -2123,6 +2140,11 @@ class IsDupCursor : public Cursor {
             },
             [&](dstd::Vector<Morsel>& batch,
                 AggStatePtr& st) -> dstd::Result<void> {
+                if (asked) {
+                    spilled_ = true;
+                    st.reset();
+                }
+                release_hold();
                 for (auto& m : batch) {
                     auto added = spool_.add(std::move(m.columns), m.rows);
                     if (!added) return added;
@@ -2140,9 +2162,8 @@ class IsDupCursor : public Cursor {
                         gov_.spilled(spool_.memory_bytes());
                 }
                 if (asked) {
-                    auto freed = spool_.spill();
-                    if (!freed) return freed.error();
-                    gov_.spilled(agg + spool_.memory_bytes());
+                    auto freed = spill_spool();
+                    if (!freed) return freed;
                     asked = false;
                 }
                 state_bytes = agg;
@@ -2184,9 +2205,8 @@ class IsDupCursor : public Cursor {
             // The sorts hold their own copies of the rows, so the counts go
             // and the rows the spool kept in memory move to disk first.
             state.reset();
-            auto freed = spool_.spill();
+            auto freed = spill_spool();
             if (!freed) co_return freed.error();
-            gov_.spilled(spool_.memory_bytes());
             auto spooled = spool_.reader();
             if (!spooled) co_return spooled.error();
             auto keyed = dstd::make_unique<RowKeyCursor>(std::move(*spooled));
@@ -2211,26 +2231,10 @@ class IsDupCursor : public Cursor {
             counted_ = true;
             co_return dstd::Result<void>{};
         }
-        DataFrame r = agg_finalize(*state, "key");
-        const Series& kc = r.columns[0];
-        const Series& cc = r.columns[1];
-        const std::int64_t d = r.num_rows();
-        // The map is reserved before it grows. Pass 2 needs every count and
-        // reads the spool, so nothing here can spill and none is offered.
+        // Pass 2 reads every count, so none of it is offered to a request.
         if (has_cap(budget_))
-            gov_.check(spool_.memory_bytes() +
-                           static_cast<std::uint64_t>(d) * COUNT_ENTRY_BYTES,
-                       0);
-        // The aggregate's tables live on the C library and glibc keeps the
-        // pages their rehashes freed. The map comes from the cursor's pool and
-        // cannot reuse them, so give them back first.
-#if defined(__GLIBC__)
-        ::malloc_trim(0);
-#endif
-        counts_.reserve(static_cast<std::size_t>(d));
-        for (std::int64_t i = 0; i < d; ++i)
-            counts_.emplace(dstd::String(kc.string_at(i)),
-                            cc.data<std::int64_t>()[i]);
+            gov_.check(state_bytes + spool_.memory_bytes(), 0);
+        counts_ = std::move(state);
         auto replay = spool_.reader();
         if (!replay) co_return replay.error();
         pass2_ = std::move(*replay);
@@ -2238,18 +2242,21 @@ class IsDupCursor : public Cursor {
         co_return dstd::Result<void>{};
     }
 
-    // The counts never leave the cursor, so they live in its Scratch pool. A
-    // key past the short-string size keeps its bytes on the C library.
-    using Counts = dstd::PoolHashMap<dstd::String, std::int64_t>;
-    // An entry and its bucket.
-    static constexpr std::uint64_t COUNT_ENTRY_BYTES =
-        sizeof(Counts::value_type) + sizeof(Counts::bucket_type);
-
-    memory::Pool& counts_pool() const {
-        return gov_.pool() ? *gov_.pool() : memory::detail::current_pool();
+    // Under the hard cap the heap counts what the cursor holds and a spool
+    // write asks for its own room, so the reservation goes before the write.
+    void release_hold() {
+        if (memory::explicit_hard_cap() != 0) gov_.spilled(0);
     }
 
-    // Declared first, so its pool closes after the counts free.
+    // Moves the spooled rows to disk. The counts are gone by then.
+    dstd::Result<void> spill_spool() {
+        release_hold();
+        auto freed = spool_.spill();
+        if (!freed) return freed.error();
+        gov_.spilled(spool_.memory_bytes());
+        return {};
+    }
+
     Governor gov_{"is_duplicated"};
     dstd::UniquePtr<Cursor> first_, pass2_, external_;
     spill::Spool spool_;
@@ -2257,7 +2264,7 @@ class IsDupCursor : public Cursor {
     bool unique_;
     bool spilled_ = false;
     bool counted_ = false;
-    Counts counts_{Counts::allocator_type(counts_pool())};
+    AggStatePtr counts_;
 };
 
 // Two-pass one-hot encode. Pass 1 collects the distinct non-null values of

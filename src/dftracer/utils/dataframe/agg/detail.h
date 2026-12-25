@@ -2204,6 +2204,22 @@ class AggState : public dstd::HeapObject {
         }
         return -1;
     }
+    // The rows folded with `key`, one that the state did fold, when the only
+    // key column is text and has no nulls. Adds nothing, so callers may probe
+    // concurrently.
+    std::uint64_t rows_of_text_key(dstd::StringView key) const {
+        std::size_t h = 0;
+        dftracer::utils::dstd::hash_combine(
+            h, dstd::Hash<dstd::StringView>{}(key));
+        const auto it = key_buckets.find(static_cast<std::uint64_t>(h));
+        if (it == key_buckets.end()) return 0;
+        auto g = static_cast<std::size_t>(it->second);
+        // A hash with one group can only be this key, so its text, most often
+        // out of cache, is read only to tell colliding keys apart.
+        while (next_in_bucket[g] >= 0 && skey_cols.front()[g] != key)
+            g = static_cast<std::size_t>(next_in_bucket[g]);
+        return counts[g];
+    }
     std::int64_t group_of_other(const AggState& other, std::int64_t j) {
         return find_or_add_group(
             [&](std::size_t k) {

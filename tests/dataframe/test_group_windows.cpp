@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/heap_room.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
@@ -97,23 +98,6 @@ struct AlwaysWindows {
     AlwaysWindows(const AlwaysWindows&) = delete;
     AlwaysWindows& operator=(const AlwaysWindows&) = delete;
 };
-
-struct CapGuard {
-    explicit CapGuard(std::size_t cap) {
-        memory::Config capped;
-        capped.hard_cap = cap;
-        capped.budget = cap;
-        memory::configure(capped);
-    }
-    ~CapGuard() { memory::configure(memory::Config{}); }
-    CapGuard(const CapGuard&) = delete;
-    CapGuard& operator=(const CapGuard&) = delete;
-};
-
-std::size_t heap_base() {
-    memory::detail::trim(memory::detail::Mode::All);
-    return memory::detail::backed_total();
-}
 
 // A sum that two threads must not feed at once; `g_most` counts who did.
 std::atomic<int> g_active{0};

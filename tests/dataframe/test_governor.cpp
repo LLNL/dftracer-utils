@@ -625,22 +625,15 @@ coro::CoroTask<Held> held_while_streaming(LazyFrame lf, dstd::String tail) {
 
 }  // namespace
 
-TEST_CASE("unique and is_duplicated keep their tables in their own pool") {
-    for (const auto& [plan, tail] :
-         {dstd::Pair<Plan, dstd::String>{
-              [](LazyFrame lf) { return lf.unique({"k"}); }, "query/unique"},
-          dstd::Pair<Plan, dstd::String>{
-              [](LazyFrame lf) { return lf.select({"k"}).is_duplicated(); },
-              "query/is_duplicated"}}) {
-        CAPTURE(tail);
-        const LazyFrame lf = plan(LazyFrame::scan(dstd::make_shared<Hooked>(
-                                      MORSELS, ROWS, nullptr)))
-                                 .memory_budget(LAZY_BUDGET);
-        CHECK(dftu_utils_test::ok(held_while_streaming(lf, tail).get()).live >
-              0);
-        CHECK(pools_named(tail).empty());
-        CHECK_FALSE(memory::detail::Manager::get().leaked());
-    }
+TEST_CASE("unique keeps its table in its own pool") {
+    const LazyFrame lf =
+        LazyFrame::scan(dstd::make_shared<Hooked>(MORSELS, ROWS, nullptr))
+            .unique({"k"})
+            .memory_budget(LAZY_BUDGET);
+    CHECK(dftu_utils_test::ok(held_while_streaming(lf, "query/unique").get())
+              .live > 0);
+    CHECK(pools_named("query/unique").empty());
+    CHECK_FALSE(memory::detail::Manager::get().leaked());
 }
 
 TEST_CASE("is_duplicated reserves its counts on its pool while it emits") {
@@ -651,7 +644,7 @@ TEST_CASE("is_duplicated reserves its counts on its pool while it emits") {
             .select({"k"})
             .is_duplicated()
             .memory_budget(LAZY_BUDGET);
-    // One map entry is at least a key string and its count.
+    // A key takes at least its string and its count.
     const std::size_t entries =
         keys.size() * sizeof(dstd::Pair<dstd::String, std::int64_t>);
     CHECK(dftu_utils_test::ok(
