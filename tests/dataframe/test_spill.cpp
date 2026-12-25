@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/cap_guard.h>
+#include <dataframe/peak_sampler.h>
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
@@ -20,12 +23,14 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <few_files.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
+#include <small_files.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -34,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #include <utility>
 
@@ -48,6 +54,62 @@ dstd::Optional<Morsel> run(dftracer::utils::coro::CoroTask<MorselResult> t) {
 
 dstd::SharedPtr<spill::Dir> make_dir() {
     return dftu_utils_test::ok(spill::Dir::create());
+}
+
+// Reads `plan` two rows at a time. The count of its rows, or -1 when a value of
+// the first column is not the number of its row.
+coro::CoroTask<std::int64_t> count_ordered_rows(LazyFrame plan) {
+    auto stream = plan.stream(2);
+    std::int64_t rows = 0;
+    for (;;) {
+        auto part = co_await stream.next();
+        if (!part) break;
+        const DataFrame df = dftu_utils_test::ok(std::move(*part));
+        const Series column = df.columns[0].materialize();
+        for (std::int64_t i = 0; i < column.length(); ++i)
+            if (column.data<std::int64_t>()[i] != rows++) co_return -1;
+    }
+    co_return rows;
+}
+
+// count_ordered_rows of `plan` while `others` more reads of it have each given
+// one part.
+coro::CoroTask<std::int64_t> count_beside_others(LazyFrame plan, int others) {
+    dstd::Vector<coro::AsyncGenerator<dstd::Result<DataFrame>>> open;
+    for (int i = 0; i < others; ++i) {
+        open.push_back(plan.stream(2));
+        const auto part = co_await open.back().next();
+        REQUIRE(part);
+        REQUIRE(*part);
+    }
+    co_return co_await count_ordered_rows(plan);
+}
+
+std::int64_t wait_count(coro::CoroTask<std::int64_t> count) {
+    return dftu_utils_test::ok(
+        default_runtime().submit(std::move(count)).get());
+}
+
+// The rows of one run of sort_of_runs.
+constexpr std::int64_t RUN_ROWS = 1024;
+// A run holds a small morsel for every two rows, as the rows are read, so it
+// takes at most 40 bytes a row, and more than 30.
+constexpr std::int64_t MOST_RUN_BYTES = 40 * RUN_ROWS;
+
+// A sort that spills `runs` runs and whose budget holds a morsel of each when
+// it is read two rows at a time.
+LazyFrame sort_of_runs(std::int64_t runs) {
+    constexpr std::size_t RUN_BYTES = RUN_ROWS * sizeof(std::int64_t);
+    dstd::Vector<std::int64_t> values(
+        static_cast<std::size_t>(runs * RUN_ROWS));
+    for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<std::int64_t>(i * 7919 % values.size());
+    DataFrame df;
+    df.columns.push_back(Series::flat_i64(
+        values.data(), static_cast<std::int64_t>(values.size())));
+    const dstd::String names[] = {"ts"};
+    df.names = dstd::make_shared_strings(names);
+    return df.lazy().sort_by("ts").memory_budget(4 * RUN_BYTES);
 }
 
 spill::Writer open_writer(dstd::CStringView path) {
@@ -102,18 +164,62 @@ TEST_SUITE("spill") {
         const dstd::SharedPtr<spill::Dir> dir = make_dir();
         auto parts =
             dftu_utils_test::ok(spill::HashPartitions::make(*dir, PARTS));
-        const auto live = [] {
-            return dftracer::utils::memory::detail::Manager::get()
-                .root()
-                .live();
-        };
-        const std::size_t before = live();
+        const std::size_t before = dftu_utils_test::live();
         for (std::size_t p = 0; p < PARTS; ++p)
             dftu_utils_test::ok(parts.write(p, cols, ROWS));
         // Each morsel has 4 MiB.
-        CHECK(live() - before < std::size_t{16} << 20);
+        CHECK(dftu_utils_test::live() - before < std::size_t{16} << 20);
         dftu_utils_test::ok(parts.close());
         for (std::size_t p = 0; p < PARTS; ++p) CHECK(parts.rows(p) == ROWS);
+    }
+
+    TEST_CASE("an open compressed file holds no more memory than a plain one") {
+        constexpr std::int64_t ROWS = 8192;
+        constexpr int FILES = 32;
+        constexpr std::size_t SLACK = std::size_t{256} << 10;
+        // Two of eight bytes are noise, so the stored bytes of a file are more
+        // than its share of the slack.
+        dstd::Vector<std::int64_t> values;
+        for (std::uint64_t i = 1; i <= ROWS; ++i)
+            values.push_back(static_cast<std::int64_t>(
+                (i * dftracer::utils::dstd::hash::GOLDEN_RATIO) >> 48));
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::flat_i64(values.data(), ROWS));
+        struct Held {
+            std::size_t writer_bytes = 0;
+            std::size_t reader_bytes = 0;
+        };
+        const auto held = [&](dstd::CStringView mode) {
+            const dftu_utils_test::ScopedEnv env(
+                "DFTRACER_UTILS_SPILL_COMPRESS", mode);
+            const auto dir = make_dir();
+            Held held_now;
+            std::size_t before = dftu_utils_test::live();
+            dstd::Vector<spill::Writer> writers;
+            for (int f = 0; f < FILES; ++f) {
+                writers.push_back(open_writer(dir->run_path(f)));
+                dftu_utils_test::ok(writers.back().write(cols, ROWS));
+                const std::size_t stored =
+                    writers.back().max_compressed_bytes();
+                CHECK((stored > SLACK / FILES) == (mode == "on"));
+            }
+            held_now.writer_bytes = dftu_utils_test::live() - before;
+            for (spill::Writer& w : writers) dftu_utils_test::ok(w.close());
+            writers = dstd::Vector<spill::Writer>();
+            before = dftu_utils_test::live();
+            dstd::Vector<dstd::UniquePtr<spill::Reader>> readers;
+            for (int f = 0; f < FILES; ++f) {
+                readers.push_back(open_reader(dir->run_path(f)));
+                REQUIRE(run(readers.back()->next(0)).has_value());
+            }
+            held_now.reader_bytes = dftu_utils_test::live() - before;
+            return held_now;
+        };
+        held("off");  // starts the runtime
+        const Held plain = held("off");
+        const Held packed = held("on");
+        CHECK(packed.writer_bytes < plain.writer_bytes + SLACK);
+        CHECK(packed.reader_bytes < plain.reader_bytes + SLACK);
     }
 
     TEST_CASE("a string slice is zero copy and spills only its own bytes") {
@@ -483,6 +589,74 @@ TEST_SUITE("spill") {
 }
 
 TEST_SUITE("spill errors") {
+    TEST_CASE("a sort of more runs than a process may open files ends") {
+        constexpr std::int64_t RUNS = 300;
+        const LazyFrame sorted = sort_of_runs(RUNS);
+        const dftu_utils_test::FewFiles few;
+        CHECK(wait_count(count_ordered_rows(sorted)) == RUNS * RUN_ROWS);
+    }
+
+    TEST_CASE("two sorts at once share the files a process may open") {
+        // The runs of one sort fit in the 256 files, but not those of both.
+        constexpr std::int64_t RUNS = 128;
+        const LazyFrame sorted = sort_of_runs(RUNS);
+        const dftu_utils_test::FewFiles few;
+        CHECK(wait_count(count_beside_others(sorted, 1)) == RUNS * RUN_ROWS);
+    }
+
+    TEST_CASE("a sort that merges leaves files for the steps beside it") {
+        // More runs than files, so each sort merges some of them first.
+        constexpr std::int64_t RUNS = 300;
+        const LazyFrame sorted = sort_of_runs(RUNS);
+        const dftu_utils_test::FewFiles few;
+        CHECK(wait_count(count_beside_others(sorted, 3)) == RUNS * RUN_ROWS);
+    }
+
+    TEST_CASE("a sort of nearly as many runs as files leaves some free") {
+        default_runtime();
+        const dftu_utils_test::FewFiles few;
+        const std::int64_t runs = few.free_count() - 4;
+        const LazyFrame sorted = sort_of_runs(runs);
+        CHECK(wait_count(count_beside_others(sorted, 1)) == runs * RUN_ROWS);
+    }
+
+    TEST_CASE("sorts that open their runs at once share the files") {
+        constexpr std::int64_t RUNS = 200;
+        const LazyFrame sorted = sort_of_runs(RUNS);
+        const dftu_utils_test::FewFiles few;
+        auto first = default_runtime().submit(count_ordered_rows(sorted));
+        auto second = default_runtime().submit(count_ordered_rows(sorted));
+        auto third = default_runtime().submit(count_ordered_rows(sorted));
+        CHECK(wait_count(count_ordered_rows(sorted)) == RUNS * RUN_ROWS);
+        CHECK(dftu_utils_test::ok(first.get()) == RUNS * RUN_ROWS);
+        CHECK(dftu_utils_test::ok(second.get()) == RUNS * RUN_ROWS);
+        CHECK(dftu_utils_test::ok(third.get()) == RUNS * RUN_ROWS);
+    }
+
+    TEST_CASE("a sort whose runs can all be open writes none again") {
+        default_runtime();
+        const dftu_utils_test::FewFiles few;
+        const std::int64_t runs = few.free_count() - 12;
+        // Room for a run, not for two merged ones.
+        constexpr std::size_t MOST_BYTES = MOST_RUN_BYTES * 3 / 2;
+        const LazyFrame sorted = sort_of_runs(runs);
+        const dftu_utils_test::SmallFiles small(MOST_BYTES);
+        CHECK(wait_count(count_ordered_rows(sorted)) == runs * RUN_ROWS);
+    }
+
+    TEST_CASE("a sort writes again only the runs that are too many to open") {
+        const dftu_utils_test::FewFiles few;
+        // More than can be open, by a few and the files open now.
+        const std::int64_t runs = few.count() + 4;
+        // Room for a merged run of half the runs, less than a merge of all that
+        // can be open.
+        const auto most_bytes =
+            static_cast<std::size_t>(runs / 2 * MOST_RUN_BYTES);
+        const LazyFrame sorted = sort_of_runs(runs);
+        const dftu_utils_test::SmallFiles small(most_bytes);
+        CHECK(wait_count(count_ordered_rows(sorted)) == runs * RUN_ROWS);
+    }
+
     TEST_CASE("a run in a missing directory cannot be opened") {
         dftu_utils_test::expect_error(
             spill::Writer::open("/dftu_no_such_dir/run0"),
@@ -723,32 +897,60 @@ TEST_SUITE("spill errors") {
 
     TEST_CASE("a morsel size that is not in the file is an error") {
         const auto dir_owner = make_dir();
-        spill::Dir& dir = *dir_owner;
-        const dstd::Path path = dir.run_path(0);
+        const dstd::Path path = dir_owner->run_path(0);
+        // Reads a run of `sizes` and then `rest`.
+        const auto read = [&](std::int64_t stored, std::int64_t raw,
+                              dstd::StringView rest) {
+            const std::int64_t sizes[2] = {stored, raw};
+            dstd::String os(reinterpret_cast<const char*>(sizes),
+                            sizeof(sizes));
+            os.append(rest);
+            REQUIRE(dstd::fs::write_file(dstd::PathView(path), os));
+            auto reader = open_reader(path);
+            return default_runtime().submit(reader->next(0)).get();
+        };
+        constexpr std::int64_t LARGE = std::int64_t{1} << 40;
+        dftu_utils_test::expect_error(
+            read(LARGE, LARGE, "abcd"), common::ErrorCode::Parse,
+            "spill: corrupt run file (bad morsel size)");
+        dftu_utils_test::expect_error(
+            read(-5, -5, ""), common::ErrorCode::Parse,
+            "spill: corrupt run file (bad morsel size)");
+        // Zeros, as a file system gives for a lost block.
+        dftu_utils_test::expect_error(read(0, 0, dstd::String(48, '\0')),
+                                      common::ErrorCode::Parse,
+                                      "spill: truncated read");
+    }
+
+    TEST_CASE("a compressed morsel with a wrong raw size is an error") {
+        const auto dir_owner = make_dir();
+        const dstd::Path path = dir_owner->run_path(0);
+        constexpr std::int64_t ROWS = 8192;
+        const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS),
+                                              1);
+        dstd::Vector<Series> columns;
+        columns.push_back(Series::flat_i64(ones.data(), ROWS));
         {
-            dstd::String os;
-            const std::int64_t sizes[2] = {std::int64_t{1} << 40,
-                                           std::int64_t{1} << 40};
-            os.append(reinterpret_cast<const char*>(sizes), sizeof(sizes));
-            os.append("abcd", 4);
-            dstd::fs::write_file(dstd::PathView(path), os).discard();
+            const dftu_utils_test::ScopedEnv compress(
+                common::constants::SPILL_COMPRESS_ENV, "on");
+            auto writer = dftu_utils_test::ok(spill::Writer::open(path));
+            REQUIRE(writer.write(columns, ROWS));
+            REQUIRE(writer.max_compressed_bytes() > 0);
+            REQUIRE(writer.close());
         }
-        auto big = open_reader(path);
-        CHECK_FALSE(dftracer::utils::default_runtime()
-                        .submit(big->next(0))
-                        .get()
-                        .has_value());
-        {
-            dstd::String os;
-            const std::int64_t sizes[2] = {-5, -5};
-            os.append(reinterpret_cast<const char*>(sizes), sizeof(sizes));
-            dstd::fs::write_file(dstd::PathView(path), os).discard();
-        }
-        auto negative = open_reader(path);
-        CHECK_FALSE(dftracer::utils::default_runtime()
-                        .submit(negative->next(0))
-                        .get()
-                        .has_value());
+        dstd::String bytes = dftu_utils_test::ok(dstd::fs::read_file(path));
+        // More than any heap gives, so the read must see it before it asks.
+        const std::int64_t raw = std::int64_t{1} << 60;
+        std::memcpy(bytes.data() + sizeof(raw), &raw, sizeof(raw));
+        REQUIRE(dstd::fs::write_file(dstd::PathView(path), bytes));
+        // With a configured cap the reservation refuses the size first. The
+        // runtime sets that cap when it starts.
+        auto& runtime = dftracer::utils::default_runtime();
+        const DefaultCapGuard cap(memory::detail::default_hard_cap());
+        auto reader = open_reader(path);
+        dftu_utils_test::expect_error(
+            runtime.submit(reader->next(0)).get(), common::ErrorCode::Parse,
+            "spill: corrupt run file (bad compressed size)");
     }
 
     TEST_CASE("an aggregate state length past the file is an error") {

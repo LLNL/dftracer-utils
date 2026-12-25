@@ -42,6 +42,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <scoped_env.h>
+#include <small_files.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #if DFTRACER_UTILS_TEST_PROBES
@@ -1650,10 +1651,11 @@ TEST_CASE("a wider spill page fits in the room of the buffer it replaces") {
 }
 #endif
 
-TEST_CASE("a compressed spill read asks room for its stored bytes too") {
+TEST_CASE("a compressed spill read asks room for its larger step") {
     // Half of each value is noise, so zstd keeps about half the bytes. The
-    // read refuses under a pool that holds the raw room but not the stored
-    // buffer, and passes once the pool holds both.
+    // first step takes the stored bytes and the raw buffer when it grows. The
+    // columns are the second step, with the stored bytes gone. The read asks
+    // for the larger step at once, so no other query takes the room between.
     constexpr std::int64_t ROWS = 1024;
     constexpr std::size_t VALUE_BYTES = 32768;
     dstd::Vector<dstd::String> values;
@@ -1681,26 +1683,28 @@ TEST_CASE("a compressed spill read asks room for its stored bytes too") {
             return spill::Writer::open(path);
         }();
         REQUIRE(writer);
-        REQUIRE(writer->write(columns, ROWS));
+        for (int k = 0; k < 2; ++k) REQUIRE(writer->write(columns, ROWS));
         raw = writer->max_raw_bytes();
         stored = writer->max_compressed_bytes();
         REQUIRE(writer->close());
     }
     columns.clear();
     values.clear();
-    REQUIRE(stored > 0);
+    REQUIRE(stored > raw / 4);
     REQUIRE(stored < raw * 3 / 4);
-    // The rows read, or -1 on a refusal. The reader's buffers and the morsel
-    // die before their pool.
-    const auto read_under = [&](std::size_t room) -> std::int64_t {
-        auto pool = memory::detail::current_pool().child(
-            "reader", memory::PoolKind::Scratch, memory::Limits{room});
-        REQUIRE(pool);
-        auto reader = spill::Reader::open(
-            {path, dftu_utils_test::ok(dstd::fs::file_size(path))});
-        REQUIRE(reader);
-        const CapGuard cap(heap_base() + (std::size_t{512} << 20));
-        memory::detail::Scope scope{*pool};
+    auto pool = memory::detail::current_pool().child(
+        "reader", memory::PoolKind::Scratch, memory::Limits{4 * raw});
+    REQUIRE(pool);
+    const CapGuard cap(heap_base() + (std::size_t{512} << 20));
+    memory::detail::Scope scope{*pool};
+    auto reader = spill::Reader::open(
+        {path, dftu_utils_test::ok(dstd::fs::file_size(path))});
+    REQUIRE(reader);
+    // The rows of the next morsel with `left` bytes free in the pool, or -1 on
+    // a refusal, which leaves the reader in place.
+    const auto read_beside = [&](std::size_t left) -> std::int64_t {
+        const memory::Reservation held = pool->try_reserve(4 * raw - left);
+        REQUIRE(held);
         // On this thread, so the read sees the small pool.
         auto read = dftu_utils_test::run_here((*reader)->next(0));
         if (!read) {
@@ -1710,8 +1714,237 @@ TEST_CASE("a compressed spill read asks room for its stored bytes too") {
         REQUIRE(*read);
         return (**read).rows;
     };
-    CHECK(read_under(2 * raw + stored / 2) == -1);
-    CHECK(read_under(2 * raw + stored + (std::size_t{4} << 20)) == ROWS);
+    CHECK(read_beside(2 * raw - raw / 8) == -1);
+    CHECK(read_beside(2 * raw + raw / 8) == ROWS);
+    // The raw buffer is there now.
+    CHECK(read_beside(raw - raw / 8) == -1);
+    CHECK(read_beside(raw + raw / 8) == ROWS);
+}
+
+TEST_CASE("a compressed spill read asks room for its decompressor") {
+    // A pool of one MiB. What `held` leaves of it takes the raw buffer and the
+    // columns of the small morsel, but not the decompressor.
+    constexpr std::int64_t ROWS = 1024;
+    constexpr std::size_t KIB = std::size_t{1} << 10;
+    const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
+    dstd::Vector<Series> columns;
+    columns.push_back(Series::flat_i64(ones.data(), ROWS));
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    const dstd::Path path = (*dir)->run_path(0);
+    auto writer = [&] {
+        const dftu_utils_test::ScopedEnv compress(
+            common::constants::SPILL_COMPRESS_ENV, "on");
+        return spill::Writer::open(path);
+    }();
+    REQUIRE(writer);
+    REQUIRE(writer->write(columns, ROWS));
+    REQUIRE(writer->close());
+    const std::size_t raw = writer->max_raw_bytes();
+    const std::size_t work =
+        spill::decompress_bytes(writer->max_compressed_bytes());
+    REQUIRE(work > 4 * raw);
+    auto pool = memory::detail::current_pool().child(
+        "reader", memory::PoolKind::Scratch, memory::Limits{1024 * KIB});
+    REQUIRE(pool);
+    const CapGuard cap(cap_for(heap_base() + (std::size_t{64} << 20)));
+    memory::detail::Scope scope{*pool};
+    const auto read_beside = [&](std::size_t left) {
+        const memory::Reservation held = pool->try_reserve(1024 * KIB - left);
+        REQUIRE(held);
+        auto reader = spill::Reader::open({path, writer->bytes()});
+        REQUIRE(reader);
+        return dftu_utils_test::run_here((*reader)->next(0));
+    };
+    const auto refused = read_beside(3 * raw);
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().condition() == dstd::Condition::OutOfMemory);
+    const auto read = read_beside(work + 2 * raw);
+    REQUIRE(read);
+    REQUIRE(*read);
+    CHECK((**read).rows == ROWS);
+}
+
+// Sorts zeros and ones in batches of `batch_rows`, with `sort_budget` bytes for
+// the sort and `process_budget` bytes for the process.
+static void check_sort_in_budgets(Series values, std::int64_t batch_rows,
+                                  std::size_t sort_budget,
+                                  std::size_t process_budget) {
+    const std::int64_t rows = values.length();
+    DataFrame df;
+    df.columns.push_back(std::move(values));
+    const dstd::String names[] = {"ts"};
+    df.names = dstd::make_shared_strings(names);
+    const dstd::Vector<double> sums = column_sums(df);
+    const dftu_utils_test::ScopedEnv compress(
+        common::constants::SPILL_COMPRESS_ENV, "off");
+    const ConfigGuard cap(
+        CapGuard::with(heap_base() + (std::size_t{512} << 20), process_budget));
+    const DataFrame got = dftu_utils_test::ok(df.lazy()
+                                                  .sort_by("ts")
+                                                  .memory_budget(sort_budget)
+                                                  .collect(batch_rows)
+                                                  .get());
+    REQUIRE(got.num_rows() == rows);
+    CHECK(got.columns[0].is_sorted());
+    CHECK(column_sums(got) == sums);
+}
+
+static Series zeros_and_ones(std::int64_t rows) {
+    dstd::Vector<std::int64_t> values(static_cast<std::size_t>(rows));
+    for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<std::int64_t>(i % 2);
+    return Series::flat_i64(values.data(), rows);
+}
+
+TEST_CASE("a sort in little room merges its runs in smaller batches") {
+    // Three runs in a budget of 1 MiB, so two of them merge into a run first.
+    // That merge has no room for whole batches.
+    constexpr std::int64_t BATCH_ROWS = 8192;
+    check_sort_in_budgets(zeros_and_ones(3 * BATCH_ROWS), BATCH_ROWS, 32768,
+                          std::size_t{1} << 20);
+}
+
+TEST_CASE("a sort with no room to merge three runs merges two") {
+    // The sort's own budget takes six or seven runs, and the process budget
+    // refuses six and then three. A merge of one run would never end.
+    constexpr std::int64_t BATCH_ROWS = 18000;
+    constexpr std::size_t RUN_BYTES = 10 * BATCH_ROWS;
+    check_sort_in_budgets(zeros_and_ones(16 * BATCH_ROWS).cast(TypeId::Int8),
+                          BATCH_ROWS, 6 * RUN_BYTES + RUN_BYTES / 2,
+                          std::size_t{2} << 20);
+}
+
+TEST_CASE("a compressed merge of wide rows fits a budget of one MiB") {
+    // Two runs of wide rows nearly fill a budget of 1 MiB. A run frees its rows
+    // before it reads the next ones, so its decompressor asks no room beside
+    // them.
+    constexpr std::int64_t BATCH_ROWS = 256;
+    constexpr std::int64_t ROWS = 2 * BATCH_ROWS;
+    constexpr std::size_t MESSAGE_BYTES = 952;
+    dstd::Vector<std::int64_t> times(static_cast<std::size_t>(ROWS));
+    for (std::size_t i = 0; i < times.size(); ++i)
+        times[i] = static_cast<std::int64_t>((i * 7) % times.size());
+    const dstd::Vector<dstd::String> messages(times.size(),
+                                              dstd::String(MESSAGE_BYTES, 'm'));
+    DataFrame df;
+    df.columns.push_back(Series::flat_i64(times.data(), ROWS));
+    df.columns.push_back(Series::strings(messages));
+    const dstd::String names[] = {"ts", "message"};
+    df.names = dstd::make_shared_strings(names);
+    const dftu_utils_test::ScopedEnv compress(
+        common::constants::SPILL_COMPRESS_ENV, "on");
+    // A plain run passes this limit.
+    const dftu_utils_test::SmallFiles small(BATCH_ROWS * MESSAGE_BYTES / 2);
+    const ConfigGuard cap(CapGuard::with(heap_base() + (std::size_t{512} << 20),
+                                         std::size_t{1} << 20));
+    const DataFrame got = dftu_utils_test::ok(
+        df.lazy().sort_by("ts").memory_budget(32768).collect(BATCH_ROWS).get());
+    REQUIRE(got.num_rows() == ROWS);
+    CHECK(got.columns[0].is_sorted());
+    CHECK(column_sums(got) == column_sums(df));
+}
+
+TEST_CASE("a spill writer writes plain bytes when the default cap is full") {
+    // Under the default cap nothing is reserved, so the heap itself refuses the
+    // compressor. The writer keeps the encoded morsel of its first write.
+    constexpr std::int64_t ROWS = std::int64_t{1} << 22;
+    const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
+    dstd::Vector<Series> columns;
+    columns.push_back(Series::flat_i64(ones.data(), ROWS));
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    auto writer = [&] {
+        const dftu_utils_test::ScopedEnv compress(
+            common::constants::SPILL_COMPRESS_ENV, "on");
+        return spill::Writer::open((*dir)->run_path(0));
+    }();
+    REQUIRE(writer);
+    REQUIRE(writer->write(columns, ROWS));
+    REQUIRE(writer->max_compressed_bytes() > 0);
+    const std::uint64_t before = writer->bytes();
+    REQUIRE(before < writer->max_raw_bytes());
+    {
+        // Less than the work space of the compressor.
+        const DefaultCapGuard cap(heap_base() + (std::size_t{256} << 10));
+        REQUIRE(writer->write(columns, ROWS));
+    }
+    CHECK(writer->bytes() - before > writer->max_raw_bytes());
+}
+
+TEST_CASE("a compressed read goes on when the default cap is full") {
+    constexpr std::int64_t ROWS = 8192;
+    const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
+    dstd::Vector<Series> columns;
+    columns.push_back(Series::flat_i64(ones.data(), ROWS));
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    const dstd::Path path = (*dir)->run_path(0);
+    auto writer = [&] {
+        const dftu_utils_test::ScopedEnv compress(
+            common::constants::SPILL_COMPRESS_ENV, "on");
+        return spill::Writer::open(path);
+    }();
+    REQUIRE(writer);
+    for (int k = 0; k < 2; ++k) REQUIRE(writer->write(columns, ROWS));
+    REQUIRE(writer->max_compressed_bytes() > 0);
+    REQUIRE(writer->close());
+    auto reader = spill::Reader::open({path, writer->bytes()});
+    REQUIRE(reader);
+    REQUIRE(dftu_utils_test::run_here((*reader)->next(0)));
+    {
+        // The raw buffer is there. Only the room that the heap keeps back for
+        // requests it cannot refuse is left.
+        const DefaultCapGuard cap(cap_for(heap_base()));
+        const auto read = dftu_utils_test::run_here((*reader)->next(0));
+        REQUIRE(read);
+        REQUIRE(*read);
+        CHECK((**read).rows == ROWS);
+    }
+}
+
+TEST_CASE("a spill writer with no room for its compressor writes plain bytes") {
+    // The pool grants whole MiB. What `held` leaves of its one takes the
+    // encoded morsel but not the compressor and its output.
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::size_t KIB = std::size_t{1} << 10;
+    const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
+    dstd::Vector<Series> columns;
+    columns.push_back(Series::flat_i64(ones.data(), ROWS));
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    const dstd::Path path = (*dir)->run_path(0);
+    auto writer = [&] {
+        const dftu_utils_test::ScopedEnv compress(
+            common::constants::SPILL_COMPRESS_ENV, "on");
+        return spill::Writer::open(path);
+    }();
+    REQUIRE(writer);
+    {
+        auto pool = memory::detail::current_pool().child(
+            "writer", memory::PoolKind::Scratch, memory::Limits{1024 * KIB});
+        REQUIRE(pool);
+        const CapGuard cap(cap_for(heap_base() + (std::size_t{64} << 20)));
+        memory::Reservation held = pool->try_reserve(768 * KIB);
+        REQUIRE(held);
+        memory::detail::Scope scope{*pool};
+        REQUIRE(writer->write(columns, ROWS));
+        CHECK(writer->max_compressed_bytes() == 0);
+        held.release();
+        REQUIRE(writer->write(columns, ROWS));
+        CHECK(writer->max_compressed_bytes() > 0);
+        writer->drop_scratch(0);
+    }
+    REQUIRE(writer->close());
+    auto reader = spill::Reader::open({path, writer->bytes()});
+    REQUIRE(reader);
+    for (int k = 0; k < 2; ++k) {
+        auto read = dftu_utils_test::run_here((*reader)->next(0));
+        REQUIRE(read);
+        REQUIRE(*read);
+        CHECK((**read).rows == ROWS);
+        CHECK((**read).columns.front().data<std::int64_t>()[ROWS - 1] == 1);
+    }
 }
 
 TEST_CASE(

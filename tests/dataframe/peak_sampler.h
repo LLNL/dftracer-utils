@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/runtime/runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +43,17 @@ class PeakSampler {
     std::atomic<std::size_t> peak_;
     dftracer::utils::dstd::Thread thread_;
 };
+
+// The most bytes live beyond those live now while `work` runs. The runtime
+// starts first, so the first call of a process does not count it.
+template <class Work>
+std::size_t peak_of(Work&& work) {
+    dftracer::utils::default_runtime().wait_all();
+    const std::size_t before = live();
+    PeakSampler sampler;
+    work();
+    return std::max(sampler.stop(), before) - before;
+}
 
 }  // namespace dftu_utils_test
 

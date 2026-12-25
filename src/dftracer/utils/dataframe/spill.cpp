@@ -12,6 +12,7 @@
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -840,13 +841,6 @@ dstd::Result<std::size_t> read_full(const dstd::File& file, dstd::PathView path,
 
 namespace {
 
-const ZSTD_customMem TRACKED_MEM = {
-    [](void*, std::size_t size) -> void* {
-        return dftracer::utils::memory::detail::c_malloc(size);
-    },
-    [](void*, void* p) { dftracer::utils::memory::detail::c_free(p); },
-    nullptr};
-
 bool spill_compression_on(dstd::CStringView path) {
     const auto v = common::Env::get(common::constants::SPILL_COMPRESS_ENV);
     const auto is = [&](dstd::StringView a, dstd::StringView b = {},
@@ -863,6 +857,32 @@ bool spill_compression_on(dstd::CStringView path) {
 
 // A morsel smaller than this is not worth a compression call.
 constexpr std::size_t COMPRESS_MIN_BYTES = 4096;
+constexpr int COMPRESS_LEVEL = 1;
+
+// Compresses `raw` into `out` and returns the bytes there. 0 when they would
+// not be fewer or the memory is not there: the morsel then goes to disk raw.
+// A morsel is one whole frame, so an open file holds no zstd state.
+std::size_t compress(dstd::StringView raw, BufferView& out) {
+    const std::size_t bound = ZSTD_compressBound(raw.size());
+    const std::size_t state_bytes = ZSTD_estimateCCtxSize_usingCParams(
+        ZSTD_getCParams(COMPRESS_LEVEL, raw.size(), 0));
+    memory::Reservation room;
+    if (memory::explicit_hard_cap() != 0) {
+        room = memory::detail::current_pool().try_reserve(
+            dstd::bits::add_sat(bound, state_bytes));
+        if (!room) return 0;
+    }
+    BufferView state = try_new_buffer(state_bytes);
+    out = try_new_buffer(bound);
+    if (!state.block() || !out.block()) return 0;
+    // The heap counts both now.
+    room.release();
+    const std::size_t n = ZSTD_compressCCtx(
+        ZSTD_initStaticCCtx(writable(state), state_bytes), writable(out), bound,
+        raw.data(), raw.size(), COMPRESS_LEVEL);
+    return ZSTD_isError(n) || n >= raw.size() ? 0 : n;
+}
+
 // An aggregation run holds many small group states, so they are written
 // through a buffer.
 constexpr std::size_t AGG_RUN_WRITE_BUFFER_BYTES = 64 * 1024;
@@ -874,15 +894,9 @@ dstd::Span<std::uint8_t> bytes_of(T& value) {
 
 }  // namespace
 
-struct Writer::Codec {
-    ZSTD_CCtx* ctx = ZSTD_createCCtx_advanced(TRACKED_MEM);
-    dstd::String out;
-    ~Codec() { ZSTD_freeCCtx(ctx); }
-};
-struct Reader::Codec {
-    ZSTD_DCtx* ctx = ZSTD_createDCtx_advanced(TRACKED_MEM);
-    ~Codec() { ZSTD_freeDCtx(ctx); }
-};
+std::size_t decompress_bytes(std::size_t stored) {
+    return dstd::bits::add_sat(stored, ZSTD_estimateDCtxSize());
+}
 
 Writer::Writer(dstd::File file, dstd::Path path)
     : file_(std::move(file)),
@@ -893,7 +907,7 @@ dstd::Result<Writer> Writer::open(dstd::CStringView path) {
     auto file = open_run_file(path, dstd::Access::Write);
     if (!file) return file.error();
     Writer w(std::move(*file), dstd::Path(path));
-    if (spill_compression_on(path)) w.codec_ = dstd::make_unique<Codec>();
+    w.is_compressed_ = spill_compression_on(path);
     return w;
 }
 
@@ -906,7 +920,7 @@ Writer::~Writer() = default;
 dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
                                  std::int64_t rows) {
     // Under the hard cap the encoded morsel is asked first. That is a column
-    // made FLAT, the blob as it doubles and the compressed copy, and for a
+    // made FLAT, the blob and the one twice its size as it grows, and for a
     // nested column the gather of its children too. A nested column also builds
     // an 8 B index for each child value when it is made FLAT and again when its
     // children are written, the 8 B offsets of each level it writes and of
@@ -963,15 +977,13 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
     const char* payload = blob_.data();
     std::int64_t stored = static_cast<std::int64_t>(blob_.size());
     const std::int64_t raw = stored;
-    if (codec_ && !codec_->ctx)
-        codec_->ctx = ZSTD_createCCtx_advanced(TRACKED_MEM);
-    if (codec_ && codec_->ctx && blob_.size() >= COMPRESS_MIN_BYTES) {
-        codec_->out.resize(ZSTD_compressBound(blob_.size()));
-        const std::size_t n = ZSTD_compressCCtx(codec_->ctx, codec_->out.data(),
-                                                codec_->out.size(),
-                                                blob_.data(), blob_.size(), 1);
-        if (!ZSTD_isError(n) && n < blob_.size()) {
-            payload = codec_->out.data();
+    // The heap counts the blob now, so the compressor asks for its own room.
+    room.release();
+    BufferView packed;
+    if (is_compressed_ && blob_.size() >= COMPRESS_MIN_BYTES) {
+        const std::size_t n = compress(blob_, packed);
+        if (n != 0) {
+            payload = reinterpret_cast<const char*>(packed.data());
             stored = static_cast<std::int64_t>(n);
         }
     }
@@ -1098,11 +1110,6 @@ dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
 
 void Writer::drop_scratch(std::size_t most) {
     if (blob_.capacity() > most) dstd::String().swap(blob_);
-    if (codec_ && (codec_->out.capacity() > most ||
-                   ZSTD_sizeof_CCtx(codec_->ctx) > most)) {
-        dstd::String().swap(codec_->out);
-        ZSTD_freeCCtx(std::exchange(codec_->ctx, nullptr));
-    }
 }
 
 namespace {
@@ -1180,22 +1187,18 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     const auto stored = static_cast<std::size_t>(sizes[0]);
     const auto raw = static_cast<std::size_t>(sizes[1]);
     // Under the hard cap a read asks room for the buffers it grows and the
-    // columns it decodes, about one raw copy, and drops it once they exist.
+    // columns it decodes, about one raw copy, and drops it once they exist. The
+    // stored bytes and the decompressor go before the columns are made.
     memory::Reservation room;
     // A buffer too small for this morsel goes first, so its bytes are room too.
-    const auto drop_small = [](dstd::UniquePtr<char[]>& buf, std::size_t& cap,
-                               std::size_t need) {
-        if (need <= cap) return;
-        buf.reset();
-        cap = 0;
-    };
-    drop_small(raw_, raw_cap_, raw);
-    if (stored != raw) drop_small(stored_, stored_cap_, stored);
+    if (raw > raw_cap_) {
+        raw_.reset();
+        raw_cap_ = 0;
+    }
     if (memory::explicit_hard_cap() != 0) {
         std::size_t need = raw;
+        if (stored != raw) need = std::max(need, decompress_bytes(stored));
         if (raw > raw_cap_) need = dstd::bits::add_sat(need, raw);
-        if (stored != raw && stored > stored_cap_)
-            need = dstd::bits::add_sat(need, stored);
         room = memory::detail::current_pool().try_reserve(need);
         if (!room)
             co_return dstd::Unexpected(
@@ -1203,35 +1206,41 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
                                          "read a run">(
                     dstd::Condition::OutOfMemory, need));
     }
-    const auto grow = [](dstd::UniquePtr<char[]>& buf, std::size_t& cap,
-                         std::size_t need) {
-        if (need <= cap) return;
-        buf = dstd::make_unique_for_overwrite<char[]>(need);
-        cap = need;
+    const auto grow_raw = [&] {
+        if (raw <= raw_cap_) return;
+        raw_ = dstd::make_unique_for_overwrite<char[]>(raw);
+        raw_cap_ = raw;
     };
-    const auto read_payload =
-        [&](dstd::UniquePtr<char[]>& buf) -> dstd::Result<void> {
-        const auto got =
-            read_full(file_, run_.path, at,
-                      {reinterpret_cast<std::uint8_t*>(buf.get()), stored});
+    const auto read_payload = [&](void* to) -> dstd::Result<void> {
+        const auto got = read_full(file_, run_.path, at,
+                                   {static_cast<std::uint8_t*>(to), stored});
         if (!got) return dstd::Unexpected(got.error());
         if (*got != stored) return short_run_read();
         return {};
     };
     if (stored == raw) {
-        grow(raw_, raw_cap_, raw);
-        if (auto read = read_payload(raw_); !read) co_return read.error();
+        grow_raw();
+        if (auto read = read_payload(raw_.get()); !read) co_return read.error();
     } else {
-        if (!codec_) codec_ = dstd::make_unique<Codec>();
-        grow(stored_, stored_cap_, stored);
-        if (auto read = read_payload(stored_); !read) co_return read.error();
-        if (ZSTD_getFrameContentSize(stored_.get(), stored) != raw)
+        BufferView packed = new_buffer(stored);
+        if (auto read = read_payload(writable(packed)); !read)
+            co_return read.error();
+        if (ZSTD_getFrameContentSize(packed.data(), stored) != raw)
             co_return common::make_error<
                 "spill: corrupt run file (bad compressed size)">(
                 common::ErrorCode::Parse);
-        grow(raw_, raw_cap_, raw);
-        if (ZSTD_decompressDCtx(codec_->ctx, raw_.get(), raw, stored_.get(),
-                                stored) != raw)
+        grow_raw();
+        // Under the default cap nothing is reserved, and the heap can refuse
+        // the decompressor. zstd then takes it from the system.
+        const std::size_t state_bytes = ZSTD_estimateDCtxSize();
+        BufferView state = try_new_buffer(state_bytes);
+        const std::size_t got =
+            state.block()
+                ? ZSTD_decompressDCtx(
+                      ZSTD_initStaticDCtx(writable(state), state_bytes),
+                      raw_.get(), raw, packed.data(), stored)
+                : ZSTD_decompress(raw_.get(), raw, packed.data(), stored);
+        if (got != raw)
             co_return common::make_error<"spill: corrupt compressed morsel">(
                 common::ErrorCode::Parse);
     }
