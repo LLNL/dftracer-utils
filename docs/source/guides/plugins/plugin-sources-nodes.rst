@@ -247,6 +247,8 @@ It is one of two kinds:
 ``output_schema`` declares its
 columns from the input's, so the optimizer can type the plan around it.
 The optimizer may not push a filter or projection through the node.
+The input comes in the order that the step before it gives, which is source
+order for a scan, so a node can keep state from one row to the next.
 ``explain`` names it.
 
 ``LazyFrame::op(name, args)`` / ``dftu_lazyframe_op`` stacks it on a

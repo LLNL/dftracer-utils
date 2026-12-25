@@ -107,6 +107,11 @@ CursorResult make_window(dstd::UniquePtr<Cursor> in,
                          dstd::SharedPtr<const OwnedFrameOpArgs> args,
                          std::uint64_t budget);
 
+// `plan` sorted by `by`, ascending with nulls last, its rows with equal keys in
+// input order. LazyFrame::sort_by_multi sets no order for them.
+LazyFrame sort_keeping_ties(const LazyFrame& plan,
+                            dstd::Vector<dstd::String> by);
+
 /// How many window partitions went to disk since the process started, because
 /// their rows passed their share of the budget. For tests.
 std::uint64_t window_spills();

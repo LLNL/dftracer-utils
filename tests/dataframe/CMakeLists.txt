@@ -103,7 +103,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   if(bin_exec STREQUAL "test_join_spill" AND DFTRACER_UTILS_TEST_PROBES)
     set(slow_cases "a nest block by block under*" "a nest of mostly null text*"
                    "a spilled join equals the nested loop*"
-                   "one key that most rows of both sides*")
+                   "one key that most rows of both sides*"
+                   "a spilled join in order under*")
   endif()
   if(NOT bin_exec IN_LIST cap_sweeps)
     list(JOIN slow_cases "," other_than)

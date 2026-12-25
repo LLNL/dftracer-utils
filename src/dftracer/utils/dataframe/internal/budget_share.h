@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_BUDGET_SHARE_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_BUDGET_SHARE_H
 
+#include <algorithm>
 #include <cstdint>
 
 // The fractions of its memory budget a pipeline breaker gives to each of the
@@ -25,6 +26,10 @@ inline constexpr std::uint64_t SORT_RUN = 4;
 /// Each of two external sorts that run at once, the merge of one feeding the
 /// runs of the other.
 inline constexpr std::uint64_t CHAINED_SORT = 2;
+/// The share of one sort of such a chain. A budget stays one: 0 means none.
+constexpr std::uint64_t chained_sort(std::uint64_t budget) {
+    return budget == 0 ? 0 : std::max<std::uint64_t>(budget / CHAINED_SORT, 1);
+}
 /// The output morsel of an op that makes more rows than it reads (a join, an
 /// explode, an unpivot, a set of dummy columns): the result and the copy that
 /// gathers it stay within this fraction of the budget.

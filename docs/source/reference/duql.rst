@@ -2052,7 +2052,8 @@ The other sides have no such cap:
   partitions on disk, and a partition that is still over the budget splits
   again. Rows with equal keys, including a number of two types, meet in one
   partition. The row order of a spilled join is not the order of the rows,
-  and a side too large for the caps is not stored in the lookup cache.
+  unless a later stage takes rows by their place, such as a ``take``.
+  A side too large for the caps is not stored in the lookup cache.
 
 A stage that needs all its input rows at once runs on one collected frame:
 ``pivot``, ``bucket ... fill``, the partition aggregates of ``group`` and the

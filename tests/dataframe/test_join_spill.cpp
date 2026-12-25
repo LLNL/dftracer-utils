@@ -13,10 +13,13 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
+#include <dftracer/utils/dataframe/internal/node_registry.h>
 #include <dftracer/utils/dataframe/internal/reshape.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -44,6 +47,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -349,13 +353,17 @@ class UndeclaredParts : public Source {
     bool declares_last_;
 };
 
-// Gives each frame as one morsel, its row id from `ids`, or none for -1.
+// Gives each frame as one morsel, its row id from `ids`, or none for -1. A
+// scan that asks for the order gets the frames by their ids when each has one,
+// and raises `ordered`.
 class PartsWithIds : public Source {
    public:
-    PartsWithIds(dstd::Vector<DataFrame> parts, dstd::Vector<std::int64_t> ids)
+    PartsWithIds(dstd::Vector<DataFrame> parts, dstd::Vector<std::int64_t> ids,
+                 dstd::SharedPtr<std::atomic<int>> ordered = nullptr)
         : parts_(dstd::make_shared<const dstd::Vector<DataFrame>>(
               std::move(parts))),
-          ids_(std::move(ids)) {}
+          ids_(std::move(ids)),
+          ordered_(std::move(ordered)) {}
     Schema schema() const override {
         const DataFrame& f = parts_->front();
         Schema s;
@@ -367,6 +375,24 @@ class PartsWithIds : public Source {
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
         ScanResult r;
         r.cursor = dstd::make_unique<Rows>(parts_, ids_);
+        if (req.ordered && ordered_) ++*ordered_;
+        if (req.ordered && *std::min_element(ids_.begin(), ids_.end()) >= 0) {
+            dstd::Vector<std::size_t> at(ids_.size());
+            std::iota(at.begin(), at.end(), std::size_t{0});
+            std::sort(at.begin(), at.end(), [&](std::size_t a, std::size_t b) {
+                return ids_[a] < ids_[b];
+            });
+            dstd::Vector<DataFrame> parts;
+            dstd::Vector<std::int64_t> ids;
+            for (const std::size_t i : at) {
+                parts.push_back((*parts_)[i].slice(0, (*parts_)[i].num_rows()));
+                ids.push_back(ids_[i]);
+            }
+            r.cursor = dstd::make_unique<Rows>(
+                dstd::make_shared<const dstd::Vector<DataFrame>>(
+                    std::move(parts)),
+                std::move(ids));
+        }
         r.filters.assign(req.filters.size(), Pushed::No);
         return r;
     }
@@ -391,6 +417,63 @@ class PartsWithIds : public Source {
 
     dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
     dstd::Vector<std::int64_t> ids_;
+    dstd::SharedPtr<std::atomic<int>> ordered_;
+};
+
+// The rows of `f` in parts of `size` rows that arrive from the last one to the
+// first, two at a time, each with the id of its place in `f`.
+LazyFrame out_of_order(const DataFrame& f, std::int64_t size,
+                       dstd::SharedPtr<std::atomic<int>> ordered = nullptr) {
+    dstd::Vector<std::int64_t> ids;
+    for (std::int64_t at = 0; at < f.num_rows(); at += size) ids.push_back(at);
+    std::reverse(ids.begin(), ids.end());
+    for (std::size_t i = 0; i + 1 < ids.size(); i += 2)
+        std::swap(ids[i], ids[i + 1]);
+    dstd::Vector<DataFrame> parts;
+    for (const std::int64_t at : ids) parts.push_back(f.slice(at, size));
+    return LazyFrame::scan(dstd::make_shared<PartsWithIds>(
+        std::move(parts), std::move(ids), std::move(ordered)));
+}
+
+// `rows` rows of `key`, a small group `group` and the place `at` of the row.
+DataFrame placed_rows(std::int64_t rows, dstd::StringView group,
+                      dstd::StringView at,
+                      const dstd::Function<std::int64_t(std::int64_t)>& key) {
+    dstd::Vector<std::int64_t> k, g;
+    for (std::int64_t i = 0; i < rows; ++i) {
+        k.push_back(key(i));
+        g.push_back(i * 3 % 5);
+    }
+    return test_types::frame({"k", dstd::String(group), dstd::String(at)},
+                             Series::flat_i64(k.data(), rows),
+                             Series::flat_i64(g.data(), rows),
+                             row_numbers(rows, 0));
+}
+
+// The two sides of a join. Each has rows with no match, and key 3 of the right
+// side outgrows SPILLING_BUDGET alone. `by_place` gives a side as one frame,
+// else its parts arrive out of order.
+struct JoinSides {
+    static constexpr std::int64_t LEFTS = 72;
+    static constexpr std::int64_t RIGHTS = 56;
+    DataFrame left =
+        placed_rows(LEFTS, "g", "l", [](std::int64_t i) { return i * 7 % 23; });
+    DataFrame right = placed_rows(RIGHTS, "h", "r", [](std::int64_t i) {
+        return i % 2 ? 3 : i * 5 % 19 * 2;
+    });
+    dstd::SharedPtr<std::atomic<int>> left_ordered =
+        dstd::make_shared<std::atomic<int>>(0);
+    dstd::SharedPtr<std::atomic<int>> right_ordered =
+        dstd::make_shared<std::atomic<int>>(0);
+
+    LazyFrame l(bool by_place) const {
+        return by_place ? left.slice(0, LEFTS).lazy()
+                        : out_of_order(left, 12, left_ordered);
+    }
+    LazyFrame r(bool by_place) const {
+        return by_place ? right.slice(0, RIGHTS).lazy()
+                        : out_of_order(right, 8, right_ordered);
+    }
 };
 
 // `rows` keys from `from` on, and a text of `width` bytes a row.
@@ -415,6 +498,85 @@ HashJoin make_join(const DataFrame& right, JoinHow how) {
 DataFrame collected(const LazyFrame& plan, std::int64_t rows = 1000) {
     return dftu_utils_test::ok(
         default_runtime().submit(plan.collect(rows)).get());
+}
+
+constexpr std::uint64_t SPILLING_BUDGET = 512;
+
+// Checks that `plan` gives the same rows in the same order over parts that
+// arrive out of order as over the frames, with and without a budget, on one
+// thread and on eight.
+void check_by_place(
+    const JoinSides& sides,
+    const dstd::Function<LazyFrame(LazyFrame, LazyFrame)>& plan) {
+    constexpr std::uint64_t NO_BUDGET =
+        dftracer::utils::memory::NO_SPILL_BUDGET;
+    const DataFrame whole =
+        collected(plan(sides.l(true).memory_budget(NO_BUDGET), sides.r(true)));
+    const auto want = texts_of({&whole, 1});
+    REQUIRE_FALSE(want.empty());
+    for (const std::size_t threads : {1, 8}) {
+        dftracer::utils::Runtime rt(threads);
+        for (const std::uint64_t budget :
+             {NO_BUDGET, std::uint64_t{0}, SPILLING_BUDGET, std::uint64_t{1}}) {
+            CAPTURE(threads);
+            CAPTURE(budget);
+            const LazyFrame lf =
+                plan(sides.l(false).memory_budget(budget), sides.r(false));
+            const DataFrame got =
+                dftu_utils_test::ok(rt.submit(lf.collect(1000)).get());
+            CHECK(texts_of({&got, 1}) == want);
+        }
+    }
+}
+
+// A node whose answer depends on the order of its input: it drops each frame
+// that starts before a row it has seen, by the last column.
+class RisingNode final : public NodeImpl {
+   public:
+    dstd::Result<Schema> output_schema(const Schema& in,
+                                       const OpArgs&) const override {
+        return in;
+    }
+
+    dstd::Result<dstd::UniquePtr<Cursor>> open(
+        dstd::UniquePtr<Cursor> input, dstd::Span<const dstd::String>,
+        const OpArgs&, std::uint64_t,
+        dstd::SharedPtr<RunCounters>) const override {
+        return dstd::UniquePtr<Cursor>(
+            dstd::make_unique<Rising>(std::move(input)));
+    }
+
+   private:
+    class Rising final : public Cursor {
+       public:
+        explicit Rising(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
+
+        coro::CoroTask<MorselResult> next(std::int64_t rows) override {
+            for (;;) {
+                auto reading = in_->next(rows);
+                MorselResult m = co_await std::move(reading);
+                if (!m || !*m) co_return m;
+                if ((*m)->rows == 0) continue;
+                const Series at = (*m)->columns.back().materialize();
+                const std::int64_t first = at.data<std::int64_t>()[0];
+                if (first < seen_) continue;
+                seen_ = first;
+                Morsel out;
+                out.rows = (*m)->rows;
+                out.columns = std::move((*m)->columns);
+                co_return MorselResult(std::move(out));
+            }
+        }
+
+       private:
+        dstd::UniquePtr<Cursor> in_;
+        std::int64_t seen_ = -1;
+    };
+};
+
+dstd::Vector<dstd::String> join_keys(JoinHow how) {
+    return how == JoinHow::Cross ? dstd::Vector<dstd::String>{}
+                                 : dstd::Vector<dstd::String>{"k"};
 }
 
 // Integer keys that every split of a GraceJoin into at most `parts` parts
@@ -998,7 +1160,65 @@ TEST_SUITE("join spill") {
             check(large == 1 ? right.num_rows() : 32'768);
         }
     }
+
+    TEST_CASE("a spilled join in order under a tight hard cap never aborts") {
+        constexpr std::int64_t ROWS = 1'000'000;
+        constexpr std::size_t STEP = 8 * MIB;
+        constexpr int RUNS = 12;
+        const DataFrame rows = test_types::frame(
+            {"k", "v"}, row_numbers(ROWS, 0), row_numbers(ROWS, 0));
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
+            CAPTURE(static_cast<int>(how));
+            const LazyFrame plan = rows.lazy()
+                                       .memory_budget(MIB)
+                                       .join(rows.lazy(), {"k"}, how)
+                                       .select({"v"})
+                                       .head(1);
+            int fitted = 0;
+            int refused = 0;
+            for (int run = 0; run < RUNS; ++run) {
+                CAPTURE(run);
+                const AskedRoom cap(static_cast<std::size_t>(run) * STEP);
+                const auto out =
+                    default_runtime().submit(plan.collect(ROWS)).get();
+                if (out.has_value()) {
+                    ++fitted;
+                    CHECK(out->num_rows() == 1);
+                } else {
+                    ++refused;
+                    dftu_utils_test::expect_condition(
+                        out, dstd::Condition::OutOfMemory);
+                }
+            }
+            CHECK(fitted > 0);
+            CHECK(refused > 0);
+        }
+    }
 #endif
+
+    TEST_CASE("a spilled join in order shares its budget with its sort") {
+        // Each part of the right side takes most of the budget, and each left
+        // row meets 4 rows.
+        constexpr std::uint64_t BUDGET = 2 * MIB;
+        constexpr std::int64_t LEFTS = 900'000;
+        dstd::Vector<std::int64_t> keys;
+        for (std::int64_t i = 0; i < 4 * LEFTS; ++i) keys.push_back(i / 4);
+        const DataFrame right = test_types::frame(
+            {"k", "v"}, Series::flat_i64(keys.data(), 4 * LEFTS),
+            row_numbers(4 * LEFTS, 0));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(LEFTS, 0));
+        const LazyFrame plan = left.lazy()
+                                   .memory_budget(BUDGET)
+                                   .join(right.lazy(), {"k"})
+                                   .head(10);
+        const DataFrame first = right.slice(0, 10);
+        DataFrame out;
+        const std::size_t peak =
+            peak_of([&] { out = collected(plan, 1 << 14); });
+        CHECK(texts_of({&out, 1}) == texts_of({&first, 1}));
+        CAPTURE(peak);
+        CHECK(peak < 3 * BUDGET);
+    }
 
     TEST_CASE("an empty side and no matching key") {
         Rng rng{2};
@@ -1611,6 +1831,633 @@ TEST_SUITE("join spill") {
         for (const std::int64_t twice : {0, 1})
             for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer})
                 check(twice, how);
+    }
+
+    TEST_CASE("parts 3, 1, 2 of a join give first 1 and last 3") {
+        const std::int64_t rk[] = {1, 1, 2, 2, 3, 3};
+        const std::int64_t same[] = {0, 0, 0, 0, 0, 0};
+        const DataFrame right = test_types::frame(
+            {"k", "g"}, Series::flat_i64(rk, 6), Series::flat_i64(same, 6));
+        dstd::Vector<DataFrame> parts;
+        for (const std::int64_t k : {3, 1, 2})
+            parts.push_back(test_types::frame({"k"}, row_numbers(1, k)));
+        const DataFrame f =
+            collected(LazyFrame::scan(dstd::make_shared<PartsWithIds>(
+                                          std::move(parts),
+                                          dstd::Vector<std::int64_t>{2, 0, 1}))
+                          .join(right.lazy(), {"k"})
+                          .group_by("g", {GroupAgg{Agg::First, "k", "first"},
+                                          GroupAgg{Agg::Last, "k", "last"}}));
+        CHECK(rows_of(f) == dstd::Vector<dstd::String>{"0,1,3,"});
+    }
+
+    TEST_CASE("a group by after a join picks rows by their place") {
+        for (const JoinHow how :
+             {JoinHow::Inner, JoinHow::Left, JoinHow::Right, JoinHow::Outer,
+              JoinHow::Cross, JoinHow::Semi, JoinHow::Anti, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            const bool pairs = how != JoinHow::Semi && how != JoinHow::Anti &&
+                               how != JoinHow::Nest;
+            dstd::Vector<GroupAgg> aggs{
+                GroupAgg{Agg::First, "l", "first_l"},
+                GroupAgg{Agg::Last, "l", "last_l"},
+                GroupAgg{Agg::ArgMaxPos, "l", "at"},
+                GroupAgg{Agg::ArgMax, "l", "tie", 0, "g"}};
+            if (pairs)
+                for (const auto& [op, out] :
+                     {dstd::Pair<Agg, dstd::String>{Agg::First, "first_r"},
+                      dstd::Pair<Agg, dstd::String>{Agg::Last, "last_r"}})
+                    aggs.push_back(GroupAgg{op, "r", out});
+            const JoinSides sides;
+            const std::uint64_t blocks = grace_join_blocks();
+            const std::uint64_t spooled = cross_join_spooled_rows();
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return l.join(std::move(r), join_keys(how), how)
+                    .group_by("g", aggs)
+                    .sort_by("g");
+            });
+            CHECK((how == JoinHow::Cross ? cross_join_spooled_rows() > spooled
+                                         : grace_join_blocks() > blocks));
+        }
+    }
+
+    TEST_CASE("first and last alone ask a scan for its order after a join") {
+        const auto asks = [](JoinHow how, Agg op) {
+            const JoinSides sides;
+            (void)collected(sides.l(false)
+                                .join(sides.r(false), join_keys(how), how)
+                                .group_by("g", {GroupAgg{op, "l", "out"}}));
+            return dstd::Pair<int, int>{*sides.left_ordered,
+                                        *sides.right_ordered};
+        };
+        using Asked = dstd::Pair<int, int>;
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Left, JoinHow::Right,
+                                  JoinHow::Outer, JoinHow::Cross}) {
+            CAPTURE(static_cast<int>(how));
+            CHECK(asks(how, Agg::First) == Asked{1, 1});
+            CHECK(asks(how, Agg::Last) == Asked{1, 1});
+            CHECK(asks(how, Agg::Sum) == Asked{0, 0});
+        }
+        // Each left row gives at most one row, so the row ids stay right.
+        for (const JoinHow how : {JoinHow::Semi, JoinHow::Anti}) {
+            CAPTURE(static_cast<int>(how));
+            CHECK(asks(how, Agg::First) == Asked{0, 0});
+        }
+        CHECK(asks(JoinHow::Nest, Agg::First) == Asked{0, 1});
+        // The list of a row holds the right rows in order, whoever reads it.
+        CHECK(asks(JoinHow::Nest, Agg::Sum) == Asked{0, 1});
+        const JoinSides sides;
+        (void)collected(
+            sides.l(false)
+                .join(sides.r(false).select({"k"}), {"k"}, JoinHow::Lookup)
+                .head(3));
+        CHECK(*sides.left_ordered == 1);
+        // Duplicates that compare equal can still differ, such as 0.0 and -0.0.
+        CHECK(*sides.right_ordered == 1);
+        // A group-by without keys has one row, so its place says nothing.
+        const JoinSides whole;
+        (void)collected(whole.l(false)
+                            .join(whole.r(false), {"k"})
+                            .group_by(dstd::Vector<dstd::String>{},
+                                      {GroupAgg{Agg::Sum, "l", "out"}})
+                            .head(1));
+        CHECK(*whole.left_ordered == 0);
+    }
+
+    TEST_CASE("a head, a tail and a slice after a join take the same rows") {
+        for (const JoinHow how :
+             {JoinHow::Inner, JoinHow::Left, JoinHow::Right, JoinHow::Outer,
+              JoinHow::Cross, JoinHow::Semi, JoinHow::Anti}) {
+            CAPTURE(static_cast<int>(how));
+            const JoinSides sides;
+            const auto joined = [&](LazyFrame l, LazyFrame r) {
+                return l.join(std::move(r), join_keys(how), how);
+            };
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return joined(std::move(l), std::move(r)).head(7);
+            });
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return joined(std::move(l), std::move(r)).tail(7);
+            });
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return joined(std::move(l), std::move(r)).slice(3, 5);
+            });
+        }
+    }
+
+    TEST_CASE("a head reads the groups of a join in their first order") {
+        const JoinSides sides;
+        for (const std::size_t threads : {1, 8}) {
+            dftracer::utils::Runtime rt(threads);
+            const auto groups = [&](bool by_place, std::uint64_t budget) {
+                const DataFrame out = dftu_utils_test::ok(
+                    rt.submit(sides.l(by_place)
+                                  .memory_budget(budget)
+                                  .join(sides.r(by_place), {"k"})
+                                  .group_by("l", {GroupAgg{Agg::Sum, "r", "s"}})
+                                  .head(3)
+                                  .collect(1000))
+                        .get());
+                return texts_of({&out, 1});
+            };
+            const auto want =
+                groups(true, dftracer::utils::memory::NO_SPILL_BUDGET);
+            CHECK(groups(false, dftracer::utils::memory::NO_SPILL_BUDGET) ==
+                  want);
+            CHECK(groups(false, 0) == want);
+        }
+    }
+
+    TEST_CASE("a reader of groups by place gets them in their first order") {
+        const JoinSides sides;
+        using Step = LazyFrame (*)(const LazyFrame&);
+        // No group-by here spills: the groups of one that does have no order.
+        const auto check = [&](dstd::StringView what, Step step) {
+            CAPTURE(what);
+            const auto rows = [&](dftracer::utils::Runtime& rt,
+                                  LazyFrame input) {
+                const LazyFrame groups =
+                    std::move(input)
+                        .memory_budget(dftracer::utils::memory::NO_SPILL_BUDGET)
+                        .group_by("k", {GroupAgg{Agg::Sum, "l", "s"}});
+                const DataFrame out = dftu_utils_test::ok(
+                    rt.submit(step(groups).collect(1000)).get());
+                return texts_of({&out, 1});
+            };
+            for (const std::size_t threads : {1, 8}) {
+                CAPTURE(threads);
+                dftracer::utils::Runtime rt(threads);
+                const auto want = rows(rt, sides.l(true));
+                REQUIRE_FALSE(want.empty());
+                CHECK(rows(rt, sides.l(false)) == want);
+                CHECK(rows(rt, sides.l(false).drop_nulls()) == want);
+                const auto semi = [&](bool by_place) {
+                    return rows(rt,
+                                sides.l(by_place).join(sides.r(by_place), {"k"},
+                                                       JoinHow::Semi));
+                };
+                CHECK(semi(false) == semi(true));
+            }
+        };
+        check("head", [](const LazyFrame& f) { return f.head(3); });
+        check("tail", [](const LazyFrame& f) { return f.tail(3); });
+        check("slice", [](const LazyFrame& f) { return f.slice(2, 4); });
+        check("take", [](const LazyFrame& f) { return f.take({4, 0}); });
+        check("reverse", [](const LazyFrame& f) { return f.reverse(); });
+        check("row index", [](const LazyFrame& f) {
+            return f.with_row_index("i").sort_by("k");
+        });
+        check("filter and head", [](const LazyFrame& f) {
+            return f
+                .filter(dftracer::utils::dataframe::col(0) > std::int64_t{4})
+                .head(3);
+        });
+        check("first of the groups", [](const LazyFrame& f) {
+            return f
+                .with_column("p",
+                             dftracer::utils::dataframe::lit(std::int64_t{1}))
+                .group_by("p", {GroupAgg{Agg::First, "k", "first"},
+                                GroupAgg{Agg::Last, "k", "last"}});
+        });
+    }
+
+    TEST_CASE("groups folded on many threads keep their first order") {
+        constexpr std::int64_t ROWS = 60000;
+        const DataFrame rows = placed_rows(
+            ROWS, "g", "l", [](std::int64_t i) { return i * 7919 % 5003; });
+        const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::Sum, "l", "s"}};
+        const DataFrame want =
+            dftu_utils_test::ok(rows.group_by("k", aggs)).slice(0, 4000);
+        dftracer::utils::Runtime rt(8);
+        const DataFrame got = dftu_utils_test::ok(
+            rt.submit(
+                  out_of_order(rows, 512)
+                      .memory_budget(dftracer::utils::memory::NO_SPILL_BUDGET)
+                      .group_by("k", aggs)
+                      .head(4000)
+                      .collect(1000))
+                .get());
+        CHECK(texts_of({&got, 1}) == texts_of({&want, 1}));
+    }
+
+    TEST_CASE("the list of a nest join holds the right rows in order") {
+        const JoinSides sides;
+        const std::uint64_t blocks = grace_join_blocks();
+        check_by_place(sides, [](LazyFrame l, LazyFrame r) {
+            return l.join(std::move(r), {"k"}, JoinHow::Nest).sort_by("l");
+        });
+        CHECK(grace_join_blocks() > blocks);
+        // The right plan is a join that spills.
+        check_by_place(sides, [](LazyFrame l, LazyFrame r) {
+            const LazyFrame other = l.select({"k"});
+            return l.join(r.join(other, {"k"}), {"k"}, JoinHow::Nest)
+                .sort_by("l");
+        });
+    }
+
+    TEST_CASE("a node reads its input in source order") {
+        REQUIRE(register_node("test.rising", dstd::make_shared<RisingNode>()));
+        const JoinSides sides;
+        check_by_place(sides, [](LazyFrame l, LazyFrame) {
+            return l.op("test.rising", OpArgs()).sort_by("l");
+        });
+        check_by_place(sides, [](LazyFrame l, LazyFrame) {
+            return l.op("test.rising", OpArgs())
+                .group_by("g", {GroupAgg{Agg::Sum, "l", "s"}})
+                .sort_by("g");
+        });
+        CHECK(unregister_node("test.rising"));
+    }
+
+    TEST_CASE("the ops that make new rows keep the place of the old ones") {
+        const JoinSides sides;
+        check_by_place(sides, [](LazyFrame l, LazyFrame) {
+            return l.unpivot({"g"}, {"k", "l"})
+                .group_by("g", {GroupAgg{Agg::First, "value", "first"},
+                                GroupAgg{Agg::Last, "value", "last"}})
+                .sort_by("g");
+        });
+        check_by_place(sides, [](LazyFrame l, LazyFrame) {
+            return l.unpivot({"g"}, {"l"}).head(7);
+        });
+        // A slice of columns that the data names needs its whole input.
+        check_by_place(sides, [](LazyFrame l, LazyFrame) {
+            return l.memory_budget(dftracer::utils::memory::NO_SPILL_BUDGET)
+                .to_dummies("g")
+                .head(7);
+        });
+        using Step = LazyFrame (*)(const LazyFrame&);
+        for (const Step step :
+             {Step{[](const LazyFrame& f) { return f.explode("r"); }},
+              Step{[](const LazyFrame& f) { return f.unnest("r"); }}})
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return step(l.join(r.select({"k", "r"}), {"k"}, JoinHow::Nest,
+                                   "r"))
+                    .head(9);
+            });
+    }
+
+    TEST_CASE("an op whose rows have a set order asks a scan for none") {
+        using Step = LazyFrame (*)(const LazyFrame&);
+        const auto asked = [](dstd::StringView what, Step step) {
+            CAPTURE(what);
+            const JoinSides sides;
+            (void)collected(step(sides.l(false)).head(3));
+            CHECK(*sides.left_ordered == 0);
+        };
+        asked("sort", [](const LazyFrame& f) { return f.sort_by("l"); });
+        asked("topk", [](const LazyFrame& f) { return f.topk("l", 5); });
+        asked("describe", [](const LazyFrame& f) { return f.describe(); });
+        asked("null count", [](const LazyFrame& f) { return f.null_count(); });
+        asked("a pivot of sums",
+              [](const LazyFrame& f) { return f.pivot("k", "g", "l", "sum"); });
+        asked("sorted groups", [](const LazyFrame& f) {
+            return f.group_by("k", {GroupAgg{Agg::Sum, "l", "s"}}).sort_by("k");
+        });
+    }
+
+    TEST_CASE("a pivot of sums has the order of its index") {
+        const JoinSides sides;
+        check_by_place(sides, [](LazyFrame l, LazyFrame) {
+            return l.memory_budget(dftracer::utils::memory::NO_SPILL_BUDGET)
+                .pivot("k", "g", "l", "sum")
+                .head(6);
+        });
+    }
+
+    TEST_CASE(
+        "a spilled join in order keeps columns named as its row numbers") {
+        const JoinSides sides;
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
+            CAPTURE(static_cast<int>(how));
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return l
+                    .rename_columns({"l", "g"},
+                                    {"__join_right_row", "__join_left_row"})
+                    .join(r.rename_columns({"r", "h"}, {"__join_right_row",
+                                                        "__join_left_row"}),
+                          {"k"}, how)
+                    .head(9);
+            });
+        }
+    }
+
+    TEST_CASE("a spilled join keeps the stream order of parts with mixed ids") {
+        const JoinSides sides;
+        const auto left = [&] {
+            dstd::Vector<DataFrame> parts;
+            parts.push_back(sides.left.slice(0, 1));
+            parts.push_back(sides.left.slice(1, 20));
+            const LazyFrame one =
+                LazyFrame::scan(dstd::make_shared<PartsWithIds>(
+                    std::move(parts), dstd::Vector<std::int64_t>{100, -1}));
+            return one.concat(one);
+        };
+        const auto same = [&](auto plan) {
+            const auto taken = [&](std::uint64_t budget) {
+                const DataFrame out = collected(
+                    plan(left().memory_budget(budget), sides.r(true)));
+                return texts_of({&out, 1});
+            };
+            CHECK(taken(SPILLING_BUDGET) ==
+                  taken(dftracer::utils::memory::NO_SPILL_BUDGET));
+        };
+        const DataFrame ends = collected(
+            left()
+                .with_column("p",
+                             dftracer::utils::dataframe::lit(std::int64_t{1}))
+                .group_by("p", {GroupAgg{Agg::First, "l", "first"},
+                                GroupAgg{Agg::Last, "l", "last"}}));
+        CHECK(texts_of({&ends, 1}) == dstd::Vector<dstd::String>{"1|0|20|"});
+        same([](LazyFrame l, LazyFrame r) {
+            return l.join(std::move(r), {"k"}, JoinHow::Semi).head(4);
+        });
+        same([](LazyFrame l, LazyFrame r) {
+            return l.join(std::move(r), {"k"})
+                .group_by("h", {GroupAgg{Agg::First, "l", "first"},
+                                GroupAgg{Agg::Last, "l", "last"}})
+                .sort_by("h");
+        });
+    }
+
+    TEST_CASE(
+        "each op that reads rows by their number reads the source order") {
+        const JoinSides sides;
+        // Every second row.
+        const dstd::Vector<std::uint8_t> bits(JoinSides::LEFTS / 8, 0xAA);
+        using Step = LazyFrame (*)(const LazyFrame&);
+        const auto check = [&](dstd::StringView what, Step step) {
+            CAPTURE(what);
+            check_by_place(sides,
+                           [&](LazyFrame l, LazyFrame) { return step(l); });
+            // Each left row meets one right row, so the join adds none but the
+            // plan cannot know.
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return step(l.join(r.select({"k"}).unique({"k"}), {"k"},
+                                   JoinHow::Left));
+            });
+        };
+        check("take", [](const LazyFrame& f) { return f.take({5, 0, 33}); });
+        check("reverse", [](const LazyFrame& f) { return f.reverse(); });
+        check("sample", [](const LazyFrame& f) { return f.sample(7, 3); });
+        check("row index", [](const LazyFrame& f) {
+            return f.with_row_index("i").sort_by("l");
+        });
+        check("pivot",
+              [](const LazyFrame& f) { return f.pivot("g", "k", "l"); });
+        check("time window", [](const LazyFrame& f) {
+            return f.group_by_dynamic("l", 10, 10,
+                                      {GroupAgg{Agg::First, "k", "first"},
+                                       GroupAgg{Agg::Sum, "k", "sum"}});
+        });
+        // `g` holds 5 values, so each has many rows with equal times or keys.
+        using dftracer::utils::dataframe::AsofDirection;
+        check("the right row of an as-of join", [](const LazyFrame& f) {
+            return f.select({"g"}).unique({"g"}).asof(f, "g", {},
+                                                      AsofDirection::Backward);
+        });
+        check("the left rows of an as-of join", [](const LazyFrame& f) {
+            return f.asof(f.select({"g"}).unique({"g"}), "g", {},
+                          AsofDirection::Backward);
+        });
+        check("an interval join", [](const LazyFrame& f) {
+            return f
+                .filter(dftracer::utils::dataframe::col(2) < std::int64_t{20})
+                .interval(
+                    f.rename_columns({"g", "k", "l"}, {"lo", "k2", "l2"})
+                        .with_column("hi", dftracer::utils::dataframe::col(1)),
+                    "g", "lo", "hi", {});
+        });
+        // Of the first 30 keys, 7 are there twice.
+        check("a mask of the rows that are there twice",
+              [](const LazyFrame& f) {
+                  return f
+                      .filter(dftracer::utils::dataframe::col(2) <
+                              std::int64_t{30})
+                      .select({"k"})
+                      .is_duplicated();
+              });
+        check("a window with order keys", [](const LazyFrame& f) {
+            const char* order[] = {"g"};
+            dftu_window_spec number{};
+            number.func = DFTU_WINDOW_ROW_NUMBER;
+            number.out = "n";
+            dftracer::utils::dataframe::OpArgs args;
+            args.strlist(1, {}).strlist(2, {order, 1}).winlist(3, {&number, 1});
+            dstd::Vector<dstd::String> names = f.schema();
+            names.emplace_back("n");
+            return f.frame_op("dftu.frame.window", args, {}, std::move(names))
+                .sort_by("l");
+        });
+        check("the position of a pivot's largest value",
+              [](const LazyFrame& f) {
+                  return f
+                      .with_column(
+                          "p", dftracer::utils::dataframe::lit(std::int64_t{1}))
+                      .pivot("g", "p", "l", "arg_max");
+              });
+        check_by_place(sides, [&](LazyFrame l, LazyFrame) {
+            return l.filter_mask(
+                Series::flat(TypeId::Bool, bits.data(), JoinSides::LEFTS));
+        });
+    }
+
+    TEST_CASE("a step that waits for its frame gets it in source order") {
+        // The frame has to fit the budget, so only the scan is out of order.
+        const JoinSides sides;
+        const auto first_rows = [](const LazyFrame& f) {
+            return dftracer::utils::dataframe::defer_frame(
+                f, "first rows", [](DataFrame d) -> dstd::Result<DataFrame> {
+                    return d.slice(0, 5);
+                });
+        };
+        const auto keys = [&] {
+            return sides.l(true).unique({"g"}).select({"g"});
+        };
+        const auto check = [&](auto plan) {
+            const DataFrame whole = collected(plan(sides.l(true)));
+            const DataFrame got = collected(plan(sides.l(false)));
+            CHECK(whole.num_rows() == 5);
+            CHECK(texts_of({&got, 1}) == texts_of({&whole, 1}));
+        };
+        check([&](LazyFrame l) { return first_rows(l); });
+        check([&](LazyFrame l) {
+            return keys().join(first_rows(l), {"g"}).sort_by("l");
+        });
+        check([&](LazyFrame l) {
+            return keys().asof(
+                first_rows(l), "g", {},
+                dftracer::utils::dataframe::AsofDirection::Backward);
+        });
+    }
+
+    TEST_CASE("a unique before a join keeps the first rows of the source") {
+        const JoinSides sides;
+        check_by_place(sides, [](LazyFrame l, LazyFrame) {
+            return l.unique({"g"}).sort_by("g");
+        });
+        check_by_place(sides, [](LazyFrame l, LazyFrame r) {
+            return l.unique({"k"}).join(std::move(r), {"k"}).head(5);
+        });
+    }
+
+    TEST_CASE("a spilled join in order keeps a column that its suffix names") {
+        const JoinSides sides;
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer})
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return l.rename_columns({"l"}, {"__join_left"})
+                    .join(r.rename_columns({"r"}, {"__join_left"}), {"k"}, how,
+                          "_row")
+                    .head(9);
+            });
+        check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+            return l.join(std::move(r), {"k"}, JoinHow::Nest, "__join_left_row")
+                .select({"k", "l"})
+                .head(9);
+        });
+    }
+
+    TEST_CASE("the first rows of each group after a join keep their place") {
+        const JoinSides sides;
+        check_by_place(sides, [](LazyFrame l, LazyFrame r) {
+            return l.join(std::move(r), {"k"}).head_by({"g"}, 3);
+        });
+        using Grouped = dstd::Result<LazyFrame> (*)(const LazyGroupBy&);
+        for (const Grouped pick :
+             {Grouped{[](const LazyGroupBy& g) { return g.head(3); }},
+              Grouped{[](const LazyGroupBy& g) { return g.tail(3); }},
+              Grouped{[](const LazyGroupBy& g) { return g.nth(2); }},
+              Grouped{[](const LazyGroupBy& g) { return g.cumcount(); }}})
+            check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+                return dftu_utils_test::ok(
+                    pick(l.join(std::move(r), {"k"}).group_by({"g"})));
+            });
+    }
+
+    TEST_CASE("first and last read through two joins and a concat") {
+        const JoinSides sides;
+        const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::First, "l", "first_l"},
+                                          GroupAgg{Agg::Last, "l", "last_l"},
+                                          GroupAgg{Agg::First, "r", "first_r"},
+                                          GroupAgg{Agg::Last, "r", "last_r"}};
+        check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+            const LazyFrame other = r.select({"k"});
+            return l.join(std::move(r), {"k"})
+                .join(other, {"k"}, JoinHow::Left)
+                .group_by("g", aggs)
+                .sort_by("g");
+        });
+        check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+            const LazyFrame small = r.head_by({"k"}, 1);
+            return l.join(std::move(r).join(small.select({"k"}), {"k"}), {"k"})
+                .group_by("g", aggs)
+                .sort_by("g");
+        });
+        // The join is in the plan the concat reads.
+        check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+            const LazyFrame joined = l.join(std::move(r), {"k"});
+            return joined.head(1).concat(joined).group_by("g", aggs).sort_by(
+                "g");
+        });
+    }
+
+    TEST_CASE("a group by reads its rows by place through ops that keep them") {
+        const JoinSides sides;
+        const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::First, "l", "first"},
+                                          GroupAgg{Agg::Last, "l", "last"},
+                                          GroupAgg{Agg::ArgMaxPos, "l", "at"}};
+        check_by_place(sides, [&](LazyFrame l, LazyFrame) {
+            return l.drop_nulls().group_by("g", aggs).sort_by("g");
+        });
+        check_by_place(sides, [&](LazyFrame l, LazyFrame) {
+            return l.drop_nans().group_by("g", aggs).sort_by("g");
+        });
+        check_by_place(sides, [&](LazyFrame l, LazyFrame) {
+            return l.fill_null(std::int64_t{0})
+                .fill_nan(0.0)
+                .group_by("g", aggs)
+                .sort_by("g");
+        });
+        OpArgs args;
+        dftu_scalar zero{};
+        zero.kind = DFTU_SCALAR_TAG_I64;
+        args.str(1, "k")
+            .str(2, "dftu.series.add_scalar")
+            .str(3, "")
+            .scalar(4, zero)
+            .scalar(5, zero)
+            .str(6, "");
+        check_by_place(sides, [&](LazyFrame l, LazyFrame) {
+            return l.frame_op("dftu.frame.column_op", args, {}, l.schema())
+                .group_by("g", {aggs[0], aggs[1]})
+                .sort_by("g");
+        });
+        check_by_place(sides, [&](LazyFrame l, LazyFrame) {
+            return l.concat(l).group_by("g", aggs).sort_by("g");
+        });
+        const auto seen = dstd::make_shared<dataframe::detail::Tap>();
+        seen->open = [] { return dataframe::detail::TapRun{}; };
+        check_by_place(sides, [&](LazyFrame l, LazyFrame r) {
+            return dataframe::detail::tap(l.join(r, {"k"}), seen)
+                .group_by("g", {aggs[0], aggs[1]})
+                .sort_by("g");
+        });
+    }
+
+    TEST_CASE("a group state of a spilled join picks rows by their place") {
+        for (const JoinHow how : {JoinHow::Semi, JoinHow::Inner}) {
+            CAPTURE(static_cast<int>(how));
+            const JoinSides sides;
+            const auto state_of = [&](bool by_place, std::uint64_t budget) {
+                const auto state = dftu_utils_test::ok(
+                    default_runtime()
+                        .submit(sides.l(by_place)
+                                    .memory_budget(budget)
+                                    .join(sides.r(by_place), {"k"}, how)
+                                    .collect_group_state(
+                                        {"g"},
+                                        {GroupAgg{Agg::First, "l", "first"},
+                                         GroupAgg{Agg::Last, "l", "last"}},
+                                        {}, {}, 1000))
+                        .get());
+                return rows_of(agg_finalize(*state, "g"));
+            };
+            const std::uint64_t blocks = grace_join_blocks();
+            CHECK(state_of(false, SPILLING_BUDGET) ==
+                  state_of(true, dftracer::utils::memory::NO_SPILL_BUDGET));
+            CHECK(grace_join_blocks() > blocks);
+        }
+    }
+
+    TEST_CASE("a spilled join with undeclared columns keeps its place too") {
+        // Key 3 of the right side outgrows the budget alone.
+        dstd::Vector<std::int64_t> keys;
+        for (std::int64_t i = 0; i < 12; ++i) keys.push_back(i % 2 ? 3 : i);
+        dstd::Vector<DataFrame> parts;
+        for (int p = 0; p < 6; ++p)
+            parts.push_back(test_types::frame({"k", p % 2 ? "y" : "x"},
+                                              Series::flat_i64(keys.data(), 12),
+                                              row_numbers(12, 100 * p)));
+        const LazyFrame right = LazyFrame::scan(
+            dstd::make_shared<UndeclaredParts>(std::move(parts)));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(15, 0));
+        for (const JoinHow how :
+             {JoinHow::Inner, JoinHow::Left, JoinHow::Outer}) {
+            CAPTURE(static_cast<int>(how));
+            const auto part = [&](std::uint64_t budget) {
+                return collected(left.lazy()
+                                     .memory_budget(budget)
+                                     .join(right, {"k"}, how)
+                                     .slice(5, 40));
+            };
+            const std::uint64_t blocks = grace_join_blocks();
+            const DataFrame got = part(SPILLING_BUDGET);
+            CHECK(grace_join_blocks() > blocks);
+            const DataFrame want =
+                part(dftracer::utils::memory::NO_SPILL_BUDGET);
+            CHECK(got.names == want.names);
+            CHECK(texts_of({&got, 1}) == texts_of({&want, 1}));
+        }
     }
 
     TEST_CASE("the left rows of a chunk are sized once") {

@@ -1045,7 +1045,7 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
         std::int64_t batch_rows = 0;
         for (const Morsel& m : batch) {
             row_base.push_back(m.numbered ? m.row_id() : rows_seen);
-            rows_seen += m.rows;
+            rows_seen = std::max(rows_seen, row_base.back() + m.rows);
             batch_rows += m.rows;
         }
         // Under the hard cap even one morsel folds into a fresh partial, so

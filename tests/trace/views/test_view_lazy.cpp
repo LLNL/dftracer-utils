@@ -1486,6 +1486,124 @@ TEST_SUITE("View - computed columns over a trace scan") {
             }
         }
     }
+
+    TEST_CASE("first and last after a join over a multi-member scan") {
+        TestEnvironment env(10);
+        constexpr std::int64_t EVENTS = 6000;
+        const dstd::Path gz =
+            create_multimember_trace(env, static_cast<int>(EVENTS), 2048);
+        // Every event meets two rows of the right side.
+        const dstd::Vector<dstd::String> names{"read", "read"};
+        const std::int64_t marks[] = {1, 2};
+        dataframe::DataFrame right;
+        right.names.emplace_back("name");
+        right.names.emplace_back("mark");
+        right.columns.push_back(dataframe::Series::strings(names));
+        right.columns.push_back(dataframe::Series::flat_i64(marks, 2));
+        const dataframe::LazyFrame picked =
+            View::from_file(gz, determine_index_path(gz))
+                .select({"name", "ts"})
+                .lazy()
+                .join(right.lazy(), {"name"})
+                .group_by("name", {{dataframe::Agg::First, "ts", "f"},
+                                   {dataframe::Agg::Last, "ts", "l"},
+                                   {dataframe::Agg::First, "mark", "fm"},
+                                   {dataframe::Agg::Last, "mark", "lm"},
+                                   {dataframe::Agg::Count, "", "n"}});
+        using Cells = dstd::Vector<dstd::String>;
+        for (const std::size_t workers : {1, 8}) {
+            CAPTURE(workers);
+            dftracer::utils::Runtime rt(workers);
+            for (int round = 0; round < 10; ++round) {
+                CAPTURE(round);
+                const dataframe::DataFrame out =
+                    dftu_utils_test::ok(rt.submit(picked.collect()).get());
+                CHECK(cells(out, "f") == Cells{"1000"});
+                CHECK(cells(out, "l") ==
+                      Cells{dstd::to_string(1000 + (EVENTS - 1) * 100)});
+                CHECK(cells(out, "fm") == Cells{"1"});
+                CHECK(cells(out, "lm") == Cells{"2"});
+                CHECK(cells(out, "n") == Cells{dstd::to_string(2 * EVENTS)});
+            }
+        }
+    }
+
+    TEST_CASE("a head over the groups of a scan reads their first order") {
+        TestEnvironment env(10);
+        const dstd::Path gz = create_multimember_trace(env, 6000, 2048);
+        const auto groups = [&] {
+            return View::from_file(gz, determine_index_path(gz))
+                .select({"name", "ts", "dur"})
+                .lazy()
+                .group_by("ts", {{dataframe::Agg::Sum, "dur", "s"}});
+        };
+        using Cells = dstd::Vector<dstd::String>;
+        // The trace takes a group-by whose groups nobody reads by their place.
+        const auto takes = [](const dataframe::LazyFrame& lf) {
+            return dataframe::detail::optimize_plan(lf).explain().find(
+                       "group_by") == dstd::String::npos;
+        };
+        CHECK(takes(groups()));
+        CHECK(takes(groups().sort_by("ts").head(3)));
+        CHECK_FALSE(takes(groups().head(3)));
+        // Here the trace takes the added column with the group-by.
+        const auto twice = [&] {
+            return View::from_file(gz, determine_index_path(gz))
+                .select({"ts", "dur"})
+                .lazy()
+                .with_column("d", dataframe::col(1) + dataframe::col(1))
+                .group_by("ts", {{dataframe::Agg::Sum, "d", "s"}});
+        };
+        CHECK(takes(twice()));
+        CHECK_FALSE(takes(twice().head(3)));
+        CHECK_FALSE(takes(
+            groups().filter(dataframe::col(1) > std::int64_t{0}).head(3)));
+        // A step that waits for its input reads the same groups when analyzed.
+        const dataframe::LazyFrame stepped = dataframe::defer_frame(
+            groups(), "keep",
+            [](dataframe::DataFrame f)
+                -> dftracer::utils::dstd::Result<dataframe::DataFrame> {
+                return f;
+            },
+            {"ts", "s"});
+        {
+            dftracer::utils::Runtime rt(1);
+            const dstd::String report =
+                dftu_utils_test::ok(rt.submit(stepped.explain_analyze()).get());
+            CHECK(report.find("group_by") != dstd::String::npos);
+        }
+        const std::uint64_t none = 1;
+        dataframe::DataFrame no_match;
+        no_match.names.emplace_back("ts");
+        no_match.columns.push_back(
+            dataframe::Series::flat(dataframe::TypeId::Uint64, &none, 1));
+        for (const std::size_t workers : {1, 8}) {
+            CAPTURE(workers);
+            dftracer::utils::Runtime rt(workers);
+            for (int round = 0; round < 10; ++round) {
+                CAPTURE(round);
+                const auto head = [&](const dataframe::LazyFrame& lf) {
+                    return cells(
+                        dftu_utils_test::ok(rt.submit(lf.collect()).get()),
+                        "ts");
+                };
+                CHECK(head(groups().head(3)) == Cells{"1000", "1100", "1200"});
+                // The groups are the right side of a join.
+                CHECK(
+                    head(no_match.lazy()
+                             .join(groups(), {"ts"}, dataframe::JoinHow::Right)
+                             .head(3)) == Cells{"1000", "1100", "1200"});
+                // The trace does not take a group-by after a drop of nulls.
+                CHECK(head(View::from_file(gz, determine_index_path(gz))
+                               .select({"name", "ts", "dur"})
+                               .lazy()
+                               .drop_nulls()
+                               .group_by("ts",
+                                         {{dataframe::Agg::Sum, "dur", "s"}})
+                               .head(3)) == Cells{"1000", "1100", "1200"});
+            }
+        }
+    }
 }
 
 TEST_SUITE("View - aggregations over a nullable arg") {
