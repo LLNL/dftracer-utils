@@ -806,6 +806,7 @@ coro::AsyncGenerator<dstd::Result<JsonLine>> TraceReader::read_json(
                                 readable = false;
                                 break;
                             }
+                            internal::hide_arg(fields, *query, key);
                             for (auto nf : nested.value_unsafe()) {
                                 if (nf.error()) {
                                     readable = false;
@@ -905,6 +906,7 @@ coro::AsyncGenerator<dstd::Result<JsonLine>> TraceReader::read_json(
                     }
                     const auto type = type_r.value_unsafe();
                     if (type == simdjson::ondemand::json_type::object) {
+                        internal::hide_arg(fields, *query, key);
                         nested_keys.emplace_back(key);
                     } else if (!internal::store_referenced(fields, *query, key,
                                                            val, type)) {

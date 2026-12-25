@@ -89,11 +89,12 @@ TEST_SUITE("FoldShapes") {
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"io.off\"=d1.5 "
              "\"io.len.0\"=i1 \"io.len.1.k\"=s\"v\" \"cqe.raw_ns\"=i7 "
-             "\"size\"=i4096 \"tags.0.name\"=s\"a\" \"tags.1.name\"=s\"b\" "
-             "\"l.1\"=i2 \"a.b.c\"=i5} top{\"type\"=i3 \"id\"=i5} sp{}"},
+             "\"size\"=i4096 \"tags.0.name\"=s\"a\" \"tags.1.name\"=s\"b\"} "
+             "top{\"type\"=i3 \"l.1\"=i2 \"a.b.c\"=i5 \"id\"=i5} "
+             "sp{\"a.b\":6t}"},
             {CAPTURE_LINES[2],
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- "
-             "args{\"a\"=i1} top{\"type\"=s\"t\"} sp{}"},
+             "args{\"a\"=i1} top{\"type\"=s\"t\" \"id.x\"=i1} sp{\"id\":6t}"},
             {CAPTURE_LINES[3],
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"hosts.0\"=s\"h0\" \"hosts.1\"=s\"h1\" \"k.q\"=i2} top{} "
@@ -102,8 +103,7 @@ TEST_SUITE("FoldShapes") {
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"big\"=s\"123456789012345678901234567890\" "
              "\"u\"=u18446744073709551615 \"s\"=s\"a\\\"b\" \"d\"=d2.5 "
-             "\"t\"=i1 "
-             "\"x\"=d1e+05} top{} sp{\"t\":2}"},
+             "\"t\"=i1} top{\"x\"=d1e+05} sp{\"t\":2}"},
         };
         const dstd::Vector<String> names{"io.off",     "type", "l[1]", "a.b",
                                          "cqe.raw_ns", "id",   "x"};

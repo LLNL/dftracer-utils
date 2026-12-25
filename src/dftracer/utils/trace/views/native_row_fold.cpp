@@ -97,6 +97,8 @@ bool is_derived_agg_field(dstd::StringView sel, dstd::StringView& name) {
 constexpr dstd::StringView WINDOW_PREFIX = "__win:";
 constexpr dstd::StringView CLIP_PREFIX = "__clip:";
 constexpr dstd::StringView LIST_PREFIX = "__list:";
+constexpr dstd::StringView OWN_PREFIX = "__own:";
+constexpr dstd::StringView MEMBER_PREFIX = "__own_in:";
 
 // "__list:<spec>:<path>", as list_token writes it.
 bool parse_list_sel(dstd::StringView sel, dstd::StringView& spec,
@@ -318,6 +320,8 @@ dstd::Optional<dstd::String> array_text(
         return dstd::nullopt;
     }
     if (src.has(path)) return dstd::nullopt;
+    for (const FoldEvent::Side side : src.sides(path))
+        if (src.is_object(path, side)) return dstd::nullopt;
     // The caller parses the text, so it needs no canonical form.
     dstd::Optional<dstd::String> text = container_text(ev, intern, path);
     if (!text || text->front() != '[') return dstd::nullopt;
@@ -392,13 +396,6 @@ dataframe::Series list_column(EventRows evs,
         dataframe::Series::list(offsets, std::move(values));
     if (null_row) return list.take(rows);
     return list;
-}
-
-// The value of arg `keyid` on `ev`, or nullptr if the event lacks it.
-const FoldEvent::ArgValue* find_arg(const FoldEvent& ev, std::uint32_t keyid) {
-    for (const auto& [k, v] : ev.args)
-        if (k == keyid) return &v;
-    return nullptr;
 }
 
 dataframe::Series u64_column(EventRows evs, std::uint64_t FoldEvent::* field,
@@ -739,20 +736,31 @@ dataframe::Series typed_arg_column(
     return dataframe::Series::nulls(dataframe::TypeId::Int64, n);
 }
 
-// Build one arg column, typed as ArgType says; a row lacking the key is null.
-// A nested/extra field is captured under its full name and a flat arg under
-// its bare key, so `keyid` (full) is tried first and `keyid_alt` (bare) as a
-// fallback, matching PodSource::find_arg; pass NO_ID for no fallback.
+// The value of the member `id` of the bare `object`: that of the root object
+// when the root holds `object` in any form, else the arg's.
+const FoldEvent::ArgValue* find_member(const FoldEvent& ev,
+                                       std::uint32_t object, std::uint32_t id) {
+    const auto* form = find_special(ev, object, FoldEvent::Side::Root);
+    if (form && *form == FoldEvent::Special::JsonObject)
+        return find_value(ev.top_fields, id);
+    if (form || find_value(ev.top_fields, object)) return nullptr;
+    return find_field(ev, dftracer::utils::dstd::StringIntern::NO_ID, id);
+}
+
+// Build one field's column, typed as ArgType says; a row lacking the key is
+// null. The keys are those of find_field: equal for a field that is no arg.
+// With `object`, the values are those of find_member.
 dataframe::Series arg_column(
-    EventRows evs, std::uint32_t keyid, std::uint32_t keyid_alt,
-    const dftracer::utils::dstd::StringIntern& intern) {
+    EventRows evs, std::uint32_t full, std::uint32_t bare,
+    const dftracer::utils::dstd::StringIntern& intern,
+    std::uint32_t object = dftracer::utils::dstd::StringIntern::NO_ID) {
+    const bool is_member = object != dftracer::utils::dstd::StringIntern::NO_ID;
     dstd::Vector<const FoldEvent::ArgValue*> vals;
     vals.reserve(evs.size());
     ArgType type;
     for (const auto& ev : evs) {
-        const auto* v = find_arg(ev, keyid);
-        if (!v && keyid_alt != dftracer::utils::dstd::StringIntern::NO_ID)
-            v = find_arg(ev, keyid_alt);
+        const auto* v = is_member ? find_member(ev, object, bare)
+                                  : find_field(ev, full, bare);
         if (v) type.see(*v);
         vals.push_back(v);
     }
@@ -763,7 +771,7 @@ dataframe::Series arg_column(
 
 // Every arg column of the empty select, named "args.<key>" in sorted key order,
 // in two passes over the events rather than one pass per column. Each column is
-// typed and filled exactly as arg_column(evs, key, NO_ID) would.
+// typed and filled as arg_column would for the arg.
 void append_all_arg_columns(EventRows evs,
                             const dftracer::utils::dstd::StringIntern& intern,
                             dataframe::DataFrame& out,
@@ -904,8 +912,8 @@ bool append_json_key(const PodSource& src, dstd::String& out,
 }
 
 // A group-key string column (see AGG_KEY_ARG_PREFIX): null where the event
-// lacks the value or holds JSON null, so a missing key never merges with "".
-// A `json` key column holds canonical JSON text.
+// lacks the value or holds JSON null, `{}` or `[]`, so a missing key never
+// merges with "". A `json` key column holds canonical JSON text.
 dataframe::Series group_key_str_column(
     EventRows evs, const dftracer::utils::dstd::StringIntern& intern,
     dstd::StringView field, bool arg_only, bool json) {
@@ -922,18 +930,8 @@ dataframe::Series group_key_str_column(
             present.push_back(has);
             continue;
         }
-        bool has = arg_only ? src.append_arg(*data, field)
-                            : src.append_value(*data, field);
-        if (!has)
-            if (const auto* sp = src.special(field)) {
-                if (*sp == FoldEvent::Special::EmptyArray) {
-                    *data += "[]";
-                    has = true;
-                } else if (*sp == FoldEvent::Special::EmptyObject) {
-                    *data += "{}";
-                    has = true;
-                }
-            }
+        const bool has = arg_only ? src.append_arg(*data, field)
+                                  : src.append_value(*data, field);
         ends.push_back(data->size());
         present.push_back(has);
     }
@@ -970,9 +968,10 @@ dataframe::Series num_arg_column(
     EventRows evs, dstd::StringView name,
     const dftracer::utils::dstd::StringIntern& intern) {
     const bool is_size = name == "size";
-    const std::uint32_t keyid =
-        const_cast<dftracer::utils::dstd::StringIntern&>(intern).get_or_insert(
-            name);
+    auto& ids = const_cast<dftracer::utils::dstd::StringIntern&>(intern);
+    const std::uint32_t id_bare = ids.get_or_insert(name);
+    // The name is an arg's, never the root's.
+    const std::uint32_t id_full = dstd::StringIntern::NO_ID;
     return nullable_column<double>(
         evs, dataframe::TypeId::Float64, [&](const FoldEvent& ev) {
             dstd::Optional<double> num;
@@ -981,7 +980,7 @@ dataframe::Series num_arg_column(
                 num = derived_size_t(src);
             }
             if (!num) {
-                if (const auto* v = find_arg(ev, keyid)) {
+                if (const auto* v = find_field(ev, id_full, id_bare)) {
                     if (!std::holds_alternative<std::uint32_t>(*v))
                         num = arg_double(*v);
                 }
@@ -1097,7 +1096,34 @@ dstd::StringView select_source_field(dstd::StringView sel) {
     return sel;
 }
 
+dstd::String own_token(dstd::StringView field) {
+    dstd::String out(OWN_PREFIX);
+    out += field;
+    return out;
+}
+
+dstd::String member_token(dstd::StringView object, dstd::StringView path) {
+    return dstd::fmt<"{}{}:{}">(MEMBER_PREFIX, object.size(), path);
+}
+
+bool is_own_token(dstd::StringView sel) {
+    return sel.starts_with(OWN_PREFIX) || sel.starts_with(MEMBER_PREFIX);
+}
+
+dstd::StringView member_object(dstd::StringView sel) {
+    std::size_t size = 0;
+    if (!sel.starts_with(MEMBER_PREFIX)) return {};
+    for (const char c : sel.substr(MEMBER_PREFIX.size())) {
+        if (c == ':') break;
+        size = size * 10 + static_cast<std::size_t>(c - '0');
+    }
+    return window_inner(sel).substr(0, size);
+}
+
 dstd::StringView window_inner(dstd::StringView sel) {
+    if (sel.starts_with(OWN_PREFIX)) return sel.substr(OWN_PREFIX.size());
+    if (sel.starts_with(MEMBER_PREFIX))
+        return sel.substr(sel.find(':', MEMBER_PREFIX.size()) + 1);
     WindowSel w;
     return parse_window_sel(sel, WINDOW_PREFIX, w) ? w.rest : sel;
 }
@@ -1120,7 +1146,10 @@ dstd::Vector<dstd::String> row_fold_extra_captures(
         out.emplace_back(f);
     };
     for (const dstd::String& token : select) {
-        const dstd::StringView sel = window_inner(token);
+        // The whole object of a member, so an event says that it holds it.
+        const dstd::StringView object = member_object(token);
+        const dstd::StringView sel =
+            object.empty() ? window_inner(token) : object;
         if (is_clip_token(sel)) continue;
         dstd::StringView f = sel;
         dstd::StringView list_spec;
@@ -1188,6 +1217,10 @@ dstd::String canonical_row_column_name(dstd::StringView sel, bool by_path) {
         return dstd::String(sel);
     dstd::StringView spec;
     dstd::StringView path;
+    if (is_own_token(sel))
+        return parse_list_sel(window_inner(sel), spec, path)
+                   ? own_token(path)
+                   : dstd::String(sel);
     if (parse_list_sel(sel, spec, path))
         return canonical_row_column_name(path, by_path);
     if (by_path && !is_path_token(sel)) return dstd::String(sel);
@@ -1253,6 +1286,13 @@ dataframe::Series select_column(
                          dataframe::Series::nulls(col.type(), col.length()));
     }
     if (parse_window_sel(sel, CLIP_PREFIX, win)) return clip_column(evs, win);
+    if (const dstd::StringView object = member_object(sel); !object.empty()) {
+        auto& mut = const_cast<dftracer::utils::dstd::StringIntern&>(intern);
+        const std::uint32_t id = mut.get_or_insert(flat_key(window_inner(sel)));
+        return arg_column(evs, id, id, intern,
+                          mut.get_or_insert(flat_key(object)));
+    }
+    if (is_own_token(sel)) sel = window_inner(sel);
     dstd::StringView list_spec;
     dstd::StringView list_path;
     if (parse_list_sel(sel, list_spec, list_path))
@@ -1290,12 +1330,11 @@ dataframe::Series select_column(
                is_hash_field(key)) {
         return hash_column(evs, key, intern);
     } else {
-        // A nested/extra field (args.n.v) is captured under its full
-        // name, a flat arg under its bare key; try the full name first,
-        // then the stripped key, matching PodSource::find_arg.
         auto& mut = const_cast<dftracer::utils::dstd::StringIntern&>(intern);
-        const std::uint32_t id_full = mut.get_or_insert(flat_key(sel));
-        const std::uint32_t id_bare = mut.get_or_insert(flat_key(key));
+        const dstd::String full = flat_key(sel);
+        const std::uint32_t id_full = mut.get_or_insert(full);
+        const std::uint32_t id_bare =
+            mut.get_or_insert(common::strip_args_prefix(full));
         return arg_column(evs, id_full, id_bare, intern);
     }
 }
@@ -1310,11 +1349,11 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path) {
     dstd::StringView list_path;
     if (parse_window_sel(sel, WINDOW_PREFIX, win) ||
         parse_window_sel(sel, CLIP_PREFIX, win) ||
-        parse_list_sel(sel, list_spec, list_path))
+        parse_list_sel(sel, list_spec, list_path) || is_own_token(sel))
         return out;
     if (by_path && !is_path_token(sel)) {
         out.kind = Kind::Arg;
-        out.arg_full = flat_key(sel);
+        out.arg_full = out.arg_bare = flat_key(sel);
         return out;
     }
     dstd::StringView f;
@@ -1341,7 +1380,7 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path) {
     }
     out.kind = Kind::Arg;
     out.arg_full = flat_key(sel);
-    out.arg_bare = flat_key(key);
+    out.arg_bare = common::strip_args_prefix(out.arg_full);
     return out;
 }
 

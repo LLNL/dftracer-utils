@@ -1677,3 +1677,51 @@ def test_first_query_keeps_the_column_order_of_later_ones(tmp_path, query):
     second = viewer.duql(query).collect()
     assert first.columns == second.columns
     assert first.columns.index("args.zz") < first.columns.index("x" if "derive" in query else "r")
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_a_root_value_and_an_arg_of_one_name_read_apart(tmp_path, indexed):
+    base = {"ph": 1, "name": "r", "cat": "c", "pid": 1, "tid": 1, "dur": 5}
+    events = [
+        {**base, "ts": 1, "args": {"z": 1}},
+        {**base, "ts": 10, "b": 5, "id": 9, "args": {"b": 1, "id": 3}},
+        {**base, "ts": 20, "args": {"b": 2}},
+    ]
+    path = tmp_path / "t.pfw.gz"
+    with gzip.open(path, "wt") as f:
+        f.write("".join(json.dumps(e) + "\n" for e in events))
+    if indexed:
+        dftu_utils.index.Indexer(str(tmp_path)).ensure()
+    viewer = TraceViewer(str(path))
+
+    def cells(plan):
+        return list(plan.collect().to_dict().values())
+
+    # A leading `where` reads the record, so it may name both.
+    assert cells(viewer.duql("where b == 5 and args.b == 1 | select ts")) == [[10]]
+    assert viewer.duql("where b == 1 or args.b == 5").collect().num_rows == 0
+    assert cells(viewer.duql("where args.id == 3 | select id")) == [[9]]
+    assert cells(viewer.duql("derive y = 1 | where args.b == 1 | select ts")) == [[10]]
+    both = [viewer.duql(f"derive x = {name} | select x") for name in ("b", "args.b")]
+    assert [f["x"].to_list() for f in dftu_utils.collect_all(both)] == [[None, 5, 2], [None, 1, 2]]
+    joined = viewer.select("ts", "b").join(viewer.select("ts", "args.b"), on="ts").sort_by("ts")
+    assert cells(joined) == [[1, 10, 20], [None, 5, 2], [None, 1, 2]]
+    # A plan that keeps every column keeps the arg under its own name.
+    kept = viewer.duql("derive x = b, y = id").collect().to_dict()
+    assert [kept[n] for n in ("x", "y")] == [[None, 5, 2], [None, 9, None]]
+    assert [kept[n] for n in ("args.b", "args.id")] == [[None, 1, 2], [None, 3, None]]
+    fields = {"name", "cat", "pid", "tid", "ts", "dur", "ph"}
+    assert {n for n in kept if not n.startswith("args.")} <= fields | {"x", "y"}
+    # A later stage reads each name and adds no column of its own.
+    picked = viewer.duql("derive y = args.b | distinct | select ts, b | sort ts")
+    assert cells(picked) == [[1, 10, 20], [None, 5, 2]]
+    side = 'let t = where ts == 10 | select ts, b = "tag"; '
+    rows = viewer.duql(side + "derive x = b, y = args.b | union t | derive z = b").collect()
+    assert rows["z"].to_list() == [None, None, None, "tag"]
+    assert rows["args.b"].to_list() == [None, 1, 2, None]
+    assert "c" not in viewer.duql("derive x = b, y = args.b | rename c = b").collect().columns
+    # A file that such a plan writes keeps the arg too.
+    out = tmp_path / "out.pfw.gz"
+    viewer.duql(f'derive x = b, y = id | sink table "{out}"').collect()
+    written = TraceViewer(str(out)).collect().to_dict()
+    assert {n: written[n] for n in sorted(written)} == {n: kept[n] for n in sorted(kept)}

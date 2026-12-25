@@ -338,6 +338,42 @@ struct DftTrace {
         return TraceReader({.file_path = gz_file, .index_dir = index_dir});
     }
 };
+struct KeptCase {
+    dstd::StringView query;
+    // The places of the records that the query keeps.
+    dstd::StringView want;
+};
+
+// Checks what both readers keep of one record per body, without an index and
+// with one.
+void check_kept(dstd::Span<const dstd::StringView> bodies,
+                dstd::Span<const KeptCase> cases) {
+    dstd::Vector<dstd::String> records;
+    for (const dstd::StringView body : bodies)
+        records.push_back(
+            dstd::fmt<R"({}"ph":1,"name":"r","cat":"c","pid":1,"tid":1,)"
+                      R"("ts":{},"dur":5,{}})">("{", records.size(), body));
+    for (const bool is_indexed : {false, true}) {
+        TraceReader reader(
+            {.file_path = gzip_lines("two_names", records, is_indexed)});
+        CHECK(reader.has_index() == is_indexed);
+        for (const auto& c : cases) {
+            INFO("query: ", dstd::String(c.query));
+            ReadConfig rc;
+            rc.query = c.query;
+            dstd::String events, lines;
+            for (const auto& ev :
+                 read_through<&TraceReader::read_json, collect_named_fields>(
+                     reader, rc))
+                events += dstd::to_string(ev.ts);
+            for (const dstd::String& line : line_texts_read(reader, rc))
+                lines += line[line.find("\"ts\":") + 5];
+            CHECK(events == dstd::String(c.want));
+            CHECK(lines == dstd::String(c.want));
+        }
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("TraceReader") {
@@ -420,6 +456,59 @@ TEST_SUITE("TraceReader") {
 
         CHECK(n_bare > 0);
         CHECK(n_dotted == n_bare);
+    }
+
+    TEST_CASE("A query reads a root field and an arg of one name apart") {
+        const dstd::StringView bodies[] = {
+            R"("b":5,"l":[1],"args":{"b":1,"l":[8]})",
+            R"("args":{"b":1,"l":[8]},"b":5,"l":[1])",
+            R"("args":{"b":2,"l":[9]})",
+            R"("b":{},"l":{},"args":{"b":3,"l":[7]})",
+            R"("args":{"b":3,"l":[7]},"b":null,"l":null)",
+            R"("o":{"b":4})",
+        };
+        const KeptCase cases[] = {
+            {"b == 5", "01"},
+            {"args.b == 1", "01"},
+            {"b == 1", ""},
+            {"args.b == 5", ""},
+            {"b == 2", "2"},
+            {"args.b == 2", "2"},
+            {"b == 3", ""},
+            {"args.b == 3", "34"},
+            {"b == 4", ""},
+            {"o.b == 4", "5"},
+            {"b == 5 and args.b == 1", "01"},
+            {"any(l) == 1", "01"},
+            {"any(args.l) == 8", "01"},
+            {"any(l) == 8", ""},
+            {"any(args.l) == 1", ""},
+            {"any(l) == 9", "2"},
+            {"any(l) == 7", ""},
+            {"any(args.l) == 7", "34"},
+            {"any(l) == 1 and any(args.l) == 8", "01"},
+        };
+        check_kept(bodies, cases);
+    }
+
+    TEST_CASE(
+        "A root value hides no other root key that starts with its name") {
+        const dstd::StringView bodies[] = {
+            R"("l.threshold":10,"l":[7])",
+            R"("l":[7],"l.threshold":10)",
+            R"("l.threshold":10,"l":{"x":1})",
+            R"("l":{"x":1},"l.threshold":10)",
+            R"("l.threshold":10,"l":3)",
+            R"("l":3,"l.threshold":10)",
+            R"("l.threshold":10,"args":{"l":[7]})",
+            R"("args":{"l":[7]},"l.threshold":10,"l":3)",
+        };
+        const KeptCase cases[] = {
+            {"any(l) > 5 and l.threshold == 10", "016"},
+            {"any(l) > 5 or l.threshold == 10", "01234567"},
+            {"any(l) == 7", "016"},
+        };
+        check_kept(bodies, cases);
     }
 
     TEST_CASE("Read with start_line skip") {

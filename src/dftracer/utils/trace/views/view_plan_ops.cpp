@@ -1131,7 +1131,8 @@ dstd::Result<dstd::Vector<SchemaLeaf>> schema_tree(const ScanPlan& plan) {
     return catalog_tree(plan);
 }
 
-dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan) {
+dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan,
+                                                    bool has_containers) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
     dstd::HashMap<dstd::String, trace::index::store::PathStat> merged;
@@ -1172,8 +1173,9 @@ dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan) {
     }
     dstd::Map<dstd::String, SchemaLeaf> leaves;
     for (auto& [path, stat] : merged)
-        if (stat.type != trace::index::store::PathType::Object &&
-            stat.type != trace::index::store::PathType::Array)
+        if (has_containers ||
+            (stat.type != trace::index::store::PathType::Object &&
+             stat.type != trace::index::store::PathType::Array))
             leaves[path] =
                 SchemaLeaf{path, path_type_name(stat.type), stat.count, {}, {}};
     const trace::index::RecordSchema& schema =

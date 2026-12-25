@@ -41,7 +41,8 @@ The top-level fields are:
      - That field.
        A top-level field always wins over an ``args`` entry with the same name.
    * - Any other bare name
-     - The ``args`` key with that name.
+     - The top-level value with that name, else the ``args`` key.
+       A top-level ``null``, ``{}`` or ``[]`` counts as a value and gives the null group.
    * - ``args.<name>`` and ``arg:<name>``
      - Always the ``args`` key.
    * - A dotted or bracketed path

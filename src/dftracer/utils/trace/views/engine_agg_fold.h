@@ -75,13 +75,11 @@ class EngineAggFold : public UnitlessFold {
         return false;
     }
 
-    // A computed column reads its inputs as a row scan would, a root key
-    // of a pfw record included.
+    // The plan of the scan may be another one, of a session.
     dstd::Vector<dstd::String> extra_captures() const override {
-        dstd::Vector<dstd::String> inputs;
-        for (const ComputedColumn& c : plan_->computed)
-            inputs.insert(inputs.end(), c.inputs.begin(), c.inputs.end());
-        return row_fold_extra_captures(inputs);
+        dstd::Vector<dstd::String> reads = extra_capture_fields(*plan_);
+        if (apply_query_) add_query_reads(plan_->query, reads);
+        return row_fold_extra_captures(reads);
     }
 
     dstd::UniquePtr<Fold> slice() const override {

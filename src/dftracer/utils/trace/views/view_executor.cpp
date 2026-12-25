@@ -1501,16 +1501,6 @@ bool is_row_query(const ViewPlan& plan) {
 
 namespace {
 
-// The value of arg `keyid` on `ev`, or nullptr if the event lacks it (a JSON
-// null is a Special, not an arg, so it also reads as absent - the same null the
-// built column gives it).
-const FoldEvent::ArgValue* distinct_find_arg(const FoldEvent& ev,
-                                             std::uint32_t keyid) {
-    for (const auto& [k, v] : ev.args)
-        if (k == keyid) return &v;
-    return nullptr;
-}
-
 // Order-preserving distinct pushed into the scan. Each worker keeps, per key,
 // the first row it saw together with that row's (unit, index) position; the
 // slices merge keeping the smallest position and the result is sorted by it.
@@ -1701,10 +1691,7 @@ class DistinctRowFold : public UnitlessFold {
                 case Kind::Arg:
                 case Kind::Refused: {
                     const FoldEvent::ArgValue* v =
-                        distinct_find_arg(ev, k.arg_full);
-                    if (!v && k.arg_bare !=
-                                  dftracer::utils::dstd::StringIntern::NO_ID)
-                        v = distinct_find_arg(ev, k.arg_bare);
+                        find_field(ev, k.arg_full, k.arg_bare);
                     if (!v) {
                         scratch_.push_back('\0');
                     } else if (const auto* id = std::get_if<std::uint32_t>(v)) {

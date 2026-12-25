@@ -32,7 +32,9 @@ class Query {
 
     /// Whether the filter keeps the flattened record `fields`: TRUE under
     /// three-valued logic, so a leaf on a missing or null field, or across
-    /// types, does not pass. A key absent from `fields` is missing.
+    /// types, does not pass. A key absent from `fields` is missing. Each key
+    /// is a name as the filter spells it, `args.` included, and an `any()`
+    /// field reads the keys `<name>.<k>`.
     bool evaluate(const ValueMap& fields) const;
     /// Whether the filter keeps the raw JSON event `event`, the value that
     /// @ref json::Document::parse returned, with the same answer as the

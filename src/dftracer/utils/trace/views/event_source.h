@@ -95,6 +95,13 @@ class DomSource {
         if (av.exists()) append_text(out, av.element());
     }
 
+    /// The number of arg `key`, never a root value of that name.
+    dstd::Optional<double> arg_number(dstd::StringView key) const {
+        if (!has_args_) return dstd::nullopt;
+        json::JsonValue av = json::JsonValue(args_).at_column(key);
+        return av.exists() ? as_number(av.element()) : dstd::nullopt;
+    }
+
     dstd::String value(dstd::StringView field) const {
         dstd::String s;
         append_value(s, field);
@@ -272,7 +279,9 @@ class PodSource {
         if (field == "dur") return ev_.has_dur && append_u64(out, ev_.dur);
         // ph/id/type: the top-level value only, never a same-named arg.
         if (is_schema_field(field)) return append_found(out, find_top(field));
-        return append_arg(out, field);
+        const dstd::StringView bare = common::strip_args_prefix(field);
+        if (bare == "fhash" || bare == "hhash") return append_arg(out, bare);
+        return append_found(out, find_arg(field));
     }
 
     /// Appends the text of arg `key`; false when the event lacks it.
@@ -281,7 +290,12 @@ class PodSource {
         const dstd::StringView bare = common::strip_args_prefix(key);
         if (bare == "fhash") return append_id(out, ev_.fhash_id);
         if (bare == "hhash") return append_id(out, ev_.hhash_id);
-        return append_found(out, find_arg(key));
+        return append_found(out, find_arg_only(key));
+    }
+
+    /// The number of arg `key`, never a root value of that name.
+    dstd::Optional<double> arg_number(dstd::StringView key) const {
+        return as_double(find_arg_only(key));
     }
 
     dstd::String value(dstd::StringView field) const {
@@ -306,21 +320,56 @@ class PodSource {
     }
 
     /// The null, bool or empty container the event holds at `field`, found the
-    /// way append_value finds a field.
+    /// way append_value finds a field. A nested value captured alone gives
+    /// none: container_text reads it.
     const FoldEvent::Special* special(dstd::StringView field) const {
+        using Side = FoldEvent::Side;
         if (ev_.specials.empty()) return nullptr;
-        const auto find = [this](dstd::StringView f,
-                                 bool top) -> const FoldEvent::Special* {
-            const std::uint32_t id = this->intern_lookup(f);
-            for (const auto& s : ev_.specials)
-                if (s.key == id && s.top == top) return &s.kind;
+        if (ev_.by_path || common::has_args_prefix(field))
+            return arg_special(field);
+        const std::uint32_t id = intern_lookup(field);
+        if (const auto* v = find_special(ev_, id, Side::Root))
+            return is_nested(*v) ? nullptr : v;
+        if (is_schema_field(field) || find_value(ev_.top_fields, id))
             return nullptr;
-        };
-        if (ev_.by_path) return find(field, false);
-        if (is_schema_field(field)) return find(field, true);
-        if (const auto* v = find(field, false)) return v;
-        const dstd::StringView bare = common::strip_args_prefix(field);
-        return bare == field ? nullptr : find(bare, false);
+        return arg_special(field);
+    }
+
+    /// special() of arg `key`, never a root value of that name.
+    const FoldEvent::Special* arg_special(dstd::StringView key) const {
+        using Side = FoldEvent::Side;
+        if (ev_.specials.empty()) return nullptr;
+        const std::uint32_t id = intern_lookup(below_args(key));
+        if (const auto* v = find_special(ev_, id, Side::Args)) return v;
+        const auto* v = find_special(ev_, id, Side::ArgCapture);
+        return v && is_nested(*v) ? nullptr : v;
+    }
+
+    /// The flattened path `field` without the "args." of one that names an arg.
+    dstd::StringView below_args(dstd::StringView field) const {
+        return ev_.by_path ? field : common::strip_args_prefix(field);
+    }
+
+    /// The lists of the event that can hold the items of a container at
+    /// `field`: the root's when it holds a value there and `field` names no
+    /// arg, else those of the args.
+    dstd::Span<const FoldEvent::Side> sides(dstd::StringView field) const {
+        using Side = FoldEvent::Side;
+        static constexpr Side ALL[] = {Side::Root, Side::Args,
+                                       Side::ArgCapture};
+        const bool is_root =
+            !ev_.by_path && !common::has_args_prefix(field) &&
+            holds_flat_key(ev_, intern_lookup(field), Side::Root);
+        return is_root ? dstd::Span<const Side>(ALL, 1)
+                       : dstd::Span<const Side>(ALL + 1, 2);
+    }
+
+    /// Whether `side` captured an object at `field`, whose number keys are no
+    /// list items.
+    bool is_object(dstd::StringView field, FoldEvent::Side side) const {
+        const auto* v =
+            find_special(ev_, intern_lookup(below_args(field)), side);
+        return v && *v == FoldEvent::Special::JsonObject;
     }
 
     template <class F>
@@ -360,31 +409,31 @@ class PodSource {
         return dstd::nullopt;
     }
 
-    // Nested/extra fields are captured under their full name including the
-    // "args." prefix (capture_extra_field), while top-level args are stored
-    // bare. Match the field as written first, then its stripped form, so both
-    // "args.meta.host" (nested, prefixed) and "args.cqe.raw_ns" (flat arg key,
-    // stored bare) resolve.
+    // The value of `field`: of the arg when it names one, else the root's
+    // before the arg's.
     const FoldEvent::ArgValue* find_arg(dstd::StringView field) const {
-        if (const auto* v = find_arg_by(field)) return v;
-        const dstd::StringView bare = common::strip_args_prefix(field);
-        return bare == field ? nullptr : find_arg_by(bare);
+        if (common::has_args_prefix(field)) return find_arg_only(field);
+        const std::uint32_t id = intern_lookup(field);
+        return find_field(ev_, id, id);
+    }
+
+    const FoldEvent::ArgValue* find_arg_only(dstd::StringView key) const {
+        const std::uint32_t id = intern_lookup(below_args(key));
+        const auto* v = find_value(ev_.args, id);
+        return v ? v : find_value(ev_.arg_captures, id);
     }
 
     const FoldEvent::ArgValue* find_arg_by(dstd::StringView field) const {
-        const std::uint32_t id = intern_lookup(field);
-        if (id == dftracer::utils::dstd::StringIntern::NO_ID) return nullptr;
-        for (const auto& [key_id, v] : ev_.args)
-            if (key_id == id) return &v;
-        return nullptr;
+        return find_value(ev_.args, intern_lookup(field));
+    }
+
+    static bool is_nested(FoldEvent::Special s) {
+        return s == FoldEvent::Special::JsonArray ||
+               s == FoldEvent::Special::JsonObject;
     }
 
     const FoldEvent::ArgValue* find_top(dstd::StringView field) const {
-        const std::uint32_t id = intern_lookup(field);
-        if (id == dftracer::utils::dstd::StringIntern::NO_ID) return nullptr;
-        for (const auto& [key_id, v] : ev_.top_fields)
-            if (key_id == id) return &v;
-        return nullptr;
+        return find_value(ev_.top_fields, intern_lookup(field));
     }
 
     void append_arg_value(dstd::String& out,
@@ -448,9 +497,10 @@ class PodSource {
     const dftracer::utils::dstd::StringIntern& intern_;
 };
 
-/// The JSON text of the array or object at `path`, rebuilt from the event's
-/// flattened keys (`path.0`, `path.key`) and not canonical, or nullopt when
-/// none lies under it.
+/// The JSON text of the array or object at `path`, found the way
+/// @ref PodSource::append_value finds a field and rebuilt from the event's
+/// flattened keys (`path.0`, `path.key`), not canonical, or nullopt when none
+/// lies under it.
 dstd::Optional<dstd::String> container_text(
     const FoldEvent& ev, const dftracer::utils::dstd::StringIntern& intern,
     dstd::StringView path);
@@ -525,45 +575,43 @@ inline bool pod_matches(const duql::Query& q, const FoldEvent& ev,
             scratch[f] = src.value(key);
         }
     }
-    // An any() field reads the flattened positions `<path>.<k>`; a dftracer
-    // event's args carry no "args." prefix.
+    // An any() field reads the flattened positions `<path>.<k>`, of the root
+    // when it holds a value there and `path` names no arg.
     dstd::String position;
     for (const dstd::String& name : q.any_paths()) {
         const dstd::StringView path = common::flat_key_view(name, decoded);
-        const dstd::StringView bare =
-            path.starts_with("args.") ? path.substr(5) : path;
-        const dstd::StringView bare_name =
-            dstd::StringView(name).starts_with("args.")
-                ? dstd::StringView(name).substr(5)
-                : dstd::StringView(name);
+        const dstd::StringView bare = src.below_args(path);
         // The evaluator reads the positions under the column name.
         const auto at = [&](dstd::StringView held) -> const dstd::String* {
             if (held.size() <= bare.size() || !held.starts_with(bare) ||
                 held[bare.size()] != '.')
                 return nullptr;
-            position.assign(bare_name);
+            position.assign(name);
             position.append(held.substr(bare.size()));
             return &position;
         };
-        for (const auto& [key, value] : ev.args) {
-            const dstd::String* slot = at(intern.resolve(key));
-            if (!slot) continue;
-            duql::LiteralValue lit = std::visit(
-                [&](auto x) -> duql::LiteralValue {
-                    if constexpr (std::is_same_v<decltype(x), std::uint32_t>)
-                        return dstd::String(intern.resolve(x));
-                    else
-                        return x;
-                },
-                value);
-            scratch[*slot] = std::move(lit);
-        }
-        for (const auto& s : ev.specials) {
-            if (s.top || s.kind == FoldEvent::Special::JsonArray ||
-                s.kind == FoldEvent::Special::JsonObject)
-                continue;
-            if (const dstd::String* slot = at(intern.resolve(s.key)))
-                scratch[*slot] = special_cell(s.kind);
+        for (const FoldEvent::Side side : src.sides(path)) {
+            if (src.is_object(path, side)) continue;
+            for (const auto& [key, value] : values_of(ev, side)) {
+                const dstd::String* slot = at(intern.resolve(key));
+                if (!slot) continue;
+                scratch[*slot] = std::visit(
+                    [&](auto x) -> duql::LiteralValue {
+                        if constexpr (std::is_same_v<decltype(x),
+                                                     std::uint32_t>)
+                            return dstd::String(intern.resolve(x));
+                        else
+                            return x;
+                    },
+                    value);
+            }
+            for (const auto& s : ev.specials) {
+                if (s.side != side || s.kind == FoldEvent::Special::JsonArray ||
+                    s.kind == FoldEvent::Special::JsonObject)
+                    continue;
+                if (const dstd::String* slot = at(intern.resolve(s.key)))
+                    scratch[*slot] = special_cell(s.kind);
+            }
         }
     }
     return q.evaluate(scratch);

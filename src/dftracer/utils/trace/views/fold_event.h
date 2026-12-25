@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_VIEWS_FOLD_EVENT_H
 
 #include <dftracer/utils/common/column_name.h>
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/export.h>
 #include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -277,15 +278,21 @@ struct FoldEvent {
         dstd::Variant<double, std::int64_t, std::uint32_t, std::uint64_t>;
     using Arg = dstd::Pair<std::uint32_t, ArgValue>;
     ArenaVec<Arg> args;
-    /// Top-level values for schema fields the POD does not carry as a scalar
-    /// (type/ph/id), kept apart from `args` so a same-named args key cannot
-    /// shadow the real top-level field. Same encoding as `args`.
+    /// The values the event root holds of the fields a scan captured, apart
+    /// from `args` so neither value of a name both hold is lost. Same encoding
+    /// as `args`, nested values flattened too.
     ArenaVec<Arg> top_fields;
+    /// The args a scan captured of an event whose args `args` does not hold: a
+    /// fold wants none, they are no object, or it is a hash. Keyed below args,
+    /// as `args` is.
+    ArenaVec<Arg> arg_captures;
 
     /// What `args` and `top_fields` leave out or widen, for filters: a JSON
     /// null, a bool (also stored there as 0/1), an empty array or object, or
     /// an array or object whose `args` entry is its canonical JSON text (a
-    /// declared json field).
+    /// declared json field). Of a capture, JsonArray or JsonObject marks a
+    /// container whose items the list and the specials of its side hold
+    /// flattened.
     enum class Special : std::uint8_t {
         NullValue,
         FalseValue,
@@ -295,11 +302,13 @@ struct FoldEvent {
         JsonArray,
         JsonObject,
     };
+    /// The list of an event that holds a value: `args`, `top_fields` or
+    /// `arg_captures`.
+    enum class Side : std::uint8_t { Args, Root, ArgCapture };
     struct SpecialValue {
         std::uint32_t key;
         Special kind;
-        /// Keyed like `top_fields` rather than `args`.
-        bool top = false;
+        Side side = Side::Args;
     };
     ArenaVec<SpecialValue> specials;
 
@@ -312,45 +321,108 @@ struct FoldEvent {
     ArenaVec<SchemaLeaf> schema_leaves;
 };
 
-/// Drop every value of `ev` under `key_id`: from `top_fields` and the top
-/// specials when `top`, else from `args` and the other specials.
-inline void drop_flat_key(FoldEvent& ev, std::uint32_t key_id, bool top) {
-    auto& into = top ? ev.top_fields : ev.args;
-    into.resize(
-        static_cast<std::size_t>(std::remove_if(into.begin(), into.end(),
-                                                [&](const FoldEvent::Arg& a) {
-                                                    return a.first == key_id;
-                                                }) -
-                                 into.begin()));
-    ev.specials.resize(static_cast<std::size_t>(
-        std::remove_if(ev.specials.begin(), ev.specials.end(),
-                       [&](const FoldEvent::SpecialValue& s) {
-                           return s.key == key_id && s.top == top;
-                       }) -
-        ev.specials.begin()));
+/// The values `ev` holds on `side`.
+inline ArenaVec<FoldEvent::Arg>& values_of(FoldEvent& ev,
+                                           FoldEvent::Side side) {
+    return side == FoldEvent::Side::Args   ? ev.args
+           : side == FoldEvent::Side::Root ? ev.top_fields
+                                           : ev.arg_captures;
+}
+inline const ArenaVec<FoldEvent::Arg>& values_of(const FoldEvent& ev,
+                                                 FoldEvent::Side side) {
+    return values_of(const_cast<FoldEvent&>(ev), side);
 }
 
-/// Whether `ev` holds a value under `key_id`, in `top_fields` when `top`, else
-/// in `args`, or as a special of that kind.
-inline bool holds_flat_key(const FoldEvent& ev, std::uint32_t key_id,
-                           bool top) {
-    for (const auto& [k, v] : top ? ev.top_fields : ev.args)
-        if (k == key_id) return true;
+/// The value `list` holds under `key_id`, or nullptr.
+inline const FoldEvent::ArgValue* find_value(
+    const ArenaVec<FoldEvent::Arg>& list, std::uint32_t key_id) {
+    for (const auto& [k, v] : list)
+        if (k == key_id) return &v;
+    return nullptr;
+}
+
+/// The special `ev` holds under `key_id` on `side`, or nullptr.
+inline const FoldEvent::Special* find_special(const FoldEvent& ev,
+                                              std::uint32_t key_id,
+                                              FoldEvent::Side side) {
     for (const auto& s : ev.specials)
-        if (s.key == key_id && s.top == top) return true;
-    return false;
+        if (s.key == key_id && s.side == side) return &s.kind;
+    return nullptr;
 }
 
-/// Store a capture of `name` under `key_id`, unless a value there keeps its
-/// place. A decoded arg gives way to a capture `at_root`, which the query
-/// evaluator reads first, and to one named under `args.`, such as one of list
-/// `a]` beside the arg `args.a].0`; else the stored value stays.
-inline bool take_capture_key(FoldEvent& ev, std::uint32_t key_id, bool top,
-                             dstd::StringView name, bool at_root) {
-    if (!at_root && !common::has_args_prefix(name))
-        return !holds_flat_key(ev, key_id, top);
-    drop_flat_key(ev, key_id, top);
-    return true;
+/// Whether `ev` holds a value or a special under `key_id` on `side`.
+inline bool holds_flat_key(const FoldEvent& ev, std::uint32_t key_id,
+                           FoldEvent::Side side) {
+    return find_value(values_of(ev, side), key_id) ||
+           find_special(ev, key_id, side);
+}
+
+/// The keys `ev` holds on `side` when this is made, which a capture of an
+/// object added later leaves as they are.
+class HeldKeys {
+   public:
+    HeldKeys(const FoldEvent& ev, FoldEvent::Side side)
+        : ev_(ev),
+          side_(side),
+          value_count_(values_of(ev, side).size()),
+          special_count_(ev.specials.size()) {}
+
+    bool contains(std::uint32_t key_id) const {
+        const auto& values = values_of(ev_, side_);
+        for (std::size_t i = 0; i < value_count_; ++i)
+            if (values[i].first == key_id) return true;
+        for (std::size_t i = 0; i < special_count_; ++i)
+            if (ev_.specials[i].key == key_id && ev_.specials[i].side == side_)
+                return true;
+        return false;
+    }
+
+   private:
+    const FoldEvent& ev_;
+    FoldEvent::Side side_;
+    std::size_t value_count_;
+    std::size_t special_count_;
+};
+
+/// The value a query reads for a field of flattened key `full` that is `bare`
+/// below args. The two are one key when the field does not name an arg: the
+/// root is then read first, and a null, empty or nested value there hides the
+/// arg.
+inline const FoldEvent::ArgValue* find_field(const FoldEvent& ev,
+                                             std::uint32_t full,
+                                             std::uint32_t bare) {
+    if (full == bare) {
+        if (const auto* v = find_value(ev.top_fields, full)) return v;
+        if (find_special(ev, full, FoldEvent::Side::Root)) return nullptr;
+    }
+    const auto* v = find_value(ev.args, bare);
+    return v ? v : find_value(ev.arg_captures, bare);
+}
+
+/// The side a capture of `name` goes to when the event root holds the first
+/// step of `name`, or only its args do.
+inline FoldEvent::Side capture_side(dstd::StringView name, bool at_root) {
+    return at_root && !common::has_args_prefix(name)
+               ? FoldEvent::Side::Root
+               : FoldEvent::Side::ArgCapture;
+}
+
+/// The key `side` holds the capture of `name` under: the flattened key `name`
+/// spells, a list step as `.n`, below args on the args' side.
+inline dstd::StringView capture_key(dstd::StringView name, FoldEvent::Side side,
+                                    dstd::String& scratch) {
+    const dstd::StringView key = common::flat_key_view(name, scratch);
+    return side == FoldEvent::Side::Root ? key : common::strip_args_prefix(key);
+}
+
+/// Whether args a fold decodes can leave out the value of `name`: the hash
+/// lanes, which an event holds as ids alone, and a path so long that it can
+/// lead below the depth at which a decode keeps the rest as text.
+inline bool is_left_out_of_args(dstd::StringView name) {
+    const dstd::StringView bare = common::strip_args_prefix(name);
+    // Each step of a path has a character at least.
+    return bare == "fhash" || bare == "hhash" ||
+           bare.size() >= common::constants::reader::MAX_READ_DEPTH;
 }
 
 /// Whether the member name `name` holds a dot, tested a word at a time as
@@ -694,7 +766,8 @@ class FlatKeyGuard {
                 if (ev.args[i].first != NO_ID)
                     fn(ev.args[i].first, i, NONE, NONE);
             for (std::size_t i = 0; i < present_specials_; ++i)
-                if (!ev.specials[i].top && ev.specials[i].key != NO_ID)
+                if (ev.specials[i].side == FoldEvent::Side::Args &&
+                    ev.specials[i].key != NO_ID)
                     fn(ev.specials[i].key, NONE, i, NONE);
         }
         if (keys_ != Keys::Values)
@@ -895,7 +968,7 @@ class FlatKeyGuard {
             ev.args[held.arg].first = NO_ID;
         if (held.special < ev.specials.size() &&
             ev.specials[held.special].key == held.id &&
-            !ev.specials[held.special].top)
+            ev.specials[held.special].side == FoldEvent::Side::Args)
             ev.specials[held.special].key = NO_ID;
         lost_.push_back({held.id, held.leaf});
         dropped_ = true;
@@ -951,7 +1024,7 @@ inline void visit_ids(FoldEvent& ev, Key&& key, Value&& value) {
     if (ev.name_id != NO_ID) key(ev.name_id);
     if (ev.fhash_id != NO_ID) value(ev.fhash_id);
     if (ev.hhash_id != NO_ID) value(ev.hhash_id);
-    for (auto* list : {&ev.args, &ev.top_fields})
+    for (auto* list : {&ev.args, &ev.top_fields, &ev.arg_captures})
         for (auto& [k, v] : *list) {
             key(k);
             if (auto* text = std::get_if<std::uint32_t>(&v)) value(*text);
@@ -996,7 +1069,7 @@ constexpr std::size_t field_count() {
 inline void reset_fold_event(FoldEvent& ev) {
     // Field by field, as a move of a whole event that the compiler leaves out
     // of line costs each record more. A new field needs its reset here.
-    static_assert(field_count<FoldEvent>() == 17,
+    static_assert(field_count<FoldEvent>() == 18,
                   "reset_fold_event resets every field of FoldEvent");
     ev.cat_id = 0xFFFFFFFF;
     ev.name_id = 0xFFFFFFFF;
@@ -1013,6 +1086,7 @@ inline void reset_fold_event(FoldEvent& ev) {
     ev.unconverted = 0;
     ev.args.clear();
     ev.top_fields.clear();
+    ev.arg_captures.clear();
     ev.specials.clear();
     ev.schema_leaves.clear();
 }
@@ -1070,6 +1144,7 @@ class FoldEventBuffer {
     void bind(FoldEvent& ev) {
         ev.args.bind(&args_);
         ev.top_fields.bind(&args_);
+        ev.arg_captures.bind(&args_);
         ev.specials.bind(&specials_);
         ev.schema_leaves.bind(&leaves_);
     }
@@ -1163,10 +1238,11 @@ inline void append_uint_arg(ArenaVec<FoldEvent::Arg>& into,
 /// Append a bool under `key_id` as 0/1 and as a special.
 inline void append_bool_arg(ArenaVec<FoldEvent::Arg>& into,
                             ArenaVec<FoldEvent::SpecialValue>& specials,
-                            std::uint32_t key_id, bool b, bool top) {
+                            std::uint32_t key_id, bool b,
+                            FoldEvent::Side side) {
     using S = FoldEvent::Special;
     into.emplace_back(key_id, static_cast<std::int64_t>(b));
-    specials.push_back({key_id, b ? S::TrueValue : S::FalseValue, top});
+    specials.push_back({key_id, b ? S::TrueValue : S::FalseValue, side});
 }
 
 /// Append `v` under `key_id` when it is a scalar: a string interned, an integer
@@ -1177,7 +1253,8 @@ template <class Intern>
 inline void append_scalar_arg(ArenaVec<FoldEvent::Arg>& into,
                               ArenaVec<FoldEvent::SpecialValue>& specials,
                               std::uint32_t key_id, simdjson::dom::element v,
-                              Intern& intern, bool top = false) {
+                              Intern& intern,
+                              FoldEvent::Side side = FoldEvent::Side::Args) {
     using T = simdjson::dom::element_type;
     using S = FoldEvent::Special;
     switch (v.type()) {
@@ -1196,18 +1273,18 @@ inline void append_scalar_arg(ArenaVec<FoldEvent::Arg>& into,
             break;
         case T::BOOL:
             append_bool_arg(into, specials, key_id, v.get_bool().value_unsafe(),
-                            top);
+                            side);
             break;
         case T::NULL_VALUE:
-            specials.push_back({key_id, S::NullValue, top});
+            specials.push_back({key_id, S::NullValue, side});
             break;
         case T::ARRAY:
             if (v.get_array().value_unsafe().size() == 0)
-                specials.push_back({key_id, S::EmptyArray, top});
+                specials.push_back({key_id, S::EmptyArray, side});
             break;
         case T::OBJECT:
             if (v.get_object().value_unsafe().size() == 0)
-                specials.push_back({key_id, S::EmptyObject, top});
+                specials.push_back({key_id, S::EmptyObject, side});
             break;
         case T::BIGINT:
             // Wider than 64 bits: kept exact as its digits.
@@ -1226,34 +1303,55 @@ void flatten_container(FoldEvent& ev, dstd::String path,
 /// Capture a field the POD does not natively carry (top-level type/ph/id, or a
 /// nested a.b/a[0]), JSON type preserved. A name that misses at the event root
 /// and is neither `args.`-prefixed nor a bare schema field resolves under
-/// `args`, as the query evaluator does, and is stored under `name`. A bare
-/// schema field goes to `top_fields` so a same-named args key cannot shadow it;
-/// everything else to `args`. No-op when the path is absent.
+/// `args`, as the query evaluator does. `needs_args` says that `ev.args` holds
+/// the args when they are an object, which then need no capture. No-op when the
+/// path is absent.
 inline void capture_extra_field(FoldEvent& ev, simdjson::dom::element root,
                                 dftracer::utils::dstd::StringIntern& intern,
-                                dstd::StringView name) {
+                                dstd::StringView name, bool needs_args) {
+    using Side = FoldEvent::Side;
     bool ok = false;
     simdjson::dom::element v = resolve_json_path(root, name, ok);
-    const bool at_root = ok;
+    const Side side = capture_side(name, ok);
     const bool schema_field = !is_nested_path(name) && is_schema_field(name);
-    if (!ok && !schema_field &&
-        !dftracer::utils::common::has_args_prefix(name)) {
+    if (side == Side::ArgCapture) {
         simdjson::dom::element args;
-        if (root["args"].get(args) == simdjson::SUCCESS)
+        if (schema_field || root["args"].get(args) != simdjson::SUCCESS ||
+            (needs_args && args.is_object() && !is_left_out_of_args(name)))
+            return;
+        if (!ok && !common::has_args_prefix(name))
             v = resolve_json_path(args, name, ok);
     }
     if (!ok) return;
-    // Events hold flattened keys, so the capture is stored under the key
-    // `name` spells, a list step as `.n`.
     static thread_local dstd::String scratch;
-    const dstd::StringView key = common::flat_key_view(name, scratch);
+    const dstd::StringView key = capture_key(name, side, scratch);
     const std::uint32_t key_id = intern.get_or_insert(key);
-    if (!take_capture_key(ev, key_id, schema_field, name, at_root)) return;
-    auto& into = schema_field ? ev.top_fields : ev.args;
-    if (!schema_field && (v.is_array() || v.is_object()))
-        flatten_container(ev, dstd::String(key), v, intern);
-    else
-        append_scalar_arg(into, ev.specials, key_id, v, intern, schema_field);
+    if (holds_flat_key(ev, key_id, side)) return;
+    if (!v.is_array() && !v.is_object()) {
+        append_scalar_arg(values_of(ev, side), ev.specials, key_id, v, intern,
+                          side);
+        return;
+    }
+    const HeldKeys held(ev, side);
+    const std::size_t args_from = ev.args.size();
+    std::size_t specials_end = ev.specials.size();
+    const std::size_t specials_from = specials_end;
+    flatten_container(ev, dstd::String(key), v, intern);
+    auto& into = values_of(ev, side);
+    for (std::size_t i = args_from; i < ev.args.size(); ++i)
+        if (!held.contains(ev.args[i].first)) into.push_back(ev.args[i]);
+    ev.args.resize(args_from);
+    for (std::size_t i = specials_from; i < ev.specials.size(); ++i) {
+        if (held.contains(ev.specials[i].key)) continue;
+        ev.specials[specials_end] = ev.specials[i];
+        ev.specials[specials_end++].side = side;
+    }
+    ev.specials.resize(specials_end);
+    if (!find_special(ev, key_id, side))
+        ev.specials.push_back({key_id,
+                               v.is_array() ? FoldEvent::Special::JsonArray
+                                            : FoldEvent::Special::JsonObject,
+                               side});
 }
 
 struct DecodeHints;

@@ -49,23 +49,16 @@ FieldRef classify(dftracer::utils::dstd::StringIntern& intern,
         if (f == "name") return {FieldRef::Kind::Name};
         if (f == "cat") return {FieldRef::Kind::Cat};
     }
-    // An escaped name may spell a top-level key, so it is captured too.
-    if (is_nested_path(f) || f.find('\\') != dstd::StringView::npos)
-        nested.emplace_back(f);
-    else
+    // The root may hold any name, so each is captured. An escaped or nested
+    // name reads the capture alone.
+    nested.emplace_back(f);
+    if (!is_nested_path(f) && f.find('\\') == dstd::StringView::npos)
         needs_args = true;
     // A capture is stored under the flattened key its column name spells.
     dstd::String flat;
-    return {FieldRef::Kind::Captured,
-            intern.get_or_insert(common::flat_key_view(f, flat))};
-}
-
-const FoldEvent::ArgValue* find_arg(const FoldEvent& ev, std::uint32_t id) {
-    for (const auto& [k, v] : ev.args)
-        if (k == id) return &v;
-    for (const auto& [k, v] : ev.top_fields)
-        if (k == id) return &v;
-    return nullptr;
+    const dstd::StringView key = common::flat_key_view(f, flat);
+    return {FieldRef::Kind::Captured, intern.get_or_insert(key),
+            intern.get_or_insert(roles ? key : common::strip_args_prefix(key))};
 }
 
 std::int64_t field_i64(const FoldEvent& ev, const FieldRef& f) {
@@ -83,7 +76,7 @@ std::int64_t field_i64(const FoldEvent& ev, const FieldRef& f) {
         case FieldRef::Kind::Cat:
             return ev.cat_id;
         case FieldRef::Kind::Captured: {
-            const FoldEvent::ArgValue* v = find_arg(ev, f.key_id);
+            const FoldEvent::ArgValue* v = find_field(ev, f.key_id, f.bare_id);
             if (!v) return 0;
             if (const double* d = std::get_if<double>(v))
                 return static_cast<std::int64_t>(*d);
@@ -101,7 +94,7 @@ std::uint32_t field_str_id(const FoldEvent& ev, const FieldRef& f) {
     if (f.kind == FieldRef::Kind::Name) return ev.name_id;
     if (f.kind == FieldRef::Kind::Cat) return ev.cat_id;
     if (f.kind == FieldRef::Kind::Captured) {
-        const FoldEvent::ArgValue* v = find_arg(ev, f.key_id);
+        const FoldEvent::ArgValue* v = find_field(ev, f.key_id, f.bare_id);
         if (v)
             if (const std::uint32_t* s = std::get_if<std::uint32_t>(v))
                 return *s;

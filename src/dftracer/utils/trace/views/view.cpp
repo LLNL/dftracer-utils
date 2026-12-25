@@ -24,6 +24,7 @@
 #include <dftracer/utils/trace/time_metric.h>
 #include <dftracer/utils/trace/views/compare_view.h>
 #include <dftracer/utils/trace/views/containment_fold.h>
+#include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/result_join.h>
@@ -309,10 +310,17 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
             ? &detail::plan_record_schema(bp)
             : nullptr;
 
-    auto make_consumer = [slots, by_path, keep_metadata, record_schema]() {
+    dstd::Vector<dstd::String> fields;
+    if (!by_path) fields = detail::row_fold_extra_captures(*select);
+    detail::order_captures(fields);
+    const auto captures =
+        dstd::make_shared<const dstd::Vector<dstd::String>>(std::move(fields));
+
+    auto make_consumer = [slots, by_path, keep_metadata, record_schema,
+                          captures]() {
         auto slot = dstd::make_shared<Slot>();
         slots->push_back(slot);
-        return [slot, by_path, keep_metadata, record_schema](
+        return [slot, by_path, keep_metadata, record_schema, captures](
                    json::Value& jv, dstd::StringView, std::size_t unit) {
             if (slot->runs.empty() || slot->runs.back().unit != unit)
                 slot->runs.push_back({unit, slot->events->size()});
@@ -324,10 +332,10 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
                                             .hints = &slot->hints},
                                            slot->cache.get());
             else
-                detail::extract_fold_event_into(fe, jv, *slot->intern,
-                                                /*needs_args=*/true,
-                                                slot->cache.get(), nullptr,
-                                                false, &slot->hints);
+                detail::extract_fold_event_into(
+                    fe, jv, *slot->intern,
+                    /*needs_args=*/true, slot->cache.get(), captures.get(),
+                    false, &slot->hints);
             if (fe.phase == RecordPhase::Unknown ||
                 (!keep_metadata && fe.phase == RecordPhase::Metadata))
                 slot->events->discard_last();
@@ -1051,7 +1059,7 @@ dstd::Result<dstd::Vector<SchemaLeaf>> View::schema_tree() const {
 }
 
 dstd::Result<dstd::Vector<SchemaLeaf>> detail::catalog_leaves(const View& v) {
-    return detail::scan::catalog_tree(v.plan_);
+    return detail::scan::catalog_tree(v.plan_, true);
 }
 
 dstd::String schema_tree_json(dstd::Span<const SchemaLeaf> leaves) {

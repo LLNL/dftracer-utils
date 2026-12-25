@@ -2,6 +2,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/trace/views/event_source.h>
 #include <dftracer/utils/trace/views/index_rule_fold.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view_agg_partials.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 
@@ -31,6 +32,12 @@ dstd::Result<dstd::UniquePtr<IndexRuleFold>> IndexRuleFold::make(
     auto rules = dstd::make_shared<Rules>(
         plan, std::move(*spec), std::move(query), scan_intern, apply_query);
     return dstd::make_unique<IndexRuleFold>(Key{}, std::move(rules));
+}
+
+dstd::Vector<dstd::String> IndexRuleFold::extra_captures() const {
+    dstd::Vector<dstd::String> reads;
+    if (rules_->apply_query) add_query_reads(rules_->plan->query, reads);
+    return row_fold_extra_captures(reads);
 }
 
 dstd::UniquePtr<Fold> IndexRuleFold::slice() const {

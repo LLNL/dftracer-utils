@@ -53,7 +53,8 @@ constexpr std::size_t MORSEL_BUDGET = 56;
 constexpr std::size_t AGG_SPEC_BUDGET =
     32 + 2 * STR + sizeof(dstd::Vector<std::int32_t>);
 constexpr std::size_t WINDOW_COLUMN_BUDGET = 48 + 3 * STR;
-constexpr std::size_t FOLD_EVENT_BUDGET = 152;
+// The list of the captured args keeps them apart from the decoded ones.
+constexpr std::size_t FOLD_EVENT_BUDGET = 176;
 constexpr std::size_t LOOKUP_BUDGET = 112 + 2 * STR;
 constexpr std::size_t ERROR_BUDGET = 16;
 constexpr std::size_t RESULT_VOID_BUDGET = 24;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/dataframe/internal/frame_native.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -9,10 +10,12 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/duql/pipeline.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/cache/lookup_store.h>
+#include <dftracer/utils/trace/views/view_duql_internal.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <memory/fresh_process.h>
@@ -217,6 +220,54 @@ TEST_SUITE("LookupStore") {
             dftu_utils_test::ok(trace::index::cache::lookup_exists(*db, *sig)));
         CHECK(dftu_utils_test::ok(trace::index::cache::read_lookup(
                   *db, *sig)) == dstd::String("ipc\0bytes", 9));
+    }
+
+    TEST_CASE("a side stored when a bare name read the arg first is not used") {
+        const dstd::StringView query =
+            "let t = from all | select u = ts, p = pid, w = b; "
+            "lookup t on pid == p asof ts == u | select ts, w";
+        for (const bool is_old : {false, true}) {
+            CAPTURE(is_old);
+            TestEnvironment env(10);
+            const dstd::Path pfw = env.dir() / "t.pfw";
+            {
+                FileOut out(pfw);
+                out << R"({"ph":1,"name":"r","cat":"c","pid":1,"tid":1,)"
+                    << R"("ts":1,"dur":5,"b":5,"args":{"b":1}})" << "\n";
+            }
+            const dstd::Path gz = gzip_pfw(pfw);
+            REQUIRE(dftu_utils_test::build_index(gz));
+            const auto plan = plan_of(gz);
+            const auto program = duql::compile_program(
+                query, {}, nullptr, plan->record_schema->source);
+            REQUIRE(program.has_value());
+            // The row sets of the source come first.
+            const duql::Side& side = program->sides.back();
+            REQUIRE(dstd::StringView(side.name) == "t");
+            const auto now = views::duql_detail::cache_key(
+                *plan, side.pipeline.input.kind, side.key);
+            REQUIRE(now);
+            // The text of a side over all records was its whole key.
+            REQUIRE(side.pipeline.input.kind == duql::InputKind::All);
+            const auto old =
+                trace::index::cache::lookup_signature(*plan, side.key);
+            REQUIRE(old);
+            const dstd::String stale = ok(dataframe::frame_to_native(flat_frame(
+                view_of(gz).duql("select u = ts, p = pid, w = args.b"))));
+            {
+                const auto db = trace::index::cache::open_lookup_db(
+                    now->path,
+                    trace::index::cache::CacheStore::Mode::ReadWrite);
+                REQUIRE(db);
+                ok(trace::index::cache::persist_lookup(
+                    *db, is_old ? *old : now->sig, stale));
+            }
+            // The rows under the signature of now are served, so the old ones
+            // would be too.
+            const auto got = flat_frame(view_of(gz).duql(query));
+            REQUIRE(got.num_rows() == 1);
+            CHECK(cell_text(got, 0, "w") == dstd::String(is_old ? "5" : "1"));
+        }
     }
 
     TEST_CASE("the store evicts the least recently used side") {

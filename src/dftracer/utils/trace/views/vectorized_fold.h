@@ -61,6 +61,9 @@ class VectorizedFold : public UnitlessFold {
 
     bool accepts(const ScanShape&) const override { return true; }
     bool needs_args() const override { return true; }
+    dstd::Vector<dstd::String> extra_captures() const override {
+        return row_fold_extra_captures(select_);
+    }
 
     dstd::UniquePtr<Fold> slice() const override {
         return dstd::make_unique<VectorizedFold>(intern_, init_, on_batch_,

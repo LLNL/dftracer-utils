@@ -99,6 +99,24 @@ double plug_total(const dftu_series* in) {
     return sum;
 }
 
+// The first row of `df`, or none when its args.b is not 7 or it has a column
+// that no query names.
+dftu_dataframe* plug_check(const dftu_dataframe* df) {
+    const dstd::StringView known[] = {"name", "cat", "pid", "tid", "ts",
+                                      "dur",  "ph",  "x",   "y"};
+    bool has_arg = false;
+    for (std::int32_t i = 0; i < dftu_dataframe_num_columns(df); ++i) {
+        const dstd::StringView name = dftu_dataframe_column_name(df, i);
+        if (!name.starts_with("args.") &&
+            std::find(std::begin(known), std::end(known), name) ==
+                std::end(known))
+            return nullptr;
+        if (name == "args.b")
+            has_arg = plug_total(dftu_dataframe_column_at(df, i)) == 7;
+    }
+    return has_arg ? dftu_dataframe_head(df, 1) : nullptr;
+}
+
 double plug_scaled(const dftu_series* in, double f) {
     return plug_total(in) * f;
 }
@@ -142,7 +160,9 @@ struct PluginOps : duql_test::RegisteredOps {
             {"myplug.scale", DFTU_OP_SIG(SERIES, SERIES, F64, NONE),
              reinterpret_cast<dftu_op_generic_fn>(&plug_scale)},
             {"myplug.head", DFTU_OP_SIG(FRAME, FRAME, I64, NONE),
-             reinterpret_cast<dftu_op_generic_fn>(&plug_head)}};
+             reinterpret_cast<dftu_op_generic_fn>(&plug_head)},
+            {"myplug.check", DFTU_OP_SIG(FRAME, FRAME, NONE, NONE),
+             reinterpret_cast<dftu_op_generic_fn>(&plug_check)}};
         add(ops);
     }
 };
@@ -355,12 +375,19 @@ TEST_SUITE("View duql pipeline") {
             env, {R"({"ph":1,"name":"r","cat":"c","pid":1,"tid":1,"ts":1,)"
                   R"("dur":1,"a":{"b":5},"args":{"a.b":1}})"});
         for (const char* query :
-             {"select a.b, args.a.b", "derive x = a.b + args.a.b | select x",
-              "derive x = a.b + args.a.b | where x > 1 | sort x | select x"}) {
+             {"select a.b, args.a.b", "select a.b, args.a.b | derive x = 1",
+              "select a.b, args.a.b | derive x = 1 | sort x | select x"}) {
             INFO("query: ", dstd::StringView(query));
             CHECK(failure_of([&] {
                       return v.duql(query);
                   }).find("share one column") != dstd::String::npos);
+        }
+        // After the scan each of the two names has a column of its own.
+        for (const char* query :
+             {"derive x = a.b + args.a.b | select x",
+              "derive x = a.b + args.a.b | where x > 1 | sort x | select x"}) {
+            INFO("query: ", dstd::StringView(query));
+            CHECK(nums(frame(v.duql(query)), "x") == dstd::Vector<double>{6});
         }
     }
 
@@ -3003,6 +3030,21 @@ TEST_SUITE("View duql plugin functions") {
         const dataframe::DataFrame got = pipe("sort ts | call myplug.head(3)");
         CHECK(got.num_rows() == 3);
         CHECK(text(got) == text(pipe("sort ts | take 3")));
+    }
+
+    TEST_CASE("a table op sees the arg under its name and no hidden column") {
+        PluginOps ops;
+        TestEnvironment env(10);
+        const View v = view_of_lines(
+            env, {R"({"ph":1,"name":"r","cat":"c","pid":1,"tid":1,"ts":1,)"
+                  R"("dur":1,"b":5,"args":{"b":7}})"});
+        for (const char* open : {"derive x = b", "derive y = args.b",
+                                 "derive x = b, y = args.b"}) {
+            CAPTURE(open);
+            const dstd::String text_of(open);
+            CHECK(text(frame(v.duql(text_of + " | call myplug.check()"))) ==
+                  text(frame(v.duql(text_of))));
+        }
     }
 
     TEST_CASE("an argument the op does not take names its signature") {

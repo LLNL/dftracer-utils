@@ -493,6 +493,7 @@ inline String describe(const FoldEvent& ev, const StringIntern& intern) {
     };
     list("args", ev.args);
     list("top", ev.top_fields);
+    if (!ev.arg_captures.empty()) list("cap", ev.arg_captures);
     out += " sp{";
     bool first = true;
     for (const auto& s : ev.specials) {
@@ -500,7 +501,9 @@ inline String describe(const FoldEvent& ev, const StringIntern& intern) {
         first = false;
         dftracer::utils::dstd::fmt_append<"{}:{}{}">(
             out, quote(intern.resolve(s.key)), static_cast<int>(s.kind),
-            s.top ? "t" : "");
+            s.side == FoldEvent::Side::Root         ? "t"
+            : s.side == FoldEvent::Side::ArgCapture ? "c"
+                                                    : "");
     }
     out += "}";
     return out;
@@ -740,6 +743,14 @@ inline const char* const CAPTURE_LINES[] = {
     R"j({"ph":1,"args":{"a.0":1,"a":[5],"b.c":1,"b":{"c":5},"d.e":5,"d":{"f":1}}})j",
     R"j({"ph":1,"args":{"a":[5],"a.0":1,"b":{"c":5},"b.c":true,"d":{"f":1},"d.e":5},"m.n":1,"m":{"n":2}})j",
     R"j({"ph":1,"args":{"args.a].0":5,"a]":[11],"x":{"a.b.c":1,"a.b":{"c":2},"a":{"b.c":3}}}})j",
+    // The root and the args hold one name.
+    R"j({"ph":1,"x":5,"size":"r","id":1.5,"args":{"x":1,"size":"a","id":2}})j",
+    R"j({"ph":1,"args":{"x":1,"size":2,"o":{"a":3},"l":[4,5]},"x":null,"size":{},"o":[],"l":true})j",
+    R"j({"ph":1,"x":null,"size":{},"o":[],"l":false,"args":{"x":1,"size":2,"o":{"a":3},"l":[4,5]}})j",
+    R"j({"ph":1,"l":[1,2,3],"args":{"l":[9],"o":{"a":4,"q":3}},"o":{"a":1}})j",
+    R"j({"ph":1,"l":[1,[2]],"args":{"l":7,"x":[8]},"x":6,"o":{"a":{}}})j",
+    R"j({"ph":1,"x":5,"x":6,"args":{"x":1,"x":3},"a.b":5,"a":{"b":6}})j",
+    R"j({"ph":1,"a.b":5,"args":{"a":{"b":1},"b.c":2,"d":{"e":3}},"b":{"c":7},"d.e":8})j",
 };
 
 /// A hundred names, the first of them real, to cross the batch of one walk.

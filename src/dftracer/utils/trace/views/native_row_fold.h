@@ -73,7 +73,24 @@ dstd::StringView select_source_field(dstd::StringView sel);
 /// element.
 dstd::String list_token(dstd::StringView spec, dstd::StringView path);
 
-/// The `sel` a window_token wraps, or `sel` itself.
+/// A select token that reads `field`, a name or a list_token, into a column of
+/// its own, which no name a query can write reaches: a bare name reads the root
+/// value first there, while `args.<field>` stays the arg's column. The column
+/// has the name of the token of its path.
+dstd::String own_token(dstd::StringView field);
+
+/// An own token that reads the field `path` as a member of the bare `object`:
+/// an event whose root holds `object` in any form gives the root's value or
+/// null, any other gives the arg's.
+dstd::String member_token(dstd::StringView object, dstd::StringView path);
+
+/// Whether `sel` is an own_token or a member_token.
+bool is_own_token(dstd::StringView sel);
+
+/// The object of the member_token `sel`, empty for any other `sel`.
+dstd::StringView member_object(dstd::StringView sel);
+
+/// The `sel` a window_token or an own token wraps, or `sel` itself.
 dstd::StringView window_inner(dstd::StringView sel);
 bool is_clip_token(dstd::StringView sel);
 
@@ -163,8 +180,8 @@ dataframe::TypeId row_column_type(dstd::StringView sel, bool by_path = false);
 /// How build_row_frame's select branch reads the value of `sel` from a
 /// FoldEvent, so a caller can key rows on exactly what the frame holds. REFUSED
 /// is a column computed from more than one field or from nothing the event
-/// stores (io_cat, acc_pat, a window/clip/list/agg-engine token); an ARG looks
-/// `arg_full` up first and `arg_bare` (empty for none) as its fallback.
+/// stores (io_cat, acc_pat, a window/clip/list/agg-engine token); an ARG reads
+/// `arg_full` and `arg_bare` (empty for none) as @ref find_field does.
 struct RowKeySource {
     enum class Kind : std::uint8_t {
         Refused,

@@ -36,11 +36,9 @@ class JsonFeeder {
     };
     using AutoChunk = dstd::HashMap<std::uint32_t, AutoField>;
 
-    /// `config` must outlive the feeder. `captures_nested`: the nested extra
-    /// dimensions come from a capture under "args.".
+    /// `config` must outlive the feeder.
     JsonFeeder(dftracer::utils::dstd::StringIntern& intern,
-               const BloomCore::ChunkIndexerConfig& config,
-               bool captures_nested);
+               const BloomCore::ChunkIndexerConfig& config);
 
     /// Observes every event of `batch` into the chunk of its checkpoint. A
     /// parse never suspends, so two calls on one thread never overlap.

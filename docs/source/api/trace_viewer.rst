@@ -216,7 +216,7 @@ A ``select`` of names after ``group_by`` / ``agg`` projects the aggregated outpu
    * - ``time_unit(unit)`` / ``time_scale(ns_ratio)``
      - Interpret/scale the trace's native time unit (see :doc:`../tutorials/first-analysis`).
    * - ``select(*cols)``
-     - Names on raw events are the fields the scan reads (a bare arg name such as ``"size"`` reads ``args.size``); after ``group_by`` / ``agg`` it projects the output.
+     - Names on raw events are the fields the scan reads (a bare name such as ``"b"`` reads the top-level ``b``, else ``args.b``); after ``group_by`` / ``agg`` it projects the output.
    * - ``head(n)`` / ``offset(n)`` / ``slice(offset, length)``
      - Paginate the result rows.
    * - ``group_by(*keys)``

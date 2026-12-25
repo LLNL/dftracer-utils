@@ -188,9 +188,13 @@ TEST_CASE("evaluate - any over flattened positions in a value map") {
     CHECK_FALSE(evaluate(**ast, other));
     auto args = parse("any(args.sizes) > 100");
     REQUIRE(args.has_value());
-    ValueMap bare;
-    bare["sizes.3"] = std::int64_t{4096};
-    CHECK(evaluate(**args, bare));
+    ValueMap both;
+    both["args.sizes.3"] = std::int64_t{4096};
+    both["sizes.3"] = std::int64_t{1};
+    CHECK(evaluate(**args, both));
+    both["args.sizes.3"] = std::int64_t{1};
+    both["sizes.3"] = std::int64_t{4096};
+    CHECK_FALSE(evaluate(**args, both));
 }
 
 TEST_CASE("spec - empty string is a value") {

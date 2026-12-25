@@ -62,6 +62,10 @@ struct Tap {
 // `lf` with every morsel shown to `tap` and passed on unchanged.
 LazyFrame tap(const LazyFrame& lf, dstd::SharedPtr<const Tap> tap);
 
+// `lf` with one row, the first, for each set of rows that are equal on every
+// column but `skip`; the columns a scan returns beyond its schema count too.
+LazyFrame unique_except(const LazyFrame& lf, dstd::Vector<dstd::String> skip);
+
 // The plan's leaf source.
 const dstd::SharedPtr<const Source>& plan_source(const LazyFrame& lf);
 

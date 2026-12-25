@@ -119,7 +119,7 @@ void hash_event(Hash& h, const FoldEvent& ev,
     id(ev.name_id);
     id(ev.fhash_id);
     id(ev.hhash_id);
-    for (const auto* list : {&ev.args, &ev.top_fields}) {
+    for (const auto* list : {&ev.args, &ev.top_fields, &ev.arg_captures}) {
         h.add(list->size());
         for (const auto& [key, value] : *list) {
             id(key);
@@ -143,7 +143,7 @@ void hash_event(Hash& h, const FoldEvent& ev,
     for (const auto& s : ev.specials) {
         id(s.key);
         h.add(s.kind);
-        h.add(s.top);
+        h.add(s.side);
     }
     h.add(ev.schema_leaves.size());
     for (const auto& [leaf, tag] : ev.schema_leaves) {

@@ -113,10 +113,11 @@ DeepRead read_deep(StringView line, int where, StringView closing) {
         out.fields_ok = id;
     }
     out.broken = ValueAccess::broken(*value);
-    for (const auto& [key, v] : ev.args)
-        if (v.index() == 2 &&
-            is_tail_of(intern.resolve(std::get<2>(v)), line, closing))
-            out.kept_text = true;
+    for (const auto* values : {&ev.args, &ev.top_fields, &ev.arg_captures})
+        for (const auto& [key, v] : *values)
+            if (v.index() == 2 &&
+                is_tail_of(intern.resolve(std::get<2>(v)), line, closing))
+                out.kept_text = true;
     return out;
 }
 
@@ -382,6 +383,8 @@ String describe_under_paths(const FoldEvent& ev, const StringIntern& intern,
         if (wanted(a.first)) cut.args.push_back(a);
     for (const auto& a : ev.top_fields)
         if (wanted(a.first)) cut.top_fields.push_back(a);
+    for (const auto& a : ev.arg_captures)
+        if (wanted(a.first)) cut.arg_captures.push_back(a);
     for (const auto& sp : ev.specials)
         if (wanted(sp.key)) cut.specials.push_back(sp);
     for (const auto& leaf : ev.schema_leaves)
@@ -1108,7 +1111,7 @@ TEST_SUITE("FoldOnDemand") {
         CHECK(describe(first, intern) == describe(second, intern));
         CHECK(describe(first, intern) ==
               "ph=1 pid=0 tid=0 ts=7 dur=- cat=- name=\"read\" fh=\"f\" hh=- "
-              "args{\"io.off\"=i3 \"args.io.off\"=i3} top{} sp{}");
+              "args{\"io.off\"=i3} top{} sp{}");
     }
 
     TEST_CASE("a capture of a broken part marks the line broken") {
@@ -1292,8 +1295,8 @@ TEST_SUITE("FoldOnDemand") {
         CHECK_FALSE(ValueAccess::broken(*value));
         CHECK(describe(ev, intern) ==
               "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
-              "args{\"x.y\"=dinf \"x.z\"=s\"a\\\\qb\" "
-              "\"x.w\"=s\"123456789012345678901234567890\"} top{} sp{}");
+              "args{} top{\"x.y\"=dinf \"x.z\"=s\"a\\\\qb\" "
+              "\"x.w\"=s\"123456789012345678901234567890\"} sp{}");
         const String repaired = String(
             "{\"ph\":1,\"x\":{\"y\":\"p\xff"
             "q\"}}");
@@ -1304,7 +1307,7 @@ TEST_SUITE("FoldOnDemand") {
         CHECK_FALSE(ValueAccess::broken(*value));
         CHECK(describe(ev, intern) ==
               "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
-              "args{\"x.y\"=s\"p?q\"} top{} sp{}");
+              "args{} top{\"x.y\"=s\"p?q\"} sp{}");
     }
 
     TEST_CASE("the on-demand schema leaves equal the DOM leaves in order") {
@@ -1388,7 +1391,7 @@ TEST_SUITE("FoldOnDemand") {
             FoldEvent ev;
             extract_fold_event_into(ev, *value, intern, true, &cache, &names);
             REQUIRE_FALSE(ValueAccess::broken(*value));
-            REQUIRE(ev.args.size() == names.size());
+            REQUIRE(ev.top_fields.size() == names.size());
         }
         CHECK(json::detail::g_path_joins.load() - before <= 2 * names.size());
     }
@@ -1626,9 +1629,10 @@ TEST_SUITE("FoldOnDemand") {
         const auto values = [](const FoldEvent& ev, const StringIntern& intern,
                                StringView key) {
             dstd::Vector<std::int64_t> out;
-            for (const auto& [k, v] : ev.args)
-                if (intern.resolve(k) == key)
-                    out.push_back(std::get<std::int64_t>(v));
+            for (const auto* list : {&ev.args, &ev.arg_captures})
+                for (const auto& [k, v] : *list)
+                    if (intern.resolve(k) == key)
+                        out.push_back(std::get<std::int64_t>(v));
             return out;
         };
         const dstd::Vector<std::int64_t> five{5};
@@ -1897,6 +1901,24 @@ TEST_SUITE("FoldOnDemand") {
         }
     }
 
+    TEST_CASE("a capture of a decoded arg adds no second copy") {
+        // With another root member the names are looked for at the root.
+        json::Document doc;
+        for (const char* more : {"", R"("t":1,)"}) {
+            const String line = dstd::fmt<R"({"ph":1,{}"args":{})">(
+                more, R"({"o":{"x":1,"n":null},"b":2}})");
+            CAPTURE(line);
+            const dstd::Vector<String> names{"o", "o.x", "b"};
+            check_captures(doc, line, names);
+            StringIntern intern;
+            FoldEvent ev;
+            REQUIRE(read_dom_captures(line, ev, intern, true, &names));
+            CHECK(describe(ev, intern) ==
+                  "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
+                  "args{\"o.x\"=i1 \"b\"=i2} top{} sp{\"o.n\":0}");
+        }
+    }
+
     TEST_CASE("a capture of a bracket key and of a list item stay apart") {
         // `a[0]` names the key, a[0] the first list item.
         const char* line =
@@ -1959,8 +1981,8 @@ TEST_SUITE("FoldOnDemand") {
         extract_fold_event_into(ev, *value, intern, false, nullptr, &names);
         CHECK(describe(ev, intern) ==
               "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
-              "args{\"meta.a[0]b\"=i11 \"args.a[0]b\"=i12 \"]\"=i13} "
-              "top{} sp{}");
+              "args{} top{\"meta.a[0]b\"=i11} "
+              "cap{\"a[0]b\"=i12 \"]\"=i13} sp{}");
     }
 }
 

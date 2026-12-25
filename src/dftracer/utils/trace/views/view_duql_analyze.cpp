@@ -175,10 +175,9 @@ dstd::String pivot_name(const duql::TConst& c) {
 
 Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         const dstd::Function<dstd::Vector<dstd::String>(
-                            const duql::PipelineLookup&)>& adds,
-                        bool carried) {
+                            const duql::PipelineStage&)>& adds,
+                        bool carried, dstd::Vector<dstd::String> defined) {
     Reads out;
-    dstd::Vector<dstd::String> defined;
     dstd::Vector<dstd::String> elsewhere;
     dstd::Vector<dstd::String> aggregated;
     auto known = [](dstd::Span<const dstd::String> v, dstd::StringView n) {
@@ -214,6 +213,10 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
             if (const auto* f = std::get_if<duql::TField>(&x.node);
                 f && f->root != duql::FieldRoot::Element)
                 field(f->base, false);
+            if (const auto* c = std::get_if<duql::TCall>(&x.node);
+                c && (c->fn == duql::Fn::Keys || c->fn == duql::Fn::Values))
+                if (const auto* o = whole_field(c->args[0].get()))
+                    out.objects.emplace_back(o->base);
             if (const auto* q = std::get_if<duql::TQuant>(&x.node))
                 if (const auto* a = array_field(*q->subject))
                     field(a->base, true);
@@ -268,8 +271,13 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                 } else if constexpr (std::is_same_v<T, duql::PipelineRename>) {
                     for (const auto& pair : s.pairs) {
                         if (!carried) field(pair.second, false);
-                        defined.push_back(dstd::String(pair.first));
+                        std::erase(defined, dstd::StringView(pair.second));
                     }
+                    for (const auto& pair : s.pairs)
+                        defined.push_back(dstd::String(pair.first));
+                } else if constexpr (std::is_same_v<T, duql::PipelineDrop>) {
+                    for (const auto& n : s.names)
+                        std::erase(defined, dstd::StringView(n));
                 } else if constexpr (std::is_same_v<T, duql::PipelinePlugin>) {
                     add(s.arg.term);
                     defined.push_back(dstd::String(s.arg.name));
@@ -300,11 +308,15 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                             defined.push_back(dstd::String(a.name + ".") +
                                               pivot_name(v));
                 } else if constexpr (std::is_same_v<T, duql::PipelineUnpivot>) {
-                    for (const auto& f : s.fields) field(f, false);
+                    for (const auto& f : s.fields) {
+                        field(f, false);
+                        std::erase(defined, dstd::StringView(f));
+                    }
                     defined.push_back(dstd::String(s.key));
                     defined.push_back(dstd::String(s.value));
-                } else if constexpr (std::is_same_v<T, duql::PipelineLookup>) {
-                    for (auto& n : adds(s)) defined.push_back(std::move(n));
+                } else if constexpr (std::is_same_v<T, duql::PipelineLookup> ||
+                                     std::is_same_v<T, duql::PipelineUnion>) {
+                    for (auto& n : adds(stage)) defined.push_back(std::move(n));
                 }
             },
             stage);
@@ -354,6 +366,11 @@ bool digits(dstd::StringView s) {
 
 const dstd::String JSON_LIST = detail::list_token("j", "");
 
+bool is_container(const SchemaLeaf& leaf) {
+    return leaf.field.empty() &&
+           (leaf.type == "object" || leaf.type == "array");
+}
+
 dstd::Pair<dstd::String, dataframe::DataType> list_type(
     dstd::Span<const SchemaLeaf> tree, dstd::StringView path,
     bool args_fallback) {
@@ -365,6 +382,7 @@ dstd::Pair<dstd::String, dataframe::DataType> list_type(
     dstd::Vector<dstd::String> prefixes = {dotted(path) + "."};
     if (args_fallback) prefixes.push_back("args." + dotted(path) + ".");
     for (const auto& leaf : tree) {
+        if (is_container(leaf)) continue;
         dstd::StringView rest;
         for (const auto& p : prefixes)
             if (leaf.path.size() > p.size() && leaf.path.starts_with(p)) {
@@ -414,13 +432,14 @@ dstd::Pair<dstd::String, dataframe::DataType> list_type(
 dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
                                       dstd::StringView f, bool array,
                                       dstd::Vector<dstd::String>& arrays,
-                                      bool args_fallback) {
+                                      bool args_fallback, bool is_object) {
     dstd::Vector<dstd::String> prefixes = {dotted(f) + "."};
     if (args_fallback) prefixes.push_back("args." + dotted(f) + ".");
     bool elements = false;
     bool exact = false;
     dstd::Vector<dstd::String> leaves;
-    for (const auto& leaf : tree)
+    for (const auto& leaf : tree) {
+        if (is_container(leaf)) continue;
         for (const auto& p : prefixes) {
             // Records may hold a value at `f` and a dotted key below it.
             if (leaf.path.size() + 1 == p.size() &&
@@ -439,6 +458,7 @@ dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
                 break;
             }
         }
+    }
     // A path that also holds a value of its own reads as that value, as the
     // scan's own column does, unless the query reads it as a list.
     if (array || (elements && leaves.empty() && !exact)) {
@@ -446,8 +466,8 @@ dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
             arrays.emplace_back(f);
         return {list_type(tree, f, args_fallback).first};
     }
-    if (!leaves.empty() && !elements) {
-        if (exact) leaves.emplace_back(f);
+    if (!leaves.empty() && (is_object || !elements)) {
+        if (exact || elements) leaves.emplace_back(f);
         return leaves;
     }
     return {dstd::String(f)};
@@ -758,6 +778,8 @@ dstd::Optional<CacheKey> cache_key(const detail::ViewPlan& given,
     detail::plan_record_schema(plan);
     // A `data` side reads the View as given: its filters are part of it.
     dstd::String key(text);
+    // A bare name reads the event root before the arg.
+    key += "\nreads=root";
     if (input == duql::InputKind::Data) {
         const dstd::String source =
             plan.query ? dstd::String(plan.query->source()) : dstd::String();

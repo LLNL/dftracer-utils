@@ -1400,6 +1400,12 @@ int PluginFold::match_query(const Query& q, const dftu_dataframe* df,
     return q.evaluate(match_qmap_) ? 1 : 0;
 }
 
+dstd::Vector<dstd::String> PluginFold::extra_captures() const {
+    dstd::Vector<dstd::String> reads = projection_;
+    trace::views::detail::add_query_reads(query_, reads);
+    return trace::views::detail::row_fold_extra_captures(reads);
+}
+
 // The same field reads as the scan's pod_matches, so plan_duql and
 // duql_matches agree with it.
 bool PluginFold::passes_query(const FoldEvent& ev) {

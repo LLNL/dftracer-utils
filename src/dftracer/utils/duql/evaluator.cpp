@@ -1541,16 +1541,10 @@ bool is_position(dstd::StringView digits) {
            std::all_of(digits.begin(), digits.end(), dstd::is_ascii_digit);
 }
 
-bool is_position_of(dstd::StringView key, dstd::StringView path) {
-    return key.size() > path.size() + 1 && key.starts_with(path) &&
-           key[path.size()] == '.' && is_position(key.substr(path.size() + 1));
-}
-
 bool scalar(const Cell& c) { return c.kind == Cell::Kind::Value; }
 
 // A flattened record: a field absent from the map is MISSING, and an any()
-// field reads its positions `<path>.<k>` (or without "args.", as event args
-// are keyed).
+// field reads its positions `<path>.<k>`.
 struct MapRecord {
     const ValueMap& fields;
 
@@ -1562,13 +1556,9 @@ struct MapRecord {
                 return Truth::Unknown;
             return leaf(it->second.value);
         }
-        const dstd::StringView path = f.path;
-        const dstd::StringView bare =
-            path.starts_with("args.") ? path.substr(5) : path;
         bool array = false;
         for (const auto& [key, cell] : fields) {
-            if (!is_position_of(key, path) && !is_position_of(key, bare))
-                continue;
+            if (!is_position_of(key, f.path)) continue;
             array = true;
             if (scalar(cell) && leaf(cell.value) == Truth::Yes)
                 return Truth::Yes;
@@ -1584,6 +1574,11 @@ struct MapRecord {
 };
 
 }  // namespace
+
+bool is_position_of(dstd::StringView key, dstd::StringView path) {
+    return key.size() > path.size() + 1 && key.starts_with(path) &&
+           key[path.size()] == '.' && is_position(key.substr(path.size() + 1));
+}
 
 bool unsigned_axis(dstd::StringView path) {
     return path == "pid" || path == "tid" || path == "ts" || path == "dur";

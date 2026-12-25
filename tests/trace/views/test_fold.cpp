@@ -418,9 +418,10 @@ TEST_SUITE("Fold") {
         FoldEvent e =
             extract_fold_event(r.value_unsafe(), intern, false, &extra);
 
-        REQUIRE(e.args.size() == 1);
-        CHECK(intern.resolve(e.args[0].first) == "dur.p99");
-        CHECK(std::get<std::int64_t>(e.args[0].second) == 7000);
+        CHECK(e.args.empty());
+        REQUIRE(e.arg_captures.size() == 1);
+        CHECK(intern.resolve(e.arg_captures[0].first) == "dur.p99");
+        CHECK(std::get<std::int64_t>(e.arg_captures[0].second) == 7000);
         // A bare schema field never falls back to a same-named arg.
         CHECK(e.top_fields.empty());
     }

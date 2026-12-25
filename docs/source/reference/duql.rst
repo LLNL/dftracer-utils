@@ -108,10 +108,11 @@ as in ``sort(a)[0]``, is not supported; derive the call first.
 ``^.name`` is a field of the enclosing row.
 
 In a View filter, ``args.tags[0]`` and ``args.tags.0`` are the same element,
-and a bare name with no ``.`` or ``[`` resolves at the top level first, then
-under ``args``. An arg key whose name contains dots (such as ``cqe.raw_ns``) is
-one flat member, not a nested object. It resolves by that flat name, bare
-or prefixed with ``args``.
+and a name without ``args`` resolves at the top level first, then under
+``args``. In ``{"b":5,"args":{"b":1}}``, ``b`` is 5 and ``args.b`` is 1.
+A top-level ``null``, ``{}`` or ``[]`` also wins, so ``b`` is then null.
+An arg key whose name contains dots (such as ``cqe.raw_ns``) is one flat member,
+not a nested object. It resolves by that flat name, bare or prefixed with ``args``.
 A path holds one value per record: when a nested value and a dotted key spell
 the same path, as ``{"a.b":1,"a":{"b":2}}`` does for ``a.b``, every filter,
 select, derive, group and aggregate reads the nested value.
@@ -130,12 +131,14 @@ Every later member of that name is skipped with all it holds, so
 ``{"pid":1,"pid":2}`` reads ``pid`` as 1 in every filter, select, group, index
 and schema.
 In a dftracer event, a top-level value ``a.b`` and the arg ``args.a.b`` share
-one column.
-A leading ``where`` reads the record itself, so it can test both.
-Any other stage that reads both in one query fails and names the two fields:
-``select``, ``derive``, ``sort``, a ``group`` key or aggregate and a ``where``
-after another stage.
+one column of the scan.
+One query can read both, and each name gives its own value:
+``derive x = a.b + args.a.b``.
+Two stages give the column itself, so they fail and name the two fields when
+they read both: a leading ``select`` of field names and a ``group`` after scan
+stages only.
 So do ``select`` and ``group_by`` on a View that name both.
+A stage such as ``derive`` before the ``select`` or ``group`` lets it read both.
 
 Wildcard paths
 ~~~~~~~~~~~~~~
@@ -545,8 +548,8 @@ keeps a record only when the result is true.
 
 So ``status != 200``, ``status not in [200]`` and ``not (status == 200)``
 all drop a record without ``status``. A bare name that is missing from the
-record reads ``args.<name>``; a name present as ``null`` does not. An empty
-string is a value, not a missing field.
+record reads ``args.<name>``; a name present as ``null``, ``{}`` or ``[]`` does
+not. An empty string is a value, not a missing field.
 
 DataFrame masks follow the same rule: a leaf on a missing column is null in
 every row, a cell of another type is null, and the mask keeps a row only when
@@ -587,6 +590,10 @@ On a View, a query is a pipeline of stages joined by ``|``:
    * - ``rename x = a``
      - Column ``a`` named ``x``, whether the index lists ``a`` or the scan
        adds it. Two columns left with one name is an error.
+   * - ``distinct``
+     - The first of the rows that show the same values. A field that the rows
+       do not show counts only when a later stage reads it, up to the next
+       ``select``, ``group``, ``pivot`` or keyed ``distinct``.
    * - ``distinct a, x = e, e2 as y``
      - One row for each distinct key, in first-occurrence order, with the
        key columns only. A key is named as in ``group``.
@@ -1245,7 +1252,8 @@ aggregates of a `Group and agg`_ block.
 
 - One row for each distinct tuple of the other columns: all columns except
   ``k`` and the columns the aggregates read. A scan field keeps its bare
-  name, so ``f`` and not ``args.f``. Rows are sorted by that tuple.
+  name, so ``f`` and not ``args.f``, and holds what the bare name reads when
+  the query names it. Rows are sorted by that tuple.
 - One column for each aggregate and value, named ``a.<value>``, in
   aggregate-major order. A cell is null when the tuple has no row with that
   value.
@@ -1343,6 +1351,8 @@ expression reads, and explain shows it as ``call __duql_c_<n> = ...``.
 - ``values(o)`` needs fields of one type, or numbers only, which become
   doubles when they mix integers and doubles. Other mixes, and a field that
   holds an object or array, are compile errors that name the field.
+- An ``o`` at the top level hides all of ``args.o``, so ``keys(o)`` of
+  ``{"o":{"c":2},"args":{"o":{"e":4}}}`` is ``["c"]``.
 - An object with no field that holds a value reads as missing, so
   ``keys(o)`` of ``{}`` is unknown after the scan and ``[]`` in a scan
   filter.

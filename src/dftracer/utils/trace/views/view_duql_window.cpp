@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/pipeline.h>
 #include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view_duql_internal.h>
 #include <dftracer/utils/trace/views/view_plan.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
@@ -108,6 +109,7 @@ void Applier::row_index(dstd::StringView name) {
 
 dstd::Optional<std::size_t> Applier::field_index(dstd::StringView field) const {
     if (auto i = index(field)) return i;
+    if (auto i = index(detail::own_token(field))) return i;
     return arg_index(field);
 }
 
