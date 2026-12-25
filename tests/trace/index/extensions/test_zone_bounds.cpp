@@ -28,6 +28,18 @@ ZoneLiteral text(dstd::StringView v) {
 }  // namespace
 
 TEST_SUITE("ZoneBounds") {
+    TEST_CASE("a long bound a short value replaced frees its buffer") {
+        constexpr std::size_t LONG = std::size_t{1} << 20;
+        ZoneBounds z;
+        z.add(dstd::StringView(dstd::String(LONG, 'm')));
+        CHECK(z.heap_bytes() >= 2 * LONG);
+        z.add(dstd::StringView("a"));
+        z.add(dstd::StringView("z"));
+        CHECK(z.min_string() == "a");
+        CHECK(z.max_string() == "z");
+        CHECK(z.heap_bytes() < 1024);
+    }
+
     TEST_CASE("null and NaN are counted and never a bound") {
         ZoneBounds z;
         z.add(1.0);

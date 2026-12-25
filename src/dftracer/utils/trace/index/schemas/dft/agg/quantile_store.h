@@ -40,6 +40,10 @@ class QuantileStore {
     /// exact only when both are exact and the total fits EXACT_CAPACITY.
     void merge(const QuantileStore& other);
 
+    /// Empties the store into a fresh one of `relative_accuracy` and keeps
+    /// its exact buffer for the next values.
+    void clear(double relative_accuracy) noexcept;
+
     /// Exact store: linear interpolation at position q * (n - 1), the rule of
     /// dataframe::quantile. Sketch store: MergeSketch::quantile. q is clamped
     /// to [0, 1]. NaN when empty.
@@ -52,6 +56,10 @@ class QuantileStore {
     void add_to(dataframe::DDSketch& out) const;
     bool is_exact() const noexcept { return !sketch_mode_; }
     double relative_accuracy() const noexcept { return accuracy_; }
+    /// Bytes the store holds on the heap.
+    std::size_t heap_bytes() const;
+    /// The most bytes serialize_into() appends.
+    std::size_t serialized_bound() const;
 
     /// Appends a tag byte, the accuracy, then the values (exact) or the sketch
     /// bytes. Integers and exact doubles are little endian. The sketch bytes

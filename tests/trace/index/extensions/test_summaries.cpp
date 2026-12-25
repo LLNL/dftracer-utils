@@ -272,6 +272,24 @@ TEST_SUITE("summaries") {
         CHECK(may(counts, TypeId::Int64, in_leaf, payload));
     }
 
+    TEST_CASE("counts count the text bytes of the values they copy") {
+        constexpr std::size_t LONG = std::size_t{1} << 20;
+        const dstd::String long_value(LONG, 'x');
+        CountsBuilder a;
+        CHECK(a.add_text(long_value));
+        CHECK_FALSE(a.add_text(long_value));
+        CHECK(a.add_text("y"));
+        CHECK(a.key_bytes() == LONG + 1);
+        CountsBuilder b;
+        b.add_text("y");
+        b.merge_from(a);
+        CHECK(b.key_bytes() == LONG + 1);
+        const CountsBuilder copy(b);
+        CHECK(copy.key_bytes() == LONG + 1);
+        CountsBuilder moved(std::move(b));
+        CHECK(moved.key_bytes() == LONG + 1);
+    }
+
     TEST_CASE("the version of a payload is checked") {
         ZonemapSummary zonemap(7);
         CHECK(zonemap.params_hash() == 7);

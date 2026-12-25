@@ -7,14 +7,22 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
+#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/store/types.h>
 #include <dftracer/utils/trace/views/fold.h>
 
 #include <cstdint>
+
+namespace dftracer::utils::trace::index {
+class Claim;
+class FileCharge;
+}  // namespace dftracer::utils::trace::index
 
 namespace dftracer::utils::trace::index::extensions {
 
@@ -28,6 +36,30 @@ void observe_catalog_path(trace::index::store::PathStat& stat,
 void add_path_stat(
     dstd::HashMap<dstd::String, trace::index::store::PathStat>& paths,
     dstd::StringView path, const trace::index::store::PathStat& stat);
+
+/// The stats of the paths of one file, by the id of the path in its table.
+using CatalogPaths =
+    dstd::HashMap<std::uint32_t, trace::index::store::PathStat>;
+
+/// Adds what the stored catalog of `file` holds to the entries of `paths` it
+/// names too. The build keeps the older copies, so a stored path that `paths`
+/// lacks keeps its entry.
+dstd::Result<void> join_catalog_paths(
+    CatalogPaths& paths, const dftracer::utils::dstd::StringIntern& intern,
+    const trace::index::Snapshot& snapshot, const trace::index::FileRef& file);
+
+/// Puts the catalog entries of `paths` into `build`. The caller finishes the
+/// Catalog extension.
+void put_catalog_paths(trace::index::FileBuild& build,
+                       const CatalogPaths& paths,
+                       const dftracer::utils::dstd::StringIntern& intern);
+/// The same in steps of a bounded sum of path bytes. Each opens its room on
+/// `charge`, the file's meter or null, and the build `held` claims, if any,
+/// stages between them once it is due.
+coro::CoroTask<dstd::Result<void>> put_catalog_paths(
+    trace::index::FileBuild& build, const CatalogPaths& paths,
+    const dftracer::utils::dstd::StringIntern& intern,
+    trace::index::FileCharge* charge, trace::index::Claim* held);
 
 /// The members stat of the scan units a fold read for one file, which its
 /// data is built from.
@@ -133,18 +165,28 @@ class CatalogFold : public trace::views::detail::UnitlessFold {
     /// stored catalog is not current gets none, and loses one a scan wrote
     /// for the old members meanwhile: the new members alone would miss the
     /// old ones, so the first schema call scans the whole file.
-    dstd::Result<void> write(trace::index::FileBuild& build) const;
+    dstd::Result<void> write(trace::index::FileBuild& build);
+    /// write() into the build `held` claims, as the stepped put_catalog_paths()
+    /// puts the paths. A later write() writes nothing and returns this result.
+    coro::CoroTask<dstd::Result<void>> write_on_claim(
+        trace::index::Claim& held, trace::index::FileCharge* charge);
 
    private:
     struct FileState {
         dstd::Path index_path;
-        dstd::HashMap<std::uint32_t, trace::index::store::PathStat> paths;
+        CatalogPaths paths;
         ScanMembers members;
         bool whole = false;
     };
 
     /// Puts the paths of `fs` into `build` and marks its catalog current.
     void put_file(trace::index::FileBuild& build, const FileState& fs) const;
+    /// Whether write() writes a catalog: an appended file needs a current one
+    /// to add to.
+    bool writes() const;
+    /// The paths of the file write() puts, null when it stepped none. The
+    /// first call adds the stored catalog of an appended file to them.
+    dstd::Result<const CatalogPaths*> written_paths();
 
     dftracer::utils::dstd::StringIntern* intern_;
     std::uint64_t params_hash_;
@@ -152,6 +194,10 @@ class CatalogFold : public trace::views::detail::UnitlessFold {
     const trace::index::Snapshot* continue_snapshot_ = nullptr;
     const trace::index::FileRef* continue_file_ = nullptr;
     dstd::SharedPtr<dstd::Function<bool()>> stop_;
+    /// The paths hold what the stored catalog adds to them.
+    bool joined_ = false;
+    /// Set once write_on_claim() ran.
+    dstd::Optional<dstd::Result<void>> written_;
     dstd::Map<dstd::String, FileState> files_;
 };
 

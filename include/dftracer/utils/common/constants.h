@@ -226,10 +226,46 @@ inline constexpr std::uint64_t PIECE_ROOM_DIVISOR = 4;
 /// to 2^MAX_SPILL_DOUBLINGS times that, so a tier of up to MAX_SPILL_TIER_BYTES
 /// stays within MAX_SPILL_RUNS.
 inline constexpr std::uint64_t MIN_SPILL_RUN_BYTES = std::uint64_t{4} << 20;
+/// A spilling file's first run and its encode window are 1 /
+/// SPILL_WINDOW_DIVISOR of its spillable bytes, at least MIN_SPILL_RUN_BYTES.
+inline constexpr std::uint64_t SPILL_WINDOW_DIVISOR = 4;
+/// A file's value table turns at the next checkpoint once it holds 1 /
+/// VALUE_TABLE_DIVISOR of the file's cap, at least one parse piece.
+inline constexpr std::uint64_t VALUE_TABLE_DIVISOR = 16;
+/// A file that parses one piece at a time turns its value table by this many
+/// parse pieces: a larger table costs more fresh memory than its interning
+/// saves.
+inline constexpr std::uint64_t VALUE_TABLE_ALONE_PIECES = 4;
 inline constexpr std::size_t SPILL_RUNS_PER_DOUBLING = 16;
 inline constexpr std::size_t MAX_SPILL_DOUBLINGS = 6;
 inline constexpr std::uint64_t MAX_SPILL_TIER_BYTES = std::uint64_t{4} << 30;
 inline constexpr std::size_t MAX_SPILL_RUNS = 128;
+/// The encoded chunk records of one file's tier on their way into its build,
+/// when the build does not spill. A spilling build holds 1 /
+/// SPILL_WINDOW_DIVISOR of its share, at least MIN_SPILL_RUN_BYTES.
+inline constexpr std::uint64_t ENCODE_WINDOW_BYTES = std::uint64_t{64} << 20;
+/// The key bytes of the postings or paths a file's last write puts between two
+/// checks of whether its build's batches are due to stage. A longer key goes
+/// alone.
+inline constexpr std::uint64_t FINAL_WRITE_STEP_BYTES = std::uint64_t{256}
+                                                        << 10;
+/// A file's cap lifts by at least this many bytes past what it needs, so a
+/// file that grows lifts few times.
+inline constexpr std::uint64_t CHARGE_STEP_BYTES = std::uint64_t{64} << 10;
+/// The slots of a closed chunk an aggregation fold keeps, emptied, for the
+/// next chunk, at most. Past it, or when the file is past its mark, the fold
+/// frees them. Kept slots hold no more than the closed chunk used, so they
+/// raise no peak.
+inline constexpr std::uint64_t AGG_SLOT_REUSE_BYTES = std::uint64_t{512} << 20;
+/// An aggregation fold that writes through writes its open slots to disk as a
+/// sorted run once their count passes 1 / AGG_SLOT_SHARE_DIVISOR of its file's
+/// cap, at least MIN_SPILL_RUN_BYTES, over the size of a slot, doubled as
+/// SPILL_RUNS_PER_DOUBLING runs pass. Past its file's mark it writes them once
+/// they count MIN_AGG_SPILL_BYTES over that size, doubled the same way.
+inline constexpr std::uint64_t AGG_SLOT_SHARE_DIVISOR = 4;
+inline constexpr std::uint64_t MIN_AGG_SPILL_BYTES = std::uint64_t{1} << 20;
+/// The bytes an aggregation run writes or reads at once.
+inline constexpr std::size_t AGG_RUN_IO_BYTES = std::size_t{256} << 10;
 /// Parse workers that one inflate worker feeds.
 inline constexpr std::size_t INFLATE_PARSERS_PER_WORKER = 4;
 /// A file parses pieces at once only while at least 1 / SPAWN_FREE_DIVISOR of

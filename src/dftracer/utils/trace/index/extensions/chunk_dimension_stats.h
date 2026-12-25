@@ -40,6 +40,12 @@ struct ChunkDimensionStats {
     /// Whether a record holds the dimension inside a value the decode kept
     /// whole, so its values are unknown and no zone or count proves anything.
     bool opaque = false;
+    /// Whether the index keeps the dimension's counts. Without them only the
+    /// bounds take its values.
+    bool counted = true;
+    /// Whether the index keeps the dimension's bounds. Without them only the
+    /// counts and the presence take its values.
+    bool zoned = true;
 
     static constexpr std::uint32_t NO_SLOT = CountsBuilder::NO_SLOT;
 

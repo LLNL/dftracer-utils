@@ -18,6 +18,7 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <type_traits>
 
 namespace dftracer::utils::trace::index::schemas::dft {
 
@@ -150,11 +151,93 @@ void ChunkStatistics::update_from_event(NameSlots& names, PidSlots& pids,
     at_slot(pid_duration_sums, pids.pid_sum) += dur_d;
 }
 
+namespace {
+
+// A text whose capacity is at most the inline size lives in its object.
+std::uint64_t text_bytes(std::size_t capacity) noexcept {
+    return capacity > dstd::String().capacity() ? capacity + 1 : 0;
+}
+
+template <class V>
+std::uint64_t map_heap_bytes(const StatMap<V>& m,
+                             ChunkStatistics::HeapMemo::Map& memo) noexcept {
+    using Map = dstd::StringViewMap<V>;
+    const auto& entries = m.values();
+    if (memo.entries != entries.data() || entries.size() < memo.size ||
+        memo.changes != m.changes()) {
+        memo = {};
+        memo.entries = entries.data();
+        memo.changes = m.changes();
+    }
+    for (std::size_t i = memo.size; i < entries.size(); ++i) {
+#if DFTRACER_UTILS_TEST_PROBES
+        g_statistics_key_walks.fetch_add(1, std::memory_order_relaxed);
+#endif
+        memo.text += text_bytes(entries[i].first.capacity());
+    }
+    memo.size = entries.size();
+    std::uint64_t values = 0;
+    if constexpr (std::is_same_v<V, dstd::String>)
+        for (const auto& entry : entries)
+            values += text_bytes(entry.second.capacity());
+    return values + entries.capacity() * sizeof(typename Map::value_type) +
+           m.bucket_count() * sizeof(typename Map::bucket_type) + memo.text;
+}
+
+}  // namespace
+
+ChunkStatistics::HeapMemo& ChunkStatistics::HeapMemo::operator=(
+    const HeapMemo&) noexcept {
+    for (Map& m : maps) m = {};
+    return *this;
+}
+
+std::uint64_t ChunkStatistics::heap_bytes() const noexcept {
+    HeapMemo::Map* memo = heap_memo.maps;
+    // Each map keeps its own memo, by its place in the list.
+    auto sum = [memo](const auto&... maps) mutable {
+        std::uint64_t n = 0;
+        ((n += map_heap_bytes(maps, *memo++)), ...);
+        return n;
+    };
+    return sum(category_counts, name_counts, pid_tid_counts,
+               name_duration_sketches, name_duration_histograms,
+               name_duration_sums, name_duration_sum_sqs, name_category,
+               cat_duration_sketches, cat_duration_sums, pid_duration_sketches,
+               pid_duration_sums) +
+           timestamp_histogram.bins().capacity() *
+               sizeof(timestamp_histogram.bins()[0]);
+}
+
 void ChunkStatistics::merge_from(const ChunkStatistics& other) {
     if (other.total_events == 0) return;
 
     for (const auto& [k, v] : other.category_counts) category_counts[k] += v;
     for (const auto& [k, v] : other.name_counts) name_counts[k] += v;
+    merge_file_fields_from(other);
+    timestamp_histogram.merge(other.timestamp_histogram);
+
+    trace::internal::merge_entries(name_duration_sketches,
+                                   other.name_duration_sketches);
+    trace::internal::merge_entries(name_duration_histograms,
+                                   other.name_duration_histograms);
+    trace::internal::add_entries(name_duration_sums, other.name_duration_sums);
+    trace::internal::add_entries(name_duration_sum_sqs,
+                                 other.name_duration_sum_sqs);
+    for (const auto& [k, v] : other.name_category) {
+        name_category.emplace(k, v);
+    }
+    trace::internal::merge_entries(cat_duration_sketches,
+                                   other.cat_duration_sketches);
+    trace::internal::add_entries(cat_duration_sums, other.cat_duration_sums);
+    trace::internal::merge_entries(pid_duration_sketches,
+                                   other.pid_duration_sketches);
+    trace::internal::add_entries(pid_duration_sums, other.pid_duration_sums);
+}
+
+void ChunkStatistics::merge_file_fields_from(const ChunkStatistics& other) {
+    if (other.total_events == 0) return;
+
     for (const auto& [k, v] : other.pid_tid_counts) pid_tid_counts[k] += v;
 
     total_events += other.total_events;
@@ -191,24 +274,6 @@ void ChunkStatistics::merge_from(const ChunkStatistics& other) {
 
     duration_sketch.merge(other.duration_sketch);
     duration_histogram.merge(other.duration_histogram);
-    timestamp_histogram.merge(other.timestamp_histogram);
-
-    trace::internal::merge_entries(name_duration_sketches,
-                                   other.name_duration_sketches);
-    trace::internal::merge_entries(name_duration_histograms,
-                                   other.name_duration_histograms);
-    trace::internal::add_entries(name_duration_sums, other.name_duration_sums);
-    trace::internal::add_entries(name_duration_sum_sqs,
-                                 other.name_duration_sum_sqs);
-    for (const auto& [k, v] : other.name_category) {
-        name_category.emplace(k, v);
-    }
-    trace::internal::merge_entries(cat_duration_sketches,
-                                   other.cat_duration_sketches);
-    trace::internal::add_entries(cat_duration_sums, other.cat_duration_sums);
-    trace::internal::merge_entries(pid_duration_sketches,
-                                   other.pid_duration_sketches);
-    trace::internal::add_entries(pid_duration_sums, other.pid_duration_sums);
 }
 
 std::int64_t saturating_duration_sum(std::int64_t sum, std::uint64_t add) {

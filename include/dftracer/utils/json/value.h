@@ -206,6 +206,10 @@ class Document {
     /// far, up to the allocation the parser made for it.
     std::size_t capacity() const;
 
+    /// Bytes of the texts it keeps: the private copy of a line and its decoded
+    /// strings.
+    std::size_t text_bytes() const;
+
    private:
     friend class Value;
     friend struct detail::ValueAccess;

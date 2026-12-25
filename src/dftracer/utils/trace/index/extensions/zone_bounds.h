@@ -100,6 +100,8 @@ class ZoneBounds {
     bool same_bounds(const ZoneBounds& other) const;
     /// What the bounds take in an encoded payload.
     std::size_t bounds_bytes() const;
+    /// The heap bytes the string bounds hold.
+    std::size_t heap_bytes() const;
 
     /// Whether some value in the zone may be `op literal`. False only when
     /// the bounds prove none is. A NaN or null never satisfies a comparison.

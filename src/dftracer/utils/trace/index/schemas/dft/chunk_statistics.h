@@ -10,10 +10,20 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
+#include <utility>
 
 namespace dftracer::utils::trace::index::schemas::dft {
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// Map keys ChunkStatistics::heap_bytes() visited to sum their text bytes. For
+/// tests.
+inline std::atomic<std::uint64_t> g_statistics_key_walks{0};
+#endif
 
 /**
  * @brief Per-chunk statistics for DFTracer events.
@@ -26,11 +36,46 @@ namespace dftracer::utils::trace::index::schemas::dft {
 /// `sum` + `add`, held to INT64_MAX. `sum` is not negative.
 std::int64_t saturating_duration_sum(std::int64_t sum, std::uint64_t add);
 
+/// A statistics map that counts the changes ChunkStatistics::heap_bytes()
+/// cannot see from its entries alone: an assignment, a clear and an erase. An
+/// emplace only adds, so it keeps the count.
+template <class V>
+class StatMap : public dstd::StringViewMap<V> {
+   public:
+    using Base = dstd::StringViewMap<V>;
+    using Base::Base;
+    StatMap() = default;
+    StatMap(const StatMap&) = default;
+    StatMap(StatMap&&) noexcept = default;
+    StatMap(Base&& other) noexcept : Base(std::move(other)) {}
+    StatMap(const Base& other) : Base(other) {}
+    /// One assignment for a copy, a move, a plain map and `{}`.
+    StatMap& operator=(StatMap other) noexcept {
+        Base::operator=(std::move(static_cast<Base&>(other)));
+        ++changes_;
+        return *this;
+    }
+    void clear() {
+        Base::clear();
+        ++changes_;
+    }
+    template <class... Args>
+    auto erase(Args&&... args) {
+        ++changes_;
+        return Base::erase(std::forward<Args>(args)...);
+    }
+    /// Changes of the kinds above so far.
+    std::uint64_t changes() const noexcept { return changes_; }
+
+   private:
+    std::uint64_t changes_ = 0;
+};
+
 struct ChunkStatistics {
     std::uint64_t total_events = 0;
-    dstd::StringViewMap<std::uint64_t> category_counts;
-    dstd::StringViewMap<std::uint64_t> name_counts;
-    dstd::StringViewMap<std::uint64_t> pid_tid_counts;
+    StatMap<std::uint64_t> category_counts;
+    StatMap<std::uint64_t> name_counts;
+    StatMap<std::uint64_t> pid_tid_counts;
 
     std::uint64_t min_timestamp_us = std::numeric_limits<std::uint64_t>::max();
     /// The first start above 0: traces record events without a clock (CUDA
@@ -54,19 +99,19 @@ struct ChunkStatistics {
     dataframe::DDSketch duration_sketch{0.01};
     dataframe::Log2Histogram duration_histogram;
     dataframe::TimestampHistogram timestamp_histogram;
-    dstd::StringViewMap<dataframe::DDSketch> name_duration_sketches;
-    dstd::StringViewMap<dataframe::Log2Histogram> name_duration_histograms;
-    dstd::StringViewMap<double> name_duration_sums;
-    dstd::StringViewMap<double> name_duration_sum_sqs;
-    dstd::StringViewMap<dstd::String> name_category;
+    StatMap<dataframe::DDSketch> name_duration_sketches;
+    StatMap<dataframe::Log2Histogram> name_duration_histograms;
+    StatMap<double> name_duration_sums;
+    StatMap<double> name_duration_sum_sqs;
+    StatMap<dstd::String> name_category;
 
     /// Per-category and per-pid duration DDSketches + sums, so the viz stats
     /// fast path can answer group-by-cat and group-by-pid from stored
     /// aggregates. Pid keys are the decimal pid (matching the viz grouping).
-    dstd::StringViewMap<dataframe::DDSketch> cat_duration_sketches;
-    dstd::StringViewMap<double> cat_duration_sums;
-    dstd::StringViewMap<dataframe::DDSketch> pid_duration_sketches;
-    dstd::StringViewMap<double> pid_duration_sums;
+    StatMap<dataframe::DDSketch> cat_duration_sketches;
+    StatMap<double> cat_duration_sums;
+    StatMap<dataframe::DDSketch> pid_duration_sketches;
+    StatMap<double> pid_duration_sums;
 
     static constexpr std::uint32_t NO_SLOT =
         std::numeric_limits<std::uint32_t>::max();
@@ -109,9 +154,40 @@ struct ChunkStatistics {
                            bool has_dur = true);
 
     void merge_from(const ChunkStatistics& other);
+    /// merge_from of the fields a file's statistics record holds: the event
+    /// count, the time and duration scalars, the duration sketch and
+    /// histogram, and the pid:tid counts.
+    void merge_file_fields_from(const ChunkStatistics& other);
 
     double duration_mean() const;
     double duration_variance() const;
+    /// Heap bytes the statistics hold: each map's entries and buckets by
+    /// capacity, the keys and texts past the inline size, and the timestamp
+    /// bins. Sums the texts of only the keys added since the last call, so
+    /// do not call it on one object from two threads at once.
+    std::uint64_t heap_bytes() const noexcept;
+
+    /// Text bytes of the keys heap_bytes() summed, per map. An emplace only
+    /// adds entries, which the next call sums; a map that changed otherwise
+    /// (StatMap::changes()), was emptied or has new storage is summed again
+    /// from its start. A value that is a text can grow in place through any
+    /// reference, so values are summed on each call. A copy or a move starts
+    /// empty.
+    struct HeapMemo {
+        struct Map {
+            const void* entries = nullptr;
+            std::size_t size = 0;
+            std::uint64_t changes = 0;
+            std::uint64_t text = 0;
+        };
+        static constexpr std::size_t MAPS = 12;
+        Map maps[MAPS]{};
+
+        HeapMemo() = default;
+        HeapMemo(const HeapMemo&) noexcept {}
+        HeapMemo& operator=(const HeapMemo&) noexcept;
+    };
+    mutable HeapMemo heap_memo;
 
     dstd::String name_category_json() const;
     dstd::String name_duration_histograms_json() const;

@@ -940,24 +940,38 @@ class FlatKeyGuard {
     dstd::Vector<At> at_;
 };
 
+/// Calls `key` on each interned key id of `ev` (name, category, arg keys,
+/// paths) and `value` on each interned value id (string arg and top-level
+/// values, fhash, hhash), by reference.
+template <class Key, class Value>
+inline void visit_ids(FoldEvent& ev, Key&& key, Value&& value) {
+    constexpr std::uint32_t NO_ID = dftracer::utils::dstd::StringIntern::NO_ID;
+    if (ev.cat_id != NO_ID) key(ev.cat_id);
+    if (ev.name_id != NO_ID) key(ev.name_id);
+    if (ev.fhash_id != NO_ID) value(ev.fhash_id);
+    if (ev.hhash_id != NO_ID) value(ev.hhash_id);
+    for (auto* list : {&ev.args, &ev.top_fields})
+        for (auto& [k, v] : *list) {
+            key(k);
+            if (auto* text = std::get_if<std::uint32_t>(&v)) value(*text);
+        }
+    for (auto& s : ev.specials) key(s.key);
+    for (auto& leaf : ev.schema_leaves) key(leaf.first);
+}
+
 /// Rewrite every interned id of `ev` through `map`, indexed by the old id.
 inline void remap_ids(FoldEvent& ev, dstd::Span<const std::uint32_t> map) {
-    constexpr std::uint32_t NO_ID = dftracer::utils::dstd::StringIntern::NO_ID;
-    const auto at = [&](std::uint32_t& id) {
-        if (id != NO_ID) id = map[id];
-    };
-    at(ev.cat_id);
-    at(ev.name_id);
-    at(ev.fhash_id);
-    at(ev.hhash_id);
-    for (auto* list : {&ev.args, &ev.top_fields})
-        for (auto& [key, value] : *list) {
-            key = map[key];
-            if (auto* text = std::get_if<std::uint32_t>(&value))
-                *text = map[*text];
-        }
-    for (auto& s : ev.specials) s.key = map[s.key];
-    for (auto& leaf : ev.schema_leaves) leaf.first = map[leaf.first];
+    const auto at = [&](std::uint32_t& id) { id = map[id]; };
+    visit_ids(ev, at, at);
+}
+
+/// remap_ids with the key ids through `keys` and the value ids through
+/// `values`.
+inline void remap_ids(FoldEvent& ev, dstd::Span<const std::uint32_t> keys,
+                      dstd::Span<const std::uint32_t> values) {
+    visit_ids(
+        ev, [&](std::uint32_t& id) { id = keys[id]; },
+        [&](std::uint32_t& id) { id = values[id]; });
 }
 
 /// Reset `ev` to a default event, keeping the capacity of its vectors so a

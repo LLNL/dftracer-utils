@@ -2,12 +2,15 @@
 #ifndef DFTRACER_UTILS_TRACE_INDEX_TABLES_H
 #define DFTRACER_UTILS_TRACE_INDEX_TABLES_H
 
+#include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/async_mutex.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -16,6 +19,7 @@
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/store/store.h>
+#include <dftracer/utils/trace/index/file_charge.h>
 #include <dftracer/utils/trace/index/gzip/gzip_member_record.h>
 #include <dftracer/utils/trace/index/gzip/member.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -26,7 +30,11 @@
 #include <dftracer/utils/trace/index/store/file.h>
 #include <dftracer/utils/trace/index/store/types.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 // The typed tables of the index: one reader per record kind on a Snapshot and
@@ -113,6 +121,12 @@ chunk_meta(const Snapshot& snapshot, const FileRef& file);
 /// @ref extension_current.
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::PathStat>>> catalog(
     const Snapshot& snapshot, const FileRef& file);
+/// Calls @p fn for each path of the file's catalog, in path order, holding one
+/// at a time.
+dstd::Result<void> for_each_catalog_path(
+    const Snapshot& snapshot, const FileRef& file,
+    dstd::FunctionRef<void(dstd::StringView path, const store::PathStat& stat)>
+        fn);
 /// The id of the schema the file was indexed with.
 dstd::Result<dstd::Optional<dstd::String>> schema(const Snapshot& snapshot,
                                                   const FileRef& file);
@@ -303,6 +317,48 @@ void put_posting(FileBuild& build, dstd::StringView path,
 void put_posting_granule(FileBuild& build, dstd::StringView path,
                          std::uint64_t value_hash, std::uint64_t granule);
 
+/// Puts of built-in extensions kept in call order off any build, so a worker
+/// can encode a chunk's records while the task that owns the build puts them.
+class PutLog {
+   public:
+    void put(store::IndexExtension ext, dstd::StringView key,
+             dstd::StringView value);
+    /// Puts every record into `build` in the order it was logged and frees
+    /// each block once its last record is put, so the puts take the room the
+    /// log gives back.
+    void replay(FileBuild& build);
+    /// Bytes the log holds: its blocks and its entries.
+    std::uint64_t held() const { return held_; }
+
+   private:
+    struct Entry {
+        store::IndexExtension ext;
+        std::uint32_t key_size = 0;
+        std::uint32_t value_size = 0;
+        std::uint32_t block = 0;
+        std::size_t at = 0;
+    };
+    dstd::Vector<Entry> entries_;
+    // Fixed blocks, not one doubling buffer, so the log holds its records and
+    // at most one block more, and a grow copies nothing.
+    dstd::Vector<dstd::String> blocks_;
+    // The block that takes records smaller than a block; a larger record has
+    // a block of its own.
+    std::size_t open_ = std::numeric_limits<std::size_t>::max();
+    std::uint64_t held_ = 0;
+};
+
+/// The puts above of one chunk's tier records, into a log.
+void put_chunk_statistics(PutLog& log, std::uint64_t checkpoint_idx,
+                          const schemas::dft::ChunkStatistics& stats);
+void put_chunk_metadata(PutLog& log, std::uint64_t checkpoint_idx,
+                        const store::ChunkMetadata& metadata);
+void put_path_granule(PutLog& log, store::IndexExtension ext,
+                      dstd::StringView path, std::uint64_t granule,
+                      dstd::StringView payload);
+void put_posting_granule(PutLog& log, dstd::StringView path,
+                         std::uint64_t value_hash, std::uint64_t granule);
+
 /// `payload` is the serialized AggPartial. The ids are dictionary ids.
 void put_agg_partial(FileBuild& build, std::uint64_t chunk,
                      std::uint32_t cat_id, std::uint32_t name_id,
@@ -367,6 +423,14 @@ dstd::Result<FileBuild> rebuild(const Index& index, dstd::StringView path);
 void fail_extension(FileBuild& build, store::IndexExtension ext,
                     std::uint64_t params_hash);
 
+#if DFTRACER_UTILS_TEST_PROBES
+/// Fails every stage of a build, as a failed store commit does. For tests.
+inline std::atomic<bool> g_fail_stage{false};
+/// When not 0, a build past its mark stages at each put once this many bytes
+/// wait, in place of MIN_SPILL_RUN_BYTES at each few puts. For tests.
+inline std::atomic<std::uint64_t> g_stage_line_bytes{0};
+#endif
+
 /// One task writes a spilled run into a build at a time: it holds the claim
 /// while it puts the run and stages it. The build must stay alive until the
 /// task ends.
@@ -379,7 +443,8 @@ class Claim {
 
     /// Commits the building batches the claim's task put so far, so their
     /// memory is released, and publishes nothing. Later puts join the same
-    /// building copies, and commit() publishes all of them.
+    /// building copies, and commit() publishes all of them. The build keeps
+    /// the error of a failed stage, so its commit fails.
     coro::CoroTask<dstd::Result<void>> stage();
 
    private:
@@ -398,8 +463,87 @@ coro::CoroTask<dstd::Vector<dstd::Optional<dstd::Error>>> commit_group(
 /// as FileBuild::keep_older_copies(base) says.
 bool is_conflict(const dstd::Error& error);
 
-/// Waits for the build's current writer, if any, to give it up.
+/// Waits for the build's current writer, if any, to give it up. A build whose
+/// puts went past their file's charge is staged before the claim is given.
 coro::CoroTask<dstd::UniquePtr<Claim>> claim(FileBuild& build);
+
+/// Gives the build its file's meter. Past the mark the next claim stages the
+/// batches the puts made.
+void charge_to(FileBuild& build, dstd::SharedPtr<FileCharge> charge);
+/// Puts and stages the build's batches in @p pool, which outlives the build.
+void stage_in(FileBuild& build, memory::Pool* pool);
+/// Whether the puts found the file past its mark, so the task that claims the
+/// build stages it before it puts more.
+bool stage_due(const FileBuild& build);
+/// @p held when its build must stage now, else null. A long stream of puts
+/// asks after each put, so it holds a bounded batch.
+Claim* due_claim(Claim* held);
+
+/// The puts of one step of a last write: up to item `end`, whose copies take
+/// `bytes`.
+struct PutPortion {
+    std::size_t end = 0;
+    std::uint64_t bytes = 0;
+};
+/// The items from @p at on whose keys take at most @p most bytes in all, and
+/// at least one. @p key_bytes gives the length of the key of an item.
+template <class KeyBytes>
+PutPortion put_portion(std::size_t at, std::size_t count, std::uint64_t most,
+                       KeyBytes&& key_bytes) {
+    // A record's key and value past its text.
+    constexpr std::uint64_t RECORD_BYTES = 64;
+    std::uint64_t sum = 0;
+    std::uint64_t longest = 0;
+    std::size_t end = at;
+    for (; end < count; ++end) {
+        const std::uint64_t bytes = RECORD_BYTES + key_bytes(end);
+        if (end != at && sum + bytes > most) break;
+        sum += bytes;
+        longest = std::max(longest, bytes);
+    }
+    // Each key is copied into the batch, one at a time through a key buffer.
+    return {end, sum + longest};
+}
+
+/// Opens the room of a unit of @p bytes on @p charge when it fits now, or once
+/// the build's idle bytes go and the build @p held claims is staged. Empty when
+/// it does not. With no charge the room is empty and open.
+coro::CoroTask<dstd::Result<dstd::Optional<FileCharge::Allowance>>> spare_room(
+    FileCharge* charge, std::uint64_t bytes, Claim* held);
+/// The one way a unit that may wait gets its room: spare_room(), else once the
+/// charge's relief released what the file can give, else alone past the file's
+/// cap with the build's token. An error names @p unit when not even the build
+/// has room then, or is the one a release met.
+coro::CoroTask<dstd::Result<FileCharge::Allowance>> unit_room(
+    FileCharge* charge, std::uint64_t bytes, dstd::StringView unit,
+    Claim* held);
+
+/// unit_room() for a step whose size @p measure gives for the most bytes it may
+/// take. A refused step asks again for a smaller one, down to one item, so only
+/// that can fail for its size. Any other error ends the step. @p most is what
+/// the step that got its room was measured with.
+template <class Measure>
+coro::CoroTask<dstd::Result<FileCharge::Allowance>> step_room(
+    FileCharge* charge, std::uint64_t& most, Measure measure,
+    dstd::StringView unit, Claim* held) {
+    constexpr std::uint64_t SHRINK = 8;
+    std::uint64_t bytes = measure(most);
+    for (;;) {
+        auto room = co_await unit_room(charge, bytes, unit, held);
+        if (room ||
+            !room.error().is_code(common::ErrorCode::MemoryBudgetExceeded))
+            co_return room;
+        std::uint64_t less = bytes;
+        std::uint64_t fewer = most;
+        while (less >= bytes && fewer > 1) {
+            fewer /= SHRINK;
+            less = measure(fewer);
+        }
+        if (less >= bytes) co_return room;
+        most = fewer;
+        bytes = less;
+    }
+}
 
 // Writes that are not about one file. Each commits in one record, and its
 // arguments must stay alive until the task ends.

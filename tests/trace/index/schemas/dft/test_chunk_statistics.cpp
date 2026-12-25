@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/trace/index/schemas/dft/chunk_statistics.h>
 #include <doctest/doctest.h>
 
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 
 using namespace dftracer::utils::trace::index::schemas::dft;
 
@@ -167,6 +169,85 @@ TEST_SUITE("ChunkStatistics") {
         CHECK(second.duration_mean() == doctest::Approx(expected));
         CHECK(first.duration_variance() ==
               doctest::Approx(second.duration_variance()));
+    }
+
+    TEST_CASE(
+        "ChunkStatistics - heap bytes walk only the keys added since the "
+        "last call") {
+        constexpr std::uint64_t NAMES = 2000;
+        ChunkStatistics stats;
+#if DFTRACER_UTILS_TEST_PROBES
+        const std::uint64_t before = g_statistics_key_walks.load();
+#endif
+        std::uint64_t last = 0;
+        for (std::uint64_t i = 0; i < NAMES; ++i) {
+            const dftracer::utils::dstd::String name =
+                dftracer::utils::dstd::fmt<"a_name_longer_than_inline_{}">(i);
+            stats.update_from_event(name, "POSIX", i, i, 10 + i, 5);
+            last = stats.heap_bytes();
+        }
+#if DFTRACER_UTILS_TEST_PROBES
+        // Each event adds at most one key to each of the 12 maps, and a map
+        // that moves its entries is summed again, about twice its size in
+        // all. A walk of every key after each event takes about
+        // NAMES * NAMES / 2 visits per map.
+        CHECK(g_statistics_key_walks.load() - before <= NAMES * 12 * 3);
+#endif
+        ChunkStatistics moved(std::move(stats));
+        CHECK(moved.heap_bytes() == last);
+
+        // A map emptied and refilled is counted again from its start.
+        moved.name_counts = {};
+        moved.name_counts["a_name_longer_than_inline_again"] = 1;
+        const std::uint64_t refilled = moved.heap_bytes();
+        ChunkStatistics fresh(std::move(moved));
+        CHECK(fresh.heap_bytes() == refilled);
+    }
+
+    // The memo sums only new keys. A change in place keeps the storage and
+    // the size, so the map counts it and the next call sums again.
+    TEST_CASE("ChunkStatistics - heap bytes see a refill and a grown text") {
+        using dftracer::utils::dstd::String;
+        auto recount = [](const ChunkStatistics& stats) {
+            stats.heap_memo = ChunkStatistics::HeapMemo{};
+            return stats.heap_bytes();
+        };
+        ChunkStatistics stats;
+        for (int i = 0; i < 64; ++i)
+            stats.name_category.emplace(dftracer::utils::dstd::fmt<"n{}">(i),
+                                        String("c"));
+        const std::uint64_t small = stats.heap_bytes();
+        CHECK(small == recount(stats));
+        // A mapped text grows past the inline size.
+        stats.name_category["n3"] = String(200, 'x');
+        const std::uint64_t grown = stats.heap_bytes();
+        CHECK(grown > small);
+        CHECK(grown == recount(stats));
+        // A write through find() leaves no trace in the map.
+        stats.name_category.find("n5")->second = String(300, 'y');
+        CHECK(stats.heap_bytes() >= grown + 300);
+        CHECK(stats.heap_bytes() == recount(stats));
+
+        // The same storage refilled to the same size with longer keys.
+        ChunkStatistics counts;
+        for (int i = 0; i < 64; ++i)
+            counts.name_counts.emplace(dftracer::utils::dstd::fmt<"k{}">(i), 1);
+        const std::uint64_t short_keys = counts.heap_bytes();
+        const void* storage = counts.name_counts.values().data();
+        counts.name_counts.clear();
+        for (int i = 0; i < 64; ++i)
+            counts.name_counts.emplace(
+                dftracer::utils::dstd::fmt<"a_key_far_longer_than_inline_{}">(
+                    i),
+                1);
+        REQUIRE(counts.name_counts.values().data() == storage);
+        const std::uint64_t long_keys = counts.heap_bytes();
+        CHECK(long_keys > short_keys);
+        CHECK(long_keys == recount(counts));
+        // An erase that leaves the size the same after one more emplace.
+        counts.name_counts.erase("a_key_far_longer_than_inline_0");
+        counts.name_counts.emplace("k", 1);
+        CHECK(counts.heap_bytes() == recount(counts));
     }
 
     TEST_CASE(

@@ -524,16 +524,27 @@ dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::PathStat>>> catalog(
     const Snapshot& snapshot, const FileRef& file) {
     dstd::Vector<dstd::Pair<dstd::String, store::PathStat>> out;
     if (!extension_current(snapshot, file, Ext::Catalog)) return out;
-    auto scanned =
-        scan_payloads(snapshot, file, read_ns(Ext::Catalog),
-                      kind_key(store::layout::catalog_kind::PATH),
-                      [&](dstd::StringView key, dstd::StringView body) {
-                          if (auto stat = store::layout::decode_path_stat(body))
-                              out.emplace_back(own(key.substr(1)), *stat);
-                          return true;
-                      });
-    if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
+    auto read = for_each_catalog_path(
+        snapshot, file,
+        [&](dstd::StringView path, const store::PathStat& stat) {
+            out.emplace_back(own(path), stat);
+        });
+    if (!read) return dstd::Unexpected<dstd::Error>(read.error());
     return out;
+}
+
+dstd::Result<void> for_each_catalog_path(
+    const Snapshot& snapshot, const FileRef& file,
+    dstd::FunctionRef<void(dstd::StringView path, const store::PathStat& stat)>
+        fn) {
+    return scan_payloads(
+        snapshot, file, read_ns(Ext::Catalog),
+        kind_key(store::layout::catalog_kind::PATH),
+        [&](dstd::StringView key, dstd::StringView body) {
+            if (auto stat = store::layout::decode_path_stat(body))
+                fn(key.substr(1), *stat);
+            return true;
+        });
 }
 
 dstd::Result<dstd::Optional<dstd::String>> schema(const Snapshot& snapshot,
@@ -1066,19 +1077,116 @@ void put_restart_window(FileBuild& build, std::uint64_t member_idx,
               granule_key(store::layout::members::RESTART, member_idx), window);
 }
 
-void put_chunk_statistics(FileBuild& build, std::uint64_t checkpoint_idx,
-                          const schemas::dft::ChunkStatistics& stats) {
+void PutLog::put(store::IndexExtension ext, dstd::StringView key,
+                 dstd::StringView value) {
+    // Small blocks double up to BLOCK_BYTES, so a small log stays small.
+    constexpr std::size_t FIRST_BLOCK_BYTES = std::size_t{4} << 10;
+    constexpr std::size_t BLOCK_BYTES = std::size_t{256} << 10;
+    const std::size_t size = key.size() + value.size();
+    const bool opened = open_ < blocks_.size();
+    std::size_t at = open_;
+    auto open_block = [&](std::size_t bytes) {
+        dstd::String& made = blocks_.emplace_back();
+        made.reserve(bytes);
+        held_ += made.capacity();
+    };
+    if (size >= BLOCK_BYTES) {
+        at = blocks_.size();
+        open_block(size);
+    } else if (!opened || blocks_[at].capacity() - blocks_[at].size() < size) {
+        std::size_t made =
+            opened ? std::min(2 * blocks_[at].capacity(), BLOCK_BYTES)
+                   : FIRST_BLOCK_BYTES;
+        while (made < size) made *= 2;
+        at = open_ = blocks_.size();
+        open_block(made);
+    }
+    dstd::String& block = blocks_[at];
+    constexpr std::size_t FIRST_ENTRIES = 16;
+    if (entries_.size() == entries_.capacity()) {
+        const std::size_t before = entries_.capacity();
+        entries_.reserve(std::max(FIRST_ENTRIES, 2 * before));
+        held_ += (entries_.capacity() - before) * sizeof(Entry);
+    }
+    entries_.push_back({ext, static_cast<std::uint32_t>(key.size()),
+                        static_cast<std::uint32_t>(value.size()),
+                        static_cast<std::uint32_t>(at), block.size()});
+    block.append(key);
+    block.append(value);
+}
+
+void PutLog::replay(FileBuild& build) {
+    dstd::Vector<std::size_t> last(blocks_.size(), 0);
+    for (std::size_t n = 0; n < entries_.size(); ++n)
+        last[entries_[n].block] = n;
+    for (std::size_t n = 0; n < entries_.size(); ++n) {
+        const Entry& e = entries_[n];
+        const char* at = blocks_[e.block].data() + e.at;
+        const dstd::StringView key(at, e.key_size);
+        const dstd::StringView value(at + e.key_size, e.value_size);
+        if (builtin(build, e.ext)) put_value(build, e.ext, key, value);
+        if (last[e.block] != n) continue;
+        held_ -= blocks_[e.block].capacity();
+        dstd::String().swap(blocks_[e.block]);
+    }
+    dstd::Vector<std::size_t>().swap(last);
+    entries_.clear();
+    open_ = std::numeric_limits<std::size_t>::max();
+}
+
+namespace {
+
+void put_value(PutLog& log, Ext ext, dstd::StringView key,
+               dstd::StringView body) {
+    log.put(ext, key, body);
+}
+
+template <class Sink>
+void put_chunk_statistics_to(Sink& sink, std::uint64_t checkpoint_idx,
+                             const schemas::dft::ChunkStatistics& stats) {
     put_value(
-        build, Ext::Stats,
+        sink, Ext::Stats,
         granule_key(store::layout::stats_kind::CHUNK_STATS, checkpoint_idx),
         store::internal::encoding::encode_chunk_statistics_value(stats));
 }
 
-void put_chunk_metadata(FileBuild& build, std::uint64_t checkpoint_idx,
-                        const store::ChunkMetadata& metadata) {
-    put_value(build, Ext::Metadata,
+template <class Sink>
+void put_chunk_metadata_to(Sink& sink, std::uint64_t checkpoint_idx,
+                           const store::ChunkMetadata& metadata) {
+    put_value(sink, Ext::Metadata,
               granule_key(store::layout::metadata_kind::CHUNK, checkpoint_idx),
               store::layout::encode_chunk_metadata(metadata));
+}
+
+template <class Sink>
+void put_posting_granule_to(Sink& sink, dstd::StringView path,
+                            std::uint64_t value_hash, std::uint64_t granule) {
+    dstd::String key = path_prefix(store::layout::path_kind::IN_GRANULE, path);
+    dstd::append_u64_be(key, value_hash);
+    dstd::append_u32_be(key, static_cast<std::uint32_t>(granule));
+    put_value(sink, Ext::Postings, key, {});
+}
+
+}  // namespace
+
+void put_chunk_statistics(FileBuild& build, std::uint64_t checkpoint_idx,
+                          const schemas::dft::ChunkStatistics& stats) {
+    put_chunk_statistics_to(build, checkpoint_idx, stats);
+}
+
+void put_chunk_statistics(PutLog& log, std::uint64_t checkpoint_idx,
+                          const schemas::dft::ChunkStatistics& stats) {
+    put_chunk_statistics_to(log, checkpoint_idx, stats);
+}
+
+void put_chunk_metadata(FileBuild& build, std::uint64_t checkpoint_idx,
+                        const store::ChunkMetadata& metadata) {
+    put_chunk_metadata_to(build, checkpoint_idx, metadata);
+}
+
+void put_chunk_metadata(PutLog& log, std::uint64_t checkpoint_idx,
+                        const store::ChunkMetadata& metadata) {
+    put_chunk_metadata_to(log, checkpoint_idx, metadata);
 }
 
 void put_file_scalar_stats(FileBuild& build,
@@ -1140,6 +1248,12 @@ void put_path_granule(FileBuild& build, store::IndexExtension ext,
     put_value(build, ext, path_granule_key(path, granule), payload);
 }
 
+void put_path_granule(PutLog& log, store::IndexExtension ext,
+                      dstd::StringView path, std::uint64_t granule,
+                      dstd::StringView payload) {
+    log.put(ext, path_granule_key(path, granule), payload);
+}
+
 void erase_path(FileBuild& build, store::IndexExtension ext,
                 dstd::StringView path) {
     if (!builtin(build, ext)) return;
@@ -1174,10 +1288,12 @@ void put_posting(FileBuild& build, dstd::StringView path,
 
 void put_posting_granule(FileBuild& build, dstd::StringView path,
                          std::uint64_t value_hash, std::uint64_t granule) {
-    dstd::String key = path_prefix(store::layout::path_kind::IN_GRANULE, path);
-    dstd::append_u64_be(key, value_hash);
-    dstd::append_u32_be(key, static_cast<std::uint32_t>(granule));
-    put_bare(build, Ext::Postings, key);
+    put_posting_granule_to(build, path, value_hash, granule);
+}
+
+void put_posting_granule(PutLog& log, dstd::StringView path,
+                         std::uint64_t value_hash, std::uint64_t granule) {
+    put_posting_granule_to(log, path, value_hash, granule);
 }
 
 void put_agg_partial(FileBuild& build, std::uint64_t chunk,

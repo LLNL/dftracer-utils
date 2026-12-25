@@ -145,6 +145,8 @@ class CountsBuilder final : public GranuleOnlyBuilder {
     std::uint64_t distinct_count() const {
         return counts_ ? counts_->size() : 0;
     }
+    /// The text bytes of the counted values, which the map holds as copies.
+    std::uint64_t key_bytes() const { return key_bytes_; }
     const dstd::Optional<Map>& counts() const { return counts_; }
 
     /// [u32 LE entry_count] [u16 LE key_size, key bytes, u64 LE count]*
@@ -163,6 +165,7 @@ class CountsBuilder final : public GranuleOnlyBuilder {
     const dstd::String* last_key_ = nullptr;
     std::uint64_t* last_counter_ = nullptr;
     std::uint64_t observed_ = 0;
+    std::uint64_t key_bytes_ = 0;
     std::size_t cap_ = 4096;
 };
 
@@ -176,6 +179,7 @@ class PostingsBuilder final : public HashedBuilder<PostingsBuilder> {
     bool finish_file(ExtensionOut& out) override;
 
     void add_hashed(std::uint64_t value_hash) { hashes_.insert(value_hash); }
+    std::size_t size() const { return hashes_.size(); }
     /// The hashes, ascending.
     dstd::Vector<std::uint64_t> hashes() const;
     /// The hashes of a payload @ref finish_granule wrote; empty for bytes

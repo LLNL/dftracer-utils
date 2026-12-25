@@ -608,6 +608,12 @@ dstd::Result<Value> Document::parse_in_place(dstd::StringView line,
 
 std::size_t Document::capacity() const { return state_->parser.capacity(); }
 
+std::size_t Document::text_bytes() const {
+    std::size_t bytes = state_->buffer.capacity();
+    for (const auto& block : state_->strings.blocks) bytes += block.size;
+    return bytes;
+}
+
 Value::Type Value::type() {
     switch (*start_) {
         case '{':

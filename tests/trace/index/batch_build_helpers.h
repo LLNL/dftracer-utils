@@ -39,18 +39,6 @@ build_batch_in(
     return result;
 }
 
-// The same over its own runtime of `workers` workers, shut down before the
-// call returns.
-inline dftracer::utils::trace::index::build::IndexBuildBatchResult build_batch(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::Path> files,
-    dftracer::utils::dstd::PathView index_dir, std::size_t workers,
-    dftracer::utils::dstd::StringView name) {
-    dftracer::utils::Runtime rt(workers);
-    auto result = build_batch_in(rt, files, index_dir, workers, name);
-    rt.shutdown();
-    return result;
-}
-
 }  // namespace batch_build_helpers
 
 #endif  // DFTRACER_UTILS_TESTS_TRACE_INDEX_BATCH_BUILD_HELPERS_H

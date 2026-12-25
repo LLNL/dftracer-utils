@@ -745,6 +745,7 @@ set(TEST_CPP_SOURCES
     trace/index/test_summaries.cpp
     trace/index/test_spill_publish.cpp
     trace/index/test_bloom_open_counts.cpp
+    trace/index/test_bloom_tier_bits.cpp
     trace/index/test_build_parallelism.cpp
     trace/index/test_build_peak.cpp
     trace/index/test_big_member_reads.cpp
@@ -774,6 +775,7 @@ if(DFTRACER_UTILS_TEST_PROBES)
     trace/index/test_build_memory.cpp
     trace/index/test_concurrent_build.cpp
     trace/index/test_design_a.cpp
+    trace/index/test_parser_cache.cpp
     trace/index/test_parser_reuse.cpp
     trace/index/test_agg_partials_store.cpp
     trace/index/test_event_cost.cpp
@@ -892,12 +894,12 @@ foreach(test_file ${TEST_CPP_SOURCES})
 
   # test_big_member_reads inflates several large gzip members and can pass the
   # default limit on a small CI runner under the full suite. test_catalog and
-  # test_build_memory can too, and more so under coverage.
+  # test_build_memory can too, and more so under coverage or ASan.
   if(bin_exec STREQUAL "trace/index/test_big_member_reads"
      OR bin_exec STREQUAL "trace/index/test_catalog"
      OR bin_exec STREQUAL "trace/index/test_build_memory")
     set(slow_serial_timeout 300)
-    if(DFTRACER_UTILS_COVERAGE)
+    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_ASAN)
       set(slow_serial_timeout 900)
     endif()
     if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN)

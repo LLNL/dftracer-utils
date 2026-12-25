@@ -100,7 +100,7 @@ struct IndexBuildBatchConfig {
     /// with nothing recovered from a cut tail. The file's recorded size is that
     /// end, so the next build goes on from it.
     bool whole_members = false;
-    /// Find new members by inflating each one first, see find_new_members.
+    /// Find new members by inflating each one first, see find_new_members_end.
     bool walk_members = false;
     /// Bytes the build may hold at once: 0 resolves through
     /// memory::resolve_spill_budget, memory::NO_SPILL_BUDGET leaves the build

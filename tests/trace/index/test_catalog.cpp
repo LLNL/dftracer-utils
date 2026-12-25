@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/trace/index/extensions/bloom_fold.h>
 #include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/extensions/scalable_bloom_filter.h>
 #include <dftracer/utils/trace/index/indexer.h>
@@ -476,6 +477,38 @@ TEST_SUITE("PathCatalog") {
             for (const auto& [chunk, zone] : k) CHECK_FALSE(read.count(chunk));
         }
     }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a file past its mark keeps a path kept for its absence") {
+        dftu_utils_test::TestEnvironment env(10);
+        // `k` is 7 on the first half only, `a` varies on every record.
+        dstd::String body = "[\n";
+        for (int i = 0; i < 110; ++i) {
+            dstd::String args = R"({"a":)" + dstd::to_string(i);
+            if (i < 55) args += R"(,"k":7)";
+            body += event(i, "read", args + "}");
+        }
+        body += "]\n";
+        const auto trace = write_members(env.dir(), "part", body);
+        const auto idx = env.dir() / "idx";
+        auto o = options(idx);
+        o.bloom->auto_max_distinct = 0;
+        struct Pressed {
+            Pressed() { trace::index::extensions::g_force_pressed.store(true); }
+            ~Pressed() {
+                trace::index::extensions::g_force_pressed.store(false);
+            }
+        };
+        auto ix = dftu_utils_test::ok(
+            trace::index::Indexer::open({dstd::String(trace.str())}, o));
+        const Indexed t = [&] {
+            const Pressed pressed;
+            return Indexed{trace, dftu_utils_test::ok(ix.build()).index_path};
+        }();
+        REQUIRE_FALSE(zones_of(t, "k").empty());
+        check_full_scan(t, idx, {"k == 7", "exists(k)", "a == 5", "a > 100"});
+    }
+#endif
 
     TEST_CASE("the cap keeps the most frequent paths whose evidence fits") {
         dftu_utils_test::TestEnvironment env(10);

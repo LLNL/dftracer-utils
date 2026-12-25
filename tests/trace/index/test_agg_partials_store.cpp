@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/ascii.h>
@@ -16,9 +17,14 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/trace/index/build/aggregation_run.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
+#include <dftracer/utils/trace/index/build/index_fold_driver.h>
+#include <dftracer/utils/trace/index/build/parse_gate.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
@@ -27,6 +33,7 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_fold.h>
 #include <dftracer/utils/trace/index/store/layout.h>
+#include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
@@ -35,23 +42,34 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/index/agg_rows_helpers.h>
 #include <trace/index/build_batch_helpers.h>
 #include <trace/index/trace_index_helpers.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <utility>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::index;
 
 namespace {
+
+using agg_rows_helpers::agg_rows;
+using agg_rows_helpers::agg_rows_at;
+using agg_rows_helpers::check_spilled_rows;
+using agg_rows_helpers::file_of;
+using agg_rows_helpers::FileTexts;
+using agg_rows_helpers::open_index;
+using agg_rows_helpers::Rows;
 
 constexpr int FILES = 48;
 constexpr int EVENTS = 400;
@@ -117,34 +135,6 @@ struct Stored {
     dstd::Set<std::uint32_t> chunks;
 };
 
-trace::index::Snapshot open_index(dstd::PathView index_path) {
-    return dftu_utils_test::ok(trace::index::plan::open_snapshot(index_path));
-}
-
-trace::index::FileRef file_of(const trace::index::Snapshot& snapshot,
-                              dstd::PathView path) {
-    auto file = snapshot.file(fileio::get_logical_path(path));
-    REQUIRE(file.has_value());
-    return std::move(*file);
-}
-
-// The text of each dictionary id of one file. An id it lacks gives no text.
-class FileTexts {
-   public:
-    FileTexts(const trace::index::Snapshot& snapshot,
-              const trace::index::FileRef& file) {
-        dftu_utils_test::ok(trace::index::agg_file_texts(snapshot, file, ids_));
-    }
-
-    dstd::String operator()(std::uint32_t id) const {
-        const auto at = ids_.find(id);
-        return at == ids_.end() ? dstd::String() : at->second;
-    }
-
-   private:
-    dstd::HashMap<std::uint32_t, dstd::String> ids_;
-};
-
 dstd::Result<Stored> try_read_partials(const trace::index::Snapshot& snapshot,
                                        const trace::index::FileRef& file) {
     const FileTexts text(snapshot, file);
@@ -159,7 +149,7 @@ dstd::Result<Stored> try_read_partials(const trace::index::Snapshot& snapshot,
             auto p = schemas::dft::agg::AggPartial::deserialize(
                 dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));
             REQUIRE(p.has_value());
-            const Key key{text(cat), text(name)};
+            const Key key{dstd::String(text(cat)), dstd::String(text(name))};
             out.merged.try_emplace(key).first->second.merge(*p);
             return true;
         });
@@ -201,66 +191,6 @@ dstd::Path index_dir_of(const dftu_utils_test::TestEnvironment& env) {
     return env.dir() / "idx";
 }
 
-// Every aggregation row of `file`, keyed by text in place of dictionary ids,
-// so two indexes compare whatever ids they gave.
-dstd::Map<dstd::String, dstd::String> agg_rows(dstd::PathView file,
-                                               dstd::PathView index_dir) {
-    const auto index_path =
-        trace::internal::determine_index_path(file, index_dir);
-    const auto snapshot = open_index(index_path);
-    const auto stored_file = file_of(snapshot, file);
-    const FileTexts text(snapshot, stored_file);
-    dstd::Map<dstd::String, dstd::String> rows;
-    dftu_utils_test::ok(trace::index::for_each_agg_partial(
-        snapshot, stored_file,
-        [&](std::uint64_t chunk, std::uint32_t cat, std::uint32_t name,
-            std::uint32_t host, std::uint32_t extra,
-            schemas::dft::agg::PartialKind kind,
-            dstd::Span<const std::uint8_t> bytes) {
-            rows.emplace("p " + dstd::to_string(chunk) + " " + text(cat) + " " +
-                             text(name) + " " + text(host) + " " + text(extra) +
-                             " " + dstd::to_string(static_cast<int>(kind)),
-                         dstd::String(bytes.begin(), bytes.end()));
-            return true;
-        }));
-    dftu_utils_test::ok(trace::index::for_each_agg_file_partial(
-        snapshot, stored_file,
-        [&](std::uint64_t chunk, std::uint32_t file_id,
-            schemas::dft::agg::PartialKind kind,
-            dstd::Span<const std::uint8_t> bytes) {
-            rows.emplace(
-                "f " + dstd::to_string(chunk) + " " +
-                    (file_id == trace::index::store::layout::agg_kind::NO_FILE
-                         ? dstd::String("-")
-                         : text(file_id)) +
-                    " " + dstd::to_string(static_cast<int>(kind)),
-                dstd::String(bytes.begin(), bytes.end()));
-            return true;
-        }));
-    dftu_utils_test::ok(trace::index::for_each_agg_chunk_columns(
-        snapshot, stored_file,
-        [&](std::uint64_t chunk, const schemas::dft::agg::ChunkColumns& block) {
-            dstd::String value;
-            dstd::fmt_append<"{}">(value, block.rows);
-            for (const auto* locals :
-                 {&block.cat, &block.name, &block.host, &block.file})
-                for (const std::uint32_t local : *locals)
-                    dstd::fmt_append<"{}{}">(
-                        value, ' ',
-                        dstd::StringView(block.texts[local].data(),
-                                         block.texts[local].size()));
-            for (const auto* numbers :
-                 {&block.ts, &block.dur, &block.pid, &block.tid})
-                for (const std::uint64_t v : *numbers)
-                    dstd::fmt_append<"{}{}">(value, ' ', v);
-            rows.emplace("c " + dstd::to_string(chunk), value);
-            return true;
-        }));
-    return rows;
-}
-
-using Rows = dstd::Map<dstd::String, dstd::String>;
-
 // The first key whose row is missing from one side or differs, for a failed
 // comparison.
 dstd::String first_difference(const Rows& a, const Rows& b) {
@@ -280,6 +210,212 @@ void check_rows(const Rows& a, const Rows& b) {
     CHECK_MESSAGE(a == b, first_difference(a, b), " of ", a.size(), " and ",
                   b.size(), " rows");
 }
+
+constexpr std::uint64_t SPILL_BUDGET = std::uint64_t{256} << 20;
+
+IndexerOptions budget_options(dstd::PathView index_dir) {
+    IndexerOptions o = options(index_dir);
+    o.memory_budget = SPILL_BUDGET;
+    return o;
+}
+
+void build_with_budget(dstd::Vector<dstd::Path> files,
+                       dstd::PathView index_dir) {
+    auto ix = dftu_utils_test::ok(Indexer::open(
+        dftu_utils_test::dstd_paths(files), budget_options(index_dir)));
+    dftu_utils_test::ok(ix.build());
+}
+
+// Sets the slot limit of every aggregation fold for one scope.
+struct SlotLimit {
+    explicit SlotLimit(std::uint64_t slots)
+        : old(schemas::dft::agg::g_agg_slot_limit.exchange(slots)) {}
+    ~SlotLimit() { schemas::dft::agg::g_agg_slot_limit.store(old); }
+    std::uint64_t old;
+};
+
+// A pool the state made in its scope lives in, measured by a file's charge
+// of `cap`, as a file's build has. Make the fold after it.
+struct Metered {
+    explicit Metered(std::uint64_t cap, dstd::SharedPtr<FileCharge> parent = {})
+        : pool(memory::detail::current_pool().child("test agg",
+                                                    memory::PoolKind::Results)),
+          charge(dstd::make_shared<FileCharge>(cap, std::move(parent))),
+          scope(*pool) {
+        charge->measure(pool.get());
+    }
+    ~Metered() { charge->measure(nullptr); }
+    Metered(const Metered&) = delete;
+    Metered& operator=(const Metered&) = delete;
+    memory::PoolHandle pool;
+    dstd::SharedPtr<FileCharge> charge;
+    memory::detail::Scope scope;
+};
+
+// Opens room for another unit of the file, so the file is past its mark and
+// `left` bytes stay for its own units.
+FileCharge::Allowance press_file(FileCharge& charge, std::uint64_t left) {
+    charge.set_headroom(left + left / 2);
+    auto other = charge.open(charge.cap() - left);
+    REQUIRE(other);
+    REQUIRE(charge.due());
+    return std::move(*other);
+}
+
+constexpr std::uint64_t FOLD_CHUNKS = 6;
+constexpr std::uint64_t FOLD_KEYS = 24;
+constexpr std::uint64_t FOLD_REPEAT = 5;
+
+// Folds FOLD_CHUNKS chunks of `keys` keys, each FOLD_REPEAT times, into one
+// fold, or with `split` the second half into a second fold merged into the
+// first. With `press`, another unit holds the file's room, so the file is
+// past its mark. Writes, commits and returns the rows.
+Rows fold_rows(dstd::PathView dir, dstd::StringView tag, std::uint64_t limit,
+               bool split, std::uint64_t keys = FOLD_KEYS, bool press = false) {
+    // The root a read opens, so the read finds what the build wrote.
+    const dstd::Path index_path =
+        trace::index::normalize_index_root(dstd::Path(dir) / tag);
+    const dstd::String key = fileio::get_logical_path(dir / "fold.pfw.gz");
+    auto target =
+        dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+    auto build = dftu_utils_test::ok(
+        target.build(key, trace::index::SourceStat{1, 1, 1}));
+    dstd::StringIntern intern;
+    auto table = schemas::dft::agg::AggregationFold::make_texts();
+    auto config = schemas::dft::agg::standard_aggregation_config();
+    config.time_interval_us = 50;
+    config.compute_percentiles = true;
+    auto charge = dstd::make_shared<FileCharge>(std::uint64_t{1} << 30);
+    FileCharge::Allowance other;
+    if (press) other = press_file(*charge, std::uint64_t{64} << 20);
+    schemas::dft::agg::AggregationFold first(intern, config, table);
+    schemas::dft::agg::AggregationFold second(intern, config, table);
+    for (auto* fold : {&first, &second}) {
+        fold->write_through(build);
+        fold->charge_to(charge);
+    }
+    const SlotLimit slot_limit(limit);
+    const std::uint32_t cat = intern.get_or_insert("POSIX");
+    trace::views::detail::ScanUnit unit;
+    dstd::Vector<trace::views::detail::FoldEvent> events;
+    for (std::uint64_t c = 0; c < FOLD_CHUNKS; ++c) {
+        events.clear();
+        for (std::uint64_t r = 0; r < FOLD_REPEAT; ++r)
+            for (std::uint64_t k = 0; k < keys; ++k) {
+                auto& ev = events.emplace_back();
+                ev.phase = trace::RecordPhase::Complete;
+                ev.cat_id = cat;
+                ev.name_id = intern.get_or_insert(dstd::fmt<"op{}">(k % 7));
+                ev.fhash_id =
+                    intern.get_or_insert(dstd::fmt<"{:016x}">(c * keys + k));
+                ev.hhash_id = intern.get_or_insert(dstd::fmt<"h{}">(k % 3));
+                ev.pid = 1 + k % 2;
+                ev.tid = r % 3;
+                ev.ts = c * 100'000 + r * 37 + k * 11;
+                ev.dur = 3 + (k * 7 + r * 13) % 97;
+                ev.has_dur = true;
+            }
+        unit.checkpoint_idx = c;
+        auto& fold = split && c >= FOLD_CHUNKS / 2 ? second : first;
+        // One event a batch, so the slot path checks each event edge.
+        for (const auto& ev : events)
+            dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+                dstd::Span<const trace::views::detail::FoldEvent>(&ev, 1),
+                unit}));
+    }
+    if (split) dftu_utils_test::ok(first.merge(second));
+    dftu_utils_test::ok(first.write(build));
+    // A file is listed by its members copy.
+    build.finish(trace::index::store::IndexExtension::Members, 0);
+    bool committed = false;
+    dftu_utils_test::run_coro(
+        [&](coro::Scope&) -> coro::CoroTask<void> {
+            committed = (co_await build.commit()).has_value();
+        },
+        "fold rows");
+    REQUIRE(committed);
+    return agg_rows_at(index_path, dstd::Path(dir) / "fold.pfw.gz");
+}
+
+// Time bins that make a row far larger than a run buffer, and the least a bin
+// takes in it.
+constexpr std::uint64_t BINS = 100'000;
+constexpr std::uint64_t MIN_BIN_BYTES = 5;
+
+// A fold that writes through to a build of its own and holds rows of many
+// time bins, with its state measured against `cap`.
+struct BinFold {
+    BinFold(dstd::PathView root, std::uint64_t cap)
+        : path(trace::index::normalize_index_root(root)),
+          target(dftu_utils_test::ok(trace::index::Index::open(path.str()))),
+          build(dftu_utils_test::ok(
+              target.build(fileio::get_logical_path("bins.pfw.gz"),
+                           trace::index::SourceStat{1, 1, 1}))),
+          metered(cap),
+          fold(intern, config()) {
+        fold.write_through(build);
+        fold.charge_to(metered.charge);
+    }
+
+    static schemas::dft::agg::AggregationConfig config() {
+        auto c = schemas::dft::agg::standard_aggregation_config();
+        c.time_interval_us = 50;
+        return c;
+    }
+
+    // `bins` events, each in a time bin of its own, from bin `first` on. `key`
+    // names the event and its file.
+    dstd::Vector<trace::views::detail::FoldEvent> events_of(
+        std::uint64_t key, std::uint64_t first, std::uint64_t bins) {
+        dstd::Vector<trace::views::detail::FoldEvent> events(bins);
+        for (std::uint64_t i = 0; i < bins; ++i) {
+            auto& ev = events[i];
+            ev.phase = trace::RecordPhase::Complete;
+            ev.cat_id = intern.get_or_insert("POSIX");
+            ev.name_id = intern.get_or_insert(dstd::fmt<"op{}">(key));
+            ev.fhash_id = intern.get_or_insert(dstd::fmt<"{:016x}">(key + 1));
+            ev.pid = 1;
+            ev.tid = 1;
+            ev.ts = (first + i) * 50;
+            ev.dur = 5;
+            ev.has_dur = true;
+        }
+        return events;
+    }
+
+    // `events` as a batch of chunk `chunk`, valid until the next call.
+    trace::views::detail::FoldBatch batch_of(
+        std::uint64_t chunk,
+        dstd::Span<const trace::views::detail::FoldEvent> events) {
+        unit.checkpoint_idx = chunk;
+        return {events, unit};
+    }
+
+    // Steps the events of events_of() as a batch of chunk `chunk`.
+    dstd::Result<void> feed(std::uint64_t chunk, std::uint64_t key,
+                            std::uint64_t first, std::uint64_t bins) {
+        const auto events = events_of(key, first, bins);
+        return fold.step(batch_of(chunk, events));
+    }
+
+    bool spill_open() { return dftu_utils_test::run_here(fold.spill_open()); }
+
+    // Ends the build and reads the rows the index then holds.
+    Rows rows() {
+        dftu_utils_test::ok(fold.write(build));
+        build.finish(trace::index::store::IndexExtension::Members, 0);
+        dftu_utils_test::ok(dftu_utils_test::run_here(build.commit()));
+        return agg_rows_at(path, "bins.pfw.gz");
+    }
+
+    dstd::Path path;
+    trace::index::Index target;
+    trace::index::FileBuild build;
+    dstd::StringIntern intern;
+    trace::views::detail::ScanUnit unit;
+    Metered metered;
+    schemas::dft::agg::AggregationFold fold;
+};
 
 constexpr const char* CRASH_DIR_ENV = "DFTRACER_UTILS_TEST_AGG_CRASH_DIR";
 constexpr int CRASH_FILES = 3;
@@ -601,7 +737,7 @@ TEST_SUITE("AggPartialsStore") {
                 const dstd::String name =
                     file_id == trace::index::store::layout::agg_kind::NO_FILE
                         ? dstd::String()
-                        : hash_of(file_id);
+                        : dstd::String(hash_of(file_id));
                 auto p = schemas::dft::agg::AggPartial::deserialize(
                     dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));
                 REQUIRE(p.has_value());
@@ -1142,6 +1278,1227 @@ TEST_SUITE("AggPartialsStore") {
         dstd::StringIntern intern;
         schemas::dft::agg::AggregationFold fold(
             intern, schemas::dft::agg::standard_aggregation_config());
-        fold.write(build);
+        dftu_utils_test::ok(fold.write(build));
+    }
+
+    TEST_CASE("an aggregation fold holds the slots of one chunk") {
+        constexpr std::uint64_t CHUNKS = 40;
+        constexpr std::uint64_t KEYS = 64;
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path index_path = env.dir() / "idx";
+        auto target =
+            dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+        auto build = dftu_utils_test::ok(
+            target.build("slots.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+        dstd::StringIntern intern;
+        const Metered metered(std::uint64_t{1} << 30);
+        schemas::dft::agg::AggregationFold fold(
+            intern, schemas::dft::agg::standard_aggregation_config());
+        fold.write_through(build);
+        fold.charge_to(metered.charge);
+
+        const std::uint32_t cat = intern.get_or_insert("POSIX");
+        trace::views::detail::ScanUnit unit;
+        dstd::Vector<trace::views::detail::FoldEvent> events(KEYS);
+        std::size_t most = 0;
+        for (std::uint64_t c = 0; c < CHUNKS; ++c) {
+            // Each chunk has its own names and file hashes, so a slot that
+            // outlives its chunk adds to the count.
+            for (std::uint64_t k = 0; k < KEYS; ++k) {
+                auto& ev = events[k];
+                ev.phase = trace::RecordPhase::Complete;
+                ev.cat_id = cat;
+                ev.name_id =
+                    intern.get_or_insert(dstd::fmt<"op{}_{}">(c, k % 8));
+                ev.fhash_id =
+                    intern.get_or_insert(dstd::fmt<"{:016x}">(c * KEYS + k));
+                ev.pid = 1;
+                ev.tid = k;
+                ev.ts = (c * KEYS + k) * 10;
+                ev.dur = 5;
+                ev.has_dur = true;
+            }
+            unit.checkpoint_idx = c;
+            dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+                dstd::Span<const trace::views::detail::FoldEvent>(
+                    events.data(), events.size()),
+                unit}));
+            most = std::max(most, fold.open_slots());
+        }
+        INFO("most open slots: ", most);
+        CHECK(most > 0);
+        CHECK(most <= 8 + KEYS);
+        // The slots live in the file's pool, so the meter reads them.
+        CHECK(metered.charge->exact() > 0);
+        // The closed chunks' slots fit the reuse bound, so the open chunk
+        // reuses them.
+        CHECK(fold.kept_slots() > 0);
+        CHECK(fold.kept_slots() <= 8 + KEYS);
+        dftu_utils_test::ok(fold.write(build));
+        // The write frees every slot, so the tier write after it has the
+        // bytes.
+        CHECK(fold.open_slots() == 0);
+        CHECK(fold.kept_slots() == 0);
+    }
+
+    TEST_CASE(
+        "an aggregation fold frees its kept slots when the file is past "
+        "its mark") {
+        constexpr std::uint64_t KEYS = 64;
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path index_path = env.dir() / "idx";
+        auto target =
+            dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+        auto build = dftu_utils_test::ok(
+            target.build("pressed.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+        dstd::StringIntern intern;
+        const Metered metered(std::uint64_t{64} << 20);
+        const auto other = press_file(*metered.charge, std::uint64_t{4} << 20);
+        schemas::dft::agg::AggregationFold fold(
+            intern, schemas::dft::agg::standard_aggregation_config());
+        fold.write_through(build);
+        fold.charge_to(metered.charge);
+
+        const std::uint32_t cat = intern.get_or_insert("POSIX");
+        dstd::Vector<trace::views::detail::FoldEvent> events(KEYS);
+        for (std::uint64_t k = 0; k < KEYS; ++k) {
+            auto& ev = events[k];
+            ev.phase = trace::RecordPhase::Complete;
+            ev.cat_id = cat;
+            ev.name_id = intern.get_or_insert(dstd::fmt<"op{}">(k));
+            ev.fhash_id = intern.get_or_insert(dstd::fmt<"{:016x}">(k));
+            ev.pid = 1;
+            ev.ts = k * 10;
+            ev.dur = 5;
+            ev.has_dur = true;
+        }
+        trace::views::detail::ScanUnit unit;
+        dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+            dstd::Span<const trace::views::detail::FoldEvent>(events.data(),
+                                                              events.size()),
+            unit}));
+        CHECK(metered.charge->due());
+        unit.checkpoint_idx = 1;
+        dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+            dstd::Span<const trace::views::detail::FoldEvent>(events.data(), 1),
+            unit}));
+        CHECK(fold.kept_slots() == fold.open_slots());
+        dftu_utils_test::ok(fold.write(build));
+        CHECK(fold.open_slots() == 0);
+        CHECK(fold.kept_slots() == 0);
+    }
+
+    TEST_CASE("an aggregation fold frees the slots past its reuse bound") {
+        // Even emptied, one slot per file is past the bound.
+        const std::uint64_t FILES =
+            common::constants::file_admission::AGG_SLOT_REUSE_BYTES /
+                schemas::dft::agg::AggregationFold::slot_bytes() +
+            1000;
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path index_path = env.dir() / "idx";
+        auto target =
+            dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+        auto build = dftu_utils_test::ok(
+            target.build("freed.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+        dstd::StringIntern intern;
+        schemas::dft::agg::AggregationFold fold(
+            intern, schemas::dft::agg::standard_aggregation_config());
+        fold.write_through(build);
+        // Far past what the slots charge, so only the bound frees them.
+        auto charge = dstd::make_shared<FileCharge>(std::uint64_t{1} << 36);
+        fold.charge_to(charge);
+
+        const std::uint32_t cat = intern.get_or_insert("POSIX");
+        const std::uint32_t name = intern.get_or_insert("open");
+        dstd::Vector<trace::views::detail::FoldEvent> events(FILES);
+        for (std::uint64_t k = 0; k < FILES; ++k) {
+            auto& ev = events[k];
+            ev.phase = trace::RecordPhase::Complete;
+            ev.cat_id = cat;
+            ev.name_id = name;
+            ev.fhash_id = intern.get_or_insert(dstd::fmt<"{:016x}">(k));
+            ev.pid = 1;
+            ev.ts = k * 10;
+            ev.dur = 5;
+            ev.has_dur = true;
+        }
+        trace::views::detail::ScanUnit unit;
+        dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+            dstd::Span<const trace::views::detail::FoldEvent>(events.data(),
+                                                              events.size()),
+            unit}));
+        CHECK(fold.open_slots() > FILES);
+        // The next chunk closes this one, whose slots go past the bound.
+        unit.checkpoint_idx = 1;
+        dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+            dstd::Span<const trace::views::detail::FoldEvent>(events.data(), 1),
+            unit}));
+        CHECK(fold.kept_slots() == fold.open_slots());
+        CHECK(fold.open_slots() < FILES);
+        dftu_utils_test::ok(fold.write(build));
+        CHECK(fold.open_slots() == 0);
+        CHECK(fold.kept_slots() == 0);
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    // Past its mark a fold spills its open slots inside the chunk, at a
+    // check each few new slots, so a chunk of many slots holds a bounded
+    // part of them.
+    TEST_CASE("an aggregation fold past its mark spills inside a chunk") {
+        const std::uint64_t FILES =
+            4 * common::constants::file_admission::MIN_AGG_SPILL_BYTES /
+            schemas::dft::agg::AggregationFold::slot_bytes();
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path index_path = env.dir() / "idx";
+        auto target =
+            dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+        auto build = dftu_utils_test::ok(
+            target.build("inside.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+        dstd::StringIntern intern;
+        const Metered metered(std::uint64_t{64} << 20);
+        const auto other = press_file(*metered.charge, std::uint64_t{8} << 20);
+        schemas::dft::agg::AggregationFold fold(
+            intern, schemas::dft::agg::standard_aggregation_config());
+        fold.write_through(build);
+        fold.charge_to(metered.charge);
+        const std::uint32_t cat = intern.get_or_insert("POSIX");
+        const std::uint32_t name = intern.get_or_insert("open");
+        dstd::Vector<trace::views::detail::FoldEvent> events(FILES);
+        for (std::uint64_t k = 0; k < FILES; ++k) {
+            auto& ev = events[k];
+            ev.phase = trace::RecordPhase::Complete;
+            ev.cat_id = cat;
+            ev.name_id = name;
+            ev.fhash_id = intern.get_or_insert(dstd::fmt<"{:016x}">(k));
+            ev.pid = 1;
+            ev.ts = k * 10;
+            ev.dur = 5;
+            ev.has_dur = true;
+        }
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        trace::views::detail::ScanUnit unit;
+        dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+            dstd::Span<const trace::views::detail::FoldEvent>(events.data(),
+                                                              events.size()),
+            unit}));
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() > runs);
+        CHECK(fold.open_slots() < FILES);
+        dftu_utils_test::ok(fold.write(build));
+    }
+#endif
+
+    // The meter reads a slot's growth from the file's pool: no holder counts
+    // it per event, and the fast read is off by at most its slack.
+    TEST_CASE("the meter reads an aggregation fold's growth from its pool") {
+        constexpr std::uint64_t EVENTS = 20000;
+        constexpr std::uint64_t PIDS = 400;
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path index_path = env.dir() / "idx";
+        auto target =
+            dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+        auto build = dftu_utils_test::ok(
+            target.build("grows.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+        dstd::StringIntern intern;
+        const Metered metered(std::uint64_t{1} << 30);
+        schemas::dft::agg::AggregationFold fold(
+            intern, schemas::dft::agg::standard_aggregation_config());
+        fold.write_through(build);
+        fold.charge_to(metered.charge);
+        const std::uint32_t cat = intern.get_or_insert("POSIX");
+        const std::uint32_t name = intern.get_or_insert("read");
+        const std::uint32_t file = intern.get_or_insert("00000000000000aa");
+        // Many pids, threads, sizes and durations, over many time bins: every
+        // container of the slot grows, the id sets and the stores turn into
+        // sketches.
+        dstd::Vector<trace::views::detail::FoldEvent> events(EVENTS);
+        for (std::uint64_t k = 0; k < EVENTS; ++k) {
+            auto& ev = events[k];
+            ev.phase = trace::RecordPhase::Complete;
+            ev.cat_id = cat;
+            ev.name_id = name;
+            ev.fhash_id = file;
+            ev.pid = k % PIDS;
+            ev.tid = k % (2 * PIDS);
+            ev.ts = k * 50000;
+            ev.dur = 1 + (k * 7919) % 100000;
+            ev.has_dur = true;
+        }
+        const std::uint64_t before = metered.charge->exact();
+        trace::views::detail::ScanUnit unit;
+        dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+            dstd::Span<const trace::views::detail::FoldEvent>(events.data(),
+                                                              events.size()),
+            unit}));
+        const std::uint64_t fast = metered.charge->fast();
+        const std::uint64_t exact = metered.charge->exact();
+        INFO("before ", before, " fast ", fast, " exact ", exact);
+        CHECK(exact > before);
+        CHECK(exact <= fast + metered.charge->slack());
+        dftu_utils_test::ok(fold.write(build));
+    }
+
+    // The meter reads the bytes the slots hold, so slots a merge moves from
+    // one fold into another count once.
+    TEST_CASE("a merge of two folds counts the slots it moves once") {
+        constexpr std::uint64_t EVENTS = 20000;
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path index_path = env.dir() / "idx";
+        auto target =
+            dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+        auto build = dftu_utils_test::ok(
+            target.build("merged.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+        dstd::StringIntern intern;
+        const Metered metered(std::uint64_t{1} << 30);
+        auto table = schemas::dft::agg::AggregationFold::make_texts();
+        const auto config = schemas::dft::agg::standard_aggregation_config();
+        schemas::dft::agg::AggregationFold first(intern, config, table);
+        const std::uint32_t cat = intern.get_or_insert("POSIX");
+        const std::uint32_t name = intern.get_or_insert("read");
+        dstd::Vector<trace::views::detail::FoldEvent> events(EVENTS);
+        for (std::uint64_t k = 0; k < EVENTS; ++k) {
+            auto& ev = events[k];
+            ev.phase = trace::RecordPhase::Complete;
+            ev.cat_id = cat;
+            ev.name_id = name;
+            ev.fhash_id = intern.get_or_insert(dstd::fmt<"{:016x}">(k % 500));
+            ev.pid = k % 50;
+            ev.ts = k * 50;
+            ev.dur = 1 + (k * 7919) % 1000;
+            ev.has_dur = true;
+        }
+        const dstd::Span<const trace::views::detail::FoldEvent> all(
+            events.data(), events.size());
+        trace::views::detail::ScanUnit unit;
+        // The driver merges slices of the fold that writes the file.
+        first.write_through(build);
+        // The texts stay in the table the slices share, so they are no part
+        // of the rows measured below.
+        dftu_utils_test::ok(
+            first.slice()->step(trace::views::detail::FoldBatch{all, unit}));
+        const std::uint64_t base = metered.charge->exact();
+        dftu_utils_test::ok(first.step(
+            trace::views::detail::FoldBatch{all.subspan(0, EVENTS / 2), unit}));
+        std::uint64_t both = 0;
+        {
+            auto second = first.slice();
+            dftu_utils_test::ok(second->step(trace::views::detail::FoldBatch{
+                all.subspan(EVENTS / 2), unit}));
+            both = metered.charge->exact();
+            dftu_utils_test::ok(first.merge(*second));
+        }
+        const std::uint64_t merged = metered.charge->exact();
+        INFO("both ", both, " merged ", merged);
+        // An exact read needs no slack: a slot held twice doubles the bytes.
+        CHECK(merged <= both + both / 32);
+        // The merged rows weigh what each half's rows weigh alone.
+        first.close();
+        const std::uint64_t rows = metered.charge->exact() - base;
+        std::uint64_t alone = 0;
+        for (const std::uint64_t at : {std::uint64_t{0}, EVENTS / 2}) {
+            const std::uint64_t before = metered.charge->exact();
+            auto half = first.slice();
+            dftu_utils_test::ok(half->step(trace::views::detail::FoldBatch{
+                all.subspan(at, EVENTS / 2), unit}));
+            static_cast<schemas::dft::agg::AggregationFold&>(*half).close();
+            alone += metered.charge->exact() - before;
+        }
+        INFO("rows ", rows, " alone ", alone);
+        REQUIRE(alone > 0);
+        CHECK(rows <= alone + alone / 32);
+        first.charge_to(metered.charge);
+        dftu_utils_test::ok(first.write(build));
+    }
+
+    // Emptied slots are kept for the next chunk only while the file is
+    // under its mark: past it they go, so the meter sees the bytes freed.
+    TEST_CASE("an aggregation fold keeps emptied slots only under its mark") {
+        constexpr std::uint64_t FILES = 2000;
+        auto kept_after_close = [&](bool pressed) {
+            dftu_utils_test::TestEnvironment env(10);
+            const dstd::Path index_path = env.dir() / "idx";
+            auto target = dftu_utils_test::ok(
+                trace::index::Index::open(index_path.str()));
+            auto build = dftu_utils_test::ok(
+                target.build("kept.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+            dstd::StringIntern intern;
+            const Metered metered(std::uint64_t{64} << 20);
+            FileCharge::Allowance other;
+            if (pressed)
+                other = press_file(*metered.charge, std::uint64_t{8} << 20);
+            schemas::dft::agg::AggregationFold fold(
+                intern, schemas::dft::agg::standard_aggregation_config());
+            fold.write_through(build);
+            fold.charge_to(metered.charge);
+            const std::uint32_t cat = intern.get_or_insert("POSIX");
+            const std::uint32_t name = intern.get_or_insert("open");
+            dstd::Vector<trace::views::detail::FoldEvent> events(FILES);
+            for (std::uint64_t k = 0; k < FILES; ++k) {
+                auto& ev = events[k];
+                ev.phase = trace::RecordPhase::Complete;
+                ev.cat_id = cat;
+                ev.name_id = name;
+                ev.fhash_id = intern.get_or_insert(dstd::fmt<"{:016x}">(k));
+                ev.pid = 1;
+                ev.ts = k * 10;
+                ev.dur = 5;
+                ev.has_dur = true;
+            }
+            trace::views::detail::ScanUnit unit;
+            dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+                dstd::Span<const trace::views::detail::FoldEvent>(
+                    events.data(), events.size()),
+                unit}));
+            unit.checkpoint_idx = 1;
+            dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+                dstd::Span<const trace::views::detail::FoldEvent>(events.data(),
+                                                                  1),
+                unit}));
+            const std::size_t kept = fold.kept_slots() - fold.open_slots();
+            dftu_utils_test::ok(fold.write(build));
+            return kept;
+        };
+        const std::uint64_t slots =
+            FILES * schemas::dft::agg::AggregationFold::slot_bytes();
+        REQUIRE(slots <
+                common::constants::file_admission::AGG_SLOT_REUSE_BYTES);
+        CHECK(kept_after_close(false) > 0);
+        CHECK(kept_after_close(true) == 0);
+    }
+
+    TEST_CASE("an aggregation fold charges its id caches") {
+        constexpr std::uint32_t FIRST_ID = 100000;
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path index_path = env.dir() / "idx";
+        auto target =
+            dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+        auto build = dftu_utils_test::ok(
+            target.build("caches.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+        dstd::StringIntern intern;
+        // Build ids past FIRST_ID make the caches large and the table small.
+        for (std::uint32_t i = 0; i < FIRST_ID; ++i)
+            intern.get_or_insert(dstd::fmt<"pad{}">(i));
+        schemas::dft::agg::AggregationFold fold(
+            intern, schemas::dft::agg::standard_aggregation_config());
+        fold.write_through(build);
+        auto charge = dstd::make_shared<FileCharge>(std::uint64_t{1} << 30);
+        fold.charge_to(charge);
+
+        trace::views::detail::FoldEvent ev;
+        ev.phase = trace::RecordPhase::Complete;
+        ev.cat_id = intern.get_or_insert("POSIX");
+        ev.name_id = intern.get_or_insert("open");
+        ev.fhash_id = intern.get_or_insert("00000000deadbeef");
+        ev.pid = 1;
+        ev.ts = 10;
+        ev.dur = 5;
+        ev.has_dur = true;
+        trace::views::detail::ScanUnit unit;
+        dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+            dstd::Span<const trace::views::detail::FoldEvent>(&ev, 1), unit}));
+        dftu_utils_test::ok(fold.write(build));
+        INFO("table charged: ", fold.table_charged());
+        CHECK(fold.table_charged() >= 3 * FIRST_ID * sizeof(std::uint32_t));
+    }
+
+    // The table of a file's ids lives in the file's pool, so it counts in the
+    // file, once however many folds share it.
+    TEST_CASE("a file measures the table its folds share once") {
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path index_path = env.dir() / "idx";
+        auto target =
+            dftu_utils_test::ok(trace::index::Index::open(index_path.str()));
+        auto build = dftu_utils_test::ok(
+            target.build("table.pfw.gz", trace::index::SourceStat{1, 1, 1}));
+        dstd::StringIntern intern;
+        auto whole = dstd::make_shared<FileCharge>(
+            std::uint64_t{1} << 30, nullptr, FileCharge::Level::Build);
+        const Metered metered(std::uint64_t{1} << 30, whole);
+        auto shared = schemas::dft::agg::AggregationFold::make_texts();
+        const std::uint64_t before = metered.charge->exact();
+        schemas::dft::agg::AggregationFold fold(
+            intern, schemas::dft::agg::standard_aggregation_config(), shared);
+        schemas::dft::agg::AggregationFold other(
+            intern, schemas::dft::agg::standard_aggregation_config(), shared);
+        fold.write_through(build);
+        fold.charge_to(metered.charge);
+
+        trace::views::detail::FoldEvent ev;
+        ev.phase = trace::RecordPhase::Complete;
+        ev.cat_id = intern.get_or_insert("POSIX");
+        ev.fhash_id = intern.get_or_insert("00000000deadbeef");
+        ev.pid = 1;
+        ev.ts = 10;
+        ev.dur = 5;
+        ev.has_dur = true;
+        trace::views::detail::ScanUnit unit;
+        for (int i = 0; i < 2000; ++i) {
+            ev.name_id = intern.get_or_insert(dstd::fmt<"op{}">(i));
+            dftu_utils_test::ok(fold.step(trace::views::detail::FoldBatch{
+                dstd::Span<const trace::views::detail::FoldEvent>(&ev, 1),
+                unit}));
+        }
+        const std::uint64_t file = metered.charge->exact();
+        INFO("file ", file, " before ", before, " interned ",
+             shared->allocated_bytes());
+        CHECK(before > 0);
+        CHECK(file >= shared->allocated_bytes());
+        CHECK(whole->exact() == file);
+        other.charge_to(metered.charge);
+        CHECK(metered.charge->exact() == file);
+        CHECK(whole->exact() == file);
+        dftu_utils_test::ok(fold.write(build));
+    }
+
+    TEST_CASE("idle parsers past the mark spill no slot") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Vector<dstd::Path> files = {
+            write_trace(env.dir(), 0, durations)};
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        {
+            dstd::Vector<dstd::UniquePtr<trace::index::build::ParserLease>>
+                leases;
+            for (int i = 0; i < 160; ++i) {
+                leases.push_back(
+                    dstd::make_unique<trace::index::build::ParserLease>());
+                (**leases.back()).reserve(trace::PARSE_BATCH_BYTES);
+            }
+        }
+        REQUIRE(trace::index::build::idle_parser_bytes() != 0);
+        build_with_budget(files, (env.dir() / "idx").str());
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() == runs);
+    }
+
+    TEST_CASE(
+        "a build whose slots go to disk writes the rows of one that "
+        "holds them") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Vector<dstd::Path> files;
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        for (int i = 0; i < 3; ++i)
+            files.emplace_back(write_trace(env.dir(), i, durations));
+        const dstd::Path held = env.dir() / "held";
+        const dstd::Path spilled = env.dir() / "spilled";
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        build_with_budget(files, held.str());
+        REQUIRE(schemas::dft::agg::g_agg_slot_runs.load() == runs);
+        const auto merged = schemas::dft::agg::g_agg_merged_keys.load();
+        {
+            const SlotLimit every_slot(1);
+            build_with_budget(files, spilled.str());
+        }
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() > runs);
+        CHECK(schemas::dft::agg::g_agg_merged_keys.load() > merged);
+        for (const auto& f : files) {
+            const auto rows = agg_rows(f, held.str());
+            CHECK_FALSE(rows.empty());
+            check_spilled_rows(agg_rows(f, spilled.str()), rows);
+        }
+    }
+
+    TEST_CASE("a fold written at once puts the chunks it holds as runs") {
+        dftu_utils_test::TestEnvironment env(10);
+        const Rows held = fold_rows(env.dir(), "held", 0, false);
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        const auto merged = schemas::dft::agg::g_agg_merged_keys.load();
+        const Rows spilled = fold_rows(env.dir(), "spilled", 1, false);
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() > runs);
+        CHECK(schemas::dft::agg::g_agg_merged_keys.load() > merged);
+        CHECK_FALSE(held.empty());
+        check_spilled_rows(spilled, held);
+    }
+
+    // Fills chunk 0 with `keys` rows of one bin.
+    static void feed_keys(BinFold & f, std::uint64_t keys) {
+        for (std::uint64_t key = 0; key < keys; ++key)
+            dftu_utils_test::ok(f.feed(0, key, key, 1));
+    }
+
+    // The rows of an ended chunk fit one by one next to what the file holds,
+    // and the run of all of them that is due does not.
+    TEST_CASE("a chunk too large for a run closes its rows at the next one") {
+        constexpr std::uint64_t KEYS = 4000;
+        constexpr std::uint64_t LEFT = std::uint64_t{128} << 10;
+        // A batch that adds no row ends the chunk before it too.
+        bool counts = true;
+        bool empty = false;
+        SUBCASE("a counted event") {}
+        SUBCASE("metadata only") { counts = false; }
+        SUBCASE("no event") {
+            counts = false;
+            empty = true;
+        }
+        dftu_utils_test::TestEnvironment env(10);
+        BinFold roomy(env.dir() / "roomy", std::uint64_t{1} << 30);
+        feed_keys(roomy, KEYS);
+        if (counts) dftu_utils_test::ok(roomy.feed(1, 0, 0, 1));
+
+        BinFold f(env.dir() / "tight", std::uint64_t{1} << 30);
+        // As in a build, the store's buffers are not the file's.
+        trace::index::stage_in(f.build,
+                               &memory::detail::Manager::get().general());
+        feed_keys(f, KEYS);
+        FileCharge& charge = *f.metered.charge;
+        const auto other = charge.open(charge.cap() - charge.exact() - LEFT);
+        REQUIRE(other);
+        charge.set_headroom(2 * LEFT);
+        // The run is due inside the chunk, and finds no room.
+        REQUIRE(charge.due());
+        {
+            const auto same = f.events_of(0, 0, 1);
+            const auto batch = f.batch_of(0, same);
+            std::size_t at = 0;
+            REQUIRE_FALSE(f.fold.step_from(batch, at));
+            REQUIRE(at == 0);
+            REQUIRE(f.fold.stopped_bytes() >
+                    common::constants::file_admission::AGG_RUN_IO_BYTES);
+        }
+        auto next = f.events_of(0, 0, 1);
+        if (!counts) next[0].phase = trace::RecordPhase::Metadata;
+        if (empty) next.clear();
+        const auto batch = f.batch_of(1, next);
+        std::size_t at = 0;
+        std::size_t stops = 0;
+        while (!f.fold.step_from(batch, at)) {
+            REQUIRE(at == 0);
+            ++stops;
+            dftu_utils_test::ok(
+                dftu_utils_test::run_here(f.fold.run_stopped()));
+        }
+        CHECK(at == next.size());
+        // No unit of many rows found room, so each row was a unit.
+        CHECK(stops >= KEYS);
+        CHECK(f.fold.open_slots() == (counts ? 2 : 0));
+        const auto expect = roomy.rows();
+        CHECK_FALSE(expect.empty());
+        check_rows(f.rows(), expect);
+    }
+
+    // A smaller unit answers a lack of room. A release that met another error
+    // ends the step with it, even where one row has room.
+    TEST_CASE("a unit whose release fails is not asked again for less") {
+        struct Broken final : Relief {
+            coro::CoroTask<dstd::Result<void>> release_for(std::uint64_t,
+                                                           Claim*) override {
+                ++calls;
+                co_return common::make_error<"a release met a bad disk">(
+                    common::ErrorCode::Io);
+            }
+            int calls = 0;
+        } broken;
+        constexpr std::uint64_t LEFT = std::uint64_t{128} << 10;
+        dftu_utils_test::TestEnvironment env(10);
+        BinFold f(env.dir() / "broken", std::uint64_t{1} << 30);
+        feed_keys(f, 400);
+        FileCharge& charge = *f.metered.charge;
+        const auto other = charge.open(charge.cap() - charge.exact() - LEFT);
+        REQUIRE(other);
+        charge.relieve_with(&broken);
+        const auto next = f.events_of(0, 0, 1);
+        const auto batch = f.batch_of(1, next);
+        std::size_t at = 0;
+        REQUIRE_FALSE(f.fold.step_from(batch, at));
+        dftu_utils_test::expect_error(
+            dftu_utils_test::run_here(f.fold.run_stopped()),
+            common::ErrorCode::Io);
+        CHECK(broken.calls == 1);
+
+        std::uint64_t most = 4 * LEFT;
+        const auto room = dftu_utils_test::run_here(trace::index::step_room(
+            &charge, most, [](std::uint64_t bytes) { return bytes; }, "a step",
+            nullptr));
+        dftu_utils_test::expect_error(room, common::ErrorCode::Io);
+        CHECK(broken.calls == 2);
+        CHECK(most == 4 * LEFT);
+        charge.relieve_with(nullptr);
+        dftu_utils_test::expect_error(f.fold.write(f.build),
+                                      common::ErrorCode::Io);
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a run read that fails after a row is put fails the write") {
+        dftu_utils_test::TestEnvironment env(10);
+        // Writes a fold of FOLD_CHUNKS run sets whose nth run read fails, or
+        // reads one bit wrong.
+        auto write = [&](dstd::StringView name, std::uint64_t fail_at,
+                         std::uint64_t flip_at = 0) -> dstd::Result<void> {
+            const dstd::Path index_path =
+                trace::index::normalize_index_root(env.dir() / name);
+            const dstd::String key =
+                fileio::get_logical_path(env.dir() / "fold.pfw.gz");
+            auto target = dftu_utils_test::ok(
+                trace::index::Index::open(index_path.str()));
+            auto build = dftu_utils_test::ok(
+                target.build(key, trace::index::SourceStat{1, 1, 1}));
+            dstd::StringIntern intern;
+            auto table = schemas::dft::agg::AggregationFold::make_texts();
+            auto config = schemas::dft::agg::standard_aggregation_config();
+            config.time_interval_us = 50;
+            auto charge = dstd::make_shared<FileCharge>(std::uint64_t{1} << 30);
+            schemas::dft::agg::AggregationFold fold(intern, config, table);
+            fold.write_through(build);
+            fold.charge_to(charge);
+            const SlotLimit slot_limit(1);
+            trace::views::detail::FoldEvent ev;
+            ev.phase = trace::RecordPhase::Complete;
+            ev.cat_id = intern.get_or_insert("POSIX");
+            ev.name_id = intern.get_or_insert("read");
+            ev.pid = 1;
+            ev.dur = 5;
+            ev.has_dur = true;
+            trace::views::detail::ScanUnit unit;
+            for (std::uint64_t c = 0; c < FOLD_CHUNKS; ++c) {
+                unit.checkpoint_idx = c;
+                for (std::uint64_t k = 0; k < FOLD_KEYS; ++k) {
+                    ev.fhash_id = intern.get_or_insert(dstd::fmt<"{:016x}">(k));
+                    ev.ts = c * 100'000 + k * 11;
+                    dftu_utils_test::ok(
+                        fold.step(trace::views::detail::FoldBatch{
+                            dstd::Span<const trace::views::detail::FoldEvent>(
+                                &ev, 1),
+                            unit}));
+                }
+            }
+            REQUIRE(schemas::dft::agg::g_agg_slot_runs.load() > 0);
+            schemas::dft::agg::g_agg_fail_run_read.store(fail_at);
+            schemas::dft::agg::g_agg_flip_run_read.store(flip_at);
+            auto written = fold.write(build);
+            schemas::dft::agg::g_agg_fail_run_read.store(0);
+            schemas::dft::agg::g_agg_flip_run_read.store(0);
+            return written;
+        };
+        const std::uint64_t before = schemas::dft::agg::g_agg_run_reads.load();
+        dftu_utils_test::ok(write("whole", 0));
+        const std::uint64_t reads =
+            schemas::dft::agg::g_agg_run_reads.load() - before;
+        // The last read is of the last run set: the sets before it put
+        // their rows.
+        REQUIRE(reads > 2);
+        const auto written = write("failed", reads);
+        REQUIRE_FALSE(written);
+        CHECK(dstd::StringView(written.error().message())
+                  .find("agg run: a read failed") != dstd::StringView::npos);
+        // Most rows are the only one of their key, so no merge decodes them:
+        // each read checks what it read.
+        for (std::uint64_t at = 1; at <= reads; ++at) {
+            CAPTURE(at);
+            dftu_utils_test::expect_error(
+                write(dstd::fmt<"flipped{}">(at), 0, at),
+                common::ErrorCode::Parse);
+        }
+    }
+
+    // Every unit of the build is refused and waits for the build's one token,
+    // so a frame that awaits a unit with its own room open never ends.
+    TEST_CASE("a build whose units all wait for the token ends") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Vector<dstd::Path> files;
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        for (int i = 0; i < 3; ++i)
+            files.emplace_back(write_trace(env.dir(), i, durations));
+        const dstd::Path held = env.dir() / "held";
+        build_with_budget(files, held.str());
+        for (const std::size_t parallelism : {1, 4}) {
+            CAPTURE(parallelism);
+            const dstd::Path alone =
+                env.dir() / dstd::fmt<"alone{}">(parallelism);
+            const auto passed = passed_items();
+            {
+                const SlotLimit few_slots(4);
+                const auto stops = schemas::dft::agg::g_agg_stops.load();
+                auto o = budget_options(alone);
+                o.parallelism = parallelism;
+                auto ix = dftu_utils_test::ok(
+                    Indexer::open(dftu_utils_test::dstd_paths(files), o));
+                audit::g_refuse_open.store(true);
+                const auto built = ix.build();
+                audit::g_refuse_open.store(false);
+                dftu_utils_test::ok(built);
+                CHECK(schemas::dft::agg::g_agg_stops.load() > stops);
+            }
+            CHECK(passed_items() > passed);
+            for (const auto& f : files) {
+                const auto rows = agg_rows(f, held.str());
+                CHECK_FALSE(rows.empty());
+                check_spilled_rows(agg_rows(f, alone.str()), rows);
+            }
+        }
+    }
+
+    // One merge holds a window per run, and a window holds the largest record
+    // of its run. A key in every run also holds the partial they merge into.
+    TEST_CASE("a run merge opens the windows and the rows it holds") {
+        constexpr std::uint64_t RUNS = 4;
+        dftu_utils_test::TestEnvironment env(10);
+        for (const bool shared : {false, true}) {
+            CAPTURE(shared);
+            BinFold f(env.dir() / (shared ? "shared" : "own"),
+                      std::uint64_t{1} << 30);
+            for (std::uint64_t r = 0; r < RUNS; ++r) {
+                dftu_utils_test::ok(f.feed(0, shared ? 0 : r, r * BINS, BINS));
+                REQUIRE(f.spill_open());
+            }
+            audit::g_largest_unit.store(0);
+            dftu_utils_test::ok(f.fold.write(f.build));
+            const std::uint64_t held =
+                shared ? RUNS * BINS * sizeof(schemas::dft::agg::TimeBin)
+                       : RUNS * BINS * MIN_BIN_BYTES;
+            CHECK(audit::g_largest_unit.load() >= held);
+        }
+    }
+
+    // A spill and a close encode one row at a time, in a buffer that holds
+    // the largest.
+    TEST_CASE("a spill and a close open the largest row they encode") {
+        dftu_utils_test::TestEnvironment env(10);
+        for (const bool spill : {false, true}) {
+            CAPTURE(spill);
+            BinFold f(env.dir() / (spill ? "spill" : "close"),
+                      std::uint64_t{1} << 30);
+            dftu_utils_test::ok(f.feed(0, 0, 0, BINS));
+            audit::g_largest_unit.store(0);
+            if (spill)
+                REQUIRE(f.spill_open());
+            else
+                dftu_utils_test::ok(f.feed(1, 0, 0, 1));
+            // A closed row is a copy of the buffer.
+            CHECK(audit::g_largest_unit.load() >=
+                  (spill ? 1 : 2) * BINS * MIN_BIN_BYTES);
+            dftu_utils_test::ok(f.fold.write(f.build));
+        }
+    }
+
+    TEST_CASE("a row with no room for its encode is refused, not encoded") {
+        dftu_utils_test::TestEnvironment env(10);
+        BinFold f(env.dir() / "refused", std::uint64_t{128} << 20);
+        dftu_utils_test::ok(f.feed(0, 0, 0, BINS));
+        FileCharge& charge = *f.metered.charge;
+        const auto other = charge.open(
+            charge.cap() - charge.exact() -
+            2 * common::constants::file_admission::AGG_RUN_IO_BYTES);
+        REQUIRE(other);
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        CHECK_FALSE(f.spill_open());
+        // The step that closes the chunk stops before its event.
+        const auto next = f.events_of(0, 0, 1);
+        const auto batch = f.batch_of(1, next);
+        std::size_t at = 0;
+        CHECK_FALSE(f.fold.step_from(batch, at));
+        CHECK(at == 0);
+        CHECK(f.fold.stopped_bytes() > BINS * MIN_BIN_BYTES);
+        dftu_utils_test::expect_error(
+            dftu_utils_test::run_here(f.fold.run_stopped()),
+            common::ErrorCode::MemoryBudgetExceeded);
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() == runs);
+        dftu_utils_test::expect_error(f.fold.write(f.build),
+                                      common::ErrorCode::MemoryBudgetExceeded);
+    }
+
+    // The bins of one slot outgrow the room inside a batch. The step stops
+    // before an event, which counts once when the step goes on from it.
+    TEST_CASE("a step with no room stops before an event and goes on from it") {
+        dftu_utils_test::TestEnvironment env(10);
+        BinFold roomy(env.dir() / "roomy", std::uint64_t{1} << 30);
+        dftu_utils_test::ok(roomy.feed(0, 0, 0, BINS));
+        dftu_utils_test::ok(roomy.feed(1, 1, 0, BINS));
+
+        BinFold tight(env.dir() / "tight", std::uint64_t{1} << 30);
+        FileCharge& charge = *tight.metered.charge;
+        std::uint64_t stops = 0;
+        for (const std::uint64_t chunk : {0, 1}) {
+            const auto events = tight.events_of(chunk, 0, BINS);
+            const auto batch = tight.batch_of(chunk, events);
+            auto other = charge.open(
+                charge.cap() - charge.exact() -
+                common::constants::file_admission::AGG_RUN_IO_BYTES);
+            REQUIRE(other);
+            for (std::size_t at = 0; !tight.fold.step_from(batch, at);) {
+                ++stops;
+                CHECK(at < BINS);
+                CHECK(tight.fold.events_processed() == chunk * BINS + at);
+                CHECK(tight.fold.stopped_bytes() > 0);
+                // The caller released the other unit.
+                other->end();
+                dftu_utils_test::ok(
+                    dftu_utils_test::run_here(tight.fold.run_stopped()));
+            }
+            CHECK(tight.fold.events_processed() == (chunk + 1) * BINS);
+        }
+        CHECK(stops >= 2);
+        const auto expect = roomy.rows();
+        CHECK_FALSE(expect.empty());
+        check_spilled_rows(tight.rows(), expect);
+    }
+
+    // The file is under its mark, so relief that stops there refuses a line
+    // that fits once the open slots are on disk.
+    TEST_CASE("a long line that fits only after a spill is parsed") {
+        using trace::index::build::IndexFoldDriver;
+        using trace::index::build::ParseGate;
+        constexpr std::uint64_t LINE = std::uint64_t{8} << 20;
+        const std::uint64_t room = ParseGate::piece_bytes(LINE) +
+                                   trace::index::build::dom_parser_bytes(LINE);
+        dftu_utils_test::TestEnvironment env(10);
+        // Made before the fold, whose pool the thread allocates in from then.
+        dstd::String text =
+            "{\"ph\":1,\"name\":\"big\",\"cat\":\"POSIX\",\"pid\":1,"
+            "\"tid\":1,\"ts\":1,\"dur\":1,\"args\":{\"blob\":\"";
+        text.append(LINE, 'x');
+        text += "\"}}\n";
+        BinFold f(env.dir() / "relief", std::uint64_t{1} << 30);
+        dftu_utils_test::ok(f.feed(0, 0, 0, BINS));
+        FileCharge& charge = *f.metered.charge;
+        const std::uint64_t slots = charge.exact();
+        const auto other = charge.open(charge.cap() - room - slots / 2);
+        REQUIRE(other);
+        std::array<trace::views::detail::Fold*, 1> folds{&f.fold};
+        IndexFoldDriver driver(f.intern, folds, dstd::Path("bins.pfw.gz"),
+                               f.path);
+        driver.charge_to(f.metered.charge);
+        REQUIRE(charge.under_mark());
+        REQUIRE_FALSE(charge.fits(room));
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        const auto parsed = dftu_utils_test::run_here(
+            [&]() -> coro::CoroTask<dstd::Result<void>> {
+                auto fed = co_await driver.on_chunk(text, 0);
+                if (!fed) co_return fed;
+                co_return co_await driver.flush();
+            }());
+        dftu_utils_test::ok(parsed);
+        driver.seal();
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() == runs + 1);
+        dftu_utils_test::ok(f.fold.write(f.build));
+    }
+
+    // A run writes every slot. One started between the two halves of a chunk
+    // close would write the rows of the first half twice.
+    TEST_CASE("a chunk close that stopped half way starts no spill") {
+        constexpr std::uint64_t KEYS = 3000;
+        dftu_utils_test::TestEnvironment env(10);
+        BinFold roomy(env.dir() / "roomy", std::uint64_t{1} << 30);
+        feed_keys(roomy, KEYS);
+        dftu_utils_test::ok(roomy.feed(1, 0, 0, 1));
+
+        BinFold f(env.dir() / "half", std::uint64_t{1} << 30);
+        feed_keys(f, KEYS);
+        const std::size_t slots = f.fold.open_slots();
+        const auto next = f.events_of(0, 0, 1);
+        const auto batch = f.batch_of(1, next);
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        // The first unit of the close runs and the second one stops.
+        schemas::dft::agg::g_agg_step_units.store(1);
+        schemas::dft::agg::g_agg_stop_every.store(2);
+        std::size_t at = 0;
+        const bool stepped = f.fold.step_from(batch, at);
+        schemas::dft::agg::g_agg_stop_every.store(0);
+        REQUIRE_FALSE(stepped);
+        REQUIRE(at == 0);
+        REQUIRE(f.fold.holds_rows());
+        REQUIRE(f.fold.open_slots() == slots);
+        {
+            // From here on the open slots are past the limit for a run.
+            const SlotLimit few(4);
+            dftu_utils_test::ok(
+                dftu_utils_test::run_here(f.fold.run_stopped()));
+            REQUIRE(f.fold.open_slots() == slots);
+            CHECK_FALSE(f.spill_open());
+            CHECK(f.fold.step_from(batch, at));
+        }
+        CHECK(at == 1);
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() == runs);
+        const auto expect = roomy.rows();
+        CHECK_FALSE(expect.empty());
+        check_rows(f.rows(), expect);
+    }
+
+    // The counter columns close before the slots, which fit on disk and give
+    // back what the encode of the columns lacks.
+    TEST_CASE("a column block that fits only after a spill is encoded") {
+        constexpr std::uint64_t COUNTERS = 60'000;
+        // What the encode of a row and its copy open.
+        constexpr std::uint64_t COLUMN_BYTES = 200 * COUNTERS;
+        // Room for a run of the slots, and less than the columns need.
+        constexpr std::uint64_t LEFT = std::uint64_t{9} << 20;
+        dftu_utils_test::TestEnvironment env(10);
+        auto fill = [&](BinFold& f) {
+            dftu_utils_test::ok(f.feed(0, 0, 0, BINS));
+            auto counters = f.events_of(0, 0, COUNTERS);
+            for (auto& ev : counters) {
+                ev.phase = trace::RecordPhase::Counter;
+                ev.cat_id = f.intern.get_or_insert("sys");
+                ev.ts = 0;
+            }
+            dftu_utils_test::ok(f.fold.step(f.batch_of(0, counters)));
+        };
+        BinFold roomy(env.dir() / "roomy", std::uint64_t{1} << 30);
+        fill(roomy);
+        dftu_utils_test::ok(roomy.feed(1, 0, 0, 1));
+
+        BinFold f(env.dir() / "columns", std::uint64_t{1} << 30);
+        fill(f);
+        FileCharge& charge = *f.metered.charge;
+        const auto next = f.events_of(0, 0, 1);
+        const auto batch = f.batch_of(1, next);
+        auto other = charge.open(charge.cap() - charge.exact() - LEFT);
+        REQUIRE(other);
+        trace::index::build::FoldRelief relief;
+        relief.charge = &charge;
+        relief.build = &f.build;
+        relief.agg = &f.fold;
+        charge.relieve_with(&relief);
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        std::size_t at = 0;
+        REQUIRE_FALSE(f.fold.step_from(batch, at));
+        static_assert(COLUMN_BYTES > LEFT);
+        CHECK(f.fold.stopped_bytes() >= COLUMN_BYTES);
+        CHECK(f.fold.stopped_bytes() < COLUMN_BYTES + 4096);
+        dftu_utils_test::ok(dftu_utils_test::run_here(f.fold.run_stopped()));
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() == runs + 1);
+        other->end();
+        CHECK(f.fold.step_from(batch, at));
+        charge.relieve_with(nullptr);
+        const auto expect = roomy.rows();
+        CHECK_FALSE(expect.empty());
+        check_spilled_rows(f.rows(), expect);
+    }
+
+    // The closed rows of a chunk go one at a time once a unit of many finds
+    // no room.
+    TEST_CASE("the rows of a chunk that fit one by one are closed") {
+        constexpr std::uint64_t KEYS = 400;
+        constexpr std::uint64_t LEFT = std::uint64_t{128} << 10;
+        dftu_utils_test::TestEnvironment env(10);
+        BinFold roomy(env.dir() / "roomy", std::uint64_t{1} << 30);
+        feed_keys(roomy, KEYS);
+        dftu_utils_test::ok(roomy.feed(1, 0, 0, 1));
+
+        BinFold f(env.dir() / "rows", std::uint64_t{1} << 30);
+        feed_keys(f, KEYS);
+        FileCharge& charge = *f.metered.charge;
+        const auto next = f.events_of(0, 0, 1);
+        const auto batch = f.batch_of(1, next);
+        auto other = charge.open(charge.cap() - charge.exact() - LEFT);
+        REQUIRE(other);
+        std::size_t at = 0;
+        REQUIRE_FALSE(f.fold.step_from(batch, at));
+        CHECK(f.fold.stopped_bytes() > LEFT);
+        dftu_utils_test::ok(dftu_utils_test::run_here(f.fold.run_stopped()));
+        CHECK(f.fold.holds_rows());
+        other->end();
+        CHECK(f.fold.step_from(batch, at));
+        const auto expect = roomy.rows();
+        CHECK_FALSE(expect.empty());
+        check_rows(f.rows(), expect);
+    }
+
+    // The parse of a later piece holds the room that the stopped unit of an
+    // earlier one needs, and gives it back when it ends. Its events still
+    // step after the earlier ones.
+    TEST_CASE("a stopped step waits for the room of a parse in flight") {
+        using trace::index::build::g_agg_parked;
+        using trace::index::build::g_parses_awaited;
+        using trace::index::build::IndexFoldDriver;
+        using trace::index::build::ParseGate;
+        constexpr std::uint64_t LINE = std::uint64_t{3} << 20;
+        constexpr std::uint64_t LEFT = std::uint64_t{64} << 10;
+        // More pieces than the chains hold, so the driver waits for piece 1
+        // before it gets to the last one.
+        constexpr std::size_t PIECES = 70;
+        dftu_utils_test::TestEnvironment env(10);
+        auto text_of = [](std::size_t n, std::size_t blob) {
+            dstd::String text = dstd::fmt<
+                "{\"ph\":1,\"name\":\"op{}\",\"cat\":\"POSIX\",\"pid\":1,"
+                "\"tid\":1,\"ts\":{},\"dur\":1,\"args\":{\"blob\":\"">(n, n);
+            text.append(blob, 'x');
+            text += "\"}}\n";
+            return text;
+        };
+        BinFold f(env.dir() / "parse", std::uint64_t{1} << 30);
+        dftu_utils_test::ok(f.feed(0, 0, 0, BINS));
+        FileCharge& charge = *f.metered.charge;
+        std::array<trace::views::detail::Fold*, 1> folds{&f.fold};
+        IndexFoldDriver driver(f.intern, folds, dstd::Path("bins.pfw.gz"),
+                               f.path);
+        driver.charge_to(f.metered.charge);
+        ParseGate gate(nullptr, 2 * PIECES);
+        driver.set_parse_gate(gate);
+        const auto parked = g_agg_parked.load();
+        static std::uint64_t awaited = 0;
+        static std::atomic<bool> late{false};
+        awaited = g_parses_awaited.load();
+        late.store(false);
+        // The last piece parses until the driver waits for it.
+        trace::index::build::g_parse_probe.store([](std::size_t cp) {
+            if (cp != PIECES) return;
+            constexpr auto LIMIT =
+                std::chrono::seconds(dftu_utils_test::SLOW_BUILD ? 600 : 10);
+            const auto end = dstd::steady_now() + LIMIT;
+            while (g_parses_awaited.load() == awaited) {
+                if (dstd::steady_now() > end) {
+                    late.store(true);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        dstd::Result<void> stepped;
+        Runtime runtime(4);
+        auto drive = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+            driver.bind_scope(&scope);
+            for (std::size_t n = 1; n <= PIECES && stepped; ++n) {
+                const dstd::String text = text_of(n, n == PIECES ? LINE : 8);
+                stepped = co_await driver.on_chunk(text, n);
+            }
+            auto other = charge.open(charge.cap() - charge.exact() -
+                                     charge.open_bytes() - LEFT);
+            const bool pressed = other.has_value();
+            CHECK(pressed);
+            if (stepped) stepped = co_await driver.flush();
+        };
+        dftu_utils_test::ok(runtime.block_on(coro::with_scope(drive)));
+        trace::index::build::g_parse_probe.store(nullptr);
+        runtime.shutdown();
+        dftu_utils_test::ok(stepped);
+        CHECK_FALSE(late.load());
+        CHECK(g_agg_parked.load() > parked);
+        CHECK(g_parses_awaited.load() > awaited);
+        driver.seal();
+        CHECK(f.fold.events_processed() == BINS + PIECES);
+        CHECK_FALSE(f.rows().empty());
+    }
+
+    // The last write of a build reads its runs back: a failed read fails the
+    // file, so the index does not hold it.
+    TEST_CASE("a build whose run read fails keeps no rows of the file") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::Map<Key, dstd::Vector<double>> durations;
+        const dstd::Vector<dstd::Path> files = {
+            write_trace(env.dir(), 0, durations)};
+        const dstd::Path dir = env.dir() / "failed";
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        {
+            const SlotLimit every_slot(1);
+            schemas::dft::agg::g_agg_fail_run_read.store(1);
+            auto ix = dftu_utils_test::ok(Indexer::open(
+                dftu_utils_test::dstd_paths(files), budget_options(dir)));
+            const auto built = ix.build();
+            schemas::dft::agg::g_agg_fail_run_read.store(0);
+            if (built) {
+                CHECK(built->indexed == 0);
+                CHECK(built->ready.empty());
+            }
+            CHECK(dftu_utils_test::ok(ix.status()).ready.empty());
+        }
+        REQUIRE(schemas::dft::agg::g_agg_slot_runs.load() > runs);
+    }
+#endif
+
+    TEST_CASE("a fold whose file stays past its mark writes few large runs") {
+        dftu_utils_test::TestEnvironment env(10);
+        constexpr std::uint64_t KEYS = 4000;
+        using common::constants::file_admission::MIN_AGG_SPILL_BYTES;
+        using common::constants::file_admission::SPILL_RUNS_PER_DOUBLING;
+        const Rows held = fold_rows(env.dir(), "held", 0, false, KEYS);
+        // A run each MiB of slots, as the pressed fold wrote before its runs
+        // grew.
+        auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        (void)fold_rows(env.dir(), "mib",
+                        MIN_AGG_SPILL_BYTES /
+                            schemas::dft::agg::AggregationFold::slot_bytes(),
+                        false, KEYS);
+        const auto per_mib = schemas::dft::agg::g_agg_slot_runs.load() - runs;
+        REQUIRE(per_mib >= 4 * SPILL_RUNS_PER_DOUBLING);
+        runs = schemas::dft::agg::g_agg_slot_runs.load();
+        const Rows pressed =
+            fold_rows(env.dir(), "pressed", 0, false, KEYS, true);
+        const auto grown = schemas::dft::agg::g_agg_slot_runs.load() - runs;
+        CHECK(grown > 0);
+        CHECK(2 * grown < per_mib);
+        check_spilled_rows(pressed, held);
+    }
+
+    TEST_CASE(
+        "a fold merged with one whose chunks went to disk keeps their "
+        "rows") {
+        dftu_utils_test::TestEnvironment env(10);
+        const Rows held = fold_rows(env.dir(), "held", 0, true);
+        const auto runs = schemas::dft::agg::g_agg_slot_runs.load();
+        const Rows spilled = fold_rows(env.dir(), "spilled", 1, true);
+        CHECK(schemas::dft::agg::g_agg_slot_runs.load() > runs);
+        CHECK_FALSE(held.empty());
+        check_spilled_rows(spilled, held);
+        // The second half's chunks reach the index through the merge.
+        std::size_t late = 0;
+        for (const auto& [key, value] : spilled)
+            if (key.rfind(dstd::fmt<"p {} ">(FOLD_CHUNKS - 1), 0) == 0) ++late;
+        CHECK(late > 0);
+    }
+
+    TEST_CASE("a sketch past its bin limit merges two halves as one store") {
+        // Values over a range wide enough that the sketch collapses its
+        // lowest bins.
+        constexpr int VALUES = 6000;
+        schemas::dft::agg::QuantileStore whole;
+        schemas::dft::agg::QuantileStore low;
+        schemas::dft::agg::QuantileStore high;
+        double v = 1.0;
+        for (int i = 0; i < VALUES; ++i, v *= 1.025) {
+            whole.add(v);
+            (i % 2 == 0 ? low : high).add(v);
+        }
+        REQUIRE_FALSE(whole.is_exact());
+        low.merge(high);
+        dstd::Vector<std::uint8_t> a;
+        dstd::Vector<std::uint8_t> b;
+        whole.serialize_into(a);
+        low.serialize_into(b);
+        CHECK(a == b);
+        for (const double q : {0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0})
+            CHECK(whole.quantile(q) == low.quantile(q));
+    }
+
+    TEST_CASE("a sketch of zeros read back takes values as the one it left") {
+        schemas::dft::agg::QuantileStore kept;
+        for (std::size_t i = 0;
+             i <= schemas::dft::agg::QuantileStore::EXACT_CAPACITY; ++i)
+            kept.add(0.0);
+        REQUIRE_FALSE(kept.is_exact());
+        dstd::Vector<std::uint8_t> bytes;
+        kept.serialize_into(bytes);
+        auto back =
+            dftu_utils_test::ok(schemas::dft::agg::QuantileStore::deserialize(
+                bytes.data(), bytes.size()));
+        auto again =
+            dftu_utils_test::ok(schemas::dft::agg::QuantileStore::deserialize(
+                bytes.data(), bytes.size()));
+        // Keys far from 0 and too few to collapse a bin, so a wrong key
+        // range shows in the bytes.
+        schemas::dft::agg::QuantileStore positive;
+        double v = 100.0;
+        for (int i = 0; i < 60; ++i, v *= 1.025) {
+            kept.add(v);
+            back.add(v);
+            positive.add(v);
+        }
+        dstd::Vector<std::uint8_t> a;
+        dstd::Vector<std::uint8_t> b;
+        kept.serialize_into(a);
+        back.serialize_into(b);
+        CHECK(a == b);
+        for (const double q : {0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0})
+            CHECK(kept.quantile(q) == back.quantile(q));
+        // A merge into the decoded store gives the bytes of a merge into
+        // the one it left.
+        schemas::dft::agg::QuantileStore zeros;
+        for (std::size_t i = 0;
+             i <= schemas::dft::agg::QuantileStore::EXACT_CAPACITY; ++i)
+            zeros.add(0.0);
+        zeros.merge(positive);
+        again.merge(positive);
+        dstd::Vector<std::uint8_t> left;
+        dstd::Vector<std::uint8_t> merged;
+        zeros.serialize_into(left);
+        again.serialize_into(merged);
+        CHECK(merged == left);
     }
 }

@@ -26,6 +26,22 @@ bool holds_exactly(I v, double d) {
     return duql::compare_numbers(v, d).value_or(1) == 0;
 }
 
+// A bound keeps its buffer for a value up to this many times shorter, so a
+// long value a shorter one replaced does not stay held.
+constexpr std::size_t BOUND_SLACK_FACTOR = 2;
+
+void set_bound(dstd::String& bound, dstd::StringView value) {
+    if (bound.capacity() > BOUND_SLACK_FACTOR * value.size() + sizeof(bound)) {
+        dstd::String(value.data(), value.size()).swap(bound);
+    } else {
+        bound.assign(value.data(), value.size());
+    }
+}
+
+// The heap bytes of a string of `capacity`: none while it fits inline.
+std::size_t string_heap(std::size_t capacity) {
+    return capacity > dstd::String().capacity() ? capacity + 1 : 0;
+}
 }  // namespace
 
 ZoneLiteral ZoneLiteral::from_number(duql::Number n) {
@@ -43,8 +59,8 @@ ZoneLiteral ZoneLiteral::from_text(dstd::String s) {
 
 void ZoneBounds::make_mixed() {
     type_ = BoundType::Mixed;
-    min_str_.clear();
-    max_str_.clear();
+    set_bound(min_str_, {});
+    set_bound(max_str_, {});
     min_exact_ = true;
     max_exact_ = true;
 }
@@ -187,14 +203,12 @@ void ZoneBounds::add(dstd::StringView value) {
     switch (type_) {
         case BoundType::None:
             type_ = BoundType::String;
-            min_str_.assign(value.data(), value.size());
-            max_str_ = min_str_;
+            set_bound(min_str_, value);
+            set_bound(max_str_, value);
             return;
         case BoundType::String:
-            if (compare_bytes(value, min_str_) < 0)
-                min_str_.assign(value.data(), value.size());
-            if (compare_bytes(value, max_str_) > 0)
-                max_str_.assign(value.data(), value.size());
+            if (compare_bytes(value, min_str_) < 0) set_bound(min_str_, value);
+            if (compare_bytes(value, max_str_) > 0) set_bound(max_str_, value);
             return;
         case BoundType::Int64:
         case BoundType::UInt64:
@@ -359,6 +373,10 @@ std::size_t ZoneBounds::bounds_bytes() const {
     if (type_ == BoundType::String)
         return 8 + min_str_.size() + max_str_.size();
     return 0;
+}
+
+std::size_t ZoneBounds::heap_bytes() const {
+    return string_heap(min_str_.capacity()) + string_heap(max_str_.capacity());
 }
 
 dstd::Optional<int> ZoneBounds::compare(bool max,

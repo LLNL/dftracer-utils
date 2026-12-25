@@ -44,6 +44,18 @@ struct PoolAccess {
     static void sub_exported(Pool& p, std::size_t bytes) noexcept {
         p.sub_exported(bytes);
     }
+
+    /// What one thread may hold of a pool's bytes and not flush yet.
+    static constexpr std::ptrdiff_t UNFLUSHED_PER_THREAD = std::ptrdiff_t{2}
+                                                           << 20;
+    /// The bytes of @p p itself, not of the pools below, that the threads
+    /// flushed: one relaxed load, off by UNFLUSHED_PER_THREAD per thread.
+    static std::ptrdiff_t flushed_bytes(const Pool& p) noexcept {
+        return p.live_.load(std::memory_order_relaxed);
+    }
+    /// The bytes of @p p itself with what every thread holds unflushed. Reads
+    /// each thread's cache, allocates nothing and writes no peak.
+    static std::ptrdiff_t own_bytes(const Pool& p) noexcept;
 };
 
 }  // namespace dftracer::utils::memory::detail

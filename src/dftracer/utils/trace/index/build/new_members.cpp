@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
-#include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/zng_stream.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/trace/index/build/new_members.h>
+#include <dftracer/utils/trace/index/gzip/gzip_member_scanner.h>
 #include <zlib-ng.h>
 
 #include <algorithm>
@@ -61,18 +62,6 @@ coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> whole_member_end(
     co_return dstd::Optional<std::uint64_t>{};
 }
 
-coro::CoroTask<dstd::Result<std::uint32_t>> read_isize(
-    int fd, std::uint64_t member_end) {
-    unsigned char tail[4] = {0, 0, 0, 0};
-    const ssize_t got =
-        co_await runtime::io::pread(fd, tail, sizeof tail, member_end - 4);
-    if (got != 4) {
-        co_return common::make_error(common::ErrorCode::Io,
-                                     "cannot read a member trailer");
-    }
-    co_return dstd::read_u32_le(tail);
-}
-
 /// The first offset at or after `offset` that is not padding.
 coro::CoroTask<std::uint64_t> skip_padding(int fd, std::uint64_t offset,
                                            std::uint64_t file_size) {
@@ -90,61 +79,82 @@ coro::CoroTask<std::uint64_t> skip_padding(int fd, std::uint64_t offset,
         : offset + zeros;
 }
 
-coro::CoroTask<dstd::Result<NewMembers>> walk_members(int fd,
-                                                      std::uint64_t from,
-                                                      std::uint64_t file_size) {
-    NewMembers found;
-    found.c_end = from;
+coro::CoroTask<dstd::Result<std::uint64_t>> walk_members(
+    int fd, std::uint64_t from, std::uint64_t file_size) {
+    std::uint64_t whole_end = from;
     std::uint64_t at = from;
     while (at < file_size) {
         const auto walked = co_await whole_member_end(fd, at, file_size);
         if (!walked) co_return walked.error();
         const dstd::Optional<std::uint64_t> end = *walked;
         if (!end) break;
-        const auto size = co_await read_isize(fd, *end);
-        if (!size) co_return size.error();
-        const std::uint32_t isize = *size;
-        found.members.push_back({at, *end - at, isize});
-        found.c_end = *end;
-        at = co_await skip_padding(fd, *end, file_size);
+        whole_end = *end;
+        at = co_await skip_padding(fd, whole_end, file_size);
     }
-    co_return found;
+    co_return whole_end;
+}
+
+constexpr std::size_t HEADER_BYTES = 10;
+
+/// The last offset in [from, limit) that a gzip header may start at, read from
+/// the back, so the bytes before it stay unread. Nullopt when there is none or
+/// the file is shorter now. `buf` holds CHUNK + HEADER_BYTES bytes. An error on
+/// a read failure.
+coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> last_header(
+    int fd, std::uint64_t from, std::uint64_t limit, std::uint64_t file_size,
+    unsigned char* buf) {
+    while (limit > from) {
+        const std::uint64_t begin = limit - from > CHUNK ? limit - CHUNK : from;
+        const std::size_t want = static_cast<std::size_t>(
+            std::min(limit + HEADER_BYTES - 1, file_size) - begin);
+        for (std::size_t have = 0; have < want;) {
+            const ssize_t got = co_await runtime::io::pread(
+                fd, buf + have, want - have, begin + have);
+            if (got < 0) {
+                co_return common::make_error(common::ErrorCode::Io,
+                                             "cannot read a trace member");
+            }
+            if (got == 0) co_return dstd::Optional<std::uint64_t>{};
+            have += static_cast<std::size_t>(got);
+        }
+        std::size_t at = want < HEADER_BYTES ? 0 : want - HEADER_BYTES + 1;
+        while (at-- > 0)
+            if (gzip::gzip_header_looks_valid(buf + at))
+                co_return dstd::Optional<std::uint64_t>(begin + at);
+        limit = begin;
+    }
+    co_return dstd::Optional<std::uint64_t>{};
 }
 
 }  // namespace
 
-coro::CoroTask<dstd::Result<NewMembers>> find_new_members(
+coro::CoroTask<dstd::Result<std::uint64_t>> find_new_members_end(
     int fd, std::uint64_t from, std::uint64_t file_size, bool walk) {
     if (walk) co_return co_await walk_members(fd, from, file_size);
-
-    NewMembers found;
-    found.c_end = from;
-    const bool scanned = co_await gzip::enumerate_gzip_member_candidates(
-        fd, file_size, found.members, from);
-    if (!scanned || found.members.front().c_offset != from) {
+    const auto buf =
+        dstd::make_unique_for_overwrite<unsigned char[]>(CHUNK + HEADER_BYTES);
+    const auto opens = co_await last_header(
+        fd, from, std::min(from + 1, file_size), file_size, buf.get());
+    if (!opens) co_return opens.error();
+    // Not every writer's header looks valid. The walk needs none to.
+    if (!opens->has_value())
         co_return co_await walk_members(fd, from, file_size);
-    }
-    while (!found.members.empty()) {
-        gzip::GzipMember& last = found.members.back();
-        const auto proven =
-            co_await whole_member_end(fd, last.c_offset, file_size);
+    std::uint64_t cut = file_size;
+    while (cut > from) {
+        const auto last =
+            co_await last_header(fd, from, cut, file_size, buf.get());
+        if (!last) co_return last.error();
+        if (!last->has_value()) break;
+        const std::uint64_t at = **last;
+        // Past `cut`: the header there may be false and inside this member.
+        const auto proven = co_await whole_member_end(fd, at, file_size);
         if (!proven) co_return proven.error();
         const dstd::Optional<std::uint64_t> end = *proven;
-        if (end) {
-            last.c_size = *end - last.c_offset;
-            const auto size = co_await read_isize(fd, *end);
-            if (!size) co_return size.error();
-            last.isize = *size;
-            found.c_end = *end;
-            co_return found;
-        }
+        if (end) co_return *end;
         // Short, or a false header inside the member before it.
-        const std::uint64_t cut = last.c_offset;
-        found.members.pop_back();
-        found.c_end = cut;
-        file_size = cut;
+        cut = at;
     }
-    co_return found;
+    co_return from;
 }
 
 coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>>

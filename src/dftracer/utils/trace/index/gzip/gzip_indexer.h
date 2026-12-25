@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/archive_format.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -25,9 +26,25 @@
 
 namespace dftracer::utils::trace::index {
 class FileBuild;
+class FileCharge;
+class Claim;
 }  // namespace dftracer::utils::trace::index
 
+namespace dftracer::utils::memory {
+class Pool;
+}  // namespace dftracer::utils::memory
+
 namespace dftracer::utils::trace::index::gzip {
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// Times the finished records of a file went into its build while it was read.
+/// For tests.
+inline std::atomic<std::uint64_t> g_member_flushes{0};
+/// Texts copied out of a buffer they filled little of. For tests.
+inline std::atomic<std::uint64_t> g_texts_copied{0};
+/// Fails the last put of a file's member records. For tests.
+inline std::atomic<bool> g_fail_members_put{false};
+#endif
 
 struct GzipBuildArtifacts {
     std::uint64_t checkpoint_size = 0;
@@ -46,6 +63,31 @@ struct GzipBuildArtifacts {
     /// The whole file is a dftu.table that read clean (see
     /// table_rows_complete).
     bool table_rows_complete = false;
+    /// The records that left `members` while the file was read, all before the
+    /// ones it holds (see @ref MemberSink).
+    struct Written {
+        std::uint64_t records = 0;
+        std::uint64_t next_member_idx = 0;
+        std::uint64_t c_begin = 0;
+        std::uint64_t c_end = 0;
+        /// Some compressed bytes between them are in no record.
+        bool has_gap = false;
+    } written;
+};
+
+/// Where the records and restart windows of a file, which grow with it, stay
+/// while it is read. They ask `charge` for room before they grow. With no room
+/// the finished ones go into `build`, staged, or are dropped when it is null,
+/// and `members` keeps the ones a later message can still change.
+struct MemberSink {
+    /// The caller's pool when null.
+    memory::Pool *pool = nullptr;
+    trace::index::FileCharge *charge = nullptr;
+    trace::index::FileBuild *build = nullptr;
+    /// The plaintext and lines before the first member, for the records that
+    /// go into `build`.
+    std::uint64_t uc_base = 0;
+    std::uint64_t line_base = 0;
 };
 
 /// Optional slice of a multi-member gzip file. When set, the indexer
@@ -65,6 +107,10 @@ struct GzipMemberSlice {
     /// When set, the end of the last member. Nothing past it is read, and the
     /// range is treated as whole so nothing past it is recovered.
     std::uint64_t c_end = 0;
+    /// With no `members`, the slice is the members in [c_begin, c_end), the
+    /// first of which starts at `c_begin`. The pass finds the others, so no
+    /// list of them is held.
+    std::uint64_t c_begin = 0;
 };
 
 /// Build gzip index artifacts (member table, dispatched visitor events).
@@ -99,12 +145,16 @@ coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
     int fd, dstd::PathView gz_path, std::uint64_t ckpt_size,
     const CheckpointIndexer::VisitorList &visitors,
     coro::Scope *scope = nullptr, const GzipMemberSlice *slice = nullptr,
-    std::size_t ways = 0);
+    std::size_t ways = 0, MemberSink sink = {});
 
-/// Write the file's members, restart windows and metadata into `build` and
-/// finish its Members extension.
+/// Write the file's members, restart windows and metadata into `build`, which
+/// is the one its sink had, and finish its Members extension.
 void persist_gzip_index_artifacts(trace::index::FileBuild &build,
                                   const GzipBuildArtifacts &artifacts);
+/// The same into the build `held` claims, staged each time it is due. Frees
+/// the records and windows it put.
+coro::CoroTask<dstd::Result<void>> persist_gzip_index_artifacts(
+    trace::index::Claim &held, GzipBuildArtifacts &artifacts);
 
 class GzipIndexer : public CheckpointIndexer {
    public:

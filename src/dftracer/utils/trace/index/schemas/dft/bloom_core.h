@@ -24,6 +24,7 @@ namespace dftracer::utils::trace::index {
 class Snapshot;
 class FileRef;
 class FileBuild;
+class PutLog;
 }  // namespace dftracer::utils::trace::index
 
 namespace dftracer::utils::trace::index::store {
@@ -80,15 +81,28 @@ class BloomCore {
         /// Blooms of the leading extra dimensions, observed value by value.
         dstd::Vector<trace::index::extensions::BloomBuilder> extra_blooms;
         dstd::Vector<ChunkDimensionStats> extra_dim_stats;
-        /// The values of an extra dimension past extra_blooms, sorted and
-        /// borrowed; write_chunk sizes its bloom for them.
+        /// The values of an extra dimension past extra_blooms, sorted;
+        /// write_chunk sizes its bloom for them. They point into
+        /// value_text.
         dstd::Vector<dstd::Vector<dstd::StringView>> extra_values;
+        /// The bytes of extra_values, owned by the chunk, so a chunk outlives
+        /// the table its values came from.
+        dstd::Vector<char> value_text;
+        /// The hashes encode_chunk made for fold_chunk: those of
+        /// extra_values and of the chunk's event names.
+        dstd::Vector<dstd::Vector<std::uint64_t>> extra_value_hashes;
+        dstd::Vector<std::uint64_t> name_hashes;
         /// Nonzero where extra dimension `e` keeps no bloom for this chunk,
         /// so a probe answers "may match"; the file then keeps none for it.
         dstd::Vector<std::uint8_t> extra_bloom_skip;
         /// Where fixed bloom `b` keeps no bloom for this chunk, as
         /// extra_bloom_skip.
         std::array<bool, BfCount> fixed_bloom_skip{};
+        /// Whether the tier writes fixed bloom `b`, and extra bloom `e` in
+        /// extra_bloom_on, so a bloom it never writes is never filled.
+        std::array<bool, BfCount> fixed_bloom_on = {true, true, true, true,
+                                                    true, true, true};
+        dstd::Vector<std::uint8_t> extra_bloom_on;
         /// A ts or dur the chunk holds no value of, so it keeps no te zone.
         bool te_opaque = false;
         ChunkStatistics statistics;
@@ -240,6 +254,8 @@ class BloomCore {
         /// A chunk kept no bloom for fixed bloom `b`, so the file has none.
         std::array<bool, BfCount> fixed_bloom_skip{};
         dftracer::utils::dstd::StringViewMap<ExtraBloom> extras;
+        /// The hashes of the file's event names, its name postings.
+        trace::index::extensions::PostingsBuilder names;
         std::uint64_t chunks = 0;
         dstd::Vector<unsigned char> blob;
 
@@ -256,6 +272,19 @@ class BloomCore {
                             dstd::Span<const dstd::String> extra_dims,
                             const ChunkIndexerConfig& config,
                             FileAccumulator& acc);
+    /// write_chunk in two steps. encode_chunk puts the chunk's own records
+    /// into `log` and hashes what the file records take of it. It reads no
+    /// other state, so chunks encode on any thread. fold_chunk then adds the
+    /// encoded chunk to `acc`, in checkpoint order.
+    static void encode_chunk(trace::index::PutLog& log,
+                             std::uint64_t checkpoint_idx, ChunkState& chunk,
+                             dstd::Span<const dstd::String> extra_dims,
+                             const ChunkIndexerConfig& config);
+    static void fold_chunk(FileAccumulator& acc, const ChunkState& chunk,
+                           dstd::Span<const dstd::String> extra_dims,
+                           const ChunkIndexerConfig& config);
+    /// Frees the parts of an encoded chunk that fold_chunk does not read.
+    static void drop_encoded(ChunkState& chunk);
 
     /// The records a chunk of `observed` data events has for an extra
     /// dimension it never observed, as write_chunk writes them.
@@ -264,14 +293,57 @@ class BloomCore {
                                    dstd::StringView dim, std::uint64_t observed,
                                    const ChunkIndexerConfig& config);
 
-    /// Writes the file-level records, the catalog and the manifest entries
-    /// of tier_extensions. `extra_dims` are the dimensions the file keeps.
-    /// A null `catalog` writes none and leaves the catalog unfinished.
-    /// Returns the file statistics.
+    /// Writes the file-level records and the manifest entries of
+    /// tier_extensions. `extra_dims` are the dimensions the file keeps. With
+    /// `cataloged` the caller puts the catalog paths, and this finishes them;
+    /// without it the catalog stays unfinished. Returns the file statistics.
     static ChunkStatistics finish_file(
         trace::index::FileBuild& build, FileAccumulator& acc,
         const ChunkIndexerConfig& config,
-        dstd::Span<const dstd::String> extra_dims, const Catalog* catalog);
+        dstd::Span<const dstd::String> extra_dims, bool cataloged);
+
+    /// Where finish_step stands in the records finish_file writes.
+    struct FinishCursor {
+        enum class Part : std::uint8_t {
+            FixedBlooms,
+            ExtraBlooms,
+            Paths,
+            Stats,
+            Postings,
+            Manifest,
+            Done,
+        };
+        Part part = Part::FixedBlooms;
+        /// The next item of the part.
+        std::size_t at = 0;
+        dstd::Vector<std::uint64_t> postings;
+    };
+
+    /// Writes the next part of what finish_file writes, one bloom or the
+    /// postings or paths whose keys take at most `most` bytes, and at least
+    /// one, so a caller can stage the build between parts. Frees each bloom
+    /// once it is written. Returns true once every record is written. The
+    /// arguments must not change between the steps of one cursor.
+    static bool finish_step(trace::index::FileBuild& build,
+                            FileAccumulator& acc,
+                            const ChunkIndexerConfig& config,
+                            dstd::Span<const dstd::String> extra_dims,
+                            bool cataloged, FinishCursor& cursor,
+                            std::uint64_t most);
+    /// What the next finish_step holds at once besides `acc`: the copies of
+    /// the bloom, the summary or the texts it writes. A dimension whose bloom a
+    /// chunk skipped still takes the key of its path marker.
+    static std::uint64_t finish_bytes(const FileAccumulator& acc,
+                                      const ChunkIndexerConfig& config,
+                                      dstd::Span<const dstd::String> extra_dims,
+                                      const FinishCursor& cursor,
+                                      std::uint64_t most);
+
+    /// What the file blooms of `acc` that finish_file writes hold: a bloom
+    /// the path mask or a skip leaves out, or one no value reached, holds
+    /// nothing.
+    static std::uint64_t file_bloom_bytes(const FileAccumulator& acc,
+                                          const ChunkIndexerConfig& config);
 };
 
 }  // namespace dftracer::utils::trace::index::schemas::dft

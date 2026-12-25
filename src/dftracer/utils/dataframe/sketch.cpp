@@ -450,7 +450,9 @@ BasicDDSketch<BINS> BasicDDSketch<BINS>::deserialize(const std::uint8_t* data,
     s.min_key_ = s.offset_;
     s.max_key_ = s.offset_ + static_cast<int>(num) - 1;
     s.bin_count_ = static_cast<int>(num);
-    s.initialized_ = s.count_ > 0;
+    // Values in the zero bucket open no bin, so a sketch of only those has no
+    // key range yet.
+    s.initialized_ = num > 0;
 
     return s;
 }

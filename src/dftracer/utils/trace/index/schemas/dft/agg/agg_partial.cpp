@@ -29,6 +29,8 @@ constexpr std::uint8_t HAS_OFFSET = 8;
 constexpr std::uint8_t HAS_BINS = 16;
 constexpr std::uint8_t KNOWN_FLAGS = 31;
 
+constexpr std::size_t MAX_VARINT_BYTES = 10;
+
 constexpr std::uint8_t STAT_DOMAIN_MASK = 3;
 constexpr std::uint8_t STAT_MOMENTS = 4;
 constexpr std::uint8_t STAT_NO_SPREAD = 8;
@@ -179,6 +181,16 @@ DistinctIds& DistinctIds::operator=(DistinctIds&& other) noexcept {
 
 DistinctIds::~DistinctIds() { destroy(); }
 
+void DistinctIds::clear() noexcept {
+    if (!sketch_mode_) {
+        list_.clear();
+        return;
+    }
+    destroy();
+    sketch_mode_ = false;
+    new (&list_) List();
+}
+
 void DistinctIds::destroy() noexcept {
     if (sketch_mode_)
         sketch_.~SketchPtr();
@@ -193,6 +205,24 @@ void DistinctIds::to_sketch() {
     list_.~List();
     new (&sketch_) SketchPtr(std::move(fresh));
     sketch_mode_ = true;
+}
+
+std::size_t DistinctIds::heap_bytes() const noexcept {
+    // A sketch stays sparse up to SPARSE_LIMIT hashes, then holds its dense
+    // registers.
+    constexpr std::size_t SKETCH_BYTES =
+        sizeof(Sketch) + Sketch::SPARSE_LIMIT * sizeof(std::uint64_t) +
+        Sketch::REGISTERS;
+    return sketch_mode_ ? SKETCH_BYTES
+                        : list_.capacity() * sizeof(std::uint64_t);
+}
+
+std::size_t DistinctIds::serialized_bound() const noexcept {
+    // The tag and a count, then one varint per id or one byte per register.
+    if (!sketch_mode_) return 1 + MAX_VARINT_BYTES * (1 + list_.size());
+    if (!sketch_->dense_registers().empty())
+        return 1 + sketch_->dense_registers().size();
+    return 1 + MAX_VARINT_BYTES * (1 + sketch_->sparse_hashes().size());
 }
 
 void DistinctIds::insert(std::uint64_t id) {
@@ -350,6 +380,29 @@ AggPartial::AggPartial(double relative_accuracy)
       offset_q(relative_accuracy),
       accuracy(relative_accuracy) {}
 
+std::size_t AggPartial::heap_bytes() const noexcept {
+    return duration_q.heap_bytes() + size_q.heap_bytes() +
+           offset_q.heap_bytes() + pids.heap_bytes() + tids.heap_bytes() +
+           files.heap_bytes() + pid_tids.heap_bytes() + pid_files.heap_bytes() +
+           pid_spans.capacity() * sizeof(PidSpan) +
+           bins.capacity() * sizeof(TimeBin);
+}
+
+std::size_t AggPartial::serialized_bound() const {
+    // The flags, counts, times and three stats.
+    constexpr std::size_t HEAD = 512;
+    constexpr std::size_t SPAN_VARINTS = 3;
+    constexpr std::size_t BIN_VARINTS = 8;
+    std::size_t n = HEAD + duration_q.serialized_bound() +
+                    size_q.serialized_bound() + offset_q.serialized_bound() +
+                    pids.serialized_bound() + tids.serialized_bound() +
+                    files.serialized_bound() + pid_tids.serialized_bound() +
+                    pid_files.serialized_bound() +
+                    pid_spans.size() * SPAN_VARINTS * MAX_VARINT_BYTES;
+    if (bin_interval != 0) n += bins.size() * BIN_VARINTS * MAX_VARINT_BYTES;
+    return n;
+}
+
 void AggPartial::clear() {
     count = 0;
     ts = UINT64_MAX;
@@ -361,14 +414,14 @@ void AggPartial::clear() {
     duration = {};
     size = {};
     offset = {};
-    duration_q = QuantileStore(accuracy);
-    size_q = QuantileStore(accuracy);
-    offset_q = QuantileStore(accuracy);
-    pids = DistinctIds();
-    tids = DistinctIds();
-    files = DistinctIds();
-    pid_tids = DistinctIds();
-    pid_files = DistinctIds();
+    duration_q.clear(accuracy);
+    size_q.clear(accuracy);
+    offset_q.clear(accuracy);
+    pids.clear();
+    tids.clear();
+    files.clear();
+    pid_tids.clear();
+    pid_files.clear();
     pid_spans.clear();
     bins.clear();
     bin_interval = 0;

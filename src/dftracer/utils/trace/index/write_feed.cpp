@@ -270,7 +270,11 @@ coro::CoroTask<void> run_stage(StageEnd end) {
     // which read the feed's pool and gate.
     if (!finished) {
         auto draining = file->driver->flush();
-        (void)co_await std::move(draining);
+        auto drained = co_await std::move(draining);
+        if (!drained && !file->error) {
+            file->error = drained.error();
+            file->failed.store(true, std::memory_order_release);
+        }
     }
     file->done.set();
 }
@@ -412,6 +416,8 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
                                   fileio::calculate_file_hash(*opened, size)};
             auto started = index->build(f->logical_path, stat);
             if (!started) co_return started.error();
+            // The driver's value table names the intern, so it goes first.
+            f->driver.reset();
             build::ParsedIndexJob job;
             job.file_path = f->final_path;
             job.artifacts = std::move(f->artifacts);
@@ -420,8 +426,9 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
             job.rowset_fold = std::move(f->rowset);
             job.plugin_builders = std::move(f->builders);
             job.schema = s.schema;
-            build::FileAdmission::Ticket ticket;
-            if (!build::fill_index_job(*started, job, ticket))
+            if (job.bloom_fold)
+                co_await job.bloom_fold->write_on_pool(*started);
+            if (!build::fill_index_job(*started, job))
                 co_return common::make_error<"index of {}: {}">(
                     ErrorCode::Io, f->final_path.str(),
                     dstd::StringView(job.error_message));

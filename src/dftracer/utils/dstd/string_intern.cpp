@@ -30,7 +30,13 @@ String id_text(std::uint32_t id) {
 /// The one block of a chunk: the shared count block that holds the Chunk, then
 /// the chunk bytes. The bytes start past the whole count block, so nothing
 /// depends on where the library puts the Chunk inside it. `allocate` runs
-/// before the Chunk is made and tells it where its bytes start.
+/// before the Chunk is made and tells it where its bytes start and how large
+/// the block is.
+struct ChunkPlace {
+    char* data = nullptr;
+    std::size_t block = 0;
+};
+
 template <class T>
 class ChunkBlockAllocator {
    public:
@@ -41,21 +47,22 @@ class ChunkBlockAllocator {
     using is_always_equal = std::false_type;
 
     ChunkBlockAllocator(memory::Pool& pool, std::size_t bytes,
-                        char** tail) noexcept
-        : pool_(&pool), bytes_(bytes), tail_(tail) {}
+                        ChunkPlace* place) noexcept
+        : pool_(&pool), bytes_(bytes), place_(place) {}
     template <class U>
     ChunkBlockAllocator(const ChunkBlockAllocator<U>& other) noexcept
-        : pool_(&other.pool()), bytes_(other.bytes()), tail_(other.tail()) {}
+        : pool_(&other.pool()), bytes_(other.bytes()), place_(other.place()) {}
 
     memory::Pool& pool() const noexcept { return *pool_; }
     std::size_t bytes() const noexcept { return bytes_; }
-    char** tail() const noexcept { return tail_; }
+    ChunkPlace* place() const noexcept { return place_; }
 
     [[nodiscard]] T* allocate(std::size_t /*n*/) {
         static_assert(HEAD <= CHUNK_HEAD_RESERVE);
         auto* block = static_cast<char*>(
             memory::detail::allocate(HEAD + bytes_, ALIGN, *pool_));
-        *tail_ = block + HEAD;
+        place_->data = block + HEAD;
+        place_->block = HEAD + bytes_;
         return reinterpret_cast<T*>(block);
     }
 
@@ -70,7 +77,7 @@ class ChunkBlockAllocator {
 
     memory::Pool* pool_;
     std::size_t bytes_;
-    char** tail_;
+    ChunkPlace* place_;
 };
 
 std::uint64_t next_identity() noexcept {
@@ -104,6 +111,8 @@ StringIntern::~StringIntern() {
     free_directory(log_, BLOCK_SIZE);
 }
 
+void StringIntern::set_single_writer() noexcept { single_writer_ = true; }
+
 std::uint32_t StringIntern::find(StringView sv) const {
     return lookup(hash(sv), sv);
 }
@@ -113,8 +122,15 @@ std::uint32_t StringIntern::get_or_insert(StringView sv) {
     if (auto id = lookup(h, sv); id != NO_ID) return id;
 
     Shard& sh = shards_[shard_of(h)];
-    std::lock_guard lock(sh.mu);
-    if (auto id = lookup(h, sv); id != NO_ID) return id;
+    std::unique_lock lock(sh.mu, std::defer_lock);
+    // A single writer races no insert, so the lookup above holds.
+    if (!single_writer_) {
+        lock.lock();
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        detail::g_intern_insert_locks.fetch_add(1, std::memory_order_relaxed);
+#endif
+        if (auto id = lookup(h, sv); id != NO_ID) return id;
+    }
 
     const char* record = write_record(sh, sv);
     std::uint32_t id;
@@ -150,6 +166,9 @@ StringIntern::InsertStatus StringIntern::insert_at_id(std::uint32_t id,
 
 StringView StringIntern::resolve(std::uint32_t id) const {
     if (id >= FAST_CAPACITY) {
+        if (is_value_id(id))
+            if (const StringIntern* table = attached_values(value_slot(id)))
+                return table->resolve(id & VALUE_ID_MASK);
         fatal("string intern: id is out of range", id_text(id).c_str());
     }
     const auto* p = slot_value(id);
@@ -157,6 +176,13 @@ StringView StringIntern::resolve(std::uint32_t id) const {
 }
 
 StringIntern::Location StringIntern::locate(std::uint32_t id) const {
+    if (is_value_id(id)) {
+        const StringIntern* table = attached_values(value_slot(id));
+        if (!table) return {nullptr, 0, 0, 0};
+        Location loc = table->locate(id & VALUE_ID_MASK);
+        loc.chunk |= id & ~VALUE_ID_MASK;
+        return loc;
+    }
     const auto* p = id < FAST_CAPACITY ? slot_value(id) : nullptr;
     if (!p) return {nullptr, 0, 0, 0};
     const auto v = record_view(p);
@@ -166,6 +192,11 @@ StringIntern::Location StringIntern::locate(std::uint32_t id) const {
 }
 
 SharedPtr<StringIntern::Chunk> StringIntern::chunk(std::uint32_t i) const {
+    if (is_value_id(i)) {
+        const StringIntern* table = attached_values(value_slot(i));
+        if (!table) fatal("string intern: a value chunk of no attached table");
+        return table->chunk(i & VALUE_ID_MASK);
+    }
     return *chunk_ref(i);
 }
 
@@ -274,9 +305,10 @@ const char* StringIntern::write_record(Shard& sh, StringView sv) {
 }
 
 StringIntern::Index* StringIntern::make_index(std::size_t slots) {
-    auto* block = static_cast<char*>(
-        memory::detail::allocate(slot_offset() + slots * sizeof(IndexSlot),
-                                 alignof(std::atomic<std::uint64_t>), *pool_));
+    const std::size_t bytes = slot_offset() + slots * sizeof(IndexSlot);
+    auto* block = static_cast<char*>(memory::detail::allocate(
+        bytes, alignof(std::atomic<std::uint64_t>), *pool_));
+    allocated_.fetch_add(bytes, std::memory_order_relaxed);
     auto* idx = new (block) Index;
     idx->mask = slots - 1;
     idx->slots = reinterpret_cast<IndexSlot*>(block + slot_offset());
@@ -288,7 +320,9 @@ StringIntern::Index* StringIntern::make_index(std::size_t slots) {
 void StringIntern::delete_index(Index* idx) {
     const std::size_t slots = idx->mask + 1;
     std::destroy_n(idx->slots, slots);
-    memory::detail::deallocate(idx, slot_offset() + slots * sizeof(IndexSlot));
+    const std::size_t bytes = slot_offset() + slots * sizeof(IndexSlot);
+    memory::detail::deallocate(idx, bytes);
+    allocated_.fetch_sub(bytes, std::memory_order_relaxed);
 }
 
 std::uint32_t StringIntern::lookup(std::size_t h, StringView sv) const {
@@ -378,6 +412,7 @@ std::size_t StringIntern::hash(StringView sv) const {
 template <class T>
 T* StringIntern::make_array(std::size_t n) const {
     void* p = memory::detail::allocate(n * sizeof(T), alignof(T), *pool_);
+    allocated_.fetch_add(n * sizeof(T), std::memory_order_relaxed);
     auto* a = static_cast<T*>(p);
     std::uninitialized_value_construct_n(a, n);
     return a;
@@ -388,6 +423,7 @@ void StringIntern::free_array(T* a, std::size_t n) noexcept {
     if (!a) return;
     std::destroy_n(a, n);
     memory::detail::deallocate(a, n * sizeof(T));
+    allocated_.fetch_sub(n * sizeof(T), std::memory_order_relaxed);
 }
 
 template <class T>
@@ -431,9 +467,11 @@ void StringIntern::free_directory(Directory<Block, N>& dir,
 }
 
 SharedPtr<StringIntern::Chunk> StringIntern::make_chunk(std::size_t bytes) {
-    char* data = nullptr;
-    return std::allocate_shared<Chunk>(
-        ChunkBlockAllocator<Chunk>(*pool_, bytes, &data), data, bytes);
+    ChunkPlace place;
+    SharedPtr<Chunk> chunk = std::allocate_shared<Chunk>(
+        ChunkBlockAllocator<Chunk>(*pool_, bytes, &place), place.data, bytes);
+    allocated_.fetch_add(place.block, std::memory_order_relaxed);
+    return chunk;
 }
 
 }  // namespace dftracer::utils::dstd

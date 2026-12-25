@@ -617,6 +617,27 @@ dstd::Map<std::uint64_t, dstd::Vector<ColumnShape>> columns_of(
 }  // namespace
 
 TEST_SUITE("ChunkColumns") {
+    // The fold sizes its encode buffer from the bound before the encode, so
+    // the bound covers what the encode appends, with values of every width.
+    TEST_CASE("a builder's encode bound covers its encoded block") {
+        constexpr std::size_t ROWS = 100000;
+        schemas::dft::agg::ChunkColumnBuilder builder;
+        for (std::size_t r = 0; r < ROWS; ++r) {
+            const auto id = static_cast<std::uint32_t>(r % 13);
+            builder.add_row(std::numeric_limits<std::uint64_t>::max() - r, r,
+                            true, r, r, 1, id, id, id, id);
+            builder.add_uint64(7, std::numeric_limits<std::uint64_t>::max());
+            builder.add_int64(8, -static_cast<std::int64_t>(r));
+            builder.add_double(9, 0.5 + static_cast<double>(r));
+        }
+        dstd::Vector<std::uint8_t> out;
+        REQUIRE(builder.encode_into(out));
+        CHECK(out.size() <= builder.encode_bound());
+        builder.release();
+        CHECK(builder.empty());
+        CHECK(builder.encode_bound() < 128);
+    }
+
     TEST_CASE("integers round trip bit exact") {
         roundtrip_column(
             schemas::dft::agg::ColumnKind::Int64,

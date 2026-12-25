@@ -48,8 +48,15 @@ class DistinctIds {
     /// Merges `other` in place; `other` must not be `*this`.
     void merge(const DistinctIds& other);
 
+    /// Empties the set into a fresh one and keeps its list for the next ids.
+    void clear() noexcept;
+
     bool is_exact() const noexcept { return !sketch_mode_; }
     bool empty() const noexcept { return !sketch_mode_ && list_.empty(); }
+    /// Bytes the set holds on the heap. A sketch counts as its largest size.
+    std::size_t heap_bytes() const noexcept;
+    /// The most bytes serialize_into() appends.
+    std::size_t serialized_bound() const noexcept;
 
     /// The number of distinct ids, exact while is_exact().
     std::uint64_t count() const;
@@ -154,6 +161,7 @@ struct AggPartial {
     explicit AggPartial(
         double relative_accuracy = QuantileStore::DEFAULT_ACCURACY);
 
+    /// Empties the partial into a fresh one and keeps its buffers.
     void clear();
 
     /// file_id 0 means no file.
@@ -170,6 +178,11 @@ struct AggPartial {
         return !pids.is_exact() || !tids.is_exact() || !files.is_exact() ||
                !pid_tids.is_exact() || !pid_files.is_exact();
     }
+
+    /// Bytes the partial holds on the heap, not counting itself.
+    std::size_t heap_bytes() const noexcept;
+    /// The most bytes serialize_into() appends. O(1).
+    std::size_t serialized_bound() const;
 
     /// Appends the partial to `buf`. The bins must be normalized.
     void serialize_into(dstd::Vector<std::uint8_t>& buf) const;

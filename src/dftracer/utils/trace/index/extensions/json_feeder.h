@@ -28,6 +28,8 @@ class JsonFeeder {
     struct AutoField {
         BloomCore::ChunkDimensionStats stats;
         dstd::HashSet<std::uint32_t> values;
+        /// The values a value table that turned held, copied out.
+        dstd::Vector<dstd::String> texts;
         bool overflow = false;
         /// The last event that counted the key, so an event counts once.
         std::uint64_t stamp = 0;
