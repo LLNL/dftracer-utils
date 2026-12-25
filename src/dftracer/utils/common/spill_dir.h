@@ -28,6 +28,25 @@ dstd::Result<dstd::Path> spill_dir();
 /// and DFTRACER_UTILS_SPILL_DIR. Thread safe.
 bool spill_dir_in_memory(dstd::PathView dir);
 
+/// The error of a failed operation on a temporary file or directory: what
+/// could not be done ("write a file in"), `dir`, the reason of `cause` and how
+/// to go on. A full disk stays NoSpace, and a path that is missing or not valid
+/// is an Io error, since no argument of the caller is at fault.
+dstd::Unexpected<dstd::Error> spill_error(dstd::StringView what,
+                                          dstd::PathView dir,
+                                          const dstd::Error& cause);
+
+/// A temporary file that is complete, with the bytes written to it.
+struct RunFile {
+    dstd::Path path;
+    std::uint64_t bytes = 0;
+};
+
+/// An Io error when the file at `path` is shorter than the `written` bytes that
+/// went to it: a cut after a whole record would else read as its end.
+dstd::Result<void> check_spill_size(dstd::PathView path, std::uint64_t written,
+                                    std::uint64_t size);
+
 /// Live bytes of spill files, added to the process-wide @ref
 /// memory::detail::ExternalSlot named "spill" and taken back on destruction.
 /// They count toward the memory budget only when `in_memory` (see

@@ -725,20 +725,14 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         // The last bytes may be padding: extend so the mapped pages exist.
         const auto resized = file_->file().resize(base + region_bytes);
         if (!resized)
-            return common::make_error<
-                "spill: cannot extend the spill file ({}); set {} to a "
-                "directory with free space">(common::ErrorCode::Io,
-                                             resized.error().format(),
-                                             common::constants::SPILL_DIR_ENV);
+            return common::spill_error("extend a file in", file_->dir(),
+                                       resized.error());
     }
     void* map = ::mmap(nullptr, region_bytes, PROT_READ, MAP_SHARED,
                        file_->file().native_handle(), static_cast<off_t>(base));
     if (map == MAP_FAILED)
-        return common::make_error<
-            "spill: cannot map the spill file ({}); set {} to a usable "
-            "directory">(common::ErrorCode::Io,
-                         dstd::internal::errno_error(errno, "mmap").message(),
-                         common::constants::SPILL_DIR_ENV);
+        return common::spill_error("map a file in", file_->dir(),
+                                   dstd::internal::errno_error(errno, "mmap"));
     Mapping* mapping = new Mapping{{}, map, region_bytes};
     memory::BlockRef region =
         memory::Block::borrow(map, region_bytes, unmap, mapping);
@@ -805,17 +799,39 @@ dstd::Result<dstd::File> open_run_file(dstd::PathView path,
             dstd::fatal("spill: a run file opens only to read or to write");
     }
     coro::BlockingRegion blocking;
-    return dstd::File::open(path, options);
+    auto file = dstd::File::open(path, options);
+    if (!file)
+        return common::spill_error(access == dstd::Access::Read
+                                       ? "open a file in"
+                                       : "create a file in",
+                                   path.parent(), file.error());
+    return file;
 }
 
-dstd::Result<std::size_t> read_full(const dstd::File& file,
+dstd::Result<dstd::File> open_whole_run(dstd::PathView path,
+                                        std::uint64_t written) {
+    auto file = open_run_file(path, dstd::Access::Read);
+    if (!file) return file;
+    coro::BlockingRegion blocking;
+    const auto size = file->size();
+    if (!size)
+        return common::spill_error("read a file in", path.parent(),
+                                   size.error());
+    auto whole = common::check_spill_size(path, written, *size);
+    if (!whole) return whole.error();
+    return file;
+}
+
+dstd::Result<std::size_t> read_full(const dstd::File& file, dstd::PathView path,
                                     std::uint64_t offset,
                                     dstd::Span<std::uint8_t> out) {
     coro::BlockingRegion blocking;
     std::size_t got = 0;
     while (got < out.size()) {
         auto read = file.read_at(offset + got, out.subspan(got));
-        if (!read) return dstd::Unexpected(read.error());
+        if (!read)
+            return common::spill_error("read a file in", path.parent(),
+                                       read.error());
         if (*read == 0) break;
         got += *read;
     }
@@ -851,21 +867,6 @@ constexpr std::size_t COMPRESS_MIN_BYTES = 4096;
 // through a buffer.
 constexpr std::size_t AGG_RUN_WRITE_BUFFER_BYTES = 64 * 1024;
 
-// The messages are template arguments because make_error checks a format at
-// compile time.
-template <class R, dstd::FixedString OPEN_MSG, dstd::FixedString STAT_MSG,
-          class... Args>
-dstd::Result<dstd::UniquePtr<R>> open_run(dstd::CStringView path,
-                                          Args&&... args) {
-    auto file = open_run_file(path, dstd::Access::Read);
-    if (!file) return common::make_error<OPEN_MSG>(common::ErrorCode::Io, path);
-    const auto sized = file->size();
-    if (!sized)
-        return common::make_error<STAT_MSG>(common::ErrorCode::Io, path);
-    return dstd::make_unique<R>(std::move(*file), *sized,
-                                std::forward<Args>(args)...);
-}
-
 template <class T>
 dstd::Span<std::uint8_t> bytes_of(T& value) {
     return {reinterpret_cast<std::uint8_t*>(&value), sizeof(T)};
@@ -883,15 +884,15 @@ struct Reader::Codec {
     ~Codec() { ZSTD_freeDCtx(ctx); }
 };
 
-Writer::Writer(dstd::File file, dstd::SharedPtr<common::SpillCharge> charge)
-    : file_(std::move(file)), charge_(std::move(charge)) {}
+Writer::Writer(dstd::File file, dstd::Path path)
+    : file_(std::move(file)),
+      path_(std::move(path)),
+      charge_(common::ScopedSpillSubdir::charge_for(path_)) {}
 
 dstd::Result<Writer> Writer::open(dstd::CStringView path) {
     auto file = open_run_file(path, dstd::Access::Write);
-    if (!file)
-        return common::make_error<"spill: cannot open run file {}">(
-            common::ErrorCode::Io, path);
-    Writer w(std::move(*file), common::ScopedSpillSubdir::charge_for(path));
+    if (!file) return file.error();
+    Writer w(std::move(*file), dstd::Path(path));
     if (spill_compression_on(path)) w.codec_ = dstd::make_unique<Codec>();
     return w;
 }
@@ -983,10 +984,9 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
         {reinterpret_cast<const char*>(&raw), sizeof(raw)},
         {payload, payload_bytes}};
     coro::BlockingRegion blocking;
-    if (!file_.write_all_vectored_at(written_, parts))
-        return common::make_error<
-            "spill: cannot write a run file (disk full?)">(
-            common::ErrorCode::Io);
+    if (auto wrote = file_.write_all_vectored_at(written_, parts); !wrote)
+        return common::spill_error("write a file in", path_.view().parent(),
+                                   wrote.error());
     const std::uint64_t n =
         sizeof(stored) + sizeof(raw) + static_cast<std::uint64_t>(stored);
     written_ += n;
@@ -996,10 +996,9 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
 
 dstd::Result<void> Writer::close() {
     coro::BlockingRegion blocking;
-    if (!file_.is_open() || !file_.close())
-        return common::make_error<
-            "spill: cannot finish a run file (disk full?)">(
-            common::ErrorCode::Io);
+    if (auto closed = file_.close(); !closed)
+        return common::spill_error("finish a file in", path_.view().parent(),
+                                   closed.error());
     return {};
 }
 
@@ -1146,18 +1145,19 @@ dstd::Result<void> HashPartitions::close() {
     return {};
 }
 
-Reader::Reader(dstd::File file, std::uint64_t size)
-    : file_(std::move(file)), size_(size) {}
+Reader::Reader(dstd::File file, common::RunFile run)
+    : file_(std::move(file)), run_(std::move(run)) {}
 
-dstd::Result<dstd::UniquePtr<Reader>> Reader::open(dstd::CStringView path) {
-    return open_run<Reader, "spill: cannot open run file {}",
-                    "spill: cannot stat run file {}">(path);
+dstd::Result<dstd::UniquePtr<Reader>> Reader::open(const common::RunFile& run) {
+    auto file = open_whole_run(run.path, run.bytes);
+    if (!file) return file.error();
+    return dstd::make_unique<Reader>(std::move(*file), run);
 }
 
 Reader::~Reader() = default;
 
 dstd::Result<void> Reader::seek(std::uint64_t pos) {
-    if (pos > size_)
+    if (pos > run_.bytes)
         return common::make_error<"spill: cannot seek in a run file">(
             common::ErrorCode::Io);
     pos_ = pos;
@@ -1165,14 +1165,15 @@ dstd::Result<void> Reader::seek(std::uint64_t pos) {
 }
 
 coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
+    if (pos_ == run_.bytes) co_return dstd::nullopt;
     std::int64_t sizes[2] = {0, 0};
-    const auto got_sizes = read_full(file_, pos_, bytes_of(sizes));
+    if (run_.bytes - pos_ < sizeof(sizes)) co_return short_run_read();
+    const auto got_sizes = read_full(file_, run_.path, pos_, bytes_of(sizes));
     if (!got_sizes) co_return got_sizes.error();
-    if (*got_sizes == 0) co_return dstd::nullopt;
     if (*got_sizes != sizeof(sizes)) co_return short_run_read();
     const std::uint64_t at = pos_ + sizeof(sizes);
     if (sizes[0] < 0 || sizes[1] < 0 ||
-        static_cast<std::uint64_t>(sizes[0]) > size_ - at)
+        static_cast<std::uint64_t>(sizes[0]) > run_.bytes - at)
         co_return common::make_error<
             "spill: corrupt run file (bad morsel size)">(
             common::ErrorCode::Parse);
@@ -1210,8 +1211,9 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     };
     const auto read_payload =
         [&](dstd::UniquePtr<char[]>& buf) -> dstd::Result<void> {
-        const auto got = read_full(
-            file_, at, {reinterpret_cast<std::uint8_t*>(buf.get()), stored});
+        const auto got =
+            read_full(file_, run_.path, at,
+                      {reinterpret_cast<std::uint8_t*>(buf.get()), stored});
         if (!got) return dstd::Unexpected(got.error());
         if (*got != stored) return short_run_read();
         return {};
@@ -1281,8 +1283,9 @@ dstd::Result<dstd::SharedPtr<Reader>> RunFiles::reader(std::size_t file) {
     if (!f.reader) {
         auto closed = f.writer->close();
         if (!closed) return closed.error();
+        const std::uint64_t bytes = f.writer->bytes();
         f.writer.reset();
-        auto opened = Reader::open(f.path);
+        auto opened = Reader::open({f.path, bytes});
         if (!opened) return opened.error();
         f.reader = dstd::to_shared_ptr(std::move(*opened));
     }
@@ -1303,8 +1306,8 @@ void Spool::drop() noexcept {
     bytes_ = 0;
     prefix_.reset();
     writer_.reset();
-    if (!run_.empty()) dir_->remove_run(run_);
-    run_ = dstd::Path();
+    if (!run_.path.empty()) dir_->remove_run(run_.path);
+    run_ = {};
     dir_.reset();
 }
 
@@ -1346,8 +1349,8 @@ dstd::Result<void> Spool::open_run() {
         if (!dir) return dir.error();
         dir_ = std::move(*dir);
     }
-    run_ = dir_->run_path(dir_->next_run());
-    auto writer = Writer::open(run_);
+    run_.path = dir_->run_path(dir_->next_run());
+    auto writer = Writer::open(run_.path);
     if (!writer) return writer.error();
     writer_ = dstd::make_unique<Writer>(std::move(*writer));
     spilling_ = true;
@@ -1365,9 +1368,8 @@ dstd::Result<std::uint64_t> Spool::spill() {
         if (!wrote) return wrote.error();
     }
     if (spilling_) {
-        auto closed = prefix->writer_->close();
+        auto closed = prefix->close_run();
         if (!closed) return closed.error();
-        prefix->writer_.reset();
         prefix_ = std::move(prefix);
     } else {
         dir_ = prefix->dir_;
@@ -1382,16 +1384,23 @@ dstd::Result<std::uint64_t> Spool::spill() {
     return freed;
 }
 
+dstd::Result<void> Spool::close_run() {
+    auto closed = writer_->close();
+    if (!closed) return closed;
+    run_.bytes = writer_->bytes();
+    writer_.reset();
+    return {};
+}
+
 dstd::Result<dstd::SharedPtr<Reader>> Spool::open_disk() {
     // The run is closed by the first reader; any number of readers may follow.
     read_ = true;
     if (files_ && spilling_) return files_->reader(file_);
     if (writer_) {
-        auto closed = writer_->close();
+        auto closed = close_run();
         if (!closed) return closed.error();
-        writer_.reset();
     }
-    if (run_.empty()) return dstd::SharedPtr<Reader>();
+    if (run_.path.empty()) return dstd::SharedPtr<Reader>();
     auto opened = Reader::open(run_);
     if (!opened) return opened.error();
     return dstd::to_shared_ptr(std::move(*opened));
@@ -1421,13 +1430,12 @@ dstd::Result<dstd::UniquePtr<Cursor>> Spool::reverse_reader() {
         dstd::make_unique<SpoolRunPair>(std::move(suffix), std::move(*last)));
 }
 
-dstd::Result<void> write_agg_run(AggState& state, dstd::CStringView path) {
+dstd::Result<common::RunFile> write_agg_run(AggState& state, dstd::Path path) {
     agg_sort_groups(state);
-    if (dstd::Result<void> checked = agg_check(state); !checked) return checked;
+    if (dstd::Result<void> checked = agg_check(state); !checked)
+        return checked.error();
     auto file = open_run_file(path, dstd::Access::Write);
-    if (!file)
-        return common::make_error<"agg spill: cannot open run {}">(
-            common::ErrorCode::Io, path);
+    if (!file) return file.error();
     // Under the hard cap the write buffer is asked first.
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
@@ -1449,57 +1457,63 @@ dstd::Result<void> write_agg_run(AggState& state, dstd::CStringView path) {
         const AggStatePtr one = agg_extract_group(state, g);
         const dstd::String blob = agg_serialize(*one, true);
         if (dstd::Result<void> checked = agg_check(*one); !checked)
-            return checked;
+            return checked.error();
         if (blob.size() > std::numeric_limits<std::uint32_t>::max())
             dstd::fatal("agg spill: a group state is over 4 GiB");
         const std::uint32_t len = static_cast<std::uint32_t>(blob.size());
         coro::BlockingRegion blocking;
-        if (!out.write({reinterpret_cast<const char*>(&len), sizeof(len)}) ||
-            !out.write(dstd::ByteView(blob)))
-            return common::make_error<"agg spill: cannot write run {}">(
-                common::ErrorCode::Io, path);
+        auto wrote =
+            out.write({reinterpret_cast<const char*>(&len), sizeof(len)});
+        if (wrote) wrote = out.write(dstd::ByteView(blob));
+        if (!wrote)
+            return common::spill_error("write a file in", path.view().parent(),
+                                       wrote.error());
         if (charge) charge->add(sizeof(len) + blob.size());
     }
     coro::BlockingRegion blocking;
-    if (!out.flush() || !file->close())
-        return common::make_error<"agg spill: cannot write run {}">(
-            common::ErrorCode::Io, path);
-    return {};
+    auto ended = out.flush();
+    if (ended) ended = file->close();
+    if (!ended)
+        return common::spill_error("write a file in", path.view().parent(),
+                                   ended.error());
+    return common::RunFile{std::move(path), out.offset()};
 }
 
-AggRunReader::AggRunReader(dstd::File file, std::uint64_t size,
+AggRunReader::AggRunReader(dstd::File file, common::RunFile run,
                            std::size_t group_fixed)
     : file_(std::move(file)),
-      size_(size),
+      run_(std::move(run)),
       group_fixed_(group_fixed),
       in_(file_, buffer_) {}
 
 dstd::Result<dstd::UniquePtr<AggRunReader>> AggRunReader::open(
-    dstd::CStringView path, std::size_t group_fixed) {
-    auto reader = open_run<AggRunReader, "agg spill: cannot open run {}",
-                           "agg spill: cannot stat run {}">(path, group_fixed);
-    if (!reader) return reader.error();
-    auto first = (*reader)->advance();
+    const common::RunFile& run, std::size_t group_fixed) {
+    auto file = open_whole_run(run.path, run.bytes);
+    if (!file) return file.error();
+    auto reader =
+        dstd::make_unique<AggRunReader>(std::move(*file), run, group_fixed);
+    auto first = reader->advance();
     if (!first) return first.error();
     return reader;
 }
 
 dstd::Result<void> AggRunReader::advance() {
     const std::uint64_t pos = in_.offset();
-    if (pos == size_) {
+    if (pos == run_.bytes) {
         valid_ = false;
         return {};
     }
     std::uint32_t len = 0;
-    if (size_ - pos < sizeof(len))
+    if (run_.bytes - pos < sizeof(len))
         return common::make_error<"agg spill: truncated run">(
             common::ErrorCode::Io);
     {
         coro::BlockingRegion blocking;
         if (auto read = in_.read_into(bytes_of(len)); !read)
-            return dstd::Unexpected(read.error());
+            return common::spill_error("read a file in",
+                                       run_.path.view().parent(), read.error());
     }
-    if (len > size_ - in_.offset())
+    if (len > run_.bytes - in_.offset())
         return common::make_error<"agg spill: corrupt run (bad state size)">(
             common::ErrorCode::Parse);
     // Under the hard cap the blob and the one-group state it builds are asked
@@ -1523,7 +1537,8 @@ dstd::Result<void> AggRunReader::advance() {
         if (auto read = in_.read_into(
                 {reinterpret_cast<std::uint8_t*>(blob.data()), blob.size()});
             !read)
-            return dstd::Unexpected(read.error());
+            return common::spill_error("read a file in",
+                                       run_.path.view().parent(), read.error());
     }
     auto state = agg_deserialize(blob, true, cur_.get());
     if (!state) return state.error();

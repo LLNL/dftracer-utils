@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/os.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -8,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -222,6 +224,31 @@ Expected<void, Error> File::close() noexcept {
     return {};
 }
 
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+namespace {
+std::atomic<std::int64_t> g_disk_room{-1};
+
+bool take_disk_room(std::size_t bytes) noexcept {
+    const auto need = static_cast<std::int64_t>(bytes);
+    std::int64_t room = g_disk_room.load(std::memory_order_relaxed);
+    while (room >= 0) {
+        if (need > room) {
+            errno = ENOSPC;
+            return false;
+        }
+        if (g_disk_room.compare_exchange_weak(room, room - need,
+                                              std::memory_order_relaxed))
+            break;
+    }
+    return true;
+}
+}  // namespace
+
+void detail::set_disk_room(std::int64_t bytes) noexcept {
+    g_disk_room.store(bytes, std::memory_order_relaxed);
+}
+#endif
+
 namespace {
 
 template <typename Io>
@@ -253,6 +280,9 @@ Expected<std::size_t, Error> pwritev_skip(int handle, std::uint64_t offset,
     }
     if (!bytes) return std::size_t{0};
     return io_at(offset, bytes, "pwritev", [&](off_t at) {
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        if (!take_disk_room(bytes)) return ssize_t{-1};
+#endif
         return ::pwritev(handle, vecs, static_cast<int>(count), at);
     });
 }
@@ -269,6 +299,9 @@ Expected<std::size_t, Error> File::read_at(std::uint64_t offset,
 Expected<std::size_t, Error> File::write_at(std::uint64_t offset,
                                             ByteView data) const {
     return io_at(offset, data.size(), "pwrite", [&](off_t at) {
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        if (!take_disk_room(data.size())) return ssize_t{-1};
+#endif
         return ::pwrite(handle_, data.data(), data.size(), at);
     });
 }

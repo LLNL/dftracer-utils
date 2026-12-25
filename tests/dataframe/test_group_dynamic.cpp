@@ -28,9 +28,8 @@
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
-#include <signal.h>
+#include <small_files.h>
 #include <stdlib.h>
-#include <sys/resource.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -515,24 +514,10 @@ TEST_CASE("a pull of one window reads no more parts than it needs") {
 }
 
 TEST_CASE("a write that fails gives its error and leaves no file") {
-    struct SmallFiles {
-        rlimit before{};
-        SmallFiles() {
-            ::signal(SIGXFSZ, SIG_IGN);
-            REQUIRE(::getrlimit(RLIMIT_FSIZE, &before) == 0);
-            rlimit small = before;
-            small.rlim_cur = 64;
-            REQUIRE(::setrlimit(RLIMIT_FSIZE, &small) == 0);
-        }
-        ~SmallFiles() {
-            ::setrlimit(RLIMIT_FSIZE, &before);
-            ::signal(SIGXFSZ, SIG_DFL);
-        }
-    };
     const SpillDir dir;
     const LazyFrame plan = wide_windows(Agg::Sum).memory_budget(4 * MIB);
     const auto got = [&] {
-        const SmallFiles guard;
+        const dftu_utils_test::SmallFiles guard(64);
         return default_runtime().submit(drain(plan)).get();
     }();
     dftu_utils_test::expect_error(got, common::ErrorCode::Io);

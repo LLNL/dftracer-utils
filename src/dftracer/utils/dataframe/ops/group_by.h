@@ -320,7 +320,8 @@ struct GroupByProbe {
     std::atomic<std::uint64_t> sliced_groups{0};
     std::atomic<std::uint64_t> slices{0};
     std::atomic<std::uint64_t> longest_blob{0};
-    /// Parts whose quantile values were sorted on disk, and the runs of that.
+    /// Parts whose quantile values went to a sort on disk, and the runs of the
+    /// sorts that ended.
     std::atomic<std::uint64_t> sorted_parts{0};
     std::atomic<std::uint64_t> sorted_runs{0};
     /// The splits a part may take, below 0 for the default, and the bytes of

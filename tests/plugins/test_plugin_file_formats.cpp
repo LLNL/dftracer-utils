@@ -14,6 +14,7 @@
 #include <dftracer/utils/dataframe/internal/sink_plan.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
@@ -546,6 +547,41 @@ TEST_CASE("the C ABI sink writes the same rows and reports the same totals") {
     dftu_lazyframe_free(lf);
     dftu_dataframe_free(source);
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a query that fills the spill disk is DFTU_E_NO_SPACE of the sink") {
+    dstd::Optional<plugins::host::Plugins> plugins = load(TOY_SINK_PLUGIN_PATH);
+    constexpr std::int64_t ROWS = 4;
+    dstd::Vector<std::int64_t> ids;
+    for (std::int64_t i = ROWS; i > 0; --i) ids.push_back(i);
+    const char* names[1] = {"id"};
+    dftu_series* columns[1] = {
+        dftu_series_new_flat(DFTU_TYPE_INT64, ids.data(), ROWS, nullptr)};
+    dftu_dataframe* source = dftu_dataframe_new(names, columns, 1);
+    dftu_lazyframe* scan = dftu_dataframe_lazy(source);
+    dftu_lazyframe* small = dftu_lazyframe_memory_budget(scan, 1);
+    dftu_lazyframe* sorted = dftu_lazyframe_sort_by(small, "id", 0);
+    REQUIRE(sorted != nullptr);
+    const auto sink = [&](std::int64_t* rows) {
+        return dftu_lazyframe_sink(sorted, "toy_sink.out", nullptr, nullptr, 0,
+                                   rows, nullptr);
+    };
+
+    std::int64_t rows = -1;
+    dstd::detail::set_disk_room(0);
+    const std::int32_t full = sink(&rows);
+    dstd::detail::set_disk_room(-1);
+    CHECK(full == DFTU_E_NO_SPACE);
+    CHECK(rows == -1);
+    CHECK(sink(&rows) == 0);
+    CHECK(rows == ROWS);
+
+    dftu_lazyframe_free(sorted);
+    dftu_lazyframe_free(small);
+    dftu_lazyframe_free(scan);
+    dftu_dataframe_free(source);
+}
+#endif
 
 namespace {
 

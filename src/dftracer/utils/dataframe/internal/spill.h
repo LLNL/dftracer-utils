@@ -96,13 +96,18 @@ std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
 
 /// Opens the run file at `path`. Access::Read opens an existing file and
 /// Access::Write makes a new file or empties the one there. Other modes are a
-/// fatal error. Returns the error of the open.
+/// fatal error. The error of the open is a common::spill_error().
 dstd::Result<dstd::File> open_run_file(dstd::PathView path,
                                        dstd::Access access);
 
-/// Fills `out` from `offset` of `file` and returns the bytes read, fewer only
-/// at the end of the file. The error of a failed read.
-dstd::Result<std::size_t> read_full(const dstd::File& file,
+/// Opens the run file at `path` to read the `written` bytes that went to it. An
+/// Io error when the file holds fewer.
+dstd::Result<dstd::File> open_whole_run(dstd::PathView path,
+                                        std::uint64_t written);
+
+/// Fills `out` from `offset` of `file`, open at `path`, and returns the bytes
+/// read, fewer only at the end of the file. The error of a failed read.
+dstd::Result<std::size_t> read_full(const dstd::File& file, dstd::PathView path,
                                     std::uint64_t offset,
                                     dstd::Span<std::uint8_t> out);
 
@@ -121,7 +126,7 @@ class PartFile {
     /// `cols` as FLAT columns whose buffers are windows over a mapped region
     /// of the file; a region is unmapped when the last window is released.
     /// Nested columns are returned as shared copies and stay in memory.
-    /// An Io error naming the spill directory on a write or mapping failure.
+    /// A common::spill_error() on a write or mapping failure.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);
 
    private:
@@ -138,6 +143,7 @@ class Dir {
     ~Dir();
     Dir(const Dir&) = delete;
     Dir& operator=(const Dir&) = delete;
+    dstd::PathView path() const noexcept { return dir_.path().view(); }
     /// Path of run file `id` within this directory.
     dstd::Path run_path(int id) const;
     /// A run id no other caller of this directory has taken. Thread-safe.
@@ -156,14 +162,13 @@ class Dir {
 /// to the ScopedSpillSubdir that holds it.
 class Writer {
    public:
-    /// An Io error when `path` cannot be opened.
+    /// A common::spill_error() when `path` cannot be opened, as for the other
+    /// calls when the file cannot be written.
     static dstd::Result<Writer> open(dstd::CStringView path);
     Writer(Writer&&) noexcept;
     Writer& operator=(Writer&&) noexcept;
     ~Writer();
-    /// An Io error when the file cannot be written (disk full).
     dstd::Result<void> write(dstd::Span<const Series> cols, std::int64_t rows);
-    /// An Io error when the file cannot be finished.
     dstd::Result<void> close();
     std::size_t max_raw_bytes() const noexcept { return max_raw_; }
     std::size_t max_compressed_bytes() const noexcept {
@@ -176,8 +181,9 @@ class Writer {
 
    private:
     struct Codec;
-    Writer(dstd::File file, dstd::SharedPtr<common::SpillCharge> charge);
+    Writer(dstd::File file, dstd::Path path);
     dstd::File file_;
+    dstd::Path path_;
     dstd::SharedPtr<common::SpillCharge> charge_;
     std::uint64_t written_ = 0;
     std::size_t max_raw_ = 0;
@@ -198,7 +204,7 @@ std::size_t columns_child_index_bytes(dstd::Span<const Series> cols);
 
 /// Writes `cols` (`rows` rows each) to `w` in morsels of at most
 /// `rows_per_morsel` rows (at least 1). Returns the size of the largest morsel
-/// written, or the Io error of the write.
+/// written, or the error of the write.
 dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
                                 std::int64_t rows,
                                 std::int64_t rows_per_morsel);
@@ -208,7 +214,7 @@ dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
 /// again that came out too big.
 class HashPartitions {
    public:
-    /// An Io error when a partition file cannot be opened.
+    /// The error of a partition file that cannot be opened.
     static dstd::Result<HashPartitions> make(Dir& dir, std::size_t parts);
     std::size_t size() const noexcept { return paths_.size(); }
     /// Appends one morsel to partition `p`. A large morsel leaves no buffer
@@ -217,7 +223,10 @@ class HashPartitions {
                              std::int64_t rows);
     /// Flushes and closes every partition's file.
     dstd::Result<void> close();
-    dstd::PathView path(std::size_t p) const { return paths_[p]; }
+    /// The file of partition `p`, once it is closed.
+    common::RunFile file(std::size_t p) const {
+        return {paths_[p], writers_[p].bytes()};
+    }
     std::uint64_t bytes(std::size_t p) const { return bytes_[p]; }
     std::int64_t rows(std::size_t p) const { return rows_[p]; }
 
@@ -233,10 +242,12 @@ class HashPartitions {
 /// come back exactly as written.
 class Reader : public Cursor {
    public:
-    /// An Io error when `path` cannot be opened or sized.
-    static dstd::Result<dstd::UniquePtr<Reader>> open(dstd::CStringView path);
+    /// An Io error when the file cannot be opened or holds fewer bytes than
+    /// went to it. A writer may still add to it: the reader ends at run.bytes.
+    static dstd::Result<dstd::UniquePtr<Reader>> open(
+        const common::RunFile& run);
     /// Use @ref open.
-    Reader(dstd::File file, std::uint64_t size);
+    Reader(dstd::File file, common::RunFile run);
     ~Reader() override;
     /// The next morsel, no morsel at the end, or an Io error for a short read
     /// or a Parse one for a corrupt run.
@@ -249,7 +260,7 @@ class Reader : public Cursor {
    private:
     struct Codec;
     dstd::File file_;
-    std::uint64_t size_ = 0;
+    common::RunFile run_;
     std::uint64_t pos_ = 0;
     dstd::UniquePtr<char[]> raw_;
     std::size_t raw_cap_ = 0;
@@ -262,23 +273,23 @@ class Reader : public Cursor {
 /// key, each `agg_extract_group` + `agg_serialize` blob written with a u32
 /// length prefix. Both spill drivers (the lazy group-by breaker and the
 /// long-lived AggSpiller) read and write this one format, so it cannot drift
-/// between them. An Io error if `path` cannot be opened or written - a
-/// silently empty run loses the groups it was meant to hold.
-dstd::Result<void> write_agg_run(AggState& state, dstd::CStringView path);
+/// between them. A common::spill_error() if `path` cannot be opened or written
+/// - a silently empty run loses the groups it was meant to hold.
+dstd::Result<common::RunFile> write_agg_run(AggState& state, dstd::Path path);
 
 /// Streams one run's single-group states back in key order.
 class AggRunReader {
    public:
-    /// Opens `path` and reads its first group. `group_fixed` is as for the
-    /// constructor. An Io error when the file cannot
-    /// be opened, a Parse one for a corrupt run, and under the hard cap an
-    /// OutOfMemory one when the pool has no room for a group's state.
+    /// Opens `run` and reads its first group. `group_fixed` is as for the
+    /// constructor. An Io error when the file cannot be opened or holds fewer
+    /// bytes than went to it, a Parse one for a corrupt run, and under the hard
+    /// cap an OutOfMemory one when the pool has no room for a group's state.
     static dstd::Result<dstd::UniquePtr<AggRunReader>> open(
-        dstd::CStringView path, std::size_t group_fixed);
+        const common::RunFile& run, std::size_t group_fixed);
     /// Use @ref open. `group_fixed` is the bytes a state of one group holds
     /// before its values, add_sat(agg_empty_bytes, agg_group_bytes) of its
     /// specs.
-    AggRunReader(dstd::File file, std::uint64_t size, std::size_t group_fixed);
+    AggRunReader(dstd::File file, common::RunFile run, std::size_t group_fixed);
     // in_ points at file_ and buffer_ of this object, so it never moves.
     AggRunReader(const AggRunReader&) = delete;
     AggRunReader& operator=(const AggRunReader&) = delete;
@@ -295,7 +306,7 @@ class AggRunReader {
 
    private:
     dstd::File file_;
-    std::uint64_t size_ = 0;
+    common::RunFile run_;
     std::size_t group_fixed_ = 0;
     std::uint8_t buffer_[READ_BUFFER_BYTES];
     dstd::FileReader in_;
@@ -348,7 +359,7 @@ class Spool {
     ~Spool() { drop(); }
     Spool(const Spool&) = delete;
     Spool& operator=(const Spool&) = delete;
-    /// Take ownership of one morsel (it may go to memory or disk). An Io error
+    /// Take ownership of one morsel (it may go to memory or disk). An error
     /// when the run file cannot be made or written. Adding after a reader is
     /// fatal.
     dstd::Result<void> add(dstd::Vector<Series> columns, std::int64_t rows);
@@ -361,7 +372,7 @@ class Spool {
     dstd::Result<dstd::UniquePtr<Cursor>> reverse_reader();
     /// Move the morsels held in memory to disk, and every later one with them,
     /// and return the bytes freed. Does nothing after a reader or on RunFiles.
-    /// The Io errors of @ref add.
+    /// The errors of @ref add.
     dstd::Result<std::uint64_t> spill();
     /// Let every morsel and the run file go. No reader may be left, and no
     /// call may follow but this one.
@@ -378,6 +389,7 @@ class Spool {
 
    private:
     dstd::Result<void> open_run();
+    dstd::Result<void> close_run();
     // Closes the run and opens a reader on it, or none when nothing spilled.
     dstd::Result<dstd::SharedPtr<Reader>> open_disk();
 
@@ -389,7 +401,7 @@ class Spool {
     dstd::Vector<Morsel> mem_;
     dstd::Vector<std::uint64_t> offsets_;  // where each spilled morsel starts
     dstd::SharedPtr<Dir> dir_;
-    dstd::Path run_;
+    common::RunFile run_;  // its bytes are set when it is closed
     dstd::UniquePtr<Writer> writer_;
     dstd::UniquePtr<Spool> prefix_;
     dstd::SharedPtr<RunFiles> files_;

@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <variant>
 
 namespace dftracer::utils::plugin_test {
@@ -121,17 +122,23 @@ inline void run_slices(
     }
 }
 
-inline void finalize_now(plugins::host::PluginFold& f) {
+inline dstd::Result<bool> try_finalize(plugins::host::PluginFold& f) {
     Runtime rt(1);
+    dstd::Result<bool> out = false;
     dftu_utils_test::ok(
         rt.submit(coro::with_scope([&](coro::Scope&) -> coro::CoroTask<void> {
                       const trace::views::detail::CoverageSet covered{};
                       auto finalized = co_await f.finalize(covered);
-                      CHECK(finalized.has_value());
+                      out = std::move(finalized);
                   }),
                   "fin")
             .wait());
     rt.shutdown();
+    return out;
+}
+
+inline void finalize_now(plugins::host::PluginFold& f) {
+    CHECK(try_finalize(f).has_value());
 }
 
 // The finalized frame a plugin's accumulator was emitted under, or null.

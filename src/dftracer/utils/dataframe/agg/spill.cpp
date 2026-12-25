@@ -52,8 +52,8 @@ class GroupSource {
 class RunSource : public GroupSource {
    public:
     static dstd::Result<dstd::UniquePtr<GroupSource>> open(
-        dstd::CStringView path, std::size_t group_fixed) {
-        auto reader = spill::AggRunReader::open(path, group_fixed);
+        const common::RunFile& run, std::size_t group_fixed) {
+        auto reader = spill::AggRunReader::open(run, group_fixed);
         if (!reader) return reader.error();
         return dstd::UniquePtr<GroupSource>(
             dstd::make_unique<RunSource>(std::move(*reader)));
@@ -110,7 +110,7 @@ class LiveSource : public GroupSource {
 struct AggSpiller::Impl {
     std::uint64_t budget = 0;
     dstd::Vector<dstd::SharedPtr<spill::Dir>> dirs;
-    dstd::Vector<dstd::Path> runs;
+    dstd::Vector<common::RunFile> runs;
     int next_id = 0;
 
     dstd::Result<dstd::Path> new_run_path() {
@@ -119,8 +119,7 @@ struct AggSpiller::Impl {
             if (!dir) return dir.error();
             dirs.push_back(std::move(*dir));
         }
-        runs.push_back(dirs.back()->run_path(next_id++));
-        return runs.back();
+        return dirs.back()->run_path(next_id++);
     }
 };
 
@@ -142,10 +141,10 @@ dstd::Result<bool> AggSpiller::maybe_spill(AggStatePtr& state) {
     if (!path) return path.error();
     auto written = spill::write_agg_run(*state, *path);
     if (!written) {
-        impl_->dirs.back()->remove_run(impl_->runs.back());
-        impl_->runs.pop_back();
+        impl_->dirs.back()->remove_run(*path);
         return written.error();
     }
+    impl_->runs.push_back(std::move(*written));
     DFTRACER_UTILS_LOG_DEBUG(
         "Aggregation spilled run {} ({} groups) past the {} byte budget",
         impl_->next_id - 1, static_cast<long long>(agg_group_count(*state)),
@@ -198,8 +197,8 @@ dstd::Result<DataFrame> AggSpiller::drain(
     }
     dstd::Vector<dstd::UniquePtr<GroupSource>> sources;
     sources.reserve(impl_->runs.size() + 1);
-    for (const dstd::Path& path : impl_->runs) {
-        auto source = RunSource::open(path, group_fixed);
+    for (const common::RunFile& run : impl_->runs) {
+        auto source = RunSource::open(run, group_fixed);
         if (!source) return source.error();
         sources.push_back(std::move(*source));
     }

@@ -3,6 +3,7 @@
 unlinked file in DFTRACER_UTILS_SPILL_DIR and returns the unbudgeted values."""
 
 import os
+import resource
 
 import pytest
 
@@ -50,3 +51,31 @@ def test_spill_dir_is_honored(tmp_path, monkeypatch):
         _frame().lazy().memory_budget(1).collect(MORSEL)
     assert bad in str(err.value)
     assert "DFTRACER_UTILS_SPILL_DIR" in str(err.value)
+
+
+STEPS = {
+    "collect": lambda lf: lf,
+    "sort": lambda lf: lf.sort("i"),
+    "group_by": lambda lf: lf.group_by("i").agg({"f": "sum"}),
+    "unique": lambda lf: lf.unique(subset=["f"]),
+}
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_a_failed_spill_write_tells_the_cause_and_the_way_out(step, tmp_path, monkeypatch):
+    monkeypatch.setenv("DFTRACER_UTILS_SPILL_DIR", str(tmp_path))
+    plan = STEPS[step](_frame().lazy().memory_budget(1))
+    # No file grows past the limit, as on a disk with no room. Python ignores SIGXFSZ.
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64, hard))
+        with pytest.raises(_ext.DFTUtilsIOError) as err:
+            plan.collect(MORSEL)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    text = str(err.value)
+    assert "File too large" in text
+    assert str(tmp_path) in text
+    assert "DFTRACER_UTILS_SPILL_DIR" in text
+    assert list(tmp_path.iterdir()) == []
+    assert plan.collect(MORSEL).num_rows > 0

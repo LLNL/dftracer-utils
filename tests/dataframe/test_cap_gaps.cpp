@@ -42,6 +42,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <scoped_env.h>
+#include <task_result.h>
 #include <testing_runtime.h>
 #if DFTRACER_UTILS_TEST_PROBES
 #include <runtime/cap_wait.h>
@@ -1597,7 +1598,8 @@ TEST_CASE("a spill read asks room for its buffers and decoded columns") {
     }
     columns.clear();
     values.clear();
-    auto reader = spill::Reader::open(path);
+    auto reader = spill::Reader::open(
+        {path, dftu_utils_test::ok(dstd::fs::file_size(path))});
     REQUIRE(reader);
     constexpr std::size_t ROOM = std::size_t{8} << 20;
     auto pool = memory::detail::current_pool().child(
@@ -1631,7 +1633,8 @@ TEST_CASE("a wider spill page fits in the room of the buffer it replaces") {
         }
         REQUIRE(writer->close());
     }
-    auto reader = spill::Reader::open(path);
+    auto reader = spill::Reader::open(
+        {path, dftu_utils_test::ok(dstd::fs::file_size(path))});
     REQUIRE(reader);
     {
         auto first = dftu_utils_test::run_here((*reader)->next(0));
@@ -1693,7 +1696,8 @@ TEST_CASE("a compressed spill read asks room for its stored bytes too") {
         auto pool = memory::detail::current_pool().child(
             "reader", memory::PoolKind::Scratch, memory::Limits{room});
         REQUIRE(pool);
-        auto reader = spill::Reader::open(path);
+        auto reader = spill::Reader::open(
+            {path, dftu_utils_test::ok(dstd::fs::file_size(path))});
         REQUIRE(reader);
         const CapGuard cap(heap_base() + (std::size_t{512} << 20));
         memory::detail::Scope scope{*pool};
@@ -1822,7 +1826,8 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
     auto dir = spill::Dir::create();
     REQUIRE(dir);
     const dstd::Path path = (*dir)->run_path(0);
-    REQUIRE(spill::write_agg_run(*state, path));
+    const auto run = spill::write_agg_run(*state, path);
+    REQUIRE(run);
     const std::size_t fixed = agg_empty_bytes(specs) + agg_group_bytes(specs);
     // Whether the run opens under a pool of `room`.
     const auto open_under = [&](std::size_t room) {
@@ -1831,7 +1836,7 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
         REQUIRE(pool);
         const CapGuard cap(heap_base() + (std::size_t{64} << 20));
         memory::detail::Scope scope{*pool};
-        auto reader = spill::AggRunReader::open(path, fixed);
+        auto reader = spill::AggRunReader::open(*run, fixed);
         if (!reader) {
             CHECK(reader.error().condition() == dstd::Condition::OutOfMemory);
             return false;
@@ -1840,9 +1845,7 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
         return true;
     };
     // The run holds one group, so its one blob is the file less its length.
-    const auto size = dstd::fs::file_size(dstd::PathView(path));
-    REQUIRE(size);
-    const std::size_t len = *size - sizeof(std::uint32_t);
+    const std::size_t len = run->bytes - sizeof(std::uint32_t);
     REQUIRE(len > 0);
     const std::size_t need = len * (1 + DYN_GROWTH) + fixed;
     CHECK_FALSE(open_under(need - 1));

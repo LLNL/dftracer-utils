@@ -102,6 +102,14 @@ fails with an error naming the variable. A set directory that cannot be created
 or written fails the run with an error that names the directory and the
 variable, with no fallback to another directory.
 
+A query also fails when the disk gets full while it spills. The error gives the
+reason (such as ``No space left on device``), the directory and what to do: free
+space there, or set the variable to a directory with more space. It is the
+``NoSpace`` condition in C++, ``DFTU_E_NO_SPACE`` in the C ABI and
+``DFTUtilsIOError`` in Python. The query removes its files, so it can run again
+in the same process. A spill file that something else cut while a query used it
+is an error too, never a result with rows missing.
+
 Set the variable on a fast local disk. On an HPC node ``/tmp`` is often a
 tmpfs held in RAM, so spilling there only moves the data from one part of
 memory to another and gives no relief.

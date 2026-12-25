@@ -6,13 +6,17 @@
 // could do; what is under test is the machinery around it, not the shape.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
@@ -27,7 +31,10 @@
 #include <doctest/doctest.h>
 #include <plugins/fold_harness.h>
 #include <plugins/test_abi_ctx.h>
+#include <scoped_env.h>
+#include <small_files.h>
 #include <task_result.h>
+#include <testing_utilities.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -402,6 +409,53 @@ TEST_CASE("a serializable state spills past the budget, same result") {
     CHECK(got.runs > 0);
     CHECK_FALSE(got.refused);
     CHECK(got.totals == want.totals);
+}
+
+TEST_CASE("a spill run of a state that fails or was cut tells the reason") {
+    const dstd::TempDir dir = dftu_utils_test::make_temp_dir(
+        "dftu_state_spill_", dstd::fs::temp_directory());
+    const dftu_utils_test::ScopedEnv var(common::constants::SPILL_DIR_ENV,
+                                         dir.path());
+    plugins::host::StateRegistry registry{
+        plugins::host::RegisteredState{STATE_NAME, make_desc(true), nullptr}};
+    dftu_plugin p = stateless_plugin(nullptr);
+    dstd::StringIntern intern;
+    plugins::NamedResultRegistry named;
+    plugins::host::PluginFold master(&p, intern, nullptr, &named, "state_test",
+                                     TINY_BUDGET, &registry);
+    const auto events = slices(intern, 1);
+
+    {
+        auto slice = master.slice();
+        const auto full = [&] {
+            const dftu_utils_test::SmallFiles guard(64);
+            return static_cast<plugins::host::PluginFold*>(slice.get())
+                ->step({events.front(), {}, {}});
+        }();
+        REQUIRE_FALSE(full.has_value());
+        CHECK(common::errorcode_of(full.error()) == common::ErrorCode::Io);
+        const dstd::String text(full.error().message());
+        for (const dstd::StringView part :
+             {dstd::StringView(STATE_NAME), dstd::StringView("File too large"),
+              dstd::StringView(dir.path().str()),
+              dstd::StringView(common::constants::SPILL_DIR_ENV)})
+            CHECK(text.find(part) != dstd::String::npos);
+    }
+
+    run_slices(master, events, BATCH);
+    REQUIRE(master.state_spill_runs(STATE_NAME) > 0);
+    int file_count = 0;
+    for (const auto& e : dftu_utils_test::walk_dir(dir.path())) {
+        if (e.kind != dstd::fs::FileKind::File) continue;
+        REQUIRE(dstd::fs::resize_file(e.path, 0).has_value());
+        ++file_count;
+    }
+    REQUIRE(file_count > 0);
+    const auto done = plugin_test::try_finalize(master);
+    REQUIRE_FALSE(done.has_value());
+    CHECK(common::errorcode_of(done.error()) == common::ErrorCode::Io);
+    CHECK(dstd::StringView(done.error().message()).find("was cut from") !=
+          dstd::StringView::npos);
 }
 
 TEST_CASE("a state with no serialize pair is refused a spill") {

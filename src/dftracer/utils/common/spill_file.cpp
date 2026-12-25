@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_file.h>
@@ -18,13 +17,8 @@ dstd::Result<dstd::UniquePtr<SpillFile>> SpillFile::create() {
     auto dir = spill_dir();
     if (!dir) return dstd::Unexpected(dir.error());
     auto temp = dstd::TempFile::create(dir->view());
-    if (!temp)
-        return make_error<
-            "spill: cannot create a spill file in '{}' ({}); set {} to a "
-            "writable directory">(ErrorCode::Io, dir->str(),
-                                  temp.error().message(),
-                                  constants::SPILL_DIR_ENV);
-    auto f = dstd::make_unique<SpillFile>(Key{}, spill_dir_in_memory(*dir));
+    if (!temp) return spill_error("create a file in", *dir, temp.error());
+    auto f = dstd::make_unique<SpillFile>(Key{}, std::move(*dir));
     f->file_ = std::move(temp->file());
     return f;
 }
@@ -46,13 +40,7 @@ dstd::Result<void> SpillFile::write_at(std::uint64_t offset, const void* data,
                                        std::size_t n) {
     auto written = file_.write_all_at(
         offset, dstd::ByteView(static_cast<const char*>(data), n));
-    if (!written) {
-        const auto dir = spill_dir();
-        return make_error<
-            "spill: write failed ({}); the spill directory '{}' may be full">(
-            ErrorCode::Io, written.error().format(),
-            dir ? dstd::StringView(dir->str()) : dstd::StringView("?"));
-    }
+    if (!written) return spill_error("write a file in", dir_, written.error());
     return {};
 }
 
@@ -67,9 +55,7 @@ dstd::Result<void> SpillFile::read(std::uint64_t offset, void* out,
                                    std::size_t n) const {
     auto got = file_.read_exact_at(
         offset, dstd::Span<std::uint8_t>(static_cast<std::uint8_t*>(out), n));
-    if (!got)
-        return make_error<"spill: read of {} bytes at offset {} failed ({})">(
-            ErrorCode::Io, n, offset, got.error().format());
+    if (!got) return spill_error("read a file in", dir_, got.error());
     return {};
 }
 

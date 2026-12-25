@@ -54,8 +54,13 @@ spill::Writer open_writer(dstd::CStringView path) {
     return dftu_utils_test::ok(spill::Writer::open(path));
 }
 
-dstd::UniquePtr<spill::Reader> open_reader(dstd::CStringView path) {
-    return dftu_utils_test::ok(spill::Reader::open(path));
+// The run at `path` as if every byte in it now were what the writer wrote.
+common::RunFile as_written(const dstd::Path& path) {
+    return {path, dftu_utils_test::ok(dstd::fs::file_size(path))};
+}
+
+dstd::UniquePtr<spill::Reader> open_reader(const dstd::Path& path) {
+    return dftu_utils_test::ok(spill::Reader::open(as_written(path)));
 }
 
 // `cols` as `count` morsels of `rows` rows in run file `run` of a fresh spill
@@ -72,14 +77,16 @@ dstd::SharedPtr<spill::Dir> write_morsels(std::int64_t rows,
     return dir;
 }
 
-dstd::Result<void> drain_run(dstd::CStringView path) {
-    auto reader = spill::Reader::open(path);
+// The rows of `run`.
+dstd::Result<std::int64_t> drain_run(const common::RunFile& run) {
+    auto reader = spill::Reader::open(run);
     if (!reader) return reader.error();
-    for (;;) {
+    for (std::int64_t rows = 0;;) {
         auto next =
             dftracer::utils::default_runtime().submit((*reader)->next(0)).get();
         if (!next) return next.error();
-        if (!*next) return {};
+        if (!*next) return rows;
+        rows += (**next).rows;
     }
 }
 }  // namespace
@@ -481,10 +488,11 @@ TEST_SUITE("spill errors") {
             spill::Writer::open("/dftu_no_such_dir/run0"),
             common::ErrorCode::Io);
         dftu_utils_test::expect_error(
-            spill::Reader::open("/dftu_no_such_dir/run0"),
+            spill::Reader::open({dstd::Path("/dftu_no_such_dir/run0"), 0}),
             common::ErrorCode::Io);
         dftu_utils_test::expect_error(
-            spill::AggRunReader::open("/dftu_no_such_dir/run0", std::size_t{0}),
+            spill::AggRunReader::open({dstd::Path("/dftu_no_such_dir/run0"), 0},
+                                      std::size_t{0}),
             common::ErrorCode::Io);
     }
 
@@ -539,13 +547,147 @@ TEST_SUITE("spill errors") {
         const auto dir_owner = write_morsels(8, cols, 2);
         const dstd::Path path = dir_owner->run_path(0);
         const std::uintmax_t full = dstd::fs::file_size(path).value();
-        CHECK(drain_run(path).has_value());
+        CHECK(drain_run(as_written(path)).has_value());
         // Cut inside the second morsel's payload, then inside its header.
         REQUIRE(dstd::fs::resize_file(path, full - 5).has_value());
-        dftu_utils_test::expect_error(drain_run(path),
+        dftu_utils_test::expect_error(drain_run(as_written(path)),
                                       common::ErrorCode::Parse);
         REQUIRE(dstd::fs::resize_file(path, full / 2 + 5).has_value());
-        dftu_utils_test::expect_error(drain_run(path), common::ErrorCode::Io);
+        dftu_utils_test::expect_error(drain_run(as_written(path)),
+                                      common::ErrorCode::Io);
+    }
+
+    // Cuts the file of `run` after `first` bytes, then to nothing, and opens it
+    // both times with `open`. Each must fail and name both sizes.
+    template <class Open>
+    void check_cuts(const common::RunFile& run, std::uint64_t first,
+                    Open open) {
+        REQUIRE(first > 0);
+        REQUIRE(first < run.bytes);
+        CHECK(open().has_value());
+        for (const std::uint64_t cut : {first, std::uint64_t{0}}) {
+            CAPTURE(cut);
+            REQUIRE(dstd::fs::resize_file(run.path, cut).has_value());
+            const auto got = open();
+            dftu_utils_test::expect_error(got, common::ErrorCode::Io);
+            const dstd::String text(got.error().message());
+            CHECK(text.find(run.path.str()) != dstd::String::npos);
+            CHECK(text.find(dstd::fmt<"cut from {} to {} bytes">(
+                      run.bytes, cut)) != dstd::String::npos);
+        }
+    }
+
+    TEST_CASE("a run cut between two morsels or to nothing is an error") {
+        dstd::Vector<std::int64_t> a{1, 2, 3, 4, 5, 6, 7, 8};
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::flat_i64(a.data(), 8));
+        const auto dir = write_morsels(8, cols, 2);
+        const common::RunFile run_file = as_written(dir->run_path(0));
+        check_cuts(run_file, run_file.bytes / 2,
+                   [&] { return drain_run(run_file); });
+    }
+
+    TEST_CASE("an aggregate run cut between two groups is an error") {
+        dstd::Vector<std::int64_t> keys{1, 2};
+        const Series k = Series::flat_i64(keys.data(), 2);
+        AggStatePtr state = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+        dftu_utils_test::ok(agg_accumulate(*state,
+                                           dstd::Vector<const Series*>{&k},
+                                           dstd::Vector<const Series*>{&k}));
+        const auto dir = make_dir();
+        const common::RunFile run_file =
+            dftu_utils_test::ok(spill::write_agg_run(*state, dir->run_path(0)));
+        CHECK(run_file.bytes == as_written(run_file.path).bytes);
+        // Both groups have a blob of one size.
+        check_cuts(run_file, run_file.bytes / 2, [&] {
+            return spill::AggRunReader::open(run_file, std::size_t{0});
+        });
+    }
+
+    TEST_CASE("a partition file knows the bytes that went to it") {
+        dstd::Vector<std::int64_t> a{1, 2, 3, 4};
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::flat_i64(a.data(), 4));
+        const auto dir = make_dir();
+        auto parts = dftu_utils_test::ok(spill::HashPartitions::make(*dir, 2));
+        for (int i = 0; i < 2; ++i)
+            dftu_utils_test::ok(parts.write(0, cols, 4));
+        dftu_utils_test::ok(parts.close());
+        const common::RunFile run_file = parts.file(0);
+        CHECK(run_file.bytes == as_written(run_file.path).bytes);
+        CHECK(dftu_utils_test::ok(drain_run(run_file)) == 8);
+        check_cuts(run_file, run_file.bytes / 2,
+                   [&] { return drain_run(run_file); });
+        // A partition with no row is a file of no bytes, not a cut one.
+        CHECK(parts.file(1).bytes == 0);
+        CHECK(drain_run(parts.file(1)).has_value());
+    }
+
+    TEST_CASE("a spool whose run was cut is an error in each direction") {
+        dstd::Vector<std::int64_t> a{1, 2, 3, 4};
+        const auto fill = [&](spill::Spool& spool) {
+            // The first morsel stays in memory, the other two go to disk.
+            for (int i = 0; i < 3; ++i) {
+                dstd::Vector<Series> cols;
+                cols.push_back(Series::flat_i64(a.data(), 4));
+                dftu_utils_test::ok(spool.add(std::move(cols), 4));
+            }
+        };
+        for (const bool is_reverse : {false, true}) {
+            CAPTURE(is_reverse);
+            const auto dir = make_dir();
+            spill::Spool spool(0, dir);
+            fill(spool);
+            const common::RunFile run_file = as_written(dir->run_path(0));
+            check_cuts(run_file, run_file.bytes / 2, [&] {
+                return is_reverse ? spool.reverse_reader() : spool.reader();
+            });
+        }
+        // A shared file is opened once, so each cut has a spool of its own. It
+        // holds the three morsels.
+        for (const std::uint64_t kept : {1, 0}) {
+            CAPTURE(kept);
+            const auto dir = make_dir();
+            spill::Spool spool(0, dstd::make_shared<spill::RunFiles>(
+                                      dir, std::size_t{1}, std::uint64_t{0}));
+            fill(spool);
+            const common::RunFile run_file = as_written(dir->run_path(0));
+            REQUIRE(run_file.bytes % 3 == 0);
+            REQUIRE(
+                dstd::fs::resize_file(run_file.path, run_file.bytes / 3 * kept)
+                    .has_value());
+            dftu_utils_test::expect_error(spool.reader(),
+                                          common::ErrorCode::Io);
+        }
+    }
+
+    TEST_CASE(
+        "a run is read up to what was written while a writer adds to it") {
+        dstd::Vector<std::int64_t> a{1, 2, 3, 4};
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::flat_i64(a.data(), 4));
+        const auto dir = make_dir();
+        const dstd::Path path = dir->run_path(0);
+        auto w = open_writer(path);
+        dftu_utils_test::ok(w.write(cols, 4));
+        const std::uint64_t first = w.bytes();
+        const auto early =
+            dftu_utils_test::ok(spill::Reader::open({path, first}));
+        dftu_utils_test::ok(w.write(cols, 4));
+        // The file is longer than what this reader may read.
+        const auto behind =
+            dftu_utils_test::ok(spill::Reader::open({path, first}));
+        const auto late =
+            dftu_utils_test::ok(spill::Reader::open({path, w.bytes()}));
+        const auto rows = [](spill::Reader& reader) {
+            std::int64_t sum = 0;
+            while (auto m = run(reader.next(0))) sum += m->rows;
+            return sum;
+        };
+        CHECK(rows(*early) == 4);
+        CHECK(rows(*behind) == 4);
+        CHECK(rows(*late) == 8);
+        dftu_utils_test::ok(w.close());
     }
 
     TEST_CASE("a truncated aggregate run is an error") {
@@ -560,7 +702,7 @@ TEST_SUITE("spill errors") {
             dstd::fs::write_file(dstd::PathView(path), os).discard();
         }
         dftu_utils_test::expect_error(
-            spill::AggRunReader::open(path, std::size_t{0}),
+            spill::AggRunReader::open(as_written(path), std::size_t{0}),
             common::ErrorCode::Parse);
         {
             dstd::String os;
@@ -568,14 +710,14 @@ TEST_SUITE("spill errors") {
             dstd::fs::write_file(dstd::PathView(path), os).discard();
         }
         dftu_utils_test::expect_error(
-            spill::AggRunReader::open(path, std::size_t{0}),
+            spill::AggRunReader::open(as_written(path), std::size_t{0}),
             common::ErrorCode::Io);
         {
             dstd::String os;
             dstd::fs::write_file(dstd::PathView(path), os).discard();
         }
         const auto empty = dftu_utils_test::ok(
-            spill::AggRunReader::open(path, std::size_t{0}));
+            spill::AggRunReader::open(as_written(path), std::size_t{0}));
         CHECK_FALSE(empty->valid());
     }
 
@@ -619,7 +761,7 @@ TEST_SUITE("spill errors") {
         os.append("abcdefgh", 8);
         dstd::fs::write_file(dstd::PathView(path), os).discard();
         dftu_utils_test::expect_error(
-            spill::AggRunReader::open(path, std::size_t{0}),
+            spill::AggRunReader::open(as_written(path), std::size_t{0}),
             common::ErrorCode::Parse);
     }
 
@@ -770,7 +912,7 @@ TEST_SUITE("spill errors") {
         std::atomic<bool> opened{false};
         std::atomic<bool> other_ran{false};
         const auto open_task = [&]() -> dftracer::utils::coro::CoroTask<void> {
-            const auto r = spill::Reader::open(path);
+            const auto r = spill::Reader::open({path, 0});
             opened.store(r.has_value());
             co_return;
         };

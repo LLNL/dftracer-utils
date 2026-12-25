@@ -89,25 +89,28 @@ std::uint64_t sort_bytes(std::uint64_t budget) {
     return std::max(budget / share::SMALL, MIN_SORT_BYTES);
 }
 
-// A part that cannot be opened stays closed, and its first write fails.
-dstd::File open_part(dstd::PathView path) {
-    auto file = spill::open_run_file(path, dstd::Access::Write);
-    return file ? std::move(*file) : dstd::File();
+// Opens a new part file and adds it to `paths` and `out`.
+dstd::Result<void> add_part(spill::Dir& dir, dstd::Vector<dstd::Path>& paths,
+                            dstd::Vector<dstd::File>& out) {
+    paths.push_back(dir.run_path(dir.next_run()));
+    auto file = spill::open_run_file(paths.back(), dstd::Access::Write);
+    if (!file) return file.error();
+    out.push_back(std::move(*file));
+    return {};
 }
 
-bool close_part(dstd::File& file) {
-    return file.is_open() && file.close().has_value();
-}
-
-dstd::Unexpected<dstd::Error> part_write_error() {
-    return common::make_error<"group_by spill: cannot write a part file">(
-        common::ErrorCode::Io);
+dstd::Result<void> close_part(const spill::Dir& dir, dstd::File& file) {
+    auto closed = file.close();
+    if (!closed)
+        return common::spill_error("finish a file in", dir.path(),
+                                   closed.error());
+    return {};
 }
 
 // Appends a blob of `groups` groups: its length, its group count, its bytes.
 dstd::Result<void> append_blob(dstd::File& out, std::uint64_t& bytes,
-                               common::SpillCharge& charge,
-                               dstd::StringView blob, std::size_t groups) {
+                               const spill::Dir& dir, dstd::StringView blob,
+                               std::size_t groups) {
     if (blob.size() > std::numeric_limits<std::uint32_t>::max())
         return common::make_error<
             "group_by spill: a part holds over 4 GiB of group states">(
@@ -119,10 +122,11 @@ dstd::Result<void> append_blob(dstd::File& out, std::uint64_t& bytes,
         {reinterpret_cast<const char*>(&ng), sizeof ng},
         dstd::ByteView(blob)};
     coro::BlockingRegion blocking;
-    if (!out.is_open() || !out.write_all_vectored_at(bytes, parts))
-        return part_write_error();
+    if (auto wrote = out.write_all_vectored_at(bytes, parts); !wrote)
+        return common::spill_error("write a file in", dir.path(),
+                                   wrote.error());
     bytes += sizeof len + sizeof ng + blob.size();
-    charge.add(sizeof len + sizeof ng + blob.size());
+    dir.charge().add(sizeof len + sizeof ng + blob.size());
     return {};
 }
 
@@ -163,8 +167,8 @@ dstd::Result<void> GroupByOp::spill_state(const AggState& state) {
         group_by_spills_.fetch_add(1, std::memory_order_relaxed);
         coro::BlockingRegion blocking;
         for (std::size_t p = 0; p < GROUP_SPILL_PARTS; ++p) {
-            part_paths_.push_back(dir_->run_path(dir_->next_run()));
-            part_out_.push_back(open_part(part_paths_.back()));
+            auto added = add_part(*dir_, part_paths_, part_out_);
+            if (!added) return added;
             part_bytes_.push_back(0);
             part_spans_.emplace_back();
         }
@@ -177,7 +181,8 @@ dstd::Result<void> GroupByOp::spill_state(const AggState& state) {
 dstd::Result<void> GroupByOp::close_parts() {
     coro::BlockingRegion blocking;
     for (std::size_t p = 0; p < part_out_.size(); ++p) {
-        if (!close_part(part_out_[p])) return part_write_error();
+        if (auto closed = close_part(*dir_, part_out_[p]); !closed)
+            return closed;
         if (part_bytes_[p])
             todo_.push_back(
                 {part_paths_[p], part_bytes_[p], 0, part_spans_[p]});
@@ -398,7 +403,7 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
             if (failed[z]) return *failed[z];
             const std::size_t p = pieces[z].part;
             const dstd::String blob = std::move(blobs[z]);
-            auto wrote = append_blob(out[p], bytes[p], dir_->charge(), blob,
+            auto wrote = append_blob(out[p], bytes[p], *dir_, blob,
                                      pieces[z].groups.size());
             if (!wrote) return wrote;
         }
@@ -455,7 +460,7 @@ dstd::Result<void> GroupByOp::write_slices(const AggState& state,
             const dstd::String blob = agg_serialize(*piece, true);
             if (dstd::Result<void> checked = agg_check(*piece); !checked)
                 return checked;
-            auto wrote = append_blob(out, bytes, dir_->charge(), blob, 1);
+            auto wrote = append_blob(out, bytes, *dir_, blob, 1);
             if (!wrote) return wrote;
 #if DFTRACER_UTILS_TEST_PROBES
             group_by_probe().slices.fetch_add(1);
@@ -472,28 +477,10 @@ dstd::Result<void> GroupByOp::write_slices(const AggState& state,
 template <class F>
 dstd::Result<void> GroupByOp::read_batches(const Part& part,
                                            std::uint64_t limit, F&& fn) const {
-    const dstd::CStringView path = part.path;
-    dstd::File is;
-    std::uint64_t file_size = 0;
-    {
-        auto opened = spill::open_run_file(path, dstd::Access::Read);
-        if (!opened)
-            return common::make_error<
-                "group_by spill: cannot open part file {}">(
-                common::ErrorCode::Io, path);
-        is = std::move(*opened);
-        coro::BlockingRegion blocking;
-        const auto sized = is.size();
-        if (!sized)
-            return common::make_error<
-                "group_by spill: cannot stat part file {}">(
-                common::ErrorCode::Io, path);
-        file_size = *sized;
-        // A cut after a whole blob looks like the end of the part.
-        if (file_size < part.bytes)
-            return common::make_error<"group_by spill: truncated part file">(
-                common::ErrorCode::Io);
-    }
+    const auto opened = spill::open_whole_run(part.path, part.bytes);
+    if (!opened) return opened.error();
+    const dstd::File& is = *opened;
+    const std::uint64_t file_size = part.bytes;
     std::uint64_t consumed = 0;
     dstd::Vector<dstd::String> raw;
     // The groups each blob of `raw` holds.
@@ -623,7 +610,7 @@ dstd::Result<void> GroupByOp::read_batches(const Part& part,
         dstd::String blob;
         {
             const auto got = spill::read_full(
-                is, consumed,
+                is, part.path, consumed,
                 {reinterpret_cast<std::uint8_t*>(head), sizeof head});
             if (!got) return dstd::Unexpected(got.error());
             if (*got == 0 && consumed == file_size) break;
@@ -660,7 +647,7 @@ dstd::Result<void> GroupByOp::read_batches(const Part& part,
             }
             blob.assign(len, '\0');
             const auto read = spill::read_full(
-                is, blob_at,
+                is, part.path, blob_at,
                 {reinterpret_cast<std::uint8_t*>(blob.data()), len});
             if (!read) return dstd::Unexpected(read.error());
             if (*read != len)
@@ -813,8 +800,8 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
     dstd::Vector<std::uint64_t> bytes(GROUP_SPILL_PARTS, 0);
     dstd::Vector<KeySpan> spans(GROUP_SPILL_PARTS);
     for (std::size_t p = 0; p < GROUP_SPILL_PARTS; ++p) {
-        paths.push_back(dir_->run_path(dir_->next_run()));
-        out.push_back(open_part(paths.back()));
+        auto added = add_part(*dir_, paths, out);
+        if (!added) return added;
     }
     AggStatePtr acc = agg_new(specs_, in_.dyn);
     auto write_acc = [&]() -> dstd::Result<void> {
@@ -890,7 +877,7 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
     coro::BlockingRegion blocking;
     const auto before = static_cast<std::ptrdiff_t>(todo_.size());
     for (std::size_t p = 0; p < out.size(); ++p) {
-        if (!close_part(out[p])) return part_write_error();
+        if (auto closed = close_part(*dir_, out[p]); !closed) return closed;
         if (bytes[p])
             todo_.push_back({paths[p], bytes[p], part.depth + 1, spans[p]});
     }
@@ -913,6 +900,9 @@ dstd::Result<DataFrame> GroupByOp::finalize_part(const AggState& merged) const {
 // Merges a part a blob at a time. The kept values go from the merged state to
 // a sort on disk, and each group's quantiles are read from the sorted values.
 dstd::Result<DataFrame> GroupByOp::merge_sorted(const Part& part) {
+#if DFTRACER_UTILS_TEST_PROBES
+    group_by_probe().sorted_parts.fetch_add(1);
+#endif
     using Sorter = common::ExternalSorter<KeptValue, KeptOrder>;
     const bool capped = memory::explicit_hard_cap() != 0;
     std::uint64_t share = sort_bytes(budget_);
@@ -1033,7 +1023,6 @@ dstd::Result<DataFrame> GroupByOp::merge_sorted(const Part& part) {
                 valid[s].data());
     gov_.spilled(0);
 #if DFTRACER_UTILS_TEST_PROBES
-    group_by_probe().sorted_parts.fetch_add(1);
     group_by_probe().sorted_runs.fetch_add(sorter.runs());
 #endif
     return out;

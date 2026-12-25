@@ -630,14 +630,14 @@ std::uint32_t GraceJoin::NestGroups::of(std::uint64_t hash) const {
 }
 
 dstd::Result<dstd::UniquePtr<Cursor>> GraceJoin::open_run() const {
-    if (cur_->run.file.empty()) return cur_->part->right.reader();
+    if (cur_->run.file.path.empty()) return cur_->part->right.reader();
     auto opened = spill::Reader::open(cur_->run.file);
     if (!opened) return opened.error();
     return dstd::UniquePtr<Cursor>(std::move(*opened));
 }
 
 void GraceJoin::drop_run() {
-    if (!cur_->run.file.empty()) dir_->remove_run(cur_->run.file);
+    if (!cur_->run.file.path.empty()) dir_->remove_run(cur_->run.file.path);
     cur_->run = {};
 }
 
@@ -737,8 +737,7 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
         std::size_t first = end;
         while (first > 0 && (first - 1) * files / groups == p) --first;
         const bool is_group = end - first == 1 && !c.groups.mixed[first];
-        c.runs.push_back(
-            NestRun{dstd::Path(out.path(p)), c.run.level + 1, is_group});
+        c.runs.push_back(NestRun{out.file(p), c.run.level + 1, is_group});
         end = first;
     }
     co_return dstd::Result<void>{};
@@ -1008,8 +1007,7 @@ coro::CoroTask<FrameResult> GraceJoin::next(std::int64_t max_rows) {
                     cur_->matched.assign(rows, 0);
                 }
                 if (how_ == JoinHow::Nest)
-                    cur_->runs.push_back(
-                        NestRun{dstd::Path{}, MAX_LEVEL + 1, false});
+                    cur_->runs.push_back(NestRun{{}, MAX_LEVEL + 1, false});
                 auto block_task = next_block(max_rows);
                 auto next_block_ok = co_await std::move(block_task);
                 if (!next_block_ok.has_value()) co_return next_block_ok.error();

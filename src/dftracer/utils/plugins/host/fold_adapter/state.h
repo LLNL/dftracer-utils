@@ -24,14 +24,13 @@ class SpillDir {
     SpillDir(const SpillDir&) = delete;
     SpillDir& operator=(const SpillDir&) = delete;
 
-    /// The directory, created on first use; empty if it could not be created.
-    const dstd::Path& path();
+    /// The directory, created on first use, or the error of its creation.
+    dstd::Result<dstd::PathView> path();
     /// Charge `bytes` written to a file in the directory to the spill gauge.
     void charge(std::uint64_t bytes) noexcept;
 
    private:
     dstd::Optional<dftracer::utils::common::ScopedSpillSubdir> dir_;
-    dstd::Path empty_;
 };
 
 /// One live instance of a plugin-registered dftu_state_desc: this slice's
@@ -72,11 +71,13 @@ class StateAccum {
    private:
     dstd::Result<void> init_state();
     dstd::Result<void> maybe_spill();
+    dstd::Result<void> write_run(dstd::StringView blob);
     void adopt_runs(StateAccum& other);
     dstd::Result<void> drain_runs();
-    const dstd::Path& dir_path();
     dstd::Error error_of(const plugins::AbiContext& ctx, dftu_status status,
                          dstd::StringView callback) const;
+    // The error of a run that could not be written or read.
+    dstd::Error run_error(const dstd::Error& cause) const;
 
     const RegisteredState* reg_;
     dstd::String plugin_;
@@ -88,7 +89,7 @@ class StateAccum {
     // has adopted the runs inside it.
     dstd::SharedPtr<SpillDir> dir_;
     dstd::Vector<dstd::SharedPtr<SpillDir>> adopted_dirs_;
-    dstd::Vector<dstd::Path> runs_;
+    dstd::Vector<common::RunFile> runs_;
 };
 
 }  // namespace dftracer::utils::plugins::host

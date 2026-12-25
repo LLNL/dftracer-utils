@@ -597,7 +597,8 @@ std::int32_t dftu_lazyframe_sink(const dftu_lazyframe* lf, const char* name,
     auto written = dftracer::utils::default_runtime()
                        .submit(lf->lf.sink(name, std::move(options)))
                        .get();
-    if (!written) return 1;
+    if (!written)
+        return dftracer::utils::common::to_status(written.error().condition());
     if (rows_out) *rows_out = written->rows;
     if (batches_out) *batches_out = written->batches;
     return 0;

@@ -32,18 +32,14 @@ dstd::Result<dstd::Path> choose_spill_dir(
     dstd::StringView env, const dstd::Path& local_root,
     dstd::Span<const dstd::Path> fallbacks) {
     if (!env.empty()) {
-        dstd::StringView reason;
+        constexpr dstd::StringView USE = "use spill directory";
         const dstd::Path env_path{env};
         const auto made = dstd::fs::create_directories(env_path.view());
-        if (!made.has_value())
-            reason = made.error().message();
-        else if (::access(env_path.c_str(), W_OK | X_OK) != 0)
-            reason = "Permission denied";
-        if (!reason.empty())
-            return make_error<
-                "spill: cannot use spill directory '{}' ({}); set {} to a "
-                "writable directory">(ErrorCode::Io, env, reason,
-                                      constants::SPILL_DIR_ENV);
+        if (!made.has_value()) return spill_error(USE, env_path, made.error());
+        if (::access(env_path.c_str(), W_OK | X_OK) != 0)
+            return spill_error(
+                USE, env_path,
+                dstd::Error(dstd::Condition::Io, "Permission denied"));
         return env_path;
     }
     // The root is found once, so check it again: a cleaner may have removed it
@@ -103,6 +99,28 @@ dstd::Result<dstd::Path> spill_dir() {
         spill_dir_in_memory(*dir);
     }
     return dir;
+}
+
+dstd::Unexpected<dstd::Error> spill_error(dstd::StringView what,
+                                          dstd::PathView dir,
+                                          const dstd::Error& cause) {
+    ErrorCode code = errorcode_of(cause.condition());
+    if (code == ErrorCode::NotFound || code == ErrorCode::InvalidArgument ||
+        code == ErrorCode::Unknown)
+        code = ErrorCode::Io;
+    const bool is_full = code == ErrorCode::NoSpace;
+    return make_error<"spill: cannot {} '{}' ({}); {}set {} to {}">(
+        code, what, dir.str(), cause.message(),
+        is_full ? "free space there or " : "", constants::SPILL_DIR_ENV,
+        is_full ? "a directory with more space" : "another writable directory");
+}
+
+dstd::Result<void> check_spill_size(dstd::PathView path, std::uint64_t written,
+                                    std::uint64_t size) {
+    if (size >= written) return {};
+    return make_error<
+        "spill: the temporary file '{}' was cut from {} to {} bytes while a "
+        "query used it">(ErrorCode::Io, path.str(), written, size);
 }
 
 namespace {
@@ -255,12 +273,7 @@ dstd::Result<ScopedSpillSubdir> ScopedSpillSubdir::create(
     }
     auto made = dstd::TempDir::create(
         dstd::fmt<"{}_{}_{}_">(prefix, host_tag(), ::getpid()), root->view());
-    if (!made)
-        return make_error<
-            "spill: cannot create a directory in '{}' ({}); set {} to a "
-            "writable directory">(ErrorCode::Io, root->str(),
-                                  made.error().message(),
-                                  constants::SPILL_DIR_ENV);
+    if (!made) return spill_error("create a directory in", *root, made.error());
     const dstd::Path dir = made->release();
     auto charge = dstd::make_shared<SpillCharge>(spill_dir_in_memory(*root));
     SubdirRegistry& reg = subdirs();
