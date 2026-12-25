@@ -4,16 +4,26 @@
 // tier of the other trace folder that shares the root is left as it was.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/dstd/big_endian.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/hash/xxh3.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/trace/index/cache/rollup_store.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
+#include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
@@ -186,9 +196,174 @@ void unreadable_config_clears_nothing(const Record& record) {
     CHECK(right_ready());
 }
 
+// AggregationConfig::params_hash of the standard settings under the metric
+// rules named "aggregated_totals".
+constexpr std::uint64_t EARLIER_STANDARD_HASH = 3434365935238110453ULL;
+constexpr dstd::StringView EARLIER_RULES = "aggregated_totals";
+
+// The size and offset of one failed read at -4 beside a read of 8 at 16.
+dstd::Vector<AggSpec> size_and_offset() {
+    return {{AggOp::Mean, "size", "size"}, {AggOp::Min, "offset", "offset"}};
+}
+
+dstd::String answer_of(const View& view) {
+    const dataframe::DataFrame got =
+        dftu_utils_test::ok(view.agg(size_and_offset()).collect().get());
+    REQUIRE(got.num_rows() == 1);
+    return dstd::fmt<"size {} offset {}">(cell_text(got, 0, "size"),
+                                          cell_text(got, 0, "offset"));
+}
+
+// The key under which the metric rules `rules` save a rollup of
+// size_and_offset() over `gz`, and the key of its rest when `bucket` is empty.
+std::uint64_t rollup_key(dstd::PathView gz, dstd::StringView rules,
+                         dstd::StringView bucket) {
+    dstd::String key;
+    const auto add = [&](dstd::StringView s) {
+        key.append(s);
+        key.push_back('\0');
+    };
+    common::InputFileStat st;
+    REQUIRE(common::stat_input(gz, st));
+    add("3");
+    add("reads=root");
+    add(dstd::to_string(
+        dftu_utils_test::ok(trace::index::get_schema("dftracer"))
+            ->params_hash()));
+    add(gz.str());
+    add(dstd::to_string(st.size));
+    add(dstd::to_string(static_cast<long long>(st.mtime)));
+    add("");
+    add(dstd::to_string(static_cast<int>(Phase::Any)));
+    add("rows=data");
+    add(dstd::to_string(1.0));
+    for (const AggSpec& a : size_and_offset()) {
+        add(dstd::to_string(static_cast<int>(a.op)));
+        add(a.field);
+        add(a.out_name);
+        add("");
+    }
+    for (const dstd::StringView flag : {"0", "0", "0", "0", "accumfmt3"})
+        add(flag);
+    add(rules);
+    if (!bucket.empty()) add(bucket);
+    return dstd::hash::xxh3_64(key);
+}
+
+// Rewrites the tier of `gz` as the earlier rules built it: the failed read has
+// size 0 and offset 0.
+void write_earlier_tier(dstd::PathView root, dstd::PathView gz) {
+    using trace::index::schemas::dft::agg::AggPartial;
+    const auto index = dftu_utils_test::ok(trace::index::Index::open(root));
+    const auto snapshot = dftu_utils_test::ok(index.snapshot());
+    const dstd::String logical = fileio::get_logical_path(gz);
+    const auto file = snapshot.file(logical);
+    REQUIRE(file);
+    auto build = dftu_utils_test::ok(trace::index::rebuild(index, logical));
+    std::size_t partial_count = 0;
+    dftu_utils_test::ok(trace::index::for_each_agg_partial(
+        snapshot, *file,
+        [&](std::uint64_t chunk, std::uint32_t cat, std::uint32_t name,
+            std::uint32_t host, std::uint32_t extra,
+            trace::index::schemas::dft::agg::PartialKind kind,
+            dstd::Span<const std::uint8_t> bytes) {
+            AggPartial p = dftu_utils_test::ok(AggPartial::deserialize(bytes));
+            p.size = {};
+            p.offset = {};
+            for (const std::uint64_t v : {0, 8}) p.size.add(v);
+            for (const std::uint64_t v : {0, 16}) p.offset.add(v);
+            dstd::Vector<std::uint8_t> out;
+            p.serialize_into(out);
+            trace::index::put_agg_partial(
+                build, chunk, cat, name, host, extra,
+                static_cast<std::uint8_t>(kind),
+                dstd::StringView(reinterpret_cast<const char*>(out.data()),
+                                 out.size()));
+            ++partial_count;
+            return true;
+        }));
+    REQUIRE(partial_count == 1);
+    dstd::HashMap<std::uint32_t, dstd::String> texts;
+    dftu_utils_test::ok(trace::index::agg_file_texts(snapshot, *file, texts));
+    for (const auto& [id, text] : texts)
+        trace::index::put_agg_dictionary_entry(build, id, text);
+    build.finish(trace::index::store::IndexExtension::Agg,
+                 EARLIER_STANDARD_HASH);
+    dftu_utils_test::ok(build.commit().get());
+
+    auto config = trace::index::schemas::dft::agg::tier::make_config(
+        trace::index::schemas::dft::agg::standard_aggregation_config());
+    config.params_hash = EARLIER_STANDARD_HASH;
+    dftu_utils_test::ok(
+        trace::index::schemas::dft::agg::tier::write_config(index, config));
+}
+
 }  // namespace
 
 TEST_SUITE("ViewAggConfigRebuild") {
+    TEST_CASE("a tier and a rollup of the earlier metric rules are not read") {
+        TestEnvironment env{10};
+        REQUIRE(env.is_valid());
+        // `ret` and `offset` of the first read.
+        const auto trace_of = [&](dstd::StringView name, int ret, int offset) {
+            const dstd::Path plain = env.dir() / name;
+            {
+                dftu_utils_test::FileOut o(plain);
+                const int reads[2][2] = {{ret, offset}, {8, 16}};
+                for (const auto& read : reads)
+                    o << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
+                      << R"("tid":1,"ts":1000,"dur":5,"args":{"ret":)"
+                      << read[0] << R"(,"offset":)" << read[1] << "}}\n";
+            }
+            const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
+            REQUIRE(dftu_utils_test::compress_file_to_gzip(plain, gz));
+            return gz;
+        };
+        const dstd::Path gz = trace_of("t.pfw", -1, -4);
+        trace::index::IndexerOptions o;
+        o.index_dir = env.dir() / "idx";
+        const auto index = [&](const dstd::Path& file) {
+            return index_two_dirs({&file, 1}, o);
+        };
+        const dstd::Path root = index(gz);
+        const View from_tier = View::from_file(gz, root);
+        const dstd::Path rollups = env.dir() / "rollups";
+        const View from_rollup = from_tier.rollup_root(rollups);
+        const auto save = [&](const View& view) {
+            dftu_utils_test::ok(
+                view.agg(size_and_offset()).materialize().get());
+        };
+
+        // The state of another trace stands for the earlier answer.
+        const dstd::Path other = trace_of("other.pfw", 4, 0);
+        save(View::from_file(other, index(other)).rollup_root(rollups));
+        {
+            const auto db = trace::index::cache::open_rollup_db(
+                rollups, trace::index::cache::CacheStore::Mode::ReadWrite);
+            REQUIRE(db);
+            const auto saved = dftu_utils_test::ok(db->usage());
+            REQUIRE(saved.size() == 1);
+            // The earlier key must differ from a key of today by the rules.
+            REQUIRE(saved[0].sig ==
+                    rollup_key(other,
+                               trace::index::schemas::dft::agg::METRIC_RULES,
+                               "0"));
+            const auto earlier = dftu_utils_test::ok(
+                trace::index::cache::read_rollup(*db, saved[0].sig));
+            dftu_utils_test::ok(trace::index::cache::persist_rollup(
+                *db, rollup_key(gz, EARLIER_RULES, "0"),
+                rollup_key(gz, EARLIER_RULES, ""), 0, {}, *earlier));
+        }
+        write_earlier_tier(root, gz);
+
+        CHECK(answer_of(from_rollup) == "size 8 offset -4");
+        CHECK(answer_of(from_tier) == "size 8 offset -4");
+
+        CHECK(index(gz) == root);
+        dstd::fs::remove(gz).discard();
+        CHECK(answer_of(from_tier) == "size 8 offset -4");
+    }
+
     TEST_CASE("the standard settings") {
         rewritten_trace_keeps_the_root_config(
             trace::index::schemas::dft::agg::standard_aggregation_config());

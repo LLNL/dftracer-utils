@@ -239,15 +239,19 @@ struct FieldStat {
     /// The float sum as one double: inf where it passes the largest double.
     double total() const { return wide ? join_wide(sum, hi()) : sum; }
 
-    /// The state of `count` unsigned values of which only the totals are known.
-    static FieldStat totals(std::uint64_t count, std::uint64_t total,
-                            std::uint64_t least, std::uint64_t most) {
+    /// The state of `count` values of type `T`, int64 or uint64, of which only
+    /// the totals are known.
+    template <class T = std::uint64_t>
+    static FieldStat totals(std::uint64_t count, std::type_identity_t<T> total,
+                            std::type_identity_t<T> least,
+                            std::type_identity_t<T> most) {
         FieldStat s;
         s.n = count;
         s.sum = static_cast<double>(total);
         s.min = static_cast<double>(least);
         s.max = static_cast<double>(most);
-        s.domain = FieldStatDomain::U64;
+        s.domain =
+            std::is_signed_v<T> ? FieldStatDomain::I64 : FieldStatDomain::U64;
         s.esum = std::bit_cast<std::int64_t>(total);
         s.emin = std::bit_cast<std::int64_t>(least);
         s.emax = std::bit_cast<std::int64_t>(most);

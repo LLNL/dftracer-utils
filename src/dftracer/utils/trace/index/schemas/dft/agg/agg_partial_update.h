@@ -47,7 +47,8 @@ class PartialSink {
             bin_->size_sum += v;
         }
     }
-    void offset(std::uint64_t v) {
+    template <class T>
+    void offset(T v) {
         p_.offset.add(v);
         ++p_.offset_values;
         if (percentiles_) p_.offset_q.add(static_cast<double>(v));
@@ -110,15 +111,17 @@ void extra_values(const Acc& acc, const AggregationConfig& cfg,
     if (!any) out.clear();
 }
 
-/// Folds an event that partial_holds into `partial` and, when not null, `bin`.
+/// Folds an event that partial_holds, whose metric args are `args`, into
+/// `partial` and, when not null, `bin`.
 template <class Acc>
 void fold_into_partial(AggPartial& partial, const Acc& acc,
-                       const AggregationConfig& cfg, TimeBin* bin = nullptr) {
+                       const MetricArgs& args, const AggregationConfig& cfg,
+                       TimeBin* bin = nullptr) {
     const auto fhash = acc.arg_string("fhash");
     partial.observe(acc.pid(), acc.tid(),
                     fhash.empty() ? 0 : agg_hash_of_hex(fhash));
     PartialSink sink(partial, acc.pid(), cfg, bin);
-    accumulate_event_metrics(acc, cfg, sink);
+    accumulate_event_metrics(acc, args, cfg, sink);
 }
 
 /// Returns false, leaving `partial` alone, for an event partial_holds rejects.
@@ -127,7 +130,9 @@ template <class Acc>
 bool update_partial(AggPartial& partial, const Acc& acc,
                     const AggregationConfig& cfg) {
     if (!partial_holds(acc)) return false;
-    fold_into_partial(partial, acc, cfg);
+    MetricArgs args;
+    acc.metric_args(args);
+    fold_into_partial(partial, acc, args, cfg);
     return true;
 }
 

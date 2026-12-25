@@ -261,11 +261,14 @@ void AggregationFold::add_to_partial(const trace::views::detail::FoldEvent& ev,
         last_kind_ = kind;
     }
     if (!partial_holds(acc)) return;
-    fold_into_slot(slots_[at], acc);
-    add_to_file_partial(ev, acc, kind);
+    MetricArgs args;
+    acc.metric_args(args);
+    fold_into_slot(slots_[at], acc, args);
+    add_to_file_partial(ev, acc, args, kind);
 }
 
-void AggregationFold::fold_into_slot(Slot& slot, const PodAccessor& acc) {
+void AggregationFold::fold_into_slot(Slot& slot, const PodAccessor& acc,
+                                     const MetricArgs& args) {
     TimeBin* bin = nullptr;
     if (config_.time_interval_us != 0) {
         std::uint64_t ts = acc.ts();
@@ -273,14 +276,14 @@ void AggregationFold::fold_into_slot(Slot& slot, const PodAccessor& acc) {
         bin =
             &bin_of(slot, acc.pid(), acc.tid(), ts / config_.time_interval_us);
     }
-    fold_into_partial(slot.partial, acc, config_, bin);
+    fold_into_partial(slot.partial, acc, args, config_, bin);
     slot.used = true;
     ++slot.folds;
 }
 
 void AggregationFold::add_to_file_partial(
     const trace::views::detail::FoldEvent& ev, const PodAccessor& acc,
-    PartialKind kind) {
+    const MetricArgs& args, PartialKind kind) {
     std::uint32_t file = NO_ID;
     if (ev.fhash_id != NO_ID) {
         if (empty_id_ == NO_ID) empty_id_ = texts_->get_or_insert("");
@@ -303,7 +306,7 @@ void AggregationFold::add_to_file_partial(
         last_file_ = file;
         last_file_kind_ = kind;
     }
-    fold_into_slot(file_slots_[at], acc);
+    fold_into_slot(file_slots_[at], acc, args);
 }
 
 TimeBin& AggregationFold::bin_of(Slot& slot, std::uint64_t pid,

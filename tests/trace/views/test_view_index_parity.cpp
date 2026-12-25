@@ -5,15 +5,20 @@
 // Every cell that differs is reported.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
 #include <dftracer/utils/trace/views/view_aggregate.h>
@@ -381,9 +386,411 @@ void check_same_cells(const Cells& want, const Cells& got) {
     }
 }
 
+// A record of `args` with phase `ph`. `rest` is its other fields.
+dstd::String record(int ph, dstd::StringView args,
+                    dstd::StringView rest =
+                        R"("name":"read","cat":"POSIX","ts":1000,"dur":5)") {
+    dstd::String out =
+        dstd::fmt<"{\"ph\":{},\"pid\":1,\"tid\":1,{},\"args\":">(ph, rest);
+    out += '{';
+    out += args;
+    out += "}}\n";
+    return out;
+}
+
+constexpr dstd::StringView READ_TOTALS =
+    R"("name":"read","cat":"POSIX","ts":1000)";
+constexpr dstd::StringView DECODE = R"("name":"decode","cat":"PIL","ts":1000)";
+constexpr dstd::StringView OPEN = R"("name":"open","cat":"POSIX","ts":1000)";
+
+// Column `column` as its type and the value of each name, integers in full.
+dstd::String typed_cells(const dataframe::DataFrame& f,
+                         dstd::StringView column) {
+    using T = dataframe::TypeId;
+    const dataframe::Series* found = column_of(f, column);
+    REQUIRE(found != nullptr);
+    const dataframe::Series c = found->materialize();
+    dstd::Map<dstd::String, dstd::String> by_name;
+    for (std::int64_t r = 0; r < f.num_rows(); ++r) {
+        dstd::String& cell = by_name[bstr(f, r, "name")];
+        if (c.is_null(r))
+            cell = "null";
+        else if (c.type() == T::Int64)
+            cell = dstd::to_string(c.data<std::int64_t>()[r]);
+        else if (c.type() == T::Uint64)
+            cell = dstd::to_string(c.data<std::uint64_t>()[r]);
+        else
+            cell = cell_text(c, r);
+    }
+    dstd::String out = c.type() == T::Int64     ? "int64"
+                       : c.type() == T::Uint64  ? "uint64"
+                       : c.type() == T::Float64 ? "double"
+                                                : "other";
+    for (const auto& [name, cell] : by_name)
+        dstd::fmt_append<" {}={}">(out, name, cell);
+    return out;
+}
+
+struct Want {
+    dstd::String column;
+    dstd::String cells;
+};
+
+struct FieldCase {
+    dstd::String label;
+    dstd::String field;
+    dstd::Vector<dstd::String> lines;
+    dstd::Vector<Want> want;
+};
+
+// One query of every statistic of `field`. A percentile of another field than
+// size would put the query on frames.
+dstd::Vector<AggSpec> field_specs(dstd::StringView field) {
+    const dstd::String f(field);
+    dstd::Vector<AggSpec> out{
+        {AggOp::Count, "", "count"}, {AggOp::Sum, f, "sum"},
+        {AggOp::Mean, f, "mean"},    {AggOp::Min, f, "min"},
+        {AggOp::Max, f, "max"},      {AggOp::Std, f, "std"}};
+    if (field == "size") out.push_back({AggOp::Pct, f, "p50", "", 0.5});
+    return out;
+}
+
+dstd::Path write_lines(TestEnvironment& env, int i, std::size_t member_bytes,
+                       dstd::Span<const dstd::String> lines) {
+    return indexed_files_helpers::write_gz_file(
+        env, i, member_bytes, [&](dftu_utils_test::FileOut& o) {
+            for (const auto& line : lines) o << line;
+        });
+}
+
+// A scan and then, with the trace gone, the index give the cells of `c`, from
+// one chunk and from a chunk per record.
+void check_field_case(const FieldCase& c) {
+    INFO(c.label);
+    for (const std::size_t member_bytes : {std::size_t{0}, std::size_t{1}}) {
+        CAPTURE(member_bytes);
+        TestEnvironment env{10};
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = write_lines(env, 0, member_bytes, c.lines);
+        trace::index::IndexerOptions o;
+        o.index_dir = env.dir() / "idx";
+        o.checkpoint_size = member_bytes == 0 ? MEMBER_BYTES : 1;
+        const dstd::Path root = indexed_files_helpers::index_files({&gz, 1}, o);
+        {
+            const auto snapshot = dftu_utils_test::ok(
+                dftu_utils_test::ok(trace::index::Index::open(root))
+                    .snapshot());
+            const auto file = snapshot.file(fileio::get_logical_path(gz));
+            REQUIRE(file);
+            CHECK(dftu_utils_test::ok(trace::index::members(snapshot, *file))
+                      .size() == (member_bytes == 0 ? 1 : c.lines.size()));
+        }
+        const auto ask = [&](const View& v) {
+            return dftu_utils_test::ok(v.group_by({GroupKey::name()})
+                                           .agg(field_specs(c.field))
+                                           .collect()
+                                           .get());
+        };
+        const View view = View::from_file(gz, root);
+        const auto scans = dstd::make_shared<ScanCounter>();
+        const dataframe::DataFrame scan =
+            ask(view.query("ts >= 0").count_scans(scans));
+        CHECK(scans->events_scanned.load() >= c.lines.size());
+        dstd::fs::remove(gz).discard();
+        const dataframe::DataFrame index = ask(view);
+        for (const auto& [column, cells] : c.want) {
+            INFO(column);
+            CHECK(typed_cells(scan, column) == cells);
+            CHECK(typed_cells(index, column) == cells);
+        }
+        if (c.field == "size")
+            CHECK(typed_cells(index, "p50") == typed_cells(scan, "p50"));
+    }
+}
+
+dstd::Vector<Want> no_size(dstd::StringView call_count, dstd::StringView name) {
+    const auto null = [&](dstd::StringView type) {
+        return dstd::fmt<"{} {}=null">(type, name);
+    };
+    return {{"count", dstd::fmt<"int64 {}={}">(name, call_count)},
+            {"sum", dstd::fmt<"uint64 {}=0">(name)},
+            {"mean", null("double")},
+            {"min", null("uint64")},
+            {"max", null("uint64")},
+            {"std", null("double")}};
+}
+
+dstd::Vector<Want> one_size(dstd::StringView call_count, dstd::StringView name,
+                            dstd::StringView size) {
+    const auto cell = [&](dstd::StringView type) {
+        return dstd::fmt<"{} {}={}">(type, name, size);
+    };
+    return {{"count", dstd::fmt<"int64 {}={}">(name, call_count)},
+            {"sum", cell("uint64")},
+            {"mean", cell("double")},
+            {"min", cell("uint64")},
+            {"max", cell("uint64")},
+            {"std", dstd::fmt<"double {}=null">(name)}};
+}
+
+dstd::Vector<FieldCase> size_cases() {
+    dstd::Vector<FieldCase> out{
+        {"failed calls beside a transfer",
+         "size",
+         {record(1, R"("ret":0)"), record(1, R"("ret":-1)"),
+          record(1, R"("ret":8)")},
+         one_size("3", "read", "8")},
+        {"failed calls beside two transfers",
+         "size",
+         {record(1, R"("ret":-1)"), record(1, R"("ret":8)"),
+          record(1, R"("ret":0)"), record(1, R"("ret":16)")},
+         {{"count", "int64 read=4"},
+          {"sum", "uint64 read=24"},
+          {"mean", "double read=12"},
+          {"std", "double read=5.65685424949"}}},
+        {"a failed call alone",
+         "size",
+         {record(1, R"("ret":-1)")},
+         no_size("1", "read")},
+        {"an image size as a float",
+         "size",
+         {record(1, R"("image_size":10.0)", DECODE)},
+         one_size("1", "decode", "10")},
+        {"an image size as text",
+         "size",
+         {record(1, R"("image_size":"10")", DECODE)},
+         no_size("1", "decode")},
+        {"an image size of several calls",
+         "size",
+         {record(3, R"("dft_cnt":3,"image_size":10)", DECODE)},
+         one_size("3", "decode", "10")},
+        {"a failed call in a producer aggregate",
+         "size",
+         {record(3, R"("dft_cnt":4,"dur_sum":9,"ret":-1)", READ_TOTALS)},
+         no_size("4", "read")},
+        {"a ret that is text",
+         "size",
+         {record(1, R"("ret":"8")")},
+         no_size("1", "read")},
+        {"a size_sum that is text",
+         "size",
+         {record(1, R"("ret":8,"size_sum":"99")")},
+         one_size("1", "read", "8")},
+        {"a size_sum",
+         "size",
+         {record(1, R"("ret":8,"size_sum":99)")},
+         one_size("1", "read", "99")},
+        {"the descriptors of an open",
+         "size",
+         {record(3, R"("dft_cnt":2,"dur_sum":3,"ret_sum":14)", OPEN)},
+         no_size("2", "open")},
+        // A scan reads it through a double, so only the mean is one text.
+        {"a ret past the largest int64",
+         "size",
+         {record(1, R"("ret":9223372036854775809)")},
+         {{"count", "int64 read=1"},
+          {"mean", "double read=9.22337203685e+18"}}}};
+    out[2].want.push_back({"p50", "double read=nan"});
+    return out;
+}
+
+dstd::Vector<Want> offsets(dstd::StringView type, dstd::StringView sum,
+                           dstd::StringView mean, dstd::StringView min,
+                           dstd::StringView max) {
+    return {{"sum", dstd::fmt<"{} read={}">(type, sum)},
+            {"mean", dstd::fmt<"double read={}">(mean)},
+            {"min", dstd::fmt<"{} read={}">(type, min)},
+            {"max", dstd::fmt<"{} read={}">(type, max)}};
+}
+
+dstd::Vector<FieldCase> offset_cases() {
+    const auto totals = [](dstd::StringView args) {
+        return record(3, dstd::fmt<"\"dft_cnt\":2,\"dur_sum\":30,{}">(args),
+                      READ_TOTALS);
+    };
+    const dstd::String below =
+        totals(R"("offset_sum":14,"offset_min":-4,"offset_max":18)");
+    return {
+        {"a negative offset",
+         "offset",
+         {record(1, R"("offset":-4)"), record(1, R"("offset":16)")},
+         offsets("int64", "12", "6", "-4", "16")},
+        {"totals with a negative minimum",
+         "offset",
+         {below},
+         offsets("int64", "14", "7", "-4", "18")},
+        {"totals with a negative sum",
+         "offset",
+         {totals(R"("offset_sum":-8,"offset_min":-5,"offset_max":-3)")},
+         offsets("int64", "-8", "-4", "-5", "-3")},
+        {"totals beside a call",
+         "offset",
+         {below, record(1, R"("offset":-8)")},
+         offsets("int64", "6", "2", "-8", "18")},
+        {"a repeated offset, the second negative",
+         "offset",
+         {record(1, R"("offset":3,"offset":-9)")},
+         offsets("int64", "3", "3", "3", "3")},
+        {"a repeated offset, the first negative",
+         "offset",
+         {record(1, R"("offset":-9,"offset":3)")},
+         offsets("int64", "-9", "-9", "-9", "-9")},
+        {"an offset with no double",
+         "offset",
+         {record(1, R"("offset":9007199254740993)")},
+         offsets("int64", "9007199254740993", "9.00719925474e+15",
+                 "9007199254740993", "9007199254740993")},
+        {"an offset past int64 in a group of its own",
+         "offset",
+         {record(1, R"("offset":9223372036854775809)"),
+          record(1, R"("offset":5)", OPEN)},
+         {{"sum", "uint64 open=5 read=9223372036854775809"},
+          {"min", "uint64 open=5 read=9223372036854775809"},
+          {"max", "uint64 open=5 read=9223372036854775809"}}},
+        {"an offset past int64 beside a negative group",
+         "offset",
+         {record(1, R"("offset":9223372036854775809)"),
+          record(1, R"("offset":-5)", OPEN)},
+         {{"sum", "double open=-5 read=9.22337203685e+18"},
+          {"min", "double open=-5 read=9.22337203685e+18"}}},
+        {"offsets with a sum past int64",
+         "offset",
+         {record(1, R"("offset":5000000000000000000)"),
+          record(1, R"("offset":5000000000000000000)")},
+         offsets("int64", "null", "5e+18", "5000000000000000000",
+                 "5000000000000000000")},
+        {"a counter with negative totals",
+         "offset",
+         {record(2,
+                 R"("count":2,"offset_sum":-8,"offset_min":-5,"offset_max":-3)",
+                 READ_TOTALS)},
+         offsets("double", "-8", "-4", "-5", "-3")}};
+}
+
+// A group with no value beside one with a value that no double holds, and
+// groups that all have none.
+dstd::Vector<FieldCase> type_cases() {
+    const dstd::String read = record(
+        1, R"("ret":8,"offset":9007199254740993)",
+        R"("name":"read","cat":"POSIX","ts":1000,"dur":9007199254740993)");
+    const dstd::String open = record(1, "", OPEN);
+    dstd::Vector<FieldCase> out;
+    struct Field {
+        dstd::StringView name;
+        dstd::StringView type;
+        dstd::StringView value;
+    };
+    for (const Field& f : {Field{"size", "uint64", "8"},
+                           Field{"offset", "int64", "9007199254740993"},
+                           Field{"dur", "uint64", "9007199254740993"}}) {
+        FieldCase beside{dstd::fmt<"{} beside an empty group">(f.name),
+                         dstd::String(f.name),
+                         {read, open},
+                         {}};
+        FieldCase empty{dstd::fmt<"{} of empty groups">(f.name),
+                        dstd::String(f.name),
+                        {open},
+                        {}};
+        for (const dstd::StringView column : {"sum", "min", "max"}) {
+            const dstd::StringView none = column == "sum" ? "0" : "null";
+            beside.want.push_back(
+                {dstd::String(column),
+                 dstd::fmt<"{} open={} read={}">(f.type, none, f.value)});
+            empty.want.push_back(
+                {dstd::String(column), dstd::fmt<"{} open={}">(f.type, none)});
+        }
+        out.push_back(std::move(beside));
+        out.push_back(std::move(empty));
+    }
+    return out;
+}
+
+// The cells of `field` merged from a partial of each shard, in both orders.
+void check_shards(dstd::Span<const dstd::Vector<dstd::String>> shards,
+                  dstd::StringView field, dstd::Span<const Want> want) {
+    INFO(field);
+    TestEnvironment env{10};
+    REQUIRE(env.is_valid());
+    trace::index::IndexerOptions o;
+    o.index_dir = env.dir() / "idx";
+    dstd::Vector<dstd::String> partials;
+    dstd::Optional<View> query;
+    for (std::size_t i = 0; i < shards.size(); ++i) {
+        const dstd::Path gz =
+            write_lines(env, static_cast<int>(i), 0, shards[i]);
+        const dstd::Path root = indexed_files_helpers::index_files({&gz, 1}, o);
+        dstd::fs::remove(gz).discard();
+        query = View::from_file(gz, root)
+                    .group_by({GroupKey::name()})
+                    .agg(field_specs(field));
+        partials.push_back(
+            dftu_utils_test::ok(query->aggregate_partial().collect().get()));
+    }
+    for (const bool is_reversed : {false, true}) {
+        CAPTURE(is_reversed);
+        if (is_reversed) std::reverse(partials.begin(), partials.end());
+        const dataframe::DataFrame merged =
+            dftu_utils_test::ok(query->merge_partials(
+                test_view_common::partial_views(partials[0], partials[1])));
+        for (const auto& [column, cells] : want) {
+            INFO(column);
+            CHECK(typed_cells(merged, column) == cells);
+        }
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("ViewIndexParity") {
+    TEST_CASE("the index and a scan give one size") {
+        for (const FieldCase& c : size_cases()) check_field_case(c);
+    }
+
+    TEST_CASE("the index and a scan give one offset, with its sign") {
+        for (const FieldCase& c : offset_cases()) check_field_case(c);
+    }
+
+    TEST_CASE("the index and a scan give a column one type") {
+        for (const FieldCase& c : type_cases()) check_field_case(c);
+    }
+
+    TEST_CASE("shards of a call and of totals meet in one type") {
+        const dstd::Vector<dstd::String> shards[] = {
+            {record(1, R"("ret":-1,"offset":-4)"),
+             record(1, R"("ret":8,"offset":9007199254740993)")},
+            {record(3,
+                    R"("dft_cnt":2,"dur_sum":30,"ret_sum":14,"offset_sum":14)",
+                    READ_TOTALS)}};
+        const Want size[] = {{"sum", "uint64 read=22"},
+                             {"min", "uint64 read=8"},
+                             {"mean", "double read=7.33333333333"}};
+        check_shards(shards, "size", size);
+        const Want offset[] = {{"sum", "int64 read=9007199254741003"},
+                               {"min", "int64 read=-4"},
+                               {"max", "int64 read=9007199254740993"}};
+        check_shards(shards, "offset", offset);
+    }
+
+    TEST_CASE("a shard with no value keeps the type of the other") {
+        const dstd::String open = record(1, "", OPEN);
+        const dstd::Vector<dstd::String> shards[] = {
+            {record(1, R"("ret":8,"offset":9007199254740993)",
+                    R"("name":"read","cat":"POSIX","ts":1000,)"
+                    R"("dur":9007199254740993)"),
+             open},
+            {open}};
+        const Want size[] = {{"sum", "uint64 open=0 read=8"},
+                             {"min", "uint64 open=null read=8"}};
+        check_shards(shards, "size", size);
+        const Want offset[] = {
+            {"sum", "int64 open=0 read=9007199254740993"},
+            {"min", "int64 open=null read=9007199254740993"}};
+        check_shards(shards, "offset", offset);
+        const Want dur[] = {{"sum", "uint64 open=0 read=9007199254740993"},
+                            {"min", "uint64 open=null read=9007199254740993"}};
+        check_shards(shards, "dur", dur);
+    }
+
     TEST_CASE("the index answers every unfiltered shape like a scan") {
         Fixture fx;
         const dstd::Vector<Shape> shape_list = shapes();

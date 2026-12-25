@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/trace/event.h>
@@ -11,7 +12,9 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_metrics.h>
 #include <dftracer/utils/trace/internal/utils.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -66,15 +69,18 @@ enum class MetricArg : std::uint8_t {
     Offset,
     OffsetMin,
     OffsetMax,
+    SizeSum,
+    ImageSize,
 };
 
-inline constexpr std::size_t METRIC_ARG_COUNT = 15;
+inline constexpr std::size_t METRIC_ARG_COUNT = 17;
 
 inline constexpr std::array<dstd::StringView, METRIC_ARG_COUNT>
-    METRIC_ARG_NAMES = {"dftu_cnt", "dft_cnt",    "count",     "dur_sum",
-                        "dur",      "dur_min",    "dur_max",   "ret_sum",
-                        "ret",      "ret_min",    "ret_max",   "offset_sum",
-                        "offset",   "offset_min", "offset_max"};
+    METRIC_ARG_NAMES = {"dftu_cnt",  "dft_cnt",    "count",      "dur_sum",
+                        "dur",       "dur_min",    "dur_max",    "ret_sum",
+                        "ret",       "ret_min",    "ret_max",    "offset_sum",
+                        "offset",    "offset_min", "offset_max", "size_sum",
+                        "image_size"};
 
 /// The intern ids of METRIC_ARG_NAMES, resolved once per fold so an event's
 /// args match by id.
@@ -87,21 +93,36 @@ struct MetricArgIds {
     }
 };
 
-/// The fixed metric args an event carries. A value is 0 for an arg that is not
-/// a number.
+/// The fixed metric args an event carries as numbers.
 struct MetricArgs {
+    /// The bits of each value, an int64 where `negative` has the arg.
     std::array<std::uint64_t, METRIC_ARG_COUNT> values{};
     std::uint32_t present = 0;
+    std::uint32_t negative = 0;
 
     bool has(MetricArg a) const { return (present & bit(a)) != 0; }
+    /// 0 for a negative value.
     std::uint64_t get(MetricArg a) const {
-        return values[static_cast<std::size_t>(a)];
+        return negative & bit(a) ? 0 : values[static_cast<std::size_t>(a)];
+    }
+    bool fits_int64(MetricArg a) const { return get(a) <= INT64_MAX; }
+    /// The value with its sign, when fits_int64(a).
+    std::int64_t get_int64(MetricArg a) const {
+        return std::bit_cast<std::int64_t>(values[static_cast<std::size_t>(a)]);
+    }
+    double get_double(MetricArg a) const {
+        return fits_int64(a) ? static_cast<double>(get_int64(a))
+                             : static_cast<double>(get(a));
     }
     /// Records `v` for `a`, keeping the first value of a repeated arg.
     void add(MetricArg a, std::uint64_t v) {
         if (present & bit(a)) return;
         present |= bit(a);
         values[static_cast<std::size_t>(a)] = v;
+    }
+    void add(MetricArg a, std::int64_t v) {
+        if (v < 0 && !has(a)) negative |= bit(a);
+        add(a, std::bit_cast<std::uint64_t>(v));
     }
 
    private:
@@ -111,6 +132,35 @@ struct MetricArgs {
 };
 
 static_assert(METRIC_ARG_COUNT <= 32);
+
+/// Gives `sink` the size of the one call whose args are `args`, by the rule
+/// that a scan has.
+template <class Acc, class Sink>
+void add_call_size(const Acc& acc, const MetricArgs& args, Sink& sink) {
+    const auto value = [&](MetricArg a) -> dstd::Optional<std::int64_t> {
+        if (!args.has(a)) return dstd::nullopt;
+        return static_cast<std::int64_t>(
+            std::min<std::uint64_t>(args.get(a), INT64_MAX));
+    };
+    const auto size_sum = value(MetricArg::SizeSum);
+    const auto ret = value(MetricArg::Ret);
+    const auto image_size = value(MetricArg::ImageSize);
+    if (!size_sum && !ret && !image_size) return;
+    if (const auto size = trace::internal::derive_io_size(
+            acc.cat(), acc.name(), size_sum, ret, image_size))
+        sink.size(static_cast<std::uint64_t>(*size));
+}
+
+/// Gives `sink` the offset of one call, as int64 where it fits, which is the
+/// type a scan gives it.
+template <class Sink>
+void add_call_offset(const MetricArgs& args, Sink& sink) {
+    if (!args.has(MetricArg::Offset)) return;
+    if (args.fits_int64(MetricArg::Offset))
+        sink.offset(args.get_int64(MetricArg::Offset));
+    else
+        sink.offset(args.get(MetricArg::Offset));
+}
 
 /// Applies the rules of a producer aggregate (ph 3), which stands for `dft_cnt`
 /// calls. DFTracer writes a metric that one call had under its plain name,
@@ -147,36 +197,42 @@ void accumulate_producer_aggregate(const Acc& acc, const MetricArgs& args,
         sink.add_count(calls);
     }
 
-    const bool ret_sum = args.has(MetricArg::RetSum);
-    if ((ret_sum || args.has(MetricArg::Ret)) &&
-        trace::internal::is_data_transfer_op(acc.cat(), acc.name())) {
-        if (ret_sum)
-            sink.merge_size(
-                total(MetricArg::RetSum, MetricArg::RetMin, MetricArg::RetMax));
-        else
-            sink.size(args.get(MetricArg::Ret));
-    }
+    if (!args.has(MetricArg::RetSum))
+        add_call_size(acc, args, sink);
+    else if (trace::internal::is_data_transfer_op(acc.cat(), acc.name()))
+        sink.merge_size(
+            total(MetricArg::RetSum, MetricArg::RetMin, MetricArg::RetMax));
 
-    if (args.has(MetricArg::OffsetSum))
-        sink.merge_offset(total(MetricArg::OffsetSum, MetricArg::OffsetMin,
-                                MetricArg::OffsetMax));
-    else if (args.has(MetricArg::Offset))
-        sink.offset(args.get(MetricArg::Offset));
+    if (args.has(MetricArg::OffsetSum)) {
+        constexpr MetricArg SUM = MetricArg::OffsetSum;
+        const MetricArg least =
+            args.has(MetricArg::OffsetMin) ? MetricArg::OffsetMin : SUM;
+        const MetricArg most =
+            args.has(MetricArg::OffsetMax) ? MetricArg::OffsetMax : SUM;
+        if (args.fits_int64(SUM) && args.fits_int64(least) &&
+            args.fits_int64(most))
+            sink.merge_offset(FieldStat::totals<std::int64_t>(
+                calls, args.get_int64(SUM), args.get_int64(least),
+                args.get_int64(most)));
+        else
+            sink.merge_offset(total(SUM, least, most));
+    } else {
+        add_call_offset(args, sink);
+    }
 
     // The record has the start of its interval and no end of a call.
     sink.span(acc.ts(), acc.dur());
 }
 
-/// Applies one event's metric rules to `sink`. A Sink provides add_count(n),
-/// span(ts, len), duration(dur), size(v), offset(v) and merge_duration,
-/// merge_size and merge_offset(FieldStat). add_count counts events with no
-/// duration (a pre-aggregated count or a record without dur).
+/// Applies the metric rules of one event, whose args are `args`, to `sink`. A
+/// Sink provides add_count(n), span(ts, len), duration(dur), size(v), offset(v)
+/// for an int64 and a uint64, and merge_duration, merge_size and
+/// merge_offset(FieldStat). add_count counts events with no duration (a
+/// pre-aggregated count or a record without dur).
 template <class Acc, class Sink>
-void accumulate_event_metrics(const Acc& acc, const AggregationConfig& cfg,
-                              Sink& sink) {
+void accumulate_event_metrics(const Acc& acc, const MetricArgs& args,
+                              const AggregationConfig& cfg, Sink& sink) {
     using dftracer::utils::dataframe::FieldStat;
-    MetricArgs args;
-    acc.metric_args(args);
     if (acc.is_aggregated()) {
         accumulate_producer_aggregate(acc, args, sink);
     } else if (acc.is_counter()) {
@@ -217,18 +273,15 @@ void accumulate_event_metrics(const Acc& acc, const AggregationConfig& cfg,
         if (off_sum || off_plain || off_min || off_max) {
             FieldStat tmp;
             tmp.n = ev_count;
-            tmp.sum =
-                static_cast<double>(off_sum     ? args.get(MetricArg::OffsetSum)
-                                    : off_plain ? args.get(MetricArg::Offset)
-                                                : 0);
-            tmp.min = static_cast<double>(
-                off_min     ? args.get(MetricArg::OffsetMin)
-                : off_plain ? args.get(MetricArg::Offset)
-                            : static_cast<std::uint64_t>(tmp.sum));
-            tmp.max = static_cast<double>(
-                off_max     ? args.get(MetricArg::OffsetMax)
-                : off_plain ? args.get(MetricArg::Offset)
-                            : static_cast<std::uint64_t>(tmp.sum));
+            tmp.sum = off_sum     ? args.get_double(MetricArg::OffsetSum)
+                      : off_plain ? args.get_double(MetricArg::Offset)
+                                  : 0;
+            tmp.min = off_min     ? args.get_double(MetricArg::OffsetMin)
+                      : off_plain ? args.get_double(MetricArg::Offset)
+                                  : tmp.sum;
+            tmp.max = off_max     ? args.get_double(MetricArg::OffsetMax)
+                      : off_plain ? args.get_double(MetricArg::Offset)
+                                  : tmp.sum;
             sink.merge_offset(tmp);
         }
 
@@ -240,13 +293,8 @@ void accumulate_event_metrics(const Acc& acc, const AggregationConfig& cfg,
             sink.add_count(1);
         sink.span(acc.ts(), acc.dur());
 
-        if (args.has(MetricArg::Ret) &&
-            trace::internal::is_data_transfer_op(acc.cat(), acc.name())) {
-            sink.size(args.get(MetricArg::Ret));
-        }
-        if (args.has(MetricArg::Offset)) {
-            sink.offset(args.get(MetricArg::Offset));
-        }
+        add_call_size(acc, args, sink);
+        add_call_offset(args, sink);
     }
 }
 

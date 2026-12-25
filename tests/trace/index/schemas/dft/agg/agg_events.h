@@ -33,7 +33,7 @@ struct Ev {
     bool has_dur = true;
     dftracer::utils::dstd::String fhash;
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Pair<
-        dftracer::utils::dstd::String, std::uint64_t>>
+        dftracer::utils::dstd::String, std::int64_t>>
         args;
 };
 
@@ -87,7 +87,7 @@ class Acc {
     }
 
    private:
-    const std::uint64_t* find(dftracer::utils::dstd::StringView k) const {
+    const std::int64_t* find(dftracer::utils::dstd::StringView k) const {
         for (const auto& [name, v] : e_.args)
             if (name == k) return &v;
         return nullptr;

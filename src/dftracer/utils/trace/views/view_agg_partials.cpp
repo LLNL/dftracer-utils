@@ -633,7 +633,8 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
     return dstd::Optional<Prepared>(std::move(p));
 }
 
-// A path record's int field is signed where dftracer's is unsigned.
+// A path record's int field is signed where dftracer's is unsigned. A field
+// with no value has the domain of the column that a scan gives.
 dataframe::FieldStat field_stat(
     dstd::StringView field,
     const trace::index::schemas::dft::agg::AggPartial& p,
@@ -661,6 +662,9 @@ dataframe::FieldStat field_stat(
     if (domain == dataframe::FieldStatDomain::I64 &&
         fs.domain == dataframe::FieldStatDomain::U64)
         fs.domain = dataframe::FieldStatDomain::I64;
+    if (fs.n == 0)
+        fs.domain =
+            field == "offset" ? dataframe::FieldStatDomain::I64 : domain;
     return fs;
 }
 

@@ -198,7 +198,7 @@ dstd::Map<dstd::String, std::uint64_t> agg_digests(
 // The aggregation namespaces of write_agg_trace as the build wrote them while
 // its fold kept every slot for the whole file.
 constexpr NamespaceDigest RECORDED_AGG[] = {
-    {"dftu.idx.agg.config", 6962298495252650491ULL},
+    {"dftu.idx.agg.config", 12465796069882946797ULL},
     {"dftu.idx.agg.time_bounds", 13655437671180143488ULL},
     {"dftu.idx.dftracer.agg", 12086002679408780766ULL},
 };

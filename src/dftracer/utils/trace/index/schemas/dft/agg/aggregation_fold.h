@@ -26,6 +26,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -74,8 +75,7 @@ inline std::atomic<std::uint64_t> g_agg_merged_keys{0};
 #endif
 
 /// The aggregation core's Accessor over an owned FoldEvent. hhash and fhash
-/// come from the POD's dedicated fields, not from `args`. The metric arg values
-/// clamp like ArgsValueProxy::get<uint64>.
+/// come from the POD's dedicated fields, not from `args`.
 class PodAccessor {
    public:
     PodAccessor(const trace::views::detail::FoldEvent& ev,
@@ -135,7 +135,7 @@ class PodAccessor {
         for (const auto& [kid, val] : ev_.args) {
             for (std::size_t i = 0; i < METRIC_ARG_COUNT; ++i) {
                 if (metric_ids_.ids[i] != kid) continue;
-                m.add(static_cast<MetricArg>(i), as_uint(val));
+                add_number(m, static_cast<MetricArg>(i), val);
                 break;
             }
         }
@@ -147,12 +147,18 @@ class PodAccessor {
 
     using ArgValue = trace::views::detail::FoldEvent::ArgValue;
 
-    static std::uint64_t as_uint(const ArgValue& v) {
-        if (const auto* d = std::get_if<double>(&v)) return clamp_uint(*d);
+    /// A text is no number, so it is not added.
+    static void add_number(MetricArgs& m, MetricArg a, const ArgValue& v) {
         if (const auto* i = std::get_if<std::int64_t>(&v))
-            return *i < 0 ? 0 : static_cast<std::uint64_t>(*i);
-        if (const auto* u = std::get_if<std::uint64_t>(&v)) return *u;
-        return 0;
+            m.add(a, *i);
+        else if (const auto* u = std::get_if<std::uint64_t>(&v))
+            m.add(a, *u);
+        else if (const auto* d = std::get_if<double>(&v)) {
+            if (*d < 0)
+                m.add(a, static_cast<std::int64_t>(std::max(*d, -0x1p63)));
+            else
+                m.add(a, clamp_uint(*d));
+        }
     }
     const ArgValue* find(dstd::StringView key) const {
         if (ev_.args.empty()) return nullptr;
@@ -454,8 +460,10 @@ class AggregationFold : public trace::views::detail::UnitlessFold {
     void add_to_partial(const trace::views::detail::FoldEvent& ev,
                         const PodAccessor& acc);
     void add_to_file_partial(const trace::views::detail::FoldEvent& ev,
-                             const PodAccessor& acc, PartialKind kind);
-    void fold_into_slot(Slot& slot, const PodAccessor& acc);
+                             const PodAccessor& acc, const MetricArgs& args,
+                             PartialKind kind);
+    void fold_into_slot(Slot& slot, const PodAccessor& acc,
+                        const MetricArgs& args);
     using SlotMap =
         dftracer::utils::dstd::HashMap<SlotKey, std::uint32_t, SlotKeyHash>;
     /// The index of a slot for `key` in `slots`, an emptied one when there is
