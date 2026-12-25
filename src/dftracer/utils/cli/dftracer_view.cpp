@@ -5,11 +5,13 @@
 #include <dftracer/utils/comm/codec.h>
 #include <dftracer/utils/comm/group.h>
 #include <dftracer/utils/common/config.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -36,6 +38,7 @@
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_definition.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -787,7 +790,6 @@ struct ViewRun {
     FileSink* sink = nullptr;
     ExportStats stats;
     bool verify_failed = false;
-    bool index_merge_failed = false;
 
     explicit ViewRun(const ViewArgParse* c);
 
@@ -801,10 +803,16 @@ struct ViewRun {
     dstd::Optional<int> probe_duql();
     // The part of a distributed run a rank does before it gathers: a rank that
     // fails here aborts the group, so no peer waits for it at the gather.
+    // `run_dir` holds the shards of the ranks, empty for ranks that build none.
     coro::CoroTask<dstd::Result<dstd::String>> shard_partial(
-        comm::Group& world);
+        comm::Group& world, dstd::PathView run_dir);
     coro::CoroTask<dstd::Result<dstd::String>> shard_write(comm::Group& world);
     bool distributes(const comm::Group& world) const;
+    // Whether the run may write the index and its mode builds shards on more
+    // ranks.
+    bool merges_shards() const {
+        return (counters || aggregate || fg_mode) && !no_auto_index;
+    }
     coro::CoroTask<dstd::Result<void>> run_distributed_aggregate(
         comm::Group& world);
     coro::CoroTask<dstd::Result<void>> run_distributed_write(
@@ -940,21 +948,41 @@ dstd::Optional<int> ViewRun::probe_duql() {
     return dstd::nullopt;
 }
 
+// Ends the part that only rank 0 does: every rank returns how it ended there,
+// so the exit code of each one tells of a failed merge.
+static coro::CoroTask<dstd::Result<void>> share_outcome(
+    comm::Group& world, dstd::Result<void> own) {
+    // Never empty for a failure, also when the error has no text.
+    dstd::String failure;
+    if (!own) failure = dstd::fmt<"rank 0 failed: {}">(own.error().message());
+    auto sharing =
+        world.broadcast_object(0, std::move(failure), comm::StringCodec{});
+    auto shared = co_await sharing;
+    if (!own) co_return own.error();
+    if (!shared) co_return shared.error();
+    if (!(*shared)->empty())
+        co_return common::make_error(common::ErrorCode::Io, **shared);
+    co_return dstd::Result<void>{};
+}
+
 coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_partial(
-    comm::Group& world) {
+    comm::Group& world, dstd::PathView run_dir) {
     auto shard = shard_files(files, world.rank(), world.size());
     // Each rank builds its own shard of the root, on node-local scratch when
-    // the destination warrants it, and publishes it as <root>/shards/<rank>.
+    // the destination warrants it, and publishes it as <run_dir>/<rank>.
     // Rank 0 merges the shards once every rank closed its own.
     const dstd::Path idx_root =
         internal::determine_index_path(files.front(), index_dir);
-    const dstd::Path rank_idx = dftracer::utils::trace::index::shard_root(
-        idx_root, static_cast<std::size_t>(world.rank()));
+    const dstd::Path rank_idx =
+        run_dir.empty() ? dftracer::utils::trace::index::shard_root(
+                              idx_root, static_cast<std::size_t>(world.rank()))
+                        : run_dir / dstd::to_string(world.rank());
     if (!no_auto_index) {
         // Build each rank's index with its aggregation tier.
         dftracer::utils::trace::index::build::ResolveAndBuildInput bin;
         bin.files = shard;
         bin.index_dir = rank_idx;
+        bin.in_shard_run = !run_dir.empty();
         bin.checkpoint_size = checkpoint_size;
         bin.require_checkpoints = true;
         auto built = co_await dftracer::utils::trace::index::build::
@@ -985,12 +1013,42 @@ coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_partial(
 // partial, the partials are gathered, and rank 0 merges and emits.
 coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
     comm::Group& world) {
-    auto made = co_await shard_partial(world);
+    // Held while a rank needs the shards, so no other call removes them.
+    dstd::File run_lock;
+    dstd::Path run_dir;
+    if (!no_auto_index) {
+        dstd::String made_dir;
+        if (world.rank() == 0) {
+            auto started = start_shard_run(
+                internal::determine_index_path(files.front(), index_dir));
+            if (!started) {
+                world.abort(started.error());
+                co_return started.error();
+            }
+            made_dir = dstd::String(started->dir.str());
+            run_lock = std::move(started->lock);
+        }
+        auto sharing =
+            world.broadcast_object(0, std::move(made_dir), comm::StringCodec{});
+        auto shared = co_await sharing;
+        if (!shared) co_return shared.error();
+        run_dir = dstd::Path(**shared);
+        if (world.rank() != 0) {
+            auto held = hold_shard_run(run_dir);
+            if (!held) {
+                world.abort(held.error());
+                co_return held.error();
+            }
+            run_lock = std::move(*held);
+        }
+    }
+    auto made = co_await shard_partial(world, run_dir);
     if (!made) {
         world.abort(made.error());
         co_return made.error();
     }
     dstd::String partial = std::move(*made);
+    if (world.rank() != 0) run_lock.close().discard();
     const dstd::Path idx_root =
         internal::determine_index_path(files.front(), index_dir);
     auto gather =
@@ -998,31 +1056,32 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
     auto gathered = co_await gather;
     if (!gathered) co_return gathered.error();
     const auto& partials = *gathered;
-    if (world.rank() == 0) {
+    const auto finish = [&]() -> coro::CoroTask<dstd::Result<void>> {
+        dstd::Result<void> indexed;
         // Every rank closed its shard before the gather, so the set is
-        // complete: merge the shards into the root's own store, after a set
-        // that an earlier run left, so a later query reads one index. A failed
-        // merge keeps the
-        // manifest and the shards, so a later call retries it without a
-        // rebuild.
+        // complete. A failed merge keeps the manifest and the shards, so a
+        // later call retries it without a rebuild.
         if (!no_auto_index) {
             dstd::Vector<dstd::Path> shard_dirs;
             for (std::uint32_t r = 0; r < world.size(); ++r) {
-                dstd::Path d = dftracer::utils::trace::index::shard_root(
-                    idx_root, static_cast<std::size_t>(r));
+                dstd::Path d = run_dir / dstd::to_string(r);
                 auto shard_exists = dstd::fs::exists(
                     dftracer::utils::trace::index::store_dir(d));
                 if (!shard_exists.has_value()) co_return shard_exists.error();
                 if (*shard_exists) shard_dirs.push_back(std::move(d));
             }
-            if (!shard_dirs.empty()) {
-                auto consolidated = consolidate_shard_set(idx_root, shard_dirs);
-                if (!consolidated) {
-                    index_merge_failed = true;
-                    DFTRACER_UTILS_LOG_ERROR("shards not merged into {}: {}",
-                                             idx_root,
-                                             consolidated.error().c_str());
-                }
+            auto consolidated = consolidate_shard_set(idx_root, shard_dirs);
+            if (!consolidated) {
+                indexed = common::make_error<"shards not merged into {}: {}">(
+                    common::ErrorCode::Io, idx_root.str(),
+                    consolidated.error().message());
+            }
+            // The other ranks closed theirs before the gather.
+            run_lock.close().discard();
+            auto ended = discard_shard_run(idx_root, run_dir, true);
+            if (!ended) {
+                DFTRACER_UTILS_LOG_WARN("cannot remove {}: {}", run_dir.str(),
+                                        ended.error().format());
             }
         }
 
@@ -1047,8 +1106,11 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
             print_table(out_target, table);
             stats.events_matched = table.num_rows();
         }
-    }
-    co_return dstd::Result<void>{};
+        co_return indexed;
+    };
+    dstd::Result<void> merged;
+    if (world.rank() == 0) merged = co_await finish();
+    co_return co_await share_outcome(world, std::move(merged));
 }
 
 coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_write(
@@ -1094,15 +1156,15 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_write(
     auto gather = world.all_gather_object(rank_out, comm::StringCodec{});
     auto gathered = co_await gather;
     if (!gathered) co_return gathered.error();
-    if (world.rank() == 0) {
+    const auto finish = [&]() -> coro::CoroTask<dstd::Result<void>> {
         dstd::Vector<dstd::Path> rank_outs;
         rank_outs.reserve(gathered->size());
         for (const auto& out : *gathered) rank_outs.emplace_back(*out);
         const auto merge_rc = co_await fileio::parallel::merge_shards(
             final_output, std::move(rank_outs));
         if (merge_rc != 0) {
-            DFTRACER_UTILS_LOG_ERROR("merge_shards failed for {}",
-                                     final_output);
+            co_return common::make_error<"merge_shards failed for {}">(
+                common::ErrorCode::Io, final_output.str());
         } else if (!no_index) {
             auto refreshing =
                 dftracer::utils::trace::index::build::ensure_index_fresh(
@@ -1110,8 +1172,11 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_write(
             auto fresh = co_await refreshing;
             if (!fresh) co_return fresh.error();
         }
-    }
-    co_return dstd::Result<void>{};
+        co_return dstd::Result<void>{};
+    };
+    dstd::Result<void> merged;
+    if (world.rank() == 0) merged = co_await finish();
+    co_return co_await share_outcome(world, std::move(merged));
 }
 
 // Shard set: merge the query across the immutable shards read-only, no
@@ -1284,13 +1349,48 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run() {
     if (!shard_set_root.empty()) {
         co_return co_await run_shard_set();
     }
+    // One rank finishes the merge that an earlier run left, as rank 0 of more
+    // ranks does after its gather.
+    if (merges_shards()) {
+        const dstd::Path idx_root =
+            internal::determine_index_path(files.front(), index_dir);
+        const auto unfinished = has_unfinished_run(idx_root);
+        if (!unfinished.has_value()) co_return unfinished.error();
+        if (*unfinished) {
+            auto finished = consolidate_shard_set(idx_root, {});
+            if (!finished) co_return finished.error();
+        }
+    }
     co_return co_await run_local();
 }
 
-// `entered` turns true when the run starts, which is where the ranks begin to
-// call collectives.
+// Gives every rank the shard set that rank 0 found. Another call may end a set
+// between the looks of two ranks, and it decides which collectives they call.
+static coro::CoroTask<bool> share_shard_set(comm::Group world, ViewRun& run) {
+    if (world.size() < 2 || !(run.counters || run.aggregate || run.fg_mode))
+        co_return true;
+    auto sharing = world.broadcast_object(
+        0, dstd::String(run.shard_set_root.str()), comm::StringCodec{});
+    auto shared = co_await sharing;
+    if (!shared) {
+        fatal(shared.error());
+        co_return false;
+    }
+    run.shard_set_root = dstd::Path(**shared);
+    co_return true;
+}
+
+// How far a rank came, which says who waits for it when it ends.
+enum class ViewStage : std::uint8_t {
+    // The ranks did not agree on the mode of the run yet.
+    Alone,
+    Agreed,
+    // A rank that fails in the run aborts the group itself.
+    Running,
+};
+
 static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
-                                         bool& entered) {
+                                         ViewStage& stage) {
     const dstd::PathView save_recipe = cli->save_recipe;
 
     if (!resolve_view_definition(*cli, run.view)) co_return 1;
@@ -1364,6 +1464,18 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
         run.shard_set_root = resolve_shard_set_root(directory);
     if (run.shard_set_root.empty() && !run.index_dir.empty())
         run.shard_set_root = resolve_shard_set_root(run.index_dir);
+    // The set of a run that ended before its merge holds only some files.
+    if (!run.shard_set_root.empty() && run.merges_shards()) {
+        const auto unfinished = has_unfinished_run(run.shard_set_root);
+        if (!unfinished.has_value()) {
+            fatal(unfinished.error());
+            co_return 1;
+        }
+        if (*unfinished) run.shard_set_root = {};
+    }
+    const bool shared = co_await share_shard_set(cli->comm_args.world(), run);
+    if (!shared) co_return 1;
+    stage = ViewStage::Agreed;
 
     if (!run.shard_set_root.empty() && !run.aggregate && !run.counters) {
         DFTRACER_UTILS_LOG_ERROR(
@@ -1430,7 +1542,7 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
     FileSink sink(run.out_target);
     run.sink = &sink;
 
-    entered = true;
+    stage = ViewStage::Running;
     auto ran = cli::run_on_pool(
         "DFTracer View", cli->runtime_args,
         [&run](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
@@ -1443,21 +1555,20 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
 
     print_summary(run.view, run.files.size(), run.stats);
 
-    co_return (run.verify_failed || run.index_merge_failed) ? 1 : 0;
+    co_return run.verify_failed ? 1 : 0;
 }
 
 // A rank that ends before the run, on input that only it found wrong, aborts
-// the group, so its peers do not wait for it at the gather.
+// the group, so its peers do not wait for it. Before the ranks agreed on the
+// mode, the one that this rank sees says nothing about its peers.
 static coro::CoroTask<int> run_view(const ViewArgParse* cli) {
     ViewRun run(cli);
-    bool entered = false;
-    const int code = co_await run_view_body(cli, run, entered);
-    comm::Group world = cli->comm_args.world();
-    if (code != 0 && !entered && run.distributes(world)) {
-        world.abort(dstd::Error::from_format<
-                    "dftracer_view ended before the distributed run">(
-            dstd::Condition::Internal));
-    }
+    ViewStage stage = ViewStage::Alone;
+    const int code = co_await run_view_body(cli, run, stage);
+    if (code != 0 && (stage == ViewStage::Alone ||
+                      (stage == ViewStage::Agreed &&
+                       run.distributes(cli->comm_args.world()))))
+        cli->comm_args.abort_run();
     co_return code;
 }
 

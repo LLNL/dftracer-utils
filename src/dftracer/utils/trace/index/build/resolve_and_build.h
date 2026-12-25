@@ -24,6 +24,8 @@ struct ResolveAndBuildInput {
     dstd::Vector<dstd::Path> files;
     dstd::Vector<runtime::fs::FoundFile> entries;
     dstd::Path index_dir;
+    /// See install_store_dir: the index is one shard of a run.
+    bool in_shard_run = false;
 
     std::size_t checkpoint_size =
         common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;

@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/common/versions.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
@@ -388,6 +392,17 @@ trace::index::schemas::dft::agg::tier::TimeBounds time_bounds_of(
     return *bounds;
 }
 
+/// The index-wide aggregation records, the config and the time bounds.
+dstd::Pair<dstd::Optional<dstd::String>, dstd::Optional<dstd::String>> meta_of(
+    dstd::PathView root) {
+    const auto snapshot = index_snapshot(root);
+    using namespace trace::index::schemas::dft::agg;
+    return {dftu_utils_test::ok(
+                trace::index::agg_meta(snapshot, tier::CONFIG_NAME)),
+            dftu_utils_test::ok(
+                trace::index::agg_meta(snapshot, tier::TIME_BOUNDS_NAME))};
+}
+
 constexpr const char* CRASH_ROOT_ENV = "DFTRACER_UTILS_TEST_MERGE_ROOT";
 
 /// What the probes below share with their test.
@@ -399,6 +414,7 @@ struct ProbeState {
     std::atomic<int> writes{0};
     dstd::Map<dstd::String, std::uintmax_t> shards;
     std::atomic<int> changed{0};
+    dstd::File other;
 };
 
 ProbeState& probe_state() {
@@ -812,6 +828,991 @@ TEST_SUITE("ShardedView") {
             dftracer::utils::common::ErrorCode::InvalidArgument);
     }
 
+    TEST_CASE("a merge keeps the traces inside a shard folder") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        const dstd::Path made = make_x_trace(env, "ua", 30, 20);
+        REQUIRE(dstd::fs::create_directories(shard).has_value());
+        const dstd::Path trace = shard / made.view().filename();
+        REQUIRE(dstd::fs::rename(made, trace).has_value());
+        // One more in a folder with the name of a part of the index.
+        const dstd::Path deeper =
+            trace::index::views_dir(shard) / "traces" / "job.pfw.gz";
+        REQUIRE(
+            dstd::fs::create_directories(deeper.view().parent()).has_value());
+        REQUIRE(
+            dstd::fs::copy_file(trace, deeper, dstd::fs::CopyMode::Overwrite)
+                .has_value());
+        const dstd::Vector<dstd::Path> files{trace};
+        build_shard_index(trace, {}, shard);
+        const dstd::Path named[] = {shard};
+        const dstd::Path rollups = trace::index::rollups_dir(shard);
+        REQUIRE(dstd::fs::create_directories(rollups).has_value());
+
+        SUBCASE("merged") {
+            const dstd::Path note = trace::index::store_dir(shard) / "note.txt";
+            REQUIRE(dstd::fs::write_file(note, "mine").has_value());
+            dftu_utils_test::expect_error(
+                views::consolidate_shard_set(root, named),
+                dftracer::utils::common::ErrorCode::Io);
+            CHECK(dstd::fs::exists(note).value());
+            dstd::fs::remove(note).discard();
+            CHECK(dftu_utils_test::ok(
+                      views::consolidate_shard_set(root, named)) == 1);
+            CHECK(indexed_files(root, files).size() == 1);
+        }
+        SUBCASE("discarded") {
+            dftu_utils_test::ok(views::write_shard_set(root, named));
+            dftu_utils_test::ok(views::discard_shard_set(root));
+        }
+        CHECK(dstd::fs::exists(trace).value());
+        CHECK(dstd::fs::exists(deeper).value());
+        CHECK_FALSE(dstd::fs::exists(trace::index::store_dir(shard)).value());
+        CHECK_FALSE(dstd::fs::exists(rollups).value());
+    }
+
+    TEST_CASE("the views folder of a shard that a user named stays") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        const dstd::Path a = make_x_trace(env, "sv", 30, 20);
+        build_shard_index(a, {}, shard);
+        const dstd::Path view = trace::index::view_root(shard, "all-12345678");
+        // The second one is a trace of the user with the name of a part.
+        const dstd::Path kept[] = {
+            trace::index::view_parts_dir(view) / "part-00000.pfw.gz",
+            trace::index::views_dir(shard) / "parts" / "part-000.pfw.gz"};
+        for (const dstd::Path& file : kept) {
+            REQUIRE(
+                dstd::fs::create_directories(file.view().parent()).has_value());
+            REQUIRE(dstd::fs::copy_file(a, file, dstd::fs::CopyMode::Overwrite)
+                        .has_value());
+        }
+        const dstd::Path named[] = {shard};
+        SUBCASE("merged") {
+            CHECK(dftu_utils_test::ok(
+                      views::consolidate_shard_set(root, named)) == 1);
+        }
+        SUBCASE("discarded") {
+            dftu_utils_test::ok(views::write_shard_set(root, named));
+            dftu_utils_test::ok(views::discard_shard_set(root));
+        }
+        for (const dstd::Path& file : kept)
+            CHECK_MESSAGE(dstd::fs::exists(file).value(), file.str());
+        CHECK_FALSE(dstd::fs::exists(trace::index::store_dir(shard)).value());
+        CHECK_FALSE(
+            dstd::fs::exists(trace::index::shard_manifest_path(root)).value());
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a file that comes during the cleanup of a shard stays") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(make_x_trace(env, "fc", 30, 20), {}, shard);
+        const dstd::Path named[] = {shard};
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        // An index gives this name to a file of its own.
+        const dstd::Path late =
+            trace::index::views_dir(shard) / "parts" / "manifest";
+        probe_state().file = late;
+        dftracer::utils::store::internal::set_fence_probe(
+            [](dftracer::utils::store::internal::FencePoint point) {
+                using dftracer::utils::store::internal::FencePoint;
+                if (point != FencePoint::AdoptMoved &&
+                    point != FencePoint::RetireMoved)
+                    return;
+                const dstd::Path& file = probe_state().file;
+                dstd::fs::create_directories(file.view().parent()).discard();
+                dstd::fs::write_file(file, "mine").discard();
+            });
+        SUBCASE("merged") {
+            CHECK(views::consolidate_shard_set(root).has_value());
+        }
+        SUBCASE("discarded") {
+            CHECK(views::discard_shard_set(root).has_value());
+        }
+        dftracer::utils::store::internal::set_fence_probe(nullptr);
+        CHECK(dstd::fs::exists(late).value());
+        CHECK_FALSE(dstd::fs::exists(trace::index::store_dir(shard)).value());
+    }
+#endif
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a file that takes the name of a folder of shards stays") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path run = trace::index::shards_dir(root) / "run-old";
+        const dstd::Path named[] = {run / "0"};
+        build_shard_index(make_x_trace(env, "tn", 30, 20), {}, named[0]);
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        probe_state().file = dftu_utils_test::ok(dstd::fs::canonical(run));
+        dftracer::utils::store::internal::set_fence_probe(
+            [](dftracer::utils::store::internal::FencePoint point) {
+                if (point !=
+                    dftracer::utils::store::internal::FencePoint::RetireMoved)
+                    return;
+                const dstd::Path& taken = probe_state().file;
+                const dstd::Path aside = taken.view().parent() / "aside";
+                dstd::fs::rename(taken, aside).discard();
+                dstd::fs::write_file(taken, "mine").discard();
+            });
+        const auto discarded = views::discard_shard_set(root);
+        dftracer::utils::store::internal::set_fence_probe(nullptr);
+        CHECK(discarded.has_value());
+        CHECK(dstd::fs::exists(run.view().parent() / "aside").value());
+        CHECK(dftu_utils_test::ok(dstd::fs::read_file(run)) == "mine");
+    }
+#endif
+
+    TEST_CASE("a run goes with all that is in it") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path a = make_x_trace(env, "rk", 30, 20);
+        auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        const dstd::Path shard = run.dir / "0";
+        build_shard_index(a, {}, shard);
+        REQUIRE(dstd::fs::rename(a, shard / "job.pfw.gz").has_value());
+        REQUIRE(run.lock.close().has_value());
+        SUBCASE("ended by its call") {
+            dftu_utils_test::ok(views::discard_shard_run(root, run.dir));
+        }
+        SUBCASE("left by its call") {
+            CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) ==
+                  0);
+        }
+        CHECK(shards_are_gone(root));
+    }
+
+    TEST_CASE("the end of a call leaves a run that a task still holds") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        auto task = dftu_utils_test::ok(views::hold_shard_run(run.dir));
+        REQUIRE(run.lock.close().has_value());
+        dftu_utils_test::ok(views::discard_shard_run(root, run.dir, true));
+        CHECK(dstd::fs::exists(run.dir / ".lock").value());
+        REQUIRE(task.close().has_value());
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) == 0);
+        CHECK(shards_are_gone(root));
+    }
+
+    // A path that leads to itself fails the lookup, and says nothing about
+    // the shards that the manifest names.
+    TEST_CASE("a manifest that cannot be looked up keeps every run") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        const dstd::Path manifest = trace::index::shard_manifest_path(root);
+        REQUIRE(::symlink("shards.json", manifest.c_str()) == 0);
+        REQUIRE(run.lock.close().has_value());
+
+        using dftracer::utils::common::ErrorCode;
+        dftu_utils_test::expect_error(views::consolidate_shard_set(root),
+                                      ErrorCode::Io);
+        dftu_utils_test::expect_error(views::consolidate_shard_set(root, {}),
+                                      ErrorCode::Io);
+        dftu_utils_test::expect_error(views::discard_shard_set(root),
+                                      ErrorCode::Io);
+        CHECK_FALSE(views::discard_shard_run(root, run.dir, true).has_value());
+        CHECK_FALSE(views::has_unfinished_run(root).has_value());
+        CHECK(dstd::fs::exists(run.dir).value());
+
+        REQUIRE(::unlink(manifest.c_str()) == 0);
+        dftu_utils_test::ok(views::discard_shard_run(root, run.dir));
+        CHECK(shards_are_gone(root));
+    }
+
+    TEST_CASE("a discard drops a manifest that cannot be parsed") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(make_x_trace(env, "dp", 30, 20), {}, shard);
+        const dstd::Path manifest = trace::index::shard_manifest_path(root);
+        REQUIRE(dstd::fs::write_file(manifest, "{").has_value());
+        dftu_utils_test::ok(views::discard_shard_set(root));
+        CHECK_FALSE(dstd::fs::exists(manifest).value());
+        CHECK(dstd::fs::exists(trace::index::store_dir(shard)).value());
+    }
+
+    TEST_CASE("a new set does not replace a merge that did not end") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path a = make_x_trace(env, "ua", 30, 20);
+        const dstd::Path b = make_x_trace(env, "ub", 10, 40);
+        auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        const dstd::Path open[] = {run.dir / "0"};
+        const dstd::Path other[] = {trace::index::shard_root(root, 0)};
+        build_shard_index(a, {}, open[0]);
+        build_shard_index(b, {}, other[0]);
+        dftu_utils_test::ok(views::write_shard_set(root, open));
+        REQUIRE(run.lock.close().has_value());
+
+        dftu_utils_test::expect_error(
+            views::write_shard_set(root, other),
+            dftracer::utils::common::ErrorCode::InvalidArgument);
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root)) == 1);
+        CHECK(indexed_files(root, dstd::Vector<dstd::Path>{a}).size() == 1);
+        // A set with no run in it is replaced as before.
+        dftu_utils_test::ok(views::write_shard_set(root, other));
+        dftu_utils_test::ok(views::write_shard_set(root, other));
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root)) == 1);
+        CHECK(shards_are_gone(root));
+    }
+
+    TEST_CASE("a run on another file system than the index is refused") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        REQUIRE(dstd::fs::create_directories(root).has_value());
+        const dstd::Path shards = trace::index::shards_dir(root);
+        REQUIRE(::symlink("/dev", shards.c_str()) == 0);
+        const auto refused = views::start_shard_run(root);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().is(dstd::Condition::InvalidArgument));
+        CHECK(dstd::StringView(refused.error().message()).find("file system") !=
+              dstd::StringView::npos);
+    }
+
+    TEST_CASE("a discard of a run takes only a run folder") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shards = trace::index::shards_dir(root);
+        for (const dstd::Path& other : {shards / "0", shards / "run-1" / "0"}) {
+            REQUIRE(dstd::fs::create_directories(other).has_value());
+            dftu_utils_test::expect_error(
+                views::discard_shard_run(root, other),
+                dftracer::utils::common::ErrorCode::InvalidArgument);
+            CHECK(dstd::fs::exists(other).value());
+        }
+    }
+
+    TEST_CASE("two roots with one scratch folder keep the runs of each other") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path scratch = env.dir() / "scratch";
+        REQUIRE(dstd::fs::create_directories(scratch).has_value());
+        const dstd::Path one = env.dir() / "one" / ".dftindex";
+        const dstd::Path two = env.dir() / "two" / ".dftindex";
+        for (const dstd::Path& root : {one, two}) {
+            REQUIRE(dstd::fs::create_directories(root).has_value());
+            const dstd::Path link = trace::index::shards_dir(root);
+            REQUIRE(::symlink(scratch.c_str(), link.c_str()) == 0);
+        }
+        const dstd::Path a = make_x_trace(env, "tr", 30, 20);
+        auto pending = dftu_utils_test::ok(views::start_shard_run(one));
+        auto dead = dftu_utils_test::ok(views::start_shard_run(one));
+        build_shard_index(a, {}, pending.dir / "0");
+        const dstd::Path named[] = {pending.dir / "0"};
+        dftu_utils_test::ok(views::write_shard_set(one, named));
+        for (views::ShardRun* ended : {&pending, &dead})
+            REQUIRE(ended->lock.close().has_value());
+
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(two, {})) == 0);
+        CHECK(dstd::fs::exists(pending.dir).value());
+        CHECK(dstd::fs::exists(dead.dir).value());
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(one, {})) == 1);
+        CHECK(indexed_files(one, dstd::Vector<dstd::Path>{a}).size() == 1);
+        CHECK_FALSE(dstd::fs::exists(pending.dir).value());
+        CHECK_FALSE(dstd::fs::exists(dead.dir).value());
+    }
+
+    TEST_CASE("a cleanup leaves a folder that only looks like one of a run") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shards = trace::index::shards_dir(root);
+        const dstd::Path a = make_x_trace(env, "ll", 30, 20);
+        const dstd::Path target = env.dir() / "scratch";
+        REQUIRE(dstd::fs::create_directories(root).has_value());
+        REQUIRE(dstd::fs::create_directories(target).has_value());
+        bool is_shared = false;
+        SUBCASE("in a folder of the root") {}
+        SUBCASE("in a folder that other roots may share") {
+            is_shared = true;
+            REQUIRE(::symlink(target.c_str(), shards.c_str()) == 0);
+        }
+        const dstd::Path real = dftu_utils_test::ok(dstd::fs::canonical(root));
+        const dstd::String staged =
+            dstd::fmt<"new-{:016x}-a">(dstd::hash::xxh3_64(real.str()));
+        dstd::Vector<dstd::Path> kept{
+            shards / ".run-notes",
+            shards / ".run-notes.removed.old",
+            shards / ".run-notes.staged.AbC123",
+            shards / dstd::fmt<"X.{}">(staged),
+            shards / dstd::fmt<"X.{}.removed.AbC123">(staged),
+            shards / dstd::fmt<"..{}.removed.abc">(staged)};
+        dstd::Vector<dstd::Path> gone{
+            shards / dstd::fmt<"..{}.removed.AbC123">(staged),
+            shards / dstd::fmt<"..{}.stage.AbC123">(staged)};
+        for (const char* name :
+             {".run-gone.removed.AbC123", ".run-gone.stage.AbC123"})
+            (is_shared ? kept : gone).push_back(shards / name);
+        const auto fill = [&](dstd::Span<const dstd::Path> folders) {
+            for (const dstd::Path& folder : folders) {
+                REQUIRE(dstd::fs::create_directories(folder).has_value());
+                REQUIRE(
+                    dstd::fs::write_file(folder / "a.txt", "mine").has_value());
+            }
+        };
+        // The name of a run with no lock of one.
+        kept.push_back(shards / "run-notes");
+        fill(kept);
+        const auto check = [&](dstd::StringView call) {
+            INFO(call);
+            for (const dstd::Path& folder : kept)
+                CHECK_MESSAGE(dstd::fs::exists(folder / "a.txt").value(),
+                              folder.str());
+            for (const dstd::Path& folder : gone)
+                CHECK_FALSE_MESSAGE(dstd::fs::exists(folder).value(),
+                                    folder.str());
+        };
+
+        fill(gone);
+        auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        check("start");
+        build_shard_index(a, {}, run.dir / "0");
+        REQUIRE(run.lock.close().has_value());
+        const dstd::Path named[] = {run.dir / "0"};
+        fill(gone);
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, named)) ==
+              1);
+        check("merge");
+        CHECK_FALSE(dstd::fs::exists(run.dir).value());
+        run = dftu_utils_test::ok(views::start_shard_run(root));
+        REQUIRE(run.lock.close().has_value());
+        fill(gone);
+        dftu_utils_test::ok(views::discard_shard_run(root, run.dir));
+        check("discard of a run");
+        CHECK_FALSE(dstd::fs::exists(run.dir).value());
+        const dstd::Path other = trace::index::shard_root(root, 0);
+        build_shard_index(a, {}, other);
+        const dstd::Path set[] = {other};
+        dftu_utils_test::ok(views::write_shard_set(root, set));
+        fill(gone);
+        dftu_utils_test::ok(views::discard_shard_set(root));
+        check("discard of a set");
+        CHECK_FALSE(dstd::fs::exists(other).value());
+    }
+
+    TEST_CASE("a sweep leaves what the manifest names and a link to it") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shards = trace::index::shards_dir(root);
+        auto dead = dftu_utils_test::ok(views::start_shard_run(root));
+        REQUIRE(dead.lock.close().has_value());
+        const dstd::Path latest = shards / "run-latest";
+        REQUIRE(::symlink(dead.dir.c_str(), latest.c_str()) == 0);
+        const dstd::Path real = dftu_utils_test::ok(dstd::fs::canonical(root));
+        const dstd::String staged =
+            dstd::fmt<".new-{:016x}-AbC123">(dstd::hash::xxh3_64(real.str()));
+        dstd::Vector<dstd::Path> named{dead.dir / "0"};
+        build_shard_index(make_x_trace(env, "cd", 30, 20), {}, named[0]);
+        for (const dstd::String& name :
+             {staged, dstd::fmt<".{}9.removed.AbC123">(staged),
+              dstd::String(".run-gone.removed.AbC123")}) {
+            named.push_back(shards / name);
+            build_shard_index(make_x_trace(env, "cn", 30, 20), {},
+                              named.back());
+        }
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        const auto next = dftu_utils_test::ok(views::start_shard_run(root));
+        for (const dstd::Path& shard : named)
+            CHECK_MESSAGE(
+                dstd::fs::exists(trace::index::store_dir(shard)).value(),
+                shard.str());
+        CHECK(dstd::fs::lstat(latest).has_value());
+    }
+
+    TEST_CASE("a discard never follows a link that it finds in a run") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path run = trace::index::shards_dir(root) / "run-old";
+        const dstd::Path a = make_x_trace(env, "lk", 30, 20);
+        const dstd::Path elsewhere = env.dir() / "kept" / ".dftindex";
+        const dstd::Path plain = run / "0";
+        build_shard_index(a, {}, elsewhere);
+        build_shard_index(a, {}, plain);
+        for (const dstd::Path& index : {elsewhere, plain})
+            dftu_utils_test::ok(trace::index::close_root(index).get());
+        const auto held = data_files_below(elsewhere);
+        REQUIRE_FALSE(held.empty());
+        dstd::Path link = run / "1";
+        dstd::Path to = elsewhere;
+        const dstd::Path part =
+            trace::index::rollups_dir(env.dir() / "other" / ".dftindex");
+        REQUIRE(dstd::fs::create_directories(part).has_value());
+        SUBCASE("to an index") {}
+        SUBCASE("to an index with no store") {
+            to = dstd::Path(part.view().parent());
+        }
+        SUBCASE("to a store") {
+            REQUIRE(dstd::fs::create_directories(link).has_value());
+            link = trace::index::store_dir(link);
+            to = trace::index::store_dir(elsewhere);
+        }
+        REQUIRE(::symlink(to.c_str(), link.c_str()) == 0);
+
+        dftu_utils_test::ok(views::discard_shard_run(root, run));
+        // The cleanup ran, since it took the shard that is a plain folder.
+        CHECK_FALSE(dstd::fs::exists(plain).value());
+        CHECK(dstd::fs::lstat(link).has_value());
+        CHECK(dstd::fs::exists(part).value());
+        CHECK(data_files_below(elsewhere) == held);
+        CHECK(indexed_files(elsewhere, dstd::Vector<dstd::Path>{a}).size() ==
+              1);
+    }
+
+    TEST_CASE("a discard of a set keeps a store that a link leads to") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        const dstd::Path elsewhere = env.dir() / "kept" / ".dftindex";
+        build_shard_index(make_x_trace(env, "ls", 30, 20), {}, elsewhere);
+        dftu_utils_test::ok(trace::index::close_root(elsewhere).get());
+        const auto held = data_files_below(elsewhere);
+        REQUIRE(dstd::fs::create_directories(shard).has_value());
+        REQUIRE(::symlink(trace::index::store_dir(elsewhere).c_str(),
+                          trace::index::store_dir(shard).c_str()) == 0);
+        const dstd::Path named[] = {shard};
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        dftu_utils_test::ok(views::discard_shard_set(root));
+        CHECK_FALSE(
+            dstd::fs::exists(trace::index::shard_manifest_path(root)).value());
+        CHECK(data_files_below(elsewhere) == held);
+    }
+
+    TEST_CASE("only a shard of a run makes a set unfinished") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shards = trace::index::shards_dir(root);
+        const dstd::Path named[] = {shards / "december" / "0"};
+        build_shard_index(make_x_trace(env, "ol", 30, 20), {}, named[0]);
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        CHECK_FALSE(dftu_utils_test::ok(views::has_unfinished_run(root)));
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        const auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        const dstd::Path open[] = {run.dir / "0"};
+        build_shard_index(make_x_trace(env, "om", 30, 20), {}, open[0]);
+        dftu_utils_test::ok(views::write_shard_set(root, open));
+        CHECK(dftu_utils_test::ok(views::has_unfinished_run(root)));
+
+        // A merge that ended halfway may have named a run with no lock.
+        const dstd::Path other = env.dir() / "other" / ".dftindex";
+        const dstd::Path lockless[] = {trace::index::shards_dir(other) /
+                                       "run-december" / "0"};
+        build_shard_index(make_x_trace(env, "on", 30, 20), {}, lockless[0]);
+        dftu_utils_test::ok(views::write_shard_set(other, lockless));
+        CHECK(dftu_utils_test::ok(views::has_unfinished_run(other)));
+        CHECK_FALSE(views::write_shard_set(other, lockless).has_value());
+    }
+
+    TEST_CASE("a shards folder that cannot be resolved is an error") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        REQUIRE(dstd::fs::create_directories(root).has_value());
+        const dstd::Path shards = trace::index::shards_dir(root);
+        REQUIRE(::symlink("shards", shards.c_str()) == 0);
+        CHECK_FALSE(views::has_unfinished_run(root).has_value());
+        CHECK_FALSE(views::start_shard_run(root).has_value());
+    }
+
+    // Each folder is what a call leaves when it dies at one step.
+    TEST_CASE("the next call removes the half made folders of a run") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const auto live = dftu_utils_test::ok(views::start_shard_run(root));
+        const dstd::Path real = dftu_utils_test::ok(dstd::fs::canonical(root));
+        CHECK(dftu_utils_test::ok(dstd::fs::read_file(live.dir / ".lock")) ==
+              real.str());
+        const dstd::Path shards = trace::index::shards_dir(root);
+        const dstd::Path mine = shards / dstd::fmt<".new-{:016x}-AbC123">(
+                                             dstd::hash::xxh3_64(real.str()));
+        const dstd::Path other = shards / ".new-0123456789abcdef-AbC123";
+        const dstd::Path staged = shards / ".run-gone.stage.AbC123";
+        const dstd::Path removed = shards / ".run-gone.removed.AbC123";
+        for (const dstd::Path& left : {mine, other, staged, removed / "tree"})
+            REQUIRE(dstd::fs::create_directories(left).has_value());
+
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) == 0);
+        for (const dstd::Path& gone : {mine, staged, removed})
+            CHECK_FALSE_MESSAGE(dstd::fs::exists(gone).value(), gone.str());
+        CHECK(dstd::fs::exists(other).value());
+        CHECK(dstd::fs::exists(live.dir).value());
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a dead run stays where another node may not see its lock") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        auto dead = dftu_utils_test::ok(views::start_shard_run(root));
+        REQUIRE(dead.lock.close().has_value());
+        for (const char* hidden :
+             {"mds:/a / lustre rw,localflock 0 0\n",
+              "srv:/a / nfs rw,nolock 0 0", "gpfs / gpfs rw 0 0\n", "\n"}) {
+            dftracer::utils::common::g_mount_table.store(hidden);
+            CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) ==
+                  0);
+            CHECK_MESSAGE(dstd::fs::exists(dead.dir).value(), hidden);
+        }
+        dftracer::utils::common::g_mount_table.store(
+            "mds:/a / lustre rw,flock 0 0\n");
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) == 0);
+        dftracer::utils::common::g_mount_table.store(nullptr);
+        CHECK_FALSE(dstd::fs::exists(dead.dir).value());
+    }
+
+    TEST_CASE("an unseen lock keeps a run unless each writer ended") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        REQUIRE(run.lock.close().has_value());
+        dftracer::utils::common::g_mount_table.store("gpfs / gpfs rw 0 0\n");
+        const auto left = views::discard_shard_run(root, run.dir, false);
+        const bool stays = dstd::fs::exists(run.dir / ".lock").value();
+        const auto ended = views::discard_shard_run(root, run.dir, true);
+        dftracer::utils::common::g_mount_table.store(nullptr);
+        CHECK(left.has_value());
+        CHECK(stays);
+        CHECK(ended.has_value());
+        CHECK(shards_are_gone(root));
+    }
+
+    // NFS keeps the name of an open file, so an open lock keeps the folder.
+    TEST_CASE("a run goes with its lock closed and under another name") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        ProbeState& state = probe_state();
+        state.file = run.dir;
+        state.changed = 0;
+        state.other = dftu_utils_test::ok(dstd::File::open(
+            run.dir / ".lock", {.access = dstd::Access::ReadWrite}));
+        REQUIRE(run.lock.close().has_value());
+        dftracer::utils::store::internal::set_fence_probe(
+            [](dftracer::utils::store::internal::FencePoint point) {
+                if (point !=
+                    dftracer::utils::store::internal::FencePoint::TreeLocked)
+                    return;
+                ProbeState& seen = probe_state();
+                const auto named = dstd::fs::exists(seen.file);
+                const auto free = seen.other.try_lock();
+                if (named.has_value() && !*named && free.has_value() && *free)
+                    ++seen.changed;
+            });
+        const auto gone = views::discard_shard_run(root, run.dir);
+        dftracer::utils::store::internal::set_fence_probe(nullptr);
+        CHECK(gone.has_value());
+        CHECK(state.changed == 1);
+        CHECK(shards_are_gone(root));
+        CHECK(state.other.close().has_value());
+    }
+
+    TEST_CASE("a manifest that cannot be removed fails the merge") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path a = make_x_trace(env, "mr", 30, 20);
+        const dstd::Vector<dstd::Path> files{a};
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const auto shards = build_shards_under(root, files);
+        const dstd::Path manifest = trace::index::shard_manifest_path(root);
+        const auto text = dftu_utils_test::ok(dstd::fs::read_file(manifest));
+        probe_state().file = manifest;
+        dftracer::utils::store::internal::set_fence_probe(
+            [](dftracer::utils::store::internal::FencePoint point) {
+                if (point !=
+                    dftracer::utils::store::internal::FencePoint::AdoptMoved)
+                    return;
+                const dstd::Path& path = probe_state().file;
+                dstd::fs::remove(path).discard();
+                dstd::fs::create_directories(path / "full").discard();
+            });
+        const auto refused = views::consolidate_shard_set(root);
+        dftracer::utils::store::internal::set_fence_probe(nullptr);
+        CHECK_FALSE(refused.has_value());
+        CHECK(dstd::fs::exists(shards[0]).value());
+
+        REQUIRE(dstd::fs::remove_all(manifest).has_value());
+        REQUIRE(dstd::fs::write_file(manifest, text).has_value());
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root)) == 1);
+        CHECK(shards_are_gone(root));
+        CHECK(indexed_files(root, files).size() == 1);
+    }
+#endif
+
+    TEST_CASE("a late merge keeps the longer index of a file") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path a = make_named_trace(env, "lm", "read", 300, 1000);
+        const dstd::Path tail = make_named_trace(env, "lt", "write", 200, 9000);
+        const dstd::Path b = make_named_trace(env, "lb", "open", 100, 1000);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(a, {}, shard);
+        build_shard_index(b, {}, shard);
+        // The root has no copy of this extension, so nothing clashes there.
+        put_plugin_copy(shard, a);
+        const auto added = dftu_utils_test::ok(dstd::fs::read_file(tail));
+        REQUIRE(dstd::fs::append_file(a, added).has_value());
+        build_shard_index(a, {}, root);
+        const std::size_t members = member_count(root, a);
+        const dstd::Path named[] = {shard};
+
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, named)) ==
+              2);
+        CHECK(shards_are_gone(root));
+        const dstd::Vector<dstd::Path> files{a, b};
+        CHECK(indexed_files(root, files).size() == 2);
+        CHECK(member_count(root, a) == members);
+        CHECK_FALSE(holds_plugin_copy(root, a));
+        const dstd::Path single = env.dir() / "single" / ".dftindex";
+        for (const auto& file : files) build_shard_index(file, {}, single);
+        CHECK(rows_of(files, root, by_name_count_sum) ==
+              rows_of(files, single, by_name_count_sum));
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a late merge with another config keeps the config of the root") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path a = make_named_trace(env, "ca", "read", 300, 1000);
+        const dstd::Path tail = make_named_trace(env, "ct", "write", 200, 9000);
+        const dstd::Path b =
+            make_named_trace(env, "cb", "open", 100, 900000000);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        const auto other = windows_of(1000000);
+        std::size_t files = 1;
+        bool clears = false;
+        dstd::Optional<trace::index::schemas::dft::agg::AggregationConfig> own;
+        build_shard_index(a, other, shard);
+        SUBCASE("one shorter and one new file") {
+            build_shard_index(b, other, shard);
+            files = 2;
+            own = windows_of(5000000);
+        }
+        SUBCASE("only a shorter file, of the same config") { own = other; }
+        SUBCASE("only a shorter file, and no config in the root") {}
+        SUBCASE("only a shorter file, and a config that the shard cleared") {
+            clears = true;
+            own = other;
+        }
+        SUBCASE("a new file too, and a config that the shard cleared") {
+            clears = true;
+            build_shard_index(b, other, shard);
+            files = 2;
+            own = other;
+        }
+        if (clears) {
+            using namespace trace::index::schemas::dft::agg;
+            dftu_utils_test::ok(tier::clear(
+                dftu_utils_test::ok(trace::index::Index::open(shard))));
+            dftu_utils_test::ok(trace::index::close_root(shard).get());
+        }
+        const auto added = dftu_utils_test::ok(dstd::fs::read_file(tail));
+        REQUIRE(dstd::fs::append_file(a, added).has_value());
+        const dstd::Path single = env.dir() / "single" / ".dftindex";
+        build_shard_index(a, other, single);
+        if (own) {
+            build_shard_index(a, *own, root);
+        } else {
+            const auto stat = index_snapshot(single).file(a.str())->stat();
+            auto index = dftu_utils_test::ok(trace::index::Index::open(root));
+            auto build = dftu_utils_test::ok(index.build(a.str(), stat));
+            build.finish(trace::index::store::IndexExtension::Members, 0);
+            dftu_utils_test::ok(build.commit().get());
+        }
+        const auto before = meta_of(root);
+        const dstd::Path named[] = {shard};
+
+        probe_state().adopts = 0;
+        dftracer::utils::store::internal::set_fence_probe(
+            [](dftracer::utils::store::internal::FencePoint point) {
+                if (point ==
+                    dftracer::utils::store::internal::FencePoint::AdoptHeld)
+                    ++probe_state().adopts;
+            });
+        const auto merged = views::consolidate_shard_set(root, named);
+        dftracer::utils::store::internal::set_fence_probe(nullptr);
+        CHECK(dftu_utils_test::ok(merged) == files);
+        // The look that finds the clash, and the one round that settles it.
+        CHECK(probe_state().adopts == 2);
+        CHECK(shards_are_gone(root));
+        CHECK(meta_of(root) == before);
+        CHECK(before.first.has_value() == own.has_value());
+        const auto held = dftu_utils_test::ok(index_snapshot(root).files());
+        CHECK(held.size() == files);
+    }
+
+    TEST_CASE("a shard with no file never replaces the config of the root") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        using namespace trace::index::schemas::dft::agg;
+        const dstd::Path a = make_x_trace(env, "ea", 30, 20);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        const auto put_meta = [](dstd::PathView at, std::uint64_t interval_us) {
+            auto index = dftu_utils_test::ok(trace::index::Index::open(at));
+            dftu_utils_test::ok(tier::write_config(
+                index, tier::make_config(windows_of(interval_us))));
+            dftu_utils_test::ok(tier::write_time_bounds(index, {7, 900}));
+        };
+        put_meta(shard, 1000000);
+        dftu_utils_test::ok(trace::index::close_root(shard).get());
+        const auto brought = meta_of(shard);
+        REQUIRE(brought.first.has_value());
+        REQUIRE(brought.second.has_value());
+
+        bool has_file = true;
+        // Nothing is lost when the root has none, so it takes that one.
+        bool takes = false;
+        SUBCASE("another config") {
+            build_shard_index(a, windows_of(5000000), root);
+        }
+        SUBCASE("a config that the shard cleared") {
+            build_shard_index(a, windows_of(5000000), root);
+            dftu_utils_test::ok(tier::clear(
+                dftu_utils_test::ok(trace::index::Index::open(shard))));
+            dftu_utils_test::ok(trace::index::close_root(shard).get());
+        }
+        SUBCASE("the same config") {
+            build_shard_index(a, windows_of(1000000), root);
+        }
+        SUBCASE("no config") {
+            takes = true;
+            const dstd::Path single = env.dir() / "single" / ".dftindex";
+            build_shard_index(a, {}, single);
+            const auto stat = index_snapshot(single).file(a.str())->stat();
+            auto index = dftu_utils_test::ok(trace::index::Index::open(root));
+            auto build = dftu_utils_test::ok(index.build(a.str(), stat));
+            build.finish(trace::index::store::IndexExtension::Members, 0);
+            dftu_utils_test::ok(build.commit().get());
+        }
+        SUBCASE("a root with no file") {
+            has_file = false;
+            takes = true;
+            SUBCASE("and no store") {}
+            SUBCASE("and another config") { put_meta(root, 5000000); }
+        }
+        const auto before = meta_of(root);
+        const dstd::Path named[] = {shard};
+
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, named)) ==
+              0);
+        CHECK(shards_are_gone(root));
+        CHECK(meta_of(root) == (takes ? brought : before));
+        CHECK(dftu_utils_test::ok(index_snapshot(root).files()).size() ==
+              (has_file ? 1 : 0));
+    }
+
+    TEST_CASE("a merge takes no bounds of the config that it replaces") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        using namespace trace::index::schemas::dft::agg;
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(make_x_trace(env, "ra", 30, 20), windows_of(1000000),
+                          root);
+        const dstd::Path b = make_x_trace(env, "rb", 30, 20);
+        const auto put_config = [&](std::uint64_t interval_us) {
+            auto index = dftu_utils_test::ok(trace::index::Index::open(shard));
+            dftu_utils_test::ok(tier::write_config(
+                index, tier::make_config(windows_of(interval_us))));
+        };
+        bool is_same = false;
+        SUBCASE("that the shard dropped") {
+            build_shard_index(b, windows_of(1000000), shard);
+            dftu_utils_test::ok(tier::clear(
+                dftu_utils_test::ok(trace::index::Index::open(shard))));
+            put_config(5000000);
+        }
+        SUBCASE("that the shard never wrote") {
+            const dstd::Path single = env.dir() / "single" / ".dftindex";
+            build_shard_index(b, {}, single);
+            const auto stat = index_snapshot(single).file(b.str())->stat();
+            auto index = dftu_utils_test::ok(trace::index::Index::open(shard));
+            auto build = dftu_utils_test::ok(index.build(b.str(), stat));
+            build.finish(trace::index::store::IndexExtension::Members, 0);
+            dftu_utils_test::ok(build.commit().get());
+            put_config(5000000);
+        }
+        SUBCASE("but keeps those of the same config") {
+            is_same = true;
+            build_shard_index(b, windows_of(1000000), shard);
+            dftu_utils_test::ok(tier::clear(
+                dftu_utils_test::ok(trace::index::Index::open(shard))));
+            put_config(1000000);
+        }
+        dftu_utils_test::ok(trace::index::close_root(shard).get());
+        const auto before = meta_of(root);
+        const auto brought = meta_of(shard);
+        REQUIRE(meta_of(root).second.has_value());
+        REQUIRE_FALSE(brought.second.has_value());
+        const dstd::Path named[] = {shard};
+        dftu_utils_test::ok(views::consolidate_shard_set(root, named));
+        CHECK(meta_of(root) == (is_same ? before : brought));
+    }
+
+    TEST_CASE("a merge never removes a shard that cannot be read") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(make_x_trace(env, "da", 30, 20), {}, root);
+        build_shard_index(make_x_trace(env, "db", 30, 20), {}, shard);
+        dftu_utils_test::ok(trace::index::close_root(shard).get());
+        const auto held = data_files_below(shard);
+        REQUIRE(held.size() == 1);
+        const dstd::Path file(held.begin()->first);
+        const auto size = static_cast<std::size_t>(held.begin()->second);
+        SUBCASE("cut to no byte") {
+            dftu_utils_test::ok(dstd::fs::write_file(file, ""));
+        }
+        SUBCASE("cut in the middle") {
+            const auto bytes = dftu_utils_test::ok(dstd::fs::read_file(file));
+            dftu_utils_test::ok(dstd::fs::write_file(
+                file, dstd::StringView(bytes).substr(0, size / 2)));
+        }
+        SUBCASE("overwritten") {
+            dftu_utils_test::ok(
+                dstd::fs::write_file(file, dstd::String(size, 'x')));
+        }
+        const auto cut = data_files_below(shard);
+        const dstd::Path named[] = {shard};
+        CHECK_FALSE(views::consolidate_shard_set(root, named).has_value());
+        CHECK(data_files_below(shard) == cut);
+    }
+
+    TEST_CASE("a merge never removes a shard that is not closed") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(make_x_trace(env, "oa", 30, 20), {}, root);
+        auto writer = dftu_utils_test::ok(trace::index::Index::open(shard));
+        using namespace trace::index::schemas::dft::agg;
+        dftu_utils_test::ok(
+            tier::write_config(writer, tier::make_config(windows_of(1000000))));
+        const auto held = data_files_below(shard);
+        REQUIRE_FALSE(held.empty());
+        const dstd::Path named[] = {shard};
+        CHECK_FALSE(views::consolidate_shard_set(root, named).has_value());
+        CHECK(data_files_below(shard) == held);
+    }
+
+    TEST_CASE("a merge into another root skips a shard that lost its files") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path a = make_x_trace(env, "sa", 30, 20);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path named[] = {trace::index::shard_root(root, 0)};
+        build_shard_index(a, windows_of(1000000), named[0]);
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        auto shard = dftu_utils_test::ok(trace::index::Index::open(named[0]));
+        dftu_utils_test::ok(shard.remove(a.str()).get());
+        const dstd::Path out = env.dir() / "out";
+        const dstd::Path into = determine_index_path("x", out);
+        build_shard_index(a, windows_of(5000000), into);
+        const auto before = meta_of(into);
+        CHECK(dftu_utils_test::ok(views::merge_shard_set(root, out)) == 0);
+        CHECK(meta_of(into) == before);
+    }
+
+    TEST_CASE("a merge that cannot link a file changes nothing") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path a = make_x_trace(env, "hl", 30, 20);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(a, {}, shard);
+        dftu_utils_test::ok(trace::index::close_root(shard).get());
+        const auto held = data_files_below(shard);
+        const dstd::Path named[] = {shard};
+        dftracer::utils::store::internal::set_data_move_support(4);
+        const auto refused = views::consolidate_shard_set(root, named);
+        dftracer::utils::store::internal::set_data_move_support(0);
+        CHECK_FALSE(refused.has_value());
+        CHECK(data_files_below(shard) == held);
+        CHECK(data_files_below(trace::index::store_dir(root)).empty());
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) == 1);
+        CHECK(shards_are_gone(root));
+    }
+#endif
+
+    TEST_CASE("a shard named twice counts its files once") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path a = make_x_trace(env, "na", 30, 20);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(a, {}, shard);
+        const dstd::Path twice[] = {shard, shard / ".." / "0"};
+        const auto once = ShardedView::from_shard_dirs({shard});
+        const auto both = ShardedView::from_shard_dirs({twice[0], twice[1]});
+        CHECK(canon_rows(dftu_utils_test::ok(
+                  both.aggregate(by_cat_count_sum).get())) ==
+              canon_rows(
+                  dftu_utils_test::ok(once.aggregate(by_cat_count_sum).get())));
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, twice)) ==
+              1);
+    }
+
+    TEST_CASE("the next call removes the run of a dead call only") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path a = make_x_trace(env, "ra", 30, 20);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        auto dead = dftu_utils_test::ok(views::start_shard_run(root));
+        auto live = dftu_utils_test::ok(views::start_shard_run(root));
+        auto pending = dftu_utils_test::ok(views::start_shard_run(root));
+        auto orphan = dftu_utils_test::ok(views::start_shard_run(root));
+        const auto task =
+            dftu_utils_test::ok(views::hold_shard_run(orphan.dir));
+        const dstd::Path no_proof = trace::index::shards_dir(root) / "run-old";
+        REQUIRE(dstd::fs::create_directories(no_proof / "0").has_value());
+        build_shard_index(a, {}, dead.dir / "0");
+        build_shard_index(a, {}, pending.dir / "0");
+        const dstd::Path named[] = {pending.dir / "0"};
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        for (views::ShardRun* ended : {&dead, &pending, &orphan})
+            REQUIRE(ended->lock.close().has_value());
+
+        const auto next = dftu_utils_test::ok(views::start_shard_run(root));
+        CHECK_FALSE(dstd::fs::exists(dead.dir).value());
+        for (const dstd::Path& kept :
+             {live.dir, orphan.dir, no_proof, next.dir, named[0]})
+            CHECK_MESSAGE(dstd::fs::exists(kept).value(), kept.str());
+        dftu_utils_test::expect_error(views::hold_shard_run(dead.dir),
+                                      dftracer::utils::common::ErrorCode::Io);
+
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) == 1);
+        CHECK_FALSE(dstd::fs::exists(pending.dir).value());
+        REQUIRE(live.lock.close().has_value());
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) == 0);
+        CHECK_FALSE(dstd::fs::exists(live.dir).value());
+        CHECK(dstd::fs::exists(orphan.dir).value());
+    }
+
     // A shard that cannot be listed keeps the manifest and the shards, and the
     // next call completes the merge without a rebuild.
     TEST_CASE("a failed merge keeps the shards for a retry") {
@@ -1208,6 +2209,52 @@ TEST_SUITE("ShardedView") {
             });
         views::consolidate_shard_set(dstd::PathView(*root)).discard();
         std::_Exit(1);
+    }
+
+    TEST_CASE("a merge that dies between two data files" * doctest::skip()) {
+        fresh_process::announce();
+        const auto root = common::Env::get(CRASH_ROOT_ENV);
+        REQUIRE(root.has_value());
+        dftracer::utils::store::internal::fail_data_move(2);
+        dftracer::utils::store::internal::set_fence_probe(
+            [](dftracer::utils::store::internal::FencePoint point) {
+                if (point ==
+                    dftracer::utils::store::internal::FencePoint::AdoptMoved)
+                    std::_Exit(0);
+            });
+        views::consolidate_shard_set(dstd::PathView(*root)).discard();
+        std::_Exit(1);
+    }
+
+    TEST_CASE("a merge that died between two data files hides no row") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const auto files = stepped_traces(env, "cm", 1, 0);
+        const dstd::Path root = env.dir() / "root" / ".dftindex";
+        const dstd::Path shard = trace::index::shard_root(root, 0);
+        build_shard_index(files[0], {}, shard);
+        dftu_utils_test::ok(trace::index::close_root(shard).get());
+        put_plugin_copy(shard, files[0]);
+        dftu_utils_test::ok(trace::index::close_root(shard).get());
+        const dstd::Path named[] = {shard};
+        dftu_utils_test::ok(views::write_shard_set(root, named));
+        const auto rows = rows_of(files, shard, by_name_count_sum);
+        const auto held = data_files_below(shard);
+        REQUIRE(held.size() >= 2);
+        trace::index::release_root(shard);
+
+        ::setenv(CRASH_ROOT_ENV, root.c_str(), 1);
+        const auto child =
+            fresh_process::run("a merge that dies between two data files");
+        ::unsetenv(CRASH_ROOT_ENV);
+        REQUIRE(child.ok());
+        CHECK(data_files_below(trace::index::store_dir(root)).size() == 1);
+        CHECK(data_files_below(shard) == held);
+
+        CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root)) == 1);
+        CHECK(shards_are_gone(root));
+        CHECK(rows_of(files, root, by_name_count_sum) == rows);
+        CHECK(holds_plugin_copy(root, files[0]));
     }
 
     TEST_CASE("a new process finishes a merge that died after its copy") {

@@ -97,6 +97,9 @@ coro::CoroTask<dstd::Vector<dstd::Expected<void, dstd::Error>>> publish_groups(
     Store& store, dstd::Span<const PublishGroup> groups);
 
 bool is_conflict(const dstd::Error& error);
+/// The error that is_conflict() accepts, for a PublishGroup::Resolve that
+/// refuses its group.
+dstd::Error conflict_error();
 
 struct ScopeRow {
     dstd::String key;
@@ -112,6 +115,9 @@ struct ScopeCopy {
     bool keeps_keys = false;
     /// Rows to write in place of those of a Ready scope, when not null.
     const dstd::Vector<ScopeRow>* rows = nullptr;
+    /// Writes what `seen` shows of the scope again, so the written store keeps
+    /// its own copy as the newest one.
+    bool keeps_own = false;
 };
 
 /// The scopes that keep the data files of `from` out of the store of `into`:
@@ -192,6 +198,14 @@ dstd::Expected<void, dstd::Error> remove_tree(
 /// The name of the tree whose removal made the container named `name`,
 /// such as "t" for ".t.removed.AbC123", else nothing.
 dstd::Optional<dstd::StringView> removed_tree_name(dstd::StringView name);
+
+/// removed_tree_name(), also for a container that its maker did not claim yet,
+/// such as "t" for ".t.stage.AbC123".
+dstd::Optional<dstd::StringView> container_tree_name(dstd::StringView name);
+
+/// Whether a store makes a file with this name in its directory or in the
+/// container of a removal.
+bool is_store_file(dstd::StringView name);
 
 /// Finishes the removal in the container `container` that remove_tree()
 /// left: it takes the claim of the container first, retires each store root
@@ -384,7 +398,8 @@ void fail_next_retire_rename() noexcept;
 void fail_retire_rename_of(dstd::PathView root);
 /// 1 makes an adopt find no rename that does not replace, so it moves each
 /// data file with a hard link and an unlink, 2 also no hard link, and 3
-/// makes the source read as on another file system. 0 turns it off.
+/// makes the source read as on another file system. 4 fails each hard link of
+/// a move that keeps its source with Condition::Io. 0 turns it off.
 void set_data_move_support(int level) noexcept;
 /// The `nth` rename of a data file by adopt from now fails, from 1. 0 turns
 /// it off.

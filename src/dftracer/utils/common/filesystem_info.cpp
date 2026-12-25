@@ -123,10 +123,28 @@ dstd::StringView next_field(dstd::StringView& line) noexcept {
     return field;
 }
 
-// Appends one MountInfo per `<spec> <mountpoint> <fstype> ...` line of a
-// /proc/mounts style table. A line with fewer than three fields is skipped.
-[[maybe_unused]] void parse_mount_table(dstd::StringView text,
-                                        dstd::Vector<MountInfo>& mounts) {
+bool has_option(dstd::StringView options, dstd::StringView wanted) noexcept {
+    while (!options.empty()) {
+        const std::size_t comma = options.find(',');
+        const dstd::StringView option = options.substr(0, comma);
+        if (option == wanted) return true;
+        if (comma == dstd::StringView::npos) break;
+        options.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
+bool is_below(dstd::StringView path, dstd::StringView mountpoint) noexcept {
+    if (mountpoint == "/") return path.starts_with('/');
+    return path.starts_with(mountpoint) &&
+           (path.size() == mountpoint.size() || path[mountpoint.size()] == '/');
+}
+
+}  // namespace
+
+// A line with fewer than three fields is skipped.
+dstd::Vector<MountInfo> parse_mount_table(dstd::StringView text) {
+    dstd::Vector<MountInfo> mounts;
     while (!text.empty()) {
         const std::size_t newline = text.find('\n');
         dstd::StringView line = text.substr(0, newline);
@@ -135,13 +153,55 @@ dstd::StringView next_field(dstd::StringView& line) noexcept {
         const dstd::StringView spec = next_field(line);
         const dstd::StringView mountpoint = next_field(line);
         const dstd::StringView fstype = next_field(line);
+        const dstd::StringView options = next_field(line);
         if (spec.empty() || mountpoint.empty() || fstype.empty()) continue;
         mounts.push_back({dstd::Path(unescape_mount_field(mountpoint)),
-                          classify_fstype_name(fstype)});
+                          classify_fstype_name(fstype), dstd::String(options)});
     }
+    return mounts;
 }
 
-}  // namespace
+bool has_cluster_flock(dstd::PathView path,
+                       dstd::Span<const MountInfo> mounts) {
+    // The deepest mount holds the path, and a later one covers an earlier one.
+    const MountInfo* held = nullptr;
+    for (const MountInfo& mount : mounts) {
+        const std::size_t depth = mount.mountpoint.str().size();
+        if (is_below(path.str(), mount.mountpoint.str()) &&
+            (!held || depth >= held->mountpoint.str().size()))
+            held = &mount;
+    }
+    if (!held) return false;
+    const dstd::StringView options = held->options;
+    switch (held->kind) {
+        case FilesystemKind::Local:
+        case FilesystemKind::Tmpfs:
+            return true;
+        case FilesystemKind::Lustre:
+            return has_option(options, "flock") &&
+                   !has_option(options, "localflock") &&
+                   !has_option(options, "noflock");
+        case FilesystemKind::Nfs:
+            // Linux shows local_lock=none for a mount that keeps no lock local.
+            return !options.empty() && !has_option(options, "nolock") &&
+                   (has_option(options, "local_lock=none") ||
+                    options.find("local_lock") == dstd::StringView::npos);
+        case FilesystemKind::Gpfs:
+        case FilesystemKind::Beegfs:
+        case FilesystemKind::Unknown:
+            return false;
+    }
+    return false;
+}
+
+bool has_cluster_flock(dstd::PathView path) {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const char* table = g_mount_table.load())
+        return has_cluster_flock(path, parse_mount_table(table));
+#endif
+    const dstd::Vector<MountInfo> mounts = list_mounts();
+    return has_cluster_flock(path, mounts);
+}
 
 FilesystemKind filesystem_kind(dstd::PathView path) noexcept {
     [[maybe_unused]] const dstd::Path target = probe_path(path);
@@ -178,14 +238,15 @@ dstd::Vector<MountInfo> list_mounts() noexcept {
     dstd::Vector<MountInfo> mounts;
 #if defined(__linux__)
     const auto table = dstd::fs::read_file(dstd::PathView("/proc/mounts"));
-    if (table) parse_mount_table(*table, mounts);
+    if (table) mounts = parse_mount_table(*table);
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
     defined(__NetBSD__)
     struct statfs* buf = nullptr;
     const int n = ::getmntinfo(&buf, MNT_NOWAIT);
     for (int i = 0; i < n; ++i)
         mounts.push_back({dstd::Path(buf[i].f_mntonname),
-                          classify_fstype_name(buf[i].f_fstypename)});
+                          classify_fstype_name(buf[i].f_fstypename),
+                          dstd::String()});
 #endif
     return mounts;
 }

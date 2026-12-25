@@ -137,4 +137,10 @@ dstd::Result<void> CommArgs::after_parse() {
     return {};
 }
 
+void CommArgs::abort_run() const {
+    if (world_.size() < 2) return;
+    world().abort(dstd::Error(dstd::Condition::Internal,
+                              "a rank ended before the distributed run"));
+}
+
 }  // namespace dftracer::utils::cli

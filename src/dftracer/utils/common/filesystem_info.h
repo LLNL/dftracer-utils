@@ -2,9 +2,15 @@
 #ifndef DFTRACER_UTILS_COMMON_FILESYSTEM_INFO_H
 #define DFTRACER_UTILS_COMMON_FILESYSTEM_INFO_H
 
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
+#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#if DFTRACER_UTILS_TEST_PROBES
+#include <atomic>
+#endif
 #include <cstddef>
 
 namespace dftracer::utils::common {
@@ -51,12 +57,30 @@ dstd::Path find_mountpoint(dstd::PathView path) noexcept;
 struct MountInfo {
     dstd::Path mountpoint;
     FilesystemKind kind;
+    /// Comma-separated, empty where the OS table has none.
+    dstd::String options;
 };
+
+/// The mounts of a table in the format of /proc/mounts, in its order.
+dstd::Vector<MountInfo> parse_mount_table(dstd::StringView text);
 
 /// Every current mount and its filesystem kind, read from the OS mount table
 /// (Linux /proc/mounts, BSD getmntinfo) without a statfs per entry so a stale
 /// network mount cannot stall. Empty when the table is unavailable.
 dstd::Vector<MountInfo> list_mounts() noexcept;
+
+/// Whether each node that can open the files below the real path `path` sees
+/// their flock locks: the mount is a local one, or a network one whose options
+/// prove it (Lustre with `flock`, NFS that sends its locks to the server).
+/// False for every other mount and without one.
+bool has_cluster_flock(dstd::PathView path, dstd::Span<const MountInfo> mounts);
+/// The same with the mounts of this host.
+bool has_cluster_flock(dstd::PathView path);
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// Replaces the mount table of the OS in has_cluster_flock() when set.
+inline std::atomic<const char*> g_mount_table{nullptr};
+#endif
 
 struct StripeInfo {
     std::size_t size = 0;   ///< bytes per stripe, 0 if unknown/not striped

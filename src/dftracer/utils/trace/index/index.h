@@ -103,6 +103,12 @@ class FileBuild {
     /// changed an extension that this one writes since `base` was taken.
     void keep_older_copies(const Snapshot& base);
 
+    /// For a build that writes the whole file. The commit fails with a
+    /// conflict error, and changes nothing, when the file grew and the index
+    /// holds a longer part of it than this build, unless the caller saw that
+    /// copy: `seen` is the stat the index had, or a default one for no copy.
+    void refuse_shorter(const SourceStat& seen);
+
     /// Drops the file's copy of the extension in the same record as the
     /// commit. An extension the build neither writes nor clears keeps its
     /// copy. Writing and clearing one extension is an error.
@@ -168,8 +174,11 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> close_root(dstd::Path root);
 /// retires the store of `from`. The number of data files moved. Where a file or
 /// a record differs, the copy of `from` wins: a file with other chunks loses
 /// every extension that `from` lacks, but the time bounds of one aggregation
-/// config become the union. `from` is only read, so a later call finishes after
-/// a failure or a crash. A conflict error means that other writers changed the
+/// config become the union. A file of which `into` covers more keeps the copies
+/// of `into`, so a late adopt never makes an index shorter, and the aggregation
+/// config and time bounds of `into` stay with it when the configs differ or no
+/// file of `from` wins. `from` is only read, so a later call finishes after a
+/// failure or a crash. A conflict error means that other writers changed the
 /// same records of `into` in every round. Every writer of `from` must be
 /// closed. A build of another file in `into` may be open. Release both roots
 /// first. Blocking.
@@ -177,9 +186,12 @@ dstd::Expected<std::size_t, dstd::Error> adopt_root(dstd::PathView from,
                                                     dstd::PathView into);
 /// Installs the store directory `src` as `dst` when no store is there. False
 /// when another process installed one first: `src` is gone and the store of
-/// `dst` is that process's. Release both roots first.
+/// `dst` is that process's. The missing parents of `dst` are made, but with
+/// `in_shard_run` only its index root, so a late task of a build that ended
+/// does not make the folder of its run again. Release both roots first.
 dstd::Expected<bool, dstd::Error> install_store_dir(dstd::PathView src,
-                                                    dstd::PathView dst);
+                                                    dstd::PathView dst,
+                                                    bool in_shard_run = false);
 /// Removes the store directory `store` under its lifecycle lock and its
 /// fence, so no change of another process is cut in half. False when it does
 /// not exist. Release the root first.

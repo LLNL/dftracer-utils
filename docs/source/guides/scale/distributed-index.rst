@@ -96,8 +96,11 @@ when ``index_dir`` is empty or ``files`` names no path, and ``ImportError`` when
 The build runs in three steps.
 
 1. Each worker builds its files as a complete index root at
-   ``<index_dir>/shards/run-<id>/<worker>``.
-   The folder ``run-<id>`` belongs to one call.
+   ``<index_dir>/shards/run-<id>/<worker>-<attempt>``.
+   The folder ``run-<id>`` belongs to one call, which holds a lock on it and
+   removes it whole at the end, so keep no file of yours there.
+   ``<index_dir>/shards`` must be on the file system of ``<index_dir>``, also
+   when it is a link, and the call raises before the build when it is not.
    It stages the build on node-local disk when ``<index_dir>`` is a network
    filesystem.
    It falls back to building in place when there is no node-local scratch.
@@ -109,16 +112,49 @@ The build runs in three steps.
    folder of the call.
    A shard replaces what the index held for the same trace file, such as the
    index of an earlier query or an aggregation at another interval.
+   When the trace file grew and the index already covers more of it than the
+   shard, the longer index stays.
    It brings its aggregation config with it.
+   When the index already has a config that also answers the one you ask for,
+   such as one with percentiles, the workers build with that config.
 
 Several calls can build into one ``index_dir`` at once, each for its own files.
-When two calls build the same file, the index keeps the last merge.
+When two calls build the same file, the index keeps the last merge, or the
+longer index when the file grew between them.
+Calls on different nodes need a file system whose locks every node sees, as the
+index store itself does.
+
+When a worker dies, another worker builds its files again.
+When no worker is left, the call waits 60 seconds for a new one, then raises
+``TimeoutError`` and leaves its folder.
+``DFTRACER_UTILS_DASK_WORKER_TIMEOUT`` sets that wait in seconds.
 
 A failed task fails the whole build.
 The call waits for the other tasks, removes its folder and raises, so the next
 call builds those files again.
 An interrupt, such as Ctrl-C, does not wait for the tasks and leaves the folder.
-No later call reads that folder, so delete it once the tasks ended.
+A call that is killed leaves it too.
+The next call on the same ``index_dir`` removes the folder once no task of the
+old call runs.
+It knows that from the lock, so it removes the folder only on a file system
+that shows a lock to every node:
+
+- A local disk.
+- Lustre with the mount option ``flock``, not ``localflock``.
+- NFS without ``nolock``, where ``local_lock`` is ``none`` or not set.
+  The system must list the mount options, as Linux does.
+
+On any other mount the folder of a call with a Dask client always stays, also
+after a build that worked, because a lost worker may still write there.
+A call with no client and an MPI run of ``dftracer_view`` know that each writer
+ended, so they remove their folder on every mount.
+The log names each folder that stays.
+Delete it by hand once no worker of its call runs and
+``<index_dir>/shards.json`` does not name it:
+
+.. code-block:: console
+
+   $ rm -r /shared/index.dftindex/shards/run-AbC123
 
 When the merge itself failed, the manifest and the shards stay.
 The next call finishes that merge before it reads its input files, and it needs
@@ -270,23 +306,41 @@ These functions manage the set:
 - ``write_shard_set(root, shard_dirs)``: catalog an existing set of shard
   directories into a manifest at ``root``. Atomic (write-temp-then-rename), so
   a concurrent reader never sees a torn manifest.
+  It raises when the manifest names the shards of a build whose merge did not
+  end, so finish that merge or discard it first.
 - ``consolidate_shard_set(root)``: merge every shard into ``root``'s own
   store by moving each shard's store data files there, then remove the
-  manifest and the emptied index of each shard. Traces that lie next to a
-  shard's index stay. A shard is the newer build, so
-  it replaces what ``root`` held for the same trace file. A failed merge leaves
-  the manifest and the remaining shards in place and throws, so a later call
-  retries the merge without a rebuild.
+  manifest and the ``store`` of each shard. A failed merge leaves the manifest
+  and the remaining shards in place and throws, so a later call retries the
+  merge without a rebuild.
 - ``consolidate_shard_set(root, shard_dirs)``: finish the merge of a manifest
   that is there, then catalog and merge ``shard_dirs``, all under one lock.
+  A shard named twice counts once.
   With an empty list it only finishes a merge, and returns 0 when there is none.
+  It also removes the folders that dead calls left, where the lock proves it.
 - ``discard_shard_set(root)``: remove the manifest and the shards it names
   without a merge, to give up a set that cannot merge.
+  It leaves in the folder of a shard what a merge leaves there.
 - ``close_index_root(shard)``: close the shard in the process that built it.
   The merge moves only closed files, so call it before another process merges.
 
+A shard is the newer build, so it replaces what ``root`` held for the same trace
+file, unless ``root`` holds the longer index of a file that grew.
+
+The folder of a shard that you made yourself goes only when nothing but empty
+folders and lock files of the index are left in it.
+Everything else stays, and you can delete it by hand:
+
+- Your traces and any other file of yours.
+- The folders ``views``, ``rollups``, ``lookups`` and ``phase_seeds`` with files
+  in them.
+
+The ``store`` folder belongs to the library, so keep no file of yours there.
+A file that is not of a store fails the merge, so move it away first.
+
 The shards of a root live in ``<root>/shards/<n>``, or in
-``<root>/shards/run-<id>/<n>`` for the shards of one ``distributed_index`` call.
+``<root>/shards/run-<id>/<n>`` for the shards of one ``distributed_index`` call
+or of one ``dftracer_view`` run under MPI.
 The manifest is ``<root>/shards.json`` (``shard_root`` and
 ``shard_manifest_path``).
 So the shard set is inside the index root that holds it.
@@ -301,6 +355,8 @@ It adds ``.dftindex`` to the path when the path is not an index root yet, then
 reads ``shards.json``.
 When it finds a shard set, it routes the query through the shard set instead of
 scanning trace files directly.
+The set of a run that ended before its merge is no such set: an aggregate or
+counter query finishes that merge first, unless you pass ``--no-auto-index``.
 A shard set only supports aggregate/counter queries:
 
 .. code-block:: bash

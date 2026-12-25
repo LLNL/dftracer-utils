@@ -53,10 +53,6 @@ dstd::Result<void> write_shard_manifest(dstd::PathView root,
 dstd::Result<dstd::Optional<IndexShardManifest>> read_shard_manifest(
     dstd::PathView root);
 
-/// True when the root holds a `shards.json`: the shards of a build are waiting
-/// to be merged.
-bool has_shard_manifest(dstd::PathView root);
-
 /// Resolve the index root under `target` that holds a manifest, else empty.
 /// Accepts the root itself or the directory its `.dftindex` sits in, so a tool
 /// autodetects a shard set by pointing at the trace directory.

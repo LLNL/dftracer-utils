@@ -136,14 +136,23 @@ dstd::Expected<void, dstd::Error> refuse_shared_names(
 /// call before any move. A move never replaces an entry: it is a rename that
 /// does not replace, else a hard link and an unlink, else it fails. On an
 /// error the files already moved stay moved and `moved`, when set, has
-/// their names, so the caller can move them back.
+/// their names, so the caller can move them back. With `keeps_source` each
+/// file also keeps its name in `from`, where the file system has hard links.
 dstd::Expected<std::size_t, dstd::Error> move_data_files(
     const dstd::Dir& from, dstd::PathView from_shown, const dstd::Dir& to,
     dstd::PathView to_shown, dstd::Span<const dstd::String> names,
-    dstd::Vector<dstd::String>* moved = nullptr);
+    dstd::Vector<dstd::String>* moved = nullptr, bool keeps_source = false);
+
+/// Unlinks from `to` each of `names` that is the same file as in `from`, which
+/// a move with `keeps_source` leaves when its process ends early. The number
+/// of names unlinked.
+dstd::Expected<std::size_t, dstd::Error> drop_shared_links(
+    const dstd::Dir& from, const dstd::Dir& to,
+    dstd::Span<const dstd::String> names);
 
 /// Moves the data files `names` of `to` back into `from` the same way.
-/// Every name is tried; the error names each one that stayed.
+/// A file that kept its name in `from` only leaves `to`. Every name is tried;
+/// the error names each one that stayed.
 dstd::Expected<void, dstd::Error> return_data_files(
     const dstd::Dir& from, dstd::PathView from_shown, const dstd::Dir& to,
     dstd::PathView to_shown, dstd::Span<const dstd::String> names);

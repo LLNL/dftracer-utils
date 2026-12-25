@@ -17,6 +17,7 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/chunk_columns.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -56,8 +57,11 @@ Config make_config(const AggregationConfig& config);
 /// `config.params_hash`.
 AggregationConfig aggregation_config_of(const Config& config);
 
-/// The name of the index-wide record of the time bounds.
+/// The names of the index-wide records.
+inline constexpr dstd::StringView CONFIG_NAME = "config";
 inline constexpr dstd::StringView TIME_BOUNDS_NAME = "time_bounds";
+inline constexpr std::array<dstd::StringView, 2> META_NAMES = {
+    CONFIG_NAME, TIME_BOUNDS_NAME};
 
 struct TimeBounds {
     std::uint64_t min_bucket = 0;
@@ -74,9 +78,13 @@ dstd::Result<AggregationConfig> serving_config(const Snapshot& snapshot,
                                                const AggregationConfig& want);
 /// Whether the index holds a config record, readable or not.
 dstd::Expected<bool, dstd::Error> has_config_record(const Snapshot& snapshot);
-/// Replaces the index-wide config, blocking until it is published. An extra
-/// group key that is empty or holds 0x1F is an error: the record could not
-/// give it back.
+/// The bytes of the index-wide config record. An extra group key that is empty
+/// or holds 0x1F is an error: the record could not give it back.
+dstd::Result<dstd::String> encode_config(const Config& config);
+/// nullopt for bytes that encode_config() did not make.
+dstd::Optional<Config> decode_config(dstd::StringView value);
+/// Replaces the index-wide config, blocking until it is published. Fails as
+/// encode_config() does.
 dstd::Result<void> write_config(const Index& index, const Config& config);
 
 /// nullopt when the index holds no time bounds, or ones in another format.

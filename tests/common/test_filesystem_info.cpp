@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
+#include <task_result.h>
 #include <testing_utilities.h>
 
 #include <cstdlib>
@@ -48,6 +49,44 @@ TEST_CASE("list_mounts reports the root mount") {
     for (const auto& m : mounts)
         if (m.mountpoint.str() == "/") has_root = true;
     CHECK(has_root);
+}
+
+TEST_CASE("only a mount that shares its locks proves a cluster flock") {
+    constexpr dstd::StringView TABLE =
+        "rootfs / rootfs rw 0 0\n"
+        "/dev/sda1 / ext4 rw,relatime 0 0\n"
+        "tmpfs /tmp tmpfs rw 0 0\n"
+        "mds@tcp:/a /p/flock lustre rw,flock,lazystatfs 0 0\n"
+        "mds@tcp:/b /p/local lustre rw,localflock 0 0\n"
+        "mds@tcp:/c /p/none lustre rw,noflock 0 0\n"
+        "mds@tcp:/d /p/bare lustre rw,lazystatfs 0 0\n"
+        "srv:/a /n/shared nfs4 rw,vers=4.2,local_lock=none 0 0\n"
+        "srv:/b /n/nolock nfs rw,nolock,local_lock=none 0 0\n"
+        "srv:/c /n/all nfs rw,vers=3,local_lock=all 0 0\n"
+        "srv:/d /n/flock nfs rw,vers=3,local_lock=flock 0 0\n"
+        "gpfs /g gpfs rw 0 0\n"
+        "host:/x /fuse fuse.sshfs rw 0 0\n"
+        "srv:/e /n/a\\040b nfs rw,nolock 0 0\n"
+        "srv:/f /over nfs rw,nolock 0 0\n"
+        "srv:/g /n/bare nfs\n"
+        "/dev/sdb1 /over xfs rw 0 0\n";
+    const auto mounts = common::parse_mount_table(TABLE);
+    for (const char* shared : {"/", "/home/x", "/tmp/x", "/p/flock/run",
+                               "/p/flocked", "/n/shared/run", "/over/x"}) {
+        CAPTURE(shared);
+        CHECK(common::has_cluster_flock(shared, mounts));
+    }
+    for (const char* hidden :
+         {"/p/local/run", "/p/none/run", "/p/bare/run", "/n/nolock/run",
+          "/n/all/run", "/n/bare/run", "/n/flock", "/g/run", "/fuse/run",
+          "/n/a b/run"}) {
+        CAPTURE(hidden);
+        CHECK_FALSE(common::has_cluster_flock(hidden, mounts));
+    }
+    CHECK_FALSE(common::has_cluster_flock("/home", {}));
+    const dstd::Path here = dftu_utils_test::ok(dstd::fs::canonical("/tmp"));
+    CHECK(common::has_cluster_flock(here) ==
+          common::is_local_filesystem(common::filesystem_kind(here)));
 }
 
 TEST_CASE("find_mountpoint returns a mounted ancestor") {

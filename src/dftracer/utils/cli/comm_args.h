@@ -38,6 +38,8 @@ std::size_t core_share(dstd::Span<const dstd::Vector<std::uint64_t>> masks,
 struct CommArgs : CliSchema {
     void register_on(ArgParser& p) override;
     dstd::Result<void> after_parse() override;
+    /// Aborts the group when it has more than one rank.
+    void abort_run() const override;
 
     /// Every rank of the run; valid once the parse ended.
     comm::Group world() const noexcept { return world_; }

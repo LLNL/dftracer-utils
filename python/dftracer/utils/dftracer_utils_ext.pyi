@@ -1019,13 +1019,25 @@ def build_index_batch(
     bloom_dimensions: list[str] | None = None,
     parallelism: int = 0,
     runtime: RuntimeArg = None,
-    aggregation_config: object | None = None,
+    aggregation_config: PublicAggregationConfig | bytes | None = None,
     progress: Callable[[int, int], None] | None = None,
+    in_shard_run: bool = False,
 ) -> None:
     """Run the indexer pipeline on `files` into the index at `index_dir`,
     which this worker writes directly and numbers its own files in. Its
     aggregation folds are always created; `aggregation_config` customizes
-    them and defaults to the standard config."""
+    them and defaults to the standard config. Bytes are what
+    :func:`_serving_aggregation_config` returned. With `in_shard_run`,
+    `index_dir` is in a folder that :func:`_start_shard_run` made, and a build
+    that ends after the removal of that folder fails."""
+    ...
+
+def _serving_aggregation_config(
+    index_dir: str, aggregation_config: PublicAggregationConfig | bytes | None
+) -> bytes:
+    """The config that a build of the index root with ``aggregation_config``
+    uses, for :func:`build_index_batch`: the one the root was built with when
+    that one serves the request too, such as one with percentiles."""
     ...
 
 def plan_lpt_partition(
@@ -2172,20 +2184,25 @@ def close_index_root(index_dir: str) -> None:
 
 def write_shard_set(index_dir: str, shard_dirs: Sequence[str]) -> None:
     """Catalog ``shard_dirs`` as the shards of the index root, in the root's
-    ``shards.json``. A shard under the root is stored relative to it."""
+    ``shards.json``. A shard under the root is stored relative to it. Raises when
+    the manifest names the shards of a build whose merge did not end."""
     ...
 
 def consolidate_shard_set(index_dir: str, shard_dirs: Sequence[str] | None = None) -> int:
     """Merge the shards the root's ``shards.json`` names into the root's own
-    store by moving their data files, then remove the manifest and the index of
+    store by moving their data files, then remove the manifest and the store of
     each shard. A shard replaces what the root held for the same trace file.
     Each process that built a shard must have closed it with
     :func:`close_index_root`. Returns the number of trace files the shards
     indexed. A failed merge keeps the manifest and the shards for a retry.
 
+    The folder of a shard goes only when nothing but empty folders and lock files
+    of the index are left in it, so a trace or a stored view stays there.
+
     With ``shard_dirs``, finish the merge of a manifest that is there, then
-    catalog and merge these shards, all under one lock. An empty list only
-    finishes a merge, and gives 0 when there is none."""
+    catalog and merge these shards, all under one lock. A shard named twice
+    counts once. An empty list only finishes a merge, and gives 0 when there is
+    none. It also removes the folders of dead builds."""
     ...
 
 def discard_shard_set(index_dir: str) -> None:
@@ -2193,10 +2210,26 @@ def discard_shard_set(index_dir: str) -> None:
     merge, such as the shards of a merge that failed. No set is no error."""
     ...
 
-def discard_shard_run(index_dir: str, run_dir: str) -> None:
+def discard_shard_run(index_dir: str, run_dir: str, writers_ended: bool = False) -> None:
     """Remove ``run_dir``, the folder below the root's ``shards`` folder that
-    holds the shards of one build. It stays when ``shards.json`` names a shard
-    in it, since a later call merges that one. No folder is no error."""
+    holds the shards of one build, with all that is in it. It stays when
+    ``shards.json`` names a shard in it, since a later call merges that one, and
+    when a process holds its lock. It also stays on a file system that may hide a
+    lock from another node, unless ``writers_ended`` says that no process can
+    write there any more. No folder is no error."""
+    ...
+
+def _start_shard_run(index_dir: str) -> tuple[str, int]:
+    """Remove the folders of dead builds below the root's ``shards`` folder and
+    make one for a new build. Returns the folder and the descriptor of its lock.
+    While a process holds the lock, no other build removes the folder. The
+    caller closes the descriptor with ``os.close``."""
+    ...
+
+def _hold_shard_run(run_dir: str) -> int:
+    """Take the lock of a folder that :func:`_start_shard_run` made, for a task
+    that builds a shard in it. Returns the descriptor, which the caller closes
+    with ``os.close``. Raises when the folder is gone."""
     ...
 
 def set_log_level(

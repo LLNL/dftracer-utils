@@ -319,7 +319,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
             trace::index::release_root(staged_final_path);
             auto installed = trace::index::install_store_dir(
                 trace::index::store_dir(build_index_path),
-                trace::index::store_dir(staged_final_path));
+                trace::index::store_dir(staged_final_path), input.in_shard_run);
             if (!installed.has_value()) co_return installed.error();
             if (!*installed) {
                 // Another process installed its store first. Its store is
