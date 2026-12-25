@@ -721,35 +721,49 @@ TEST_CASE("under a cap the windows refuse nothing the copy has room for") {
                         Series::strings(dstd::Span<const dstd::String>(names)));
     const dstd::Vector<AggSpec> specs{{AggOp::First, INT, "s"},
                                       {AggOp::Last, NUM, "k"}};
+    // Two runs take the same memory only on one thread: idle workers keep freed
+    // pages for a while, and how many workers overlap moves the peak. So with
+    // many threads only a room that the windows refuse each time counts.
+    std::size_t threads = 1, pairs = 1;
+    SUBCASE("one thread") {}
+    SUBCASE("many threads") {
+        threads = 8;
+        pairs = 6;
+    }
+    const Threads pool(threads);
     const DataFrame want = dftu_utils_test::ok(group(in, specs));
     std::uint64_t fell_back = 0, finished = 0;
     for (std::size_t room = std::size_t{1} << 30; room >= std::size_t{1} << 26;
          room = room * 5 / 6) {
         CAPTURE(room);
         // A tenth less for the copy, as two runs differ by a few heap pages.
-        const bool copy_fits = [&] {
+        const auto copy_fits = [&] {
             const CapGuard guard(heap_base() + room / 10 * 9);
             const std::uint64_t left = left_memory();
             return group(in, specs).has_value() && left_memory() == left;
-        }();
-        const std::size_t cap = heap_base() + room;
-        const std::uint64_t before = runs();
-        const std::uint64_t falls = agg_window_probe().fallbacks.load();
-        const std::uint64_t left = left_memory();
-        const dstd::Result<DataFrame> got = [&] {
-            const CapGuard guard(cap);
-            const AlwaysWindows windows;
-            return group(in, specs);
-        }();
-        CHECK(runs() > before);
-        if (!got.has_value() || left_memory() != left) {
-            CHECK_FALSE(copy_fits);
+        };
+        for (std::size_t pair = 0; pair < pairs; ++pair) {
+            const bool fits = copy_fits();
+            const std::size_t cap = heap_base() + room;
+            const std::uint64_t before = runs();
+            const std::uint64_t falls = agg_window_probe().fallbacks.load();
+            const std::uint64_t left = left_memory();
+            const dstd::Result<DataFrame> got = [&] {
+                const CapGuard guard(cap);
+                const AlwaysWindows windows;
+                return group(in, specs);
+            }();
+            CHECK(runs() > before);
+            if (got.has_value() && left_memory() == left) {
+                ++finished;
+                check_same(*got, want);
+                fell_back += agg_window_probe().fallbacks.load() - falls;
+                break;
+            }
             if (got) check_same_groups(*got, want);
-            continue;
+            if (!fits) break;
+            CHECK(pair + 1 < pairs);
         }
-        ++finished;
-        check_same(*got, want);
-        fell_back += agg_window_probe().fallbacks.load() - falls;
     }
     MESSAGE("finished " << finished << " fell back " << fell_back);
     CHECK(fell_back > 0);

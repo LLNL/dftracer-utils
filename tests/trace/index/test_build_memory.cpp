@@ -962,6 +962,12 @@ TEST_SUITE("IndexBuildMemory") {
     // list that no meter counts shows too.
     struct LivePeak {
         LivePeak() {
+            // The records of a file hold two buffers while they move to a
+            // bigger one. That is over too fast for the reader to always see.
+            grown = 0;
+            gzip::g_records_grow_probe = [](std::uint64_t bytes) {
+                event_cost::note_max(grown, now() + bytes);
+            };
             reader = dstd::Thread([this] {
                 while (!done.load()) {
                     most = std::max(most, now());
@@ -975,7 +981,8 @@ TEST_SUITE("IndexBuildMemory") {
         std::uint64_t stop() {
             done.store(true);
             reader.join();
-            return most;
+            gzip::g_records_grow_probe = nullptr;
+            return std::max(most, grown.load());
         }
         static std::uint64_t now() {
             std::uint64_t held = 0;
@@ -987,6 +994,7 @@ TEST_SUITE("IndexBuildMemory") {
             }
             return held > store ? held - store : 0;
         }
+        static inline std::atomic<std::uint64_t> grown{0};
         std::uint64_t most = 0;
         std::atomic<bool> done{false};
         dstd::Thread reader;

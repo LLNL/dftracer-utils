@@ -1162,6 +1162,32 @@ TEST_SUITE("index store file") {
         check_empty_index(opened->index());
     }
 
+    // The disk may keep the record of a second commit and lose the first one
+    // and the header that names them.
+    TEST_CASE("a file that lost its first commit does not open as empty") {
+        dftu_utils_test::ScopedTestDir temp("dftu_store_file");
+        dstd::Vector<std::uint8_t> bytes =
+            numbered_commits_bytes(temp.file("first_commits.dfs"), 2);
+        const std::uint64_t second = header_tail_offset(bytes);
+        const std::uint64_t first = commit_record_offset(1);
+        REQUIRE(first < second);
+        const std::size_t tail_at = header_tail_field_offset(bytes);
+        std::fill_n(bytes.begin() + static_cast<std::ptrdiff_t>(tail_at), 16,
+                    std::uint8_t{0});
+        rewrite_header_crc(bytes);
+        const dstd::Path both = temp.file("both_records.dfs");
+        write_file(both, bytes);
+        CHECK(open_file(both)->index().last_sequence == 2);
+
+        std::fill_n(bytes.begin() + static_cast<std::ptrdiff_t>(first),
+                    EXTENT_SIZE, std::uint8_t{0});
+        const dstd::Path mixed = temp.file("second_record.dfs");
+        write_file(mixed, bytes);
+        const auto opened = store::engine::DataFileReader::open(mixed);
+        REQUIRE_FALSE(opened.has_value());
+        CHECK(opened.error().is(dstd::Condition::Parse));
+    }
+
     TEST_CASE("record item counts are bounded by the body size") {
         const std::uint64_t record_offset = store::engine::FILE_HEADER_BYTES;
         const auto decode_with_tracked_peak =
