@@ -2144,15 +2144,14 @@ TEST_SUITE("join spill") {
 
     TEST_CASE("a spilled join keeps the stream order of parts with mixed ids") {
         const JoinSides sides;
-        const auto left = [&] {
+        const auto one = [&] {
             dstd::Vector<DataFrame> parts;
             parts.push_back(sides.left.slice(0, 1));
             parts.push_back(sides.left.slice(1, 20));
-            const LazyFrame one =
-                LazyFrame::scan(dstd::make_shared<PartsWithIds>(
-                    std::move(parts), dstd::Vector<std::int64_t>{100, -1}));
-            return one.concat(one);
+            return LazyFrame::scan(dstd::make_shared<PartsWithIds>(
+                std::move(parts), dstd::Vector<std::int64_t>{100, -1}));
         };
+        const auto left = [&] { return one().concat(one()); };
         const auto same = [&](auto plan) {
             const auto taken = [&](std::uint64_t budget) {
                 const DataFrame out = collected(
@@ -2162,13 +2161,15 @@ TEST_SUITE("join spill") {
             CHECK(taken(SPILLING_BUDGET) ==
                   taken(dftracer::utils::memory::NO_SPILL_BUDGET));
         };
-        const DataFrame ends = collected(
-            left()
-                .with_column("p",
-                             dftracer::utils::dataframe::lit(std::int64_t{1}))
-                .group_by("p", {GroupAgg{Agg::First, "l", "first"},
-                                GroupAgg{Agg::Last, "l", "last"}}));
-        CHECK(texts_of({&ends, 1}) == dstd::Vector<dstd::String>{"1|0|20|"});
+        for (const LazyFrame& rows : {one(), left()}) {
+            const DataFrame ends = collected(
+                rows.with_column(
+                        "p", dftracer::utils::dataframe::lit(std::int64_t{1}))
+                    .group_by("p", {GroupAgg{Agg::First, "l", "first"},
+                                    GroupAgg{Agg::Last, "l", "last"}}));
+            CHECK(texts_of({&ends, 1}) ==
+                  dstd::Vector<dstd::String>{"1|0|20|"});
+        }
         same([](LazyFrame l, LazyFrame r) {
             return l.join(std::move(r), {"k"}, JoinHow::Semi).head(4);
         });

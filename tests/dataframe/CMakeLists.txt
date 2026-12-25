@@ -58,9 +58,9 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_plugin_frame.cpp test_udf_adapter.cpp
                            test_timestamp_histogram.cpp test_tz.cpp
                            test_tz_kernels.cpp)
-# It reads counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
+# They read counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
 if(DFTRACER_UTILS_TEST_PROBES)
-  list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp)
+  list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp test_group_op.cpp)
 endif()
 
 foreach(test_file ${DATAFRAME_TEST_SOURCES})

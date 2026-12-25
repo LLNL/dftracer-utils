@@ -327,11 +327,6 @@ std::size_t range_text(const dftu_series& h, std::int64_t b, std::int64_t len) {
 }
 
 // What making `c` FLAT (or, for a key, kept by reference) allocates, at most.
-// A group's count, first row, chain link and hash slot, and a key cell (a
-// string and its null byte at most) a key.
-constexpr std::size_t GROUP_KEY_BYTES = 56;
-constexpr std::size_t KEY_CELL_BYTES = sizeof(dstd::String) + 1;
-
 std::size_t gather_bytes(const Series& c, bool key) {
     const auto rows = static_cast<std::size_t>(c.length());
     const std::size_t bits = (rows + 7) / 8;

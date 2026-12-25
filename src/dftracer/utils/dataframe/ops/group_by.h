@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+#ifndef DFTRACER_UTILS_DATAFRAME_OPS_GROUP_BY_H
+#define DFTRACER_UTILS_DATAFRAME_OPS_GROUP_BY_H
+
+#include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/exec/op.h>
+#include <dftracer/utils/dataframe/internal/governor.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
+#include <dftracer/utils/dstd/deque.h>
+#include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/pool.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#if DFTRACER_UTILS_TEST_PROBES
+#include <atomic>
+#endif
+
+namespace dftracer::utils::dataframe::ops {
+
+/// What a group-by computes over the columns `columns` of its input.
+struct GroupBySpec {
+    dstd::Vector<dstd::String> columns;
+    dstd::Vector<dstd::String> keys;
+    dstd::Vector<GroupAgg> aggs;
+    /// Aggregates of each column, and each field of the rest column, whose name
+    /// starts with `dyn_prefix`.
+    dstd::Vector<AggDynSpec> dyn;
+    dstd::String dyn_prefix;
+    /// See @ref lazy_internal::make_group_by.
+    lazy_internal::TypedInput typed;
+};
+
+/// The output a state finalizes to, and its flat copy, each at most about the
+/// state's size.
+inline constexpr std::size_t FINALIZE_COPIES = 2;
+
+/// The group-by of a morsel stream. With nothing on disk the groups come in the
+/// order the rows first show them. Past the budget the states are cut by a hash
+/// of the group key into part files, so every write of a key lands in the same
+/// part. Each part is then merged in memory on its own, split again by a salted
+/// hash when its merged state still exceeds the budget, and given as one piece.
+class GroupByOp final : public exec::SinkOp {
+    struct Bound {};
+
+   public:
+    /// `morsel_rows` is the most rows of a morsel of the run. A name that is no
+    /// column is the error of the group-by.
+    static dstd::Result<dstd::UniquePtr<GroupByOp>> bind(
+        GroupBySpec spec, std::uint64_t budget, std::int64_t morsel_rows);
+
+    /// Only bind() makes one.
+    GroupByOp(Bound, GroupBySpec spec, std::uint64_t budget,
+              std::int64_t morsel_rows);
+
+    dstd::StringView name() const override { return "group by"; }
+    std::size_t need(dstd::Span<const Morsel> batch) const override;
+    dstd::Result<void> sink(dstd::Span<const Morsel> batch,
+                            dstd::Span<const std::int64_t> row_base) override;
+    bool over_limit(dstd::Span<const Morsel> in_hand) override;
+    dstd::Result<bool> spill() override;
+    dstd::Result<dstd::Optional<DataFrame>> finish_next() override;
+    /// As @ref finish_next, for a reader of `rows` groups: no part of the disk
+    /// is read once there are as many.
+    dstd::Result<dstd::Optional<DataFrame>> finish_next(std::int64_t rows);
+
+    /// Rows per morsel that keep the state of one morsel within an eighth of
+    /// the spill threshold. It changes as the op sees rows.
+    const std::int64_t& slice_rows() const { return slice_rows_; }
+    std::uint64_t resident_bytes() const { return gov_.reserved(); }
+
+   private:
+    struct Part {
+        dstd::Path path;
+        std::uint64_t bytes;
+        int depth;
+    };
+
+    dstd::Vector<const Series*> pick(const Morsel& m,
+                                     dstd::Span<const int> at) const;
+    dstd::Vector<AggDynInput> dyn_inputs(const Morsel& m,
+                                         DataFrame& rest) const;
+    std::size_t fold_need(const Morsel& m) const;
+    dstd::Result<void> fold(AggState& st, const Morsel& m,
+                            std::int64_t row_base) const;
+    bool folds_in_turn() const;
+    dstd::Result<void> fold_partials(dstd::Span<const Morsel> batch,
+                                     dstd::Span<const std::int64_t> row_base);
+    void merge_partials(dstd::Vector<AggStatePtr>& partials);
+    std::size_t partial_need(std::int64_t rows) const;
+    bool batch_full(dstd::Span<const Morsel> in_hand);
+    bool empty_input(Morsel& out) const;
+    dstd::Result<dstd::Optional<DataFrame>> finish();
+    static void flatten(DataFrame& f);
+    bool admit_finalize(memory::Reservation& room, const AggState& state);
+
+    dstd::Result<void> spill_state(const AggState& state);
+    dstd::Result<void> close_parts();
+    dstd::Result<void> write_split(const AggState& state,
+                                   dstd::Vector<dstd::File>& out,
+                                   dstd::Vector<std::uint64_t>& bytes,
+                                   int salt) const;
+    template <class F>
+    dstd::Result<void> read_batches(dstd::CStringView path, std::uint64_t limit,
+                                    F&& fn) const;
+    AggStatePtr merge_batch(AggStatePtr acc,
+                            dstd::Vector<AggStatePtr>& batch) const;
+    std::uint64_t batch_bytes() const;
+    dstd::Result<void> split_part(const Part& part);
+    dstd::Result<void> split_part_into(const Part& part,
+                                       dstd::Vector<dstd::Path>& paths,
+                                       dstd::Vector<dstd::File>& out);
+    dstd::Result<dstd::Optional<DataFrame>> merge_next();
+    dstd::Result<dstd::Optional<DataFrame>> next_piece(std::int64_t rows);
+    void queue_pieces(std::int64_t rows);
+
+    GroupBySpec in_;
+    std::uint64_t budget_;
+    std::int64_t morsel_rows_;
+    dstd::Vector<int> key_idx_;
+    dstd::Vector<int> value_idx_;
+    dstd::Vector<AggSpec> specs_;
+    // The input columns that feed a dyn aggregate, with their names less the
+    // prefix.
+    dstd::Vector<dstd::Pair<int, dstd::String>> dyn_columns_;
+    bool rest_dyn_ = false;
+    dstd::Vector<std::int32_t> sum_cols_;
+    bool dyn_sums_ = false;
+
+    // A state of the specs that folds no row.
+    AggStatePtr shape_;
+    // The rows folded since the last spill, with their groups in row order;
+    // null when there are none.
+    AggStatePtr base_;
+    std::int64_t rows_held_ = 0;
+    std::size_t base_bytes_ = 0;
+    // Two threads must not feed the specs.
+    bool serial_ = false;
+    // The largest partial of the last batch that made some; 0 until then.
+    std::size_t partial_bytes_ = 0;
+    std::int64_t partial_rows_ = 1;
+    // Of the batch in hand: its bytes, its rows and what its partials are
+    // foreseen to take.
+    std::size_t in_hand_bytes_ = 0;
+    std::int64_t rows_in_hand_ = 0;
+    std::size_t partials_in_hand_ = 0;
+    std::int64_t slice_rows_;
+    // The governor asked for bytes while a batch was read, so spill after it.
+    bool asked_ = false;
+
+    bool any_morsel_ = false;
+    bool finished_ = false;
+    bool spilled_ = false;
+    AggDynLayout layout_;
+    dstd::SharedPtr<spill::Dir> dir_;
+    dstd::Vector<dstd::Path> part_paths_;
+    dstd::Vector<dstd::File> part_out_;
+    dstd::Vector<std::uint64_t> part_bytes_;
+    dstd::Vector<Part> todo_;
+    // What queue_pieces() read, in the order it leaves.
+    dstd::Deque<dstd::Result<DataFrame>> ready_;
+    Governor gov_{"group_by"};
+};
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// What the group-by operators of the process did.
+struct GroupByProbe {
+    std::atomic<std::uint64_t> runs{0};
+    /// Partial states folded, and the most bytes a batch held of them.
+    std::atomic<std::uint64_t> partials{0};
+    std::atomic<std::uint64_t> most_partial_bytes{0};
+    /// States written to disk, and the most that were in flight at once.
+    std::atomic<std::uint64_t> states_written{0};
+    std::atomic<std::uint64_t> writing{0};
+    std::atomic<std::uint64_t> most_writing{0};
+    /// The room the last write asked for all its pieces under a hard cap.
+    std::atomic<std::uint64_t> split_room{0};
+    /// Batches of two or more pieces of a state made at once, and the most
+    /// bytes of pieces and blobs that one made.
+    std::atomic<std::uint64_t> piece_batches{0};
+    std::atomic<std::uint64_t> most_piece_bytes{0};
+};
+GroupByProbe& group_by_probe();
+#endif
+
+}  // namespace dftracer::utils::dataframe::ops
+
+#endif  // DFTRACER_UTILS_DATAFRAME_OPS_GROUP_BY_H

@@ -1125,7 +1125,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     // common row is one load, one compare, no hash. A cache: a miss goes to
     // find_or_add_group and is written back; a chunk that widens a range
     // rebuilds the table empty, and one that widens it past the limit
-    // switches the cache off for good.
+    // switches the cache off until a call with more rows has a limit it fits.
     const std::int64_t* direct = nullptr;
     std::uint64_t span = 0;
     std::uint64_t lo_k[3] = {0, 0, 0}, stride[3] = {1, 1, 1};
@@ -1133,7 +1133,14 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     bool all_fixed = nk >= 1 && nk <= 3;
     for (const PlainKey& kk : k) all_fixed &= !kk.is_str;
     const bool any_float = any_float_key(k);
-    if (all_fixed && !st.direct_refused && end > begin) {
+    constexpr std::uint64_t MOST_SPAN = std::uint64_t{1} << 26;
+    const std::uint64_t limit =
+        std::min(static_cast<std::uint64_t>(
+                     std::max<std::int64_t>(end - begin, st.rows_hint)) *
+                         4 +
+                     1024,
+                 MOST_SPAN);
+    if (all_fixed && st.direct_refused <= limit && end > begin) {
         std::uint64_t lo[3], hi[3];
         bool any = false;
         for (std::size_t j = 0; j < nk; ++j) {
@@ -1186,15 +1193,10 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
             bool fits = true;
             for (std::size_t j = 0; j < nk && fits; ++j) {
                 const std::uint64_t w = hi[j] - lo[j] + 1;
-                fits = w != 0 && total <= (std::uint64_t{1} << 26) / w;
+                fits = w != 0 && total <= MOST_SPAN / w;
                 total *= w;
             }
-            const std::uint64_t limit =
-                static_cast<std::uint64_t>(
-                    std::max<std::int64_t>(end - begin, st.rows_hint)) *
-                    4 +
-                1024;
-            if (fits && total <= limit && total <= (std::uint64_t{1} << 26)) {
+            if (fits && total <= limit) {
                 bool same = !st.direct_groups.empty();
                 for (std::size_t j = 0; j < nk && same; ++j)
                     same = st.direct_lo[j] == lo[j] &&
@@ -1216,7 +1218,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                     s *= st.direct_span[j];
                 }
             } else {
-                st.direct_refused = true;
+                st.direct_refused = fits ? total : AggState::NO_DIRECT;
                 st.direct_groups.clear();
             }
         }
@@ -1918,7 +1920,7 @@ dstd::Result<void> field_clash(const AggState& st, std::size_t fj) {
 // caches in front of them dropped.
 void rekey(AggState& st) {
     st.rebuild_key_buckets(st.ngroups());
-    st.direct_refused = true;
+    st.direct_refused = AggState::NO_DIRECT;
     st.direct_groups.clear();
     st.fast_refused = true;
     st.fast_slots.clear();
@@ -2429,7 +2431,9 @@ bool same_field_form(const AggState& a, const AggState& b, std::size_t fj) {
     return a.field_type[fj] == b.field_type[fj] &&
            a.field_is_str[fj] == b.field_is_str[fj] &&
            json_field(a, fj) == json_field(b, fj) &&
-           a.field_domain[fj] == b.field_domain[fj];
+           a.field_domain[fj] == b.field_domain[fj] &&
+           a.field_time_unit[fj] == b.field_time_unit[fj] &&
+           a.field_timezone[fj] == b.field_timezone[fj];
 }
 
 RawForm raw_form_of(const Series& c) {
@@ -2465,8 +2469,8 @@ RawForm raw_meet(RawForm a, RawForm b) {
     return RawForm::Other;
 }
 
-// Whether every key and field of `a` and `b` has one form, so a widen of the
-// two changes nothing.
+}  // namespace
+
 bool same_forms(const AggState& a, const AggState& b) {
     for (std::size_t k = 0; k < std::min(a.nkeys, b.nkeys); ++k)
         if (seeded_key_differs(a, b, k) ||
@@ -2485,6 +2489,8 @@ bool same_forms(const AggState& a, const AggState& b) {
         if (!same_field_form(a, b, fj)) return false;
     return true;
 }
+
+namespace {
 
 // The texts `vs` of form `from` in form `to` (Float or Json), each as a batch
 // of that form makes it: a float as a set writes it when `set`, else as
@@ -3992,7 +3998,7 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
             if (p) return std::move(p);
         return nullptr;
     }
-    double float_bound = partials[widest]->float_bound;
+    double float_bound = 0.0;
     for (const AggStatePtr& p : partials)
         if (p) float_bound += p->float_bound;
     AggStatePtr base = std::move(partials[widest]);
@@ -4078,13 +4084,20 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
                 base->find_group_of_other(*others[p], j);
         }
     });
-    // The groups the others add, at most: each partial's unmapped groups, so
-    // the per-group arrays grow once and not as each group arrives.
+    // The groups the others add: at most each partial's unmapped groups, and at
+    // least those of one. The per-group arrays grow once and not as each group
+    // arrives, unless they may have the room: a copy of them is then waste.
     std::size_t added = 0;
-    for (const dstd::Vector<std::int64_t>& m : map)
-        added += static_cast<std::size_t>(std::count(m.begin(), m.end(), -1));
-    if (added != 0)
-        base->reserve_groups(static_cast<std::size_t>(base->ngroups()) + added);
+    std::size_t least = 0;
+    for (const dstd::Vector<std::int64_t>& m : map) {
+        const auto fresh =
+            static_cast<std::size_t>(std::count(m.begin(), m.end(), -1));
+        added += fresh;
+        least = std::max(least, fresh);
+    }
+    const auto held = static_cast<std::size_t>(base->ngroups());
+    if (held + least > base->counts.capacity())
+        base->reserve_groups(held + added);
     // One partial at a time, in order, and each is released once merged. The
     // groups of one partial map to distinct groups here, so they merge in
     // parallel, and a group still sees the partials in order.

@@ -68,9 +68,11 @@
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/allocator.h>
+#include <dftracer/utils/memory/attrib.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 
 #include <algorithm>
@@ -190,13 +192,21 @@ class PartHolder {
 // in memory for that column only. At least two parts.
 coro::CoroTask<dstd::Result<DataFrame>> join_parts(
     dstd::Vector<DataFrame> parts) {
-    // Under a hard cap the join is admitted first: each column lists its
-    // parts' chunks and their first rows, 32 bytes a part.
+    // Under a hard cap the join is admitted first: a chunk of each part and
+    // column, with its first row, and two lists of the parts for the column at
+    // hand.
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0 && !parts.empty()) {
+        constexpr std::size_t CHUNK_BYTES =
+            sizeof(dftu_series) + SHARE_BLOCK_BYTES + sizeof(dftu_nested) +
+            sizeof(std::int64_t);
+        constexpr std::size_t LISTED_BYTES =
+            sizeof(Series) + sizeof(dstd::SharedPtr<dftu_series>);
         const std::size_t need = dstd::bits::mul_sat(
-            dstd::bits::mul_sat(parts.size(), parts.front().columns.size()),
-            std::size_t{32});
+            parts.size(),
+            dstd::bits::add_sat(
+                dstd::bits::mul_sat(parts.front().columns.size(), CHUNK_BYTES),
+                LISTED_BYTES));
         room = memory::detail::current_pool().try_reserve(need);
         if (!room)
             co_return dstd::Unexpected(
@@ -214,19 +224,24 @@ coro::CoroTask<dstd::Result<DataFrame>> join_parts(
     out.names = plan.names();
     out.columns.resize(out.names.size());
     dstd::Vector<dstd::Optional<dstd::Error>> failed(out.columns.size());
-    co_await each_column(out.columns.size(),
-                         [&plan, &out, &failed](std::size_t c) {
-                             auto chunks = plan.chunks(c);
-                             if (!chunks) {
-                                 failed[c] = chunks.error();
-                                 return;
-                             }
-                             auto column = chunked_column(std::move(*chunks));
-                             if (column)
-                                 out.columns[c] = std::move(*column);
-                             else
-                                 failed[c] = column.error();
-                         });
+    auto join = [&plan, &out, &failed](std::size_t c) {
+        auto chunks = plan.chunks(c);
+        if (!chunks) {
+            failed[c] = chunks.error();
+            return;
+        }
+        auto column = chunked_column(std::move(*chunks));
+        if (column)
+            out.columns[c] = std::move(*column);
+        else
+            failed[c] = column.error();
+    };
+    // Under a hard cap the columns join in turn: a worker's heap pages are not
+    // in the room asked.
+    if (memory::explicit_hard_cap() != 0)
+        for (std::size_t c = 0; c < out.columns.size(); ++c) join(c);
+    else
+        co_await each_column(out.columns.size(), join);
     for (auto& f : failed)
         if (f) co_return *f;
     co_return out;
@@ -2659,6 +2674,25 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_ordered(
 // The right side's rest column while it passes through a join, apart from
 // the left one's.
 constexpr dstd::StringView RIGHT_REST_COLUMN = "__rest_right";
+
+// Whether `plan` was built and, under a hard cap, has room to start: a run's
+// first blocks ask for no room, and each size of them backs a page of the page
+// heap. The system heap takes their few bytes alone. It opens no source, as
+// some give their rows once.
+dstd::Result<void> ready_to_run(const LazyFrame& plan) {
+    if (auto built = plan.status(); !built) return built;
+    constexpr std::size_t FIRST_PAGES = std::size_t{3} << 20;
+    const std::size_t cap = memory::explicit_hard_cap();
+    if (cap == 0 || memory::detail::active_backend() == memory::Backend::System)
+        return {};
+    // Not stats(), which takes blocks for its counts.
+    const auto live = static_cast<std::size_t>(
+        std::max(memory::detail::attrib_live_total(), std::ptrdiff_t{0}));
+    if (live + FIRST_PAGES <= cap) return {};
+    return dstd::Error::from_format<
+        "lazy: no memory for the {} bytes a plan starts with">(
+        dstd::Condition::OutOfMemory, FIRST_PAGES);
+}
 
 // A stream that gives `error` and ends.
 coro::AsyncGenerator<dstd::Result<DataFrame>> failed_stream(dstd::Error error) {
@@ -8921,16 +8955,30 @@ coro::CoroTask<dstd::Result<LazyFrame>> run_first(
     }
 }
 
-// The frames of `lf` once its waiting ops have run.
-coro::AsyncGenerator<dstd::Result<DataFrame>> stream_run_first(
-    LazyFrame lf, std::int64_t batch_size) {
-    auto running = run_first(std::move(lf), batch_size);
-    auto ran = co_await std::move(running);
-    if (!ran) {
-        co_yield dstd::Result<DataFrame>(ran.error());
+// The frames of `lf`, which opens at the first pull: once there is room to
+// start and its waiting ops have run.
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_when_ready(
+    LazyFrame plan, std::int64_t batch_size) {
+    using detail::PlanAccess;
+    // A parameter would live as long as the generator, and its frame with it.
+    LazyFrame lf = std::move(plan);
+    if (auto ready = ready_to_run(lf); !ready) {
+        co_yield dstd::Result<DataFrame>(ready.error());
         co_return;
     }
-    auto frames = ran->stream(batch_size);
+    if (needs_run_first(lf)) {
+        auto running = run_first(std::move(lf), batch_size);
+        auto ran = co_await std::move(running);
+        if (ran) lf = std::move(*ran);
+        if (auto kept = ran ? lf.status() : ran.error(); !kept) {
+            co_yield dstd::Result<DataFrame>(kept.error());
+            co_return;
+        }
+    }
+    auto frames = stream_plan(
+        optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf)),
+        PlanAccess::memory_budget(lf), batch_size,
+        PlanAccess::run_counters(lf));
     for (;;) {
         auto df = co_await frames.next();
         if (!df) break;
@@ -9024,7 +9072,7 @@ coro::CoroTask<dstd::Result<dstd::String>> analyze_tail(LazyFrame lf);
 
 coro::CoroTask<dstd::Result<dstd::String>> LazyFrame::explain_analyze(
     std::int64_t batch_size) const {
-    if (error_) co_return *error_;
+    if (auto ready = ready_to_run(*this); !ready) co_return ready.error();
     if (needs_run_first(*this)) {
         dstd::Vector<dstd::String> report;
         auto running = run_first(*this, batch_size, &report);
@@ -9058,8 +9106,11 @@ coro::CoroTask<dstd::Result<dstd::String>> LazyFrame::explain_analyze(
 
 coro::AsyncGenerator<dstd::Result<DataFrame>> LazyFrame::stream(
     std::int64_t batch_size) const {
-    if (error_) return failed_stream(*error_);
-    if (needs_run_first(*this)) return stream_run_first(*this, batch_size);
+    if (auto built = status(); !built) return failed_stream(built.error());
+    // Under a hard cap the stream asks for room when it starts, and opening the
+    // plan takes some.
+    if (memory::explicit_hard_cap() != 0 || needs_run_first(*this))
+        return stream_when_ready(*this, batch_size);
     return stream_plan(optimize_parts(source_, ops_), memory_budget_,
                        batch_size, run_counters_);
 }
@@ -9108,12 +9159,13 @@ CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick) {
 }  // namespace
 
 dstd::Result<dstd::UniquePtr<Cursor>> LazyFrame::open_cursor() const {
-    if (error_) return *error_;
+    if (auto built = status(); !built) return built.error();
     if (needs_run_first(*this))
         return invalid_argument<
                    "this plan has an op that runs on the frame its input "
                    "collects to; collect() it first">()
             .error();
+    if (auto ready = ready_to_run(*this); !ready) return ready.error();
     auto opened = open_chain(*this);
     if (!opened) return opened.error();
     return without_rest_column(std::move(*opened));
@@ -9359,7 +9411,7 @@ coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(LazyFrame lf,
                                                              std::int64_t rows,
                                                              RowPick after) {
     using detail::PlanAccess;
-    if (auto status = lf.status(); !status) co_return status.error();
+    if (auto ready = ready_to_run(lf); !ready) co_return ready.error();
     dstd::String text;
     // The rest of a plan whose waiting ops ran is collected whole, as collect
     // does.
@@ -9803,9 +9855,24 @@ coro::CoroTask<dstd::Result<DataFrame>> join_chunks(DataFrame f) {
     co_return f;
 }
 
+namespace {
+
+// collect_owned() once there is room to start.
+coro::CoroTask<dstd::Result<DataFrame>> collect_when_ready(
+    LazyFrame plan, std::uint64_t budget, std::int64_t batch_size) {
+    if (auto ready = ready_to_run(plan); !ready) co_return ready.error();
+    auto collecting = collect_owned(std::move(plan), budget, batch_size);
+    co_return co_await std::move(collecting);
+}
+
+}  // namespace
+
 coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::collect(
     std::int64_t batch_size) const {
-    if (error_) return failed_task<DataFrame>(*error_);
+    if (auto built = status(); !built)
+        return failed_task<DataFrame>(built.error());
+    if (memory::explicit_hard_cap() != 0)
+        return collect_when_ready(*this, memory_budget_, batch_size);
     return collect_owned(*this, memory_budget_, batch_size);
 }
 
@@ -9818,7 +9885,9 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> Source::collect_batch(
 coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
     dstd::Vector<LazyFrame> plans) {
     for (const LazyFrame& lf : plans)
-        if (auto status = lf.status(); !status) co_return status.error();
+        if (auto built = lf.status(); !built) co_return built.error();
+    for (const LazyFrame& lf : plans)
+        if (auto ready = ready_to_run(lf); !ready) co_return ready.error();
     for (LazyFrame& lf : plans) {
         if (!needs_run_first(lf)) continue;
         auto running = run_first(lf, 0);
@@ -9944,7 +10013,7 @@ coro::CoroTask<dstd::Result<AggStatePtr>> LazyFrame::collect_group_state(
     dstd::Vector<dstd::String> keys, dstd::Vector<GroupAgg> aggs,
     dstd::Vector<AggDynSpec> dyn, dstd::String dyn_prefix,
     std::int64_t batch_size) const {
-    if (error_) co_return *error_;
+    if (auto ready = ready_to_run(*this); !ready) co_return ready.error();
     // The plan keeps the input order when the aggregate reads rows by their
     // place, as it would for the same group-by in the plan.
     const dstd::SharedPtr<const LazyOp> grouped = dstd::make_shared<LazyOp>(

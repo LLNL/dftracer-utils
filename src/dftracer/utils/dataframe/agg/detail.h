@@ -127,6 +127,20 @@ void narrow_group_keys(dstd::Span<const TypeId> types, DataFrame& out);
 /// key index are not in it.
 std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs);
 
+/// A group's count, first row, chain link and hash slot, and a key cell (a
+/// string and its null byte at most) a key.
+inline constexpr std::size_t GROUP_KEY_BYTES = 56;
+inline constexpr std::size_t KEY_CELL_BYTES = sizeof(dstd::String) + 1;
+
+/// The part of agg_approx_bytes in the arrays that have cells for each group
+/// and in the tables that find the keys, spare capacity included.
+std::size_t agg_cell_bytes(const AggState& st);
+
+/// The bytes that the texts of `groups`, their keys and their first and last
+/// values, hold outside their cells.
+std::size_t agg_text_bytes(const AggState& st,
+                           dstd::Span<const std::int64_t> groups);
+
 /// The bytes a fresh state of `specs` holds before its first group: the state
 /// itself, its spec and slot arrays and the table of each UDAF spec.
 std::size_t agg_empty_bytes(dstd::Span<const AggSpec> specs);
@@ -269,6 +283,10 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
 /// adds are appended first). Empty partials are skipped; null when there is
 /// none. Each partial is released once merged.
 AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials);
+
+/// Whether every key and field of `a` and `b` has one form, so a widen of the
+/// two changes nothing.
+bool same_forms(const AggState& a, const AggState& b);
 
 /// Default sketch width when AggSpec::param does not set one.
 inline constexpr std::size_t AGG_DISTINCT_DEFAULT_K = 1024;
@@ -654,7 +672,10 @@ class AggState : public dstd::HeapObject {
     bool fast_refused = false;
     std::uint64_t direct_lo[3] = {0, 0, 0};
     std::uint64_t direct_span[3] = {0, 0, 0};
-    bool direct_refused = false;
+    // The span a refused table needed: a call whose limit is below it does not
+    // ask again. NO_DIRECT refuses for good.
+    static constexpr std::uint64_t NO_DIRECT = ~std::uint64_t{0};
+    std::uint64_t direct_refused = 0;
     dstd::Vector<std::uint64_t> counts;  // per group: rows seen
     // The plain loop's accumulator when every reducer is count / sum /
     // mean / min / max: a count and three cells as bits in the field's
@@ -1724,9 +1745,14 @@ class AggState : public dstd::HeapObject {
             v.reserve(n);
     }
     void reserve_groups(std::size_t h) {
+        next_in_bucket.reserve(h);
+        key_buckets.reserve(h);
+        reserve_slots(h, memory::explicit_hard_cap() != 0);
+    }
+    /// The per-group arrays, less those that look a key up.
+    void reserve_slots(std::size_t h, bool all) {
         counts.reserve(h);
         group_first_row.reserve(h);
-        next_in_bucket.reserve(h);
         for (std::size_t k = 0; k < nkeys; ++k) {
             nkey_cols[k].reserve(h);
             if (key_is_bytes[k])
@@ -1734,16 +1760,15 @@ class AggState : public dstd::HeapObject {
             else
                 ikey_cols[k].reserve(h);
         }
-        key_buckets.reserve(h);
         if (light_on)
             light.reserve(h * light_stride);
         else
             fstats.reserve(h * nf);
         // Every array a group grows, so a table sized up front does not
         // double while it fills. A large slot, such as a sketch, is reserved
-        // ahead only under a hard cap, where the table was admitted first: a
-        // probe can foresee many more groups than come.
-        const bool all = memory::explicit_hard_cap() != 0;
+        // ahead only for `all`: under a hard cap, where the table was admitted
+        // first, or for a known count. A probe can foresee many more groups
+        // than come.
         if (has_fl) {
             reserve_ahead(fl_first, h * nf, all);
             reserve_ahead(fl_last, h * nf, all);
