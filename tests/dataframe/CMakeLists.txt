@@ -31,6 +31,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_nested_take_where.cpp test_nested_view.cpp
                            test_groupby_scale.cpp test_group_kept.cpp test_cap_gaps.cpp
                            test_group_by_memory.cpp test_dictionary_few_rows.cpp
+                           test_group_hot_key.cpp
                            test_group_transform_unknown_types.cpp test_group_transform_index.cpp
                            test_float16_transforms.cpp
                            test_float_keys.cpp

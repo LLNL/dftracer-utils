@@ -50,6 +50,8 @@ inline constexpr std::size_t FINALIZE_COPIES = 2;
 /// of the group key into part files, so every write of a key lands in the same
 /// part. Each part is then merged in memory on its own, split again by a salted
 /// hash when its merged state still exceeds the budget, and given as one piece.
+/// A part that no split makes small enough, such as one group with more values
+/// of an exact quantile than the budget, sorts those values on disk.
 class GroupByOp final : public exec::SinkOp {
     struct Bound {};
 
@@ -110,8 +112,11 @@ class GroupByOp final : public exec::SinkOp {
                                    dstd::Vector<dstd::File>& out,
                                    dstd::Vector<std::uint64_t>& bytes,
                                    int salt) const;
+    dstd::Result<void> write_slices(const AggState& state, std::int64_t g,
+                                    std::size_t others, dstd::File& out,
+                                    std::uint64_t& bytes) const;
     template <class F>
-    dstd::Result<void> read_batches(dstd::CStringView path, std::uint64_t limit,
+    dstd::Result<void> read_batches(const Part& part, std::uint64_t limit,
                                     F&& fn) const;
     AggStatePtr merge_batch(AggStatePtr acc,
                             dstd::Vector<AggStatePtr>& batch) const;
@@ -120,6 +125,8 @@ class GroupByOp final : public exec::SinkOp {
     dstd::Result<void> split_part_into(const Part& part,
                                        dstd::Vector<dstd::Path>& paths,
                                        dstd::Vector<dstd::File>& out);
+    dstd::Result<DataFrame> finalize_part(const AggState& merged) const;
+    dstd::Result<DataFrame> merge_sorted(const Part& part);
     dstd::Result<dstd::Optional<DataFrame>> merge_next();
     dstd::Result<dstd::Optional<DataFrame>> next_piece(std::int64_t rows);
     void queue_pieces(std::int64_t rows);
@@ -189,6 +196,17 @@ struct GroupByProbe {
     /// bytes of pieces and blobs that one made.
     std::atomic<std::uint64_t> piece_batches{0};
     std::atomic<std::uint64_t> most_piece_bytes{0};
+    /// Groups written in slices, their slices, and the longest blob read back.
+    std::atomic<std::uint64_t> sliced_groups{0};
+    std::atomic<std::uint64_t> slices{0};
+    std::atomic<std::uint64_t> longest_blob{0};
+    /// Parts whose quantile values were sorted on disk, and the runs of that.
+    std::atomic<std::uint64_t> sorted_parts{0};
+    std::atomic<std::uint64_t> sorted_runs{0};
+    /// The splits a part may take, below 0 for the default, and the bytes of
+    /// the sort, 0 for the default.
+    std::atomic<int> max_depth{-1};
+    std::atomic<std::uint64_t> sort_bytes{0};
 };
 GroupByProbe& group_by_probe();
 #endif

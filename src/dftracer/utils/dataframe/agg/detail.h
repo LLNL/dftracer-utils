@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -117,6 +118,30 @@ AggStatePtr agg_in_first_seen_order(AggStatePtr st);
 /// agg_finalize writes after its keys, for a caller that writes the keys
 /// itself.
 DataFrame agg_finalize_values(const AggState& st);
+
+/// A state of the one group `g` of `st` that holds only the values [begin, end)
+/// that the exact-quantile `slot` keeps, for a group too large to copy whole.
+/// With `rest` it also holds all the group has but its kept values, of any
+/// slot. Pieces that cover the values of every slot, one of them with `rest`,
+/// merge in any order to the content of @ref agg_extract_group.
+AggStatePtr agg_extract_slice(const AggState& st, std::int64_t g,
+                              std::size_t slot, std::size_t begin,
+                              std::size_t end, bool rest);
+
+/// The next kept values of a group, ascending with NaN last, valid until the
+/// next call; empty at the end.
+using SortedValues =
+    dstd::FunctionRef<dstd::Result<dstd::Span<const double>>()>;
+
+/// Writes the quantiles that read the exact-quantile `slot` of `st` for a group
+/// of `count` values, which are not in `st` but come from `next`, read to its
+/// end. `row` has a cell for each spec, and the cells of other specs are left
+/// as they are; no value gives null. The error is that of `next`, or Internal
+/// when it does not give `count` values.
+dstd::Result<void> agg_finalize_sorted(const AggState& st, std::size_t slot,
+                                       std::size_t count, SortedValues next,
+                                       dstd::Span<dstd::Optional<double>> row);
+
 // Give the leading key columns of `out` their input `types` back where the
 // fold keyed a narrow number by its 64-bit form.
 void narrow_group_keys(dstd::Span<const TypeId> types, DataFrame& out);
@@ -2446,6 +2471,7 @@ class AggState : public dstd::HeapObject {
             for (std::size_t slot = 0; slot < n_lst; ++slot) {
                 ListItems& dst = lst[dl + slot];
                 const ListItems& src = other.lst[sl2 + slot];
+                if (src.empty()) continue;
                 dst.insert(dst.end(), src.begin(), src.end());
                 list_bound(dst, lst_kind[slot], lst_k[slot]);
             }

@@ -613,7 +613,8 @@ The quantile of a group is exact.
 bytes each.
 They merge partial states by concatenation, and spill across groups under
 the aggregation memory budget.
-One group's values must fit in memory when the group is finalized.
+When the values of a group do not fit in memory, a lazy group-by under a memory budget or a hard limit sorts them on disk.
+In any other plan one group's values must fit in memory when the group is finalized.
 ``approx_quantile(q)`` is the bounded-memory DDSketch
 estimate.
 A reduction over no rows with no key is one row (``sum`` 0, the rest

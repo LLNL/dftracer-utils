@@ -26,6 +26,8 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using dftu_utils_test::live;
+using dftu_utils_test::PeakSampler;
 
 namespace {
 
