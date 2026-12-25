@@ -813,6 +813,10 @@ void set_exit_check(bool enabled) noexcept {
     if (enabled) register_exit_hook();
 }
 
+bool exit_check_enabled() noexcept {
+    return g_exit_check.load(std::memory_order_relaxed);
+}
+
 void rearm_exit_check() noexcept {
     if (std::atexit([] { ManagerAccess::exit_check(); }) != 0) {
         abort_with("dftracer-utils memory: cannot register exit hook\n");

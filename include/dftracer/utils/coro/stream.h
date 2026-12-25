@@ -309,8 +309,9 @@ AsyncGenerator<U> read_ordered(dstd::SharedPtr<OrderedShared<U, F>> shared,
 }
 
 template <typename T>
-CoroTask<dstd::Optional<T>> next_item(AsyncGenerator<T>& source) {
-    auto value = co_await source.next();
+CoroTask<dstd::Optional<T>> next_item(
+    dstd::SharedPtr<AsyncGenerator<T>> source) {
+    auto value = co_await source->next();
     co_return value;
 }
 
@@ -635,8 +636,10 @@ AsyncGenerator<U> map_ordered(AsyncGenerator<T> source, F fn,
 template <typename T, typename Rep, typename Period>
 AsyncGenerator<dstd::Result<T>> with_item_timeout(
     AsyncGenerator<T> source, std::chrono::duration<Rep, Period> wait) {
+    // Shared with each wait, which can outlive this frame after a stop.
+    auto shared = dstd::make_shared<AsyncGenerator<T>>(std::move(source));
     for (;;) {
-        auto value = co_await with_timeout(detail::next_item<T>(source), wait);
+        auto value = co_await with_timeout(detail::next_item<T>(shared), wait);
         if (!value) {
             co_yield dstd::Result<T>(dstd::Unexpected(value.error()));
             co_return;

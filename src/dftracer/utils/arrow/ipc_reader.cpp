@@ -527,7 +527,9 @@ coro::CoroTask<MorselResult> IpcCursor::next(std::int64_t) {
         auto received = co_await channel_->receive();
         if (!received) {
             done_ = true;
-            co_return MorselResult{};
+            // A file is still read here, so its task was stopped.
+            co_return dstd::Error{dstd::Condition::Cancelled,
+                                  "arrow ipc scan: the read was stopped"};
         }
         if (!received->frame) {
             stop_->store(true, std::memory_order_relaxed);

@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/channel.h>
+#include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -202,14 +203,9 @@ dstd::Result<WriteFeed::File*> WriteFeed::add_file(dstd::Path final_path) {
 
 namespace {
 
-// The stage of one file: steps the driver with what the writer sends, in the
-// order it sent it, until the file is finished or the channel closes. After
-// an error it keeps receiving, so the writer never waits on a stage that
-// stopped, and the budget of the text it drops goes back.
-//
-// The frame owns a StageEnd, which sets `done` when the frame dies, so a stage
-// that never ran (the scope or the executor was shutting down) does not leave
-// a drain or an abandon waiting.
+// Sets `done` when the frame of a stage dies, so a stage that never ran (the
+// scope or the executor was shutting down) does not leave a drain or an
+// abandon waiting.
 struct StageEnd {
     dstd::SharedPtr<WriteFeed::File> file;
     explicit StageEnd(dstd::SharedPtr<WriteFeed::File> f)
@@ -221,8 +217,11 @@ struct StageEnd {
     }
 };
 
-coro::CoroTask<void> run_stage(StageEnd end) {
-    const dstd::SharedPtr<WriteFeed::File>& file = end.file;
+// Steps the driver with what the writer sends, in the order it sent it, until
+// the file is finished or the channel closes. After an error it keeps
+// receiving, so the writer never waits on a stage that stopped, and the budget
+// of the text it drops goes back.
+coro::CoroTask<void> feed_stage(WriteFeed::File* file) {
     auto consumer = file->channel->consumer();
     std::uint64_t undrained = 0;
     bool finished = false;
@@ -276,6 +275,19 @@ coro::CoroTask<void> run_stage(StageEnd end) {
             file->failed.store(true, std::memory_order_release);
         }
     }
+}
+
+// The stage of one file. Its parse and fold tasks read the driver, so they run
+// in a scope of the stage, and `done` is set after the last of them ended.
+coro::CoroTask<void> run_stage(StageEnd end) {
+    const auto feed = [file = end.file.get()](coro::Scope& scope) {
+        file->driver->bind_scope(&scope);
+        return feed_stage(file);
+    };
+    auto feeding = coro::with_scope(feed);
+    co_await std::move(feeding);
+    // Only once: the next stage of the file waits on the same event.
+    const dstd::SharedPtr<WriteFeed::File> file = std::move(end.file);
     file->done.set();
 }
 
@@ -290,7 +302,6 @@ void ensure_stage(WriteFeed::File& file, coro::Scope& scope) {
     file.channel =
         coro::make_unbounded_channel<dstd::UniquePtr<StageMessage>>();
     file.producer.emplace(file.channel->producer());
-    file.driver->bind_scope(&scope);
     scope.spawn(run_stage(StageEnd(file.shared_from_this())));
 }
 

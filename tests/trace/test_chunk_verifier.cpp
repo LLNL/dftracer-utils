@@ -6,6 +6,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <coro/owner_watch.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/hasher.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -93,6 +94,38 @@ static ChunkVerificationUtilityOutput verify(
 }
 
 TEST_SUITE("ChunkVerifier") {
+    TEST_CASE("ChunkVerifier - a stop keeps the verifier until its tasks end") {
+        using Verifier =
+            ChunkVerifierUtility<TestChunk, TestMetadata, TestEvent>;
+        coro_test::OwnerWatch watch;
+        Runtime rt(4);
+        auto body = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+            Verifier verifier(
+                [](dstd::Span<const TestMetadata>) -> std::uint64_t {
+                    return 0;
+                },
+                [&watch](coro::Scope&, const TestChunk& chunk) {
+                    watch.hold();
+                    return chunk.data;
+                },
+                [](dstd::Span<const TestEvent>) -> std::uint64_t { return 0; });
+            coro_test::OwnerWatch::Owner owner(watch);
+            dstd::Vector<TestChunk> chunks;
+            // More chunks than workers, so the stop finds some not started.
+            for (int k = 0; k < 64; ++k)
+                chunks.emplace_back(k, dstd::Vector<int>{k});
+            const ChunkVerificationUtilityInput<TestChunk, TestMetadata> input(
+                std::move(chunks), {});
+            auto verifying = verifier(scope, input);
+            co_await std::move(verifying);
+        };
+        CHECK(dftu_utils_test::ok(
+            rt.block_on(watch.run(coro::with_scope(body)))));
+        rt.shutdown();
+        CHECK(watch.held());
+        CHECK(watch.gone());
+    }
+
     TEST_CASE("ChunkVerifier - Basic Verification") {
         SUBCASE("Verify matching chunks") {
             printf("Starting test: Verify matching chunks\n");

@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -144,32 +145,30 @@ TaskHandle Runtime::submit(coro::CoroTask<void> task, dstd::StringView name) {
     }
 
     if (shutdown_called_.load(std::memory_order_acquire)) {
-        detail::fulfill(
-            *promise, future,
-            dstd::Unexpected<dstd::Error>(dstd::Error{
-                dstd::Condition::Cancelled, "Runtime is shut down"}));
+        detail::fulfill(*promise, future,
+                        dstd::Unexpected<dstd::Error>(detail::refused_error()));
         return TaskHandle{future, -1, std::move(task_name)};
     }
 
     auto wrapper = [](coro::CoroTask<void> t,
-                      dstd::SharedPtr<dstd::Promise<dstd::Result<void>>> p,
-                      dstd::SharedFuture<dstd::Result<void>> f,
+                      detail::TaskPromise<dstd::Result<void>> done,
                       TaskExecutor* exec,
                       dstd::SharedPtr<std::atomic<common::TaskIndex>> task_id)
         -> coro::detail::Coro {
         detail::mark_started(*exec, *task_id);
         auto settled = co_await coro::settle(std::move(t));
         if (auto failure = detail::settle_failure(*exec, *task_id, settled)) {
-            detail::fulfill(*p, f,
+            detail::fulfill(*done.promise, done.future,
                             dstd::Unexpected<dstd::Error>(std::move(*failure)));
             co_return;
         }
         detail::mark_completed(*exec, *task_id);
-        detail::fulfill(*p, f, dstd::Result<void>{});
+        detail::fulfill(*done.promise, done.future, dstd::Result<void>{});
     };
 
     detail::attach_executor(task, executor_.get());
-    auto coro = wrapper(std::move(task), promise, future, executor_.get(), tid);
+    auto coro =
+        wrapper(std::move(task), {promise, future}, executor_.get(), tid);
     common::TaskIndex id =
         executor_->enqueue_tracked(std::move(coro), task_name, tid);
 
@@ -299,34 +298,54 @@ std::size_t Runtime::io_threads() const {
 }
 
 namespace {
-std::mutex g_default_mtx;
+// Never destroyed: a thread that outlives the static destructors still locks
+// it.
+std::mutex& default_mtx() {
+    static dstd::NoDestructor<std::mutex> mtx;
+    return *mtx;
+}
 dstd::SharedPtr<Runtime> g_default_runtime;
+// The process runtime from the start of its stop at exit to its end. Only a
+// task that runs on it sees it.
+dstd::SharedPtr<Runtime> g_stopping_runtime;
+// What a thread gets that goes on after the stop at exit. Never freed, as such
+// a thread can hold the reference of default_runtime().
+dstd::SharedPtr<Runtime>& stopped_runtime() {
+    static dstd::NoDestructor<dstd::SharedPtr<Runtime>> runtime;
+    return *runtime;
+}
 // Set once the process runtime stopped at exit, so a late blocking get() does
-// not make a new one.
-std::atomic<bool> g_default_stopped{false};
+// not make a new one: nothing would stop it. The child of a later fork makes
+// one only where default_runtime() asks for it.
+enum class ProcessExit : std::uint8_t { NotYet, Stopped, StoppedInParent };
+std::atomic<ProcessExit> g_process_exit{ProcessExit::NotYet};
 
 // A fork copies the process runtime without its threads. The child drops the
 // copy unused, never touching its executor, and makes its own on first use.
 DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void lock_default_for_fork() {
-    g_default_mtx.lock();
+    default_mtx().lock();
 }
 DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void unlock_default_after_fork() {
-    g_default_mtx.unlock();
+    default_mtx().unlock();
 }
 DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void drop_inherited_default() {
     // Parked in static storage and never destroyed. Allocates nothing: the
     // heap's own child handlers can still have to run.
-    if (g_default_runtime) {
-        alignas(dstd::SharedPtr<Runtime>) static std::byte
-            inherited[sizeof(dstd::SharedPtr<Runtime>)];
-        std::construct_at(
-            reinterpret_cast<dstd::SharedPtr<Runtime>*>(inherited),
-            std::move(g_default_runtime));
-    }
+    using Held = dstd::SharedPtr<Runtime>;
+    Held* const held[] = {&g_default_runtime, &g_stopping_runtime,
+                          &stopped_runtime()};
+    alignas(Held) static std::byte inherited[std::size(held)][sizeof(Held)];
+    for (std::size_t i = 0; i < std::size(held); ++i)
+        if (*held[i])
+            std::construct_at(reinterpret_cast<Held*>(inherited[i]),
+                              std::move(*held[i]));
+    if (g_process_exit.load(std::memory_order_acquire) == ProcessExit::Stopped)
+        g_process_exit.store(ProcessExit::StoppedInParent,
+                             std::memory_order_release);
     // The child of a worker is no worker: nothing runs the pool it names.
     coro::Executor::set_current(nullptr);
     set_current_worker_context(nullptr);
-    g_default_mtx.unlock();
+    default_mtx().unlock();
 }
 
 // A holder of the runtime lock allocates, so a fork takes that lock before the
@@ -367,20 +386,36 @@ void Runtime::become_process_runtime() {
 void Runtime::stop_at_exit() noexcept {
     dstd::SharedPtr<Runtime> rt;
     {
-        std::lock_guard<std::mutex> lock(g_default_mtx);
+        std::lock_guard<std::mutex> lock(default_mtx());
         rt = std::move(g_default_runtime);
         g_default_runtime = nullptr;
-        g_default_stopped.store(true, std::memory_order_release);
+        g_stopping_runtime = rt;
+        // The exit check counts the runtime, so under the check it is freed.
+        if (!memory::detail::exit_check_enabled()) stopped_runtime() = rt;
+        g_process_exit.store(ProcessExit::Stopped, std::memory_order_release);
     }
     // Shutdown stops the runtime before the memory exit check reads the
-    // counters, which lets the workers free their last frames first. The
-    // static gives up its reference too, so the runtime and the executor it
-    // owns are freed before that check.
+    // counters, which lets the workers free their last frames first.
     if (rt) {
         rt->stop();
-        rt.reset();
+        std::lock_guard<std::mutex> lock(default_mtx());
+        g_stopping_runtime = nullptr;
     }
 }
+
+namespace {
+
+// The runtime a caller under default_mtx() uses, null when it needs a new one.
+// A task of the runtime that stops at exit stays on it: nothing would stop a
+// second one.
+const dstd::SharedPtr<Runtime>& current_default() {
+    if (g_stopping_runtime &&
+        coro::Executor::current() == g_stopping_runtime->executor())
+        return g_stopping_runtime;
+    return g_default_runtime;
+}
+
+}  // namespace
 
 bool elastic_default_enabled() {
     if (auto e = common::Env::get<dstd::StringView>("DFTRACER_UTILS_ELASTIC");
@@ -390,12 +425,26 @@ bool elastic_default_enabled() {
     return true;
 }
 
-dstd::SharedPtr<Runtime> default_runtime_shared() {
-    std::lock_guard<std::mutex> lock(g_default_mtx);
-    if (!g_default_runtime) {
-        g_default_runtime = dstd::make_shared<Runtime>(config_of({}));
-        g_default_runtime->become_process_runtime();
+const dstd::SharedPtr<Runtime>& Runtime::after_exit() {
+    dstd::SharedPtr<Runtime>& stopped = stopped_runtime();
+    if (!stopped) {
+        ExecutorConfig config;
+        config.thread_count = 1;
+        config.io_pool_size = 1;
+        stopped = dstd::make_shared<Runtime>(config);
+        stopped->process_runtime_ = true;
+        stopped->stop();
     }
+    return stopped;
+}
+
+dstd::SharedPtr<Runtime> default_runtime_shared() {
+    std::lock_guard<std::mutex> lock(default_mtx());
+    if (const auto& known = current_default()) return known;
+    if (g_process_exit.load(std::memory_order_acquire) == ProcessExit::Stopped)
+        return Runtime::after_exit();
+    g_default_runtime = dstd::make_shared<Runtime>(config_of({}));
+    g_default_runtime->become_process_runtime();
     return g_default_runtime;
 }
 
@@ -404,7 +453,8 @@ Runtime& default_runtime() { return *default_runtime_shared(); }
 namespace {
 
 dstd::SharedPtr<coro::Executor> process_executor() {
-    if (g_default_stopped.load(std::memory_order_acquire)) return nullptr;
+    if (g_process_exit.load(std::memory_order_acquire) != ProcessExit::NotYet)
+        return nullptr;
     // The first blocking get() may make the runtime; its memory belongs to
     // the process, not to the pool of the task that happened to ask.
     memory::detail::Scope scope{memory::detail::Manager::get().general()};
@@ -420,7 +470,9 @@ dstd::SharedPtr<coro::Executor> process_executor() {
 }  // namespace
 
 Runtime& configure_default_runtime(const RuntimeSettings& settings) {
-    std::lock_guard<std::mutex> lock(g_default_mtx);
+    std::lock_guard<std::mutex> lock(default_mtx());
+    if (g_process_exit.load(std::memory_order_acquire) == ProcessExit::Stopped)
+        return *Runtime::after_exit();
     if (!g_default_runtime) {
         g_default_runtime = dstd::make_shared<Runtime>(config_of(settings));
         g_default_runtime->become_process_runtime();
@@ -431,14 +483,14 @@ Runtime& configure_default_runtime(const RuntimeSettings& settings) {
 }
 
 dstd::SharedPtr<Runtime> peek_default_runtime() {
-    std::lock_guard<std::mutex> lock(g_default_mtx);
-    return g_default_runtime;
+    std::lock_guard<std::mutex> lock(default_mtx());
+    return current_default();
 }
 
 std::size_t default_runtime_threads() {
-    std::lock_guard<std::mutex> lock(g_default_mtx);
-    return g_default_runtime ? g_default_runtime->threads()
-                             : resolve_threads(0);
+    std::lock_guard<std::mutex> lock(default_mtx());
+    const auto& known = current_default();
+    return known ? known->threads() : resolve_threads(0);
 }
 
 namespace {

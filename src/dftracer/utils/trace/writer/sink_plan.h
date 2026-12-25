@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_WRITER_SINK_PLAN_H
 #define DFTRACER_UTILS_TRACE_WRITER_SINK_PLAN_H
 
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -10,7 +11,18 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/writer/output_writer.h>
 
+#include <cstdint>
+
 namespace dftracer::utils::trace::writer {
+
+/// Writes every frame `plan` streams with a writer opened from `options`, whose
+/// memory budget (0 picks one) the scan and the writer share. `batches`, when
+/// given, gets the count of frames and must outlive the task. A plan or a write
+/// that fails or stops leaves nothing at the target. The index of the files in
+/// the summary's `unindexed` is left to @ref index_output.
+coro::CoroTask<dstd::Result<OutputSummary>> write_plan(
+    dataframe::LazyFrame plan, OutputOptions options,
+    std::int64_t* batches = nullptr);
 
 /// `plan` wrapped so that collecting it writes every frame `plan` streams as a
 /// DFTracer trace (`rows` Events) or table (Records) at `path`, and yields one

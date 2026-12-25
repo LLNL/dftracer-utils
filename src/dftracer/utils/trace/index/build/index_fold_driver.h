@@ -81,6 +81,8 @@ inline std::atomic<std::uint64_t> g_agg_parked{0};
 /// Runs on a worker before it parses a piece of the given checkpoint. For
 /// tests.
 inline std::atomic<void (*)(std::size_t)> g_parse_probe{nullptr};
+/// Runs when a driver ends. For tests.
+inline std::atomic<void (*)()> g_driver_end_probe{nullptr};
 /// Parses that a release waited for, counted before the wait. For tests.
 inline std::atomic<std::uint64_t> g_parses_awaited{0};
 /// Times the ladder ran again after the parses in flight ended. For tests.
@@ -529,12 +531,11 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
                 co_await step_parsed(std::move(piece));
                 continue;
             }
-            in_flight_.push_back(
-                {scope_->spawn_future([cfg = config(), piece = std::move(piece),
-                                       gate = gate_]() mutable {
-                     return parse_task(std::move(cfg), std::move(piece), gate);
-                 }),
-                 nullptr});
+            auto parse = scope_->spawn_future(
+                [cfg = config(), p = piece.get(), gate = gate_]() mutable {
+                    return parse_task(std::move(cfg), p, gate);
+                });
+            in_flight_.push_back({std::move(piece), std::move(parse)});
         }
         co_await carry(chunk.substr(whole), true);
         co_return co_await chunk_end();
@@ -670,6 +671,9 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
     // A caller that skips seal() still lets the bloom fold copy the values
     // it names before the last table goes.
     ~IndexFoldDriver() override {
+#if DFTRACER_UTILS_TEST_PROBES
+        if (auto* probe = g_driver_end_probe.load()) probe();
+#endif
         if (charge_ && charge_->relief() == this)
             charge_->relieve_with(nullptr);
         keep_values();
@@ -1020,9 +1024,10 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
     }
 
     // A named coroutine with by-value parameters, not a capturing lambda
-    // (CP.51): the task owns its configuration, parser and chunk.
-    static coro::CoroTask<dstd::UniquePtr<Parsed>> parse_task(
-        dstd::SharedPtr<const ParseConfig> cfg, dstd::UniquePtr<Parsed> chunk,
+    // (CP.51): the task owns its configuration and parser. The driver owns the
+    // chunk, as a result no one reads goes only after the scope has joined.
+    static coro::CoroTask<void> parse_task(
+        dstd::SharedPtr<const ParseConfig> cfg, Parsed* chunk,
         ParseGate* gate) {
         SlotGuard slot{gate};
 #if DFTRACER_UTILS_TEST_PROBES
@@ -1030,7 +1035,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
 #endif
         parse_into(*cfg, *chunk);
         slot.release();
-        co_return chunk;
+        co_return;
     }
 
     trace::views::detail::ScanUnit unit_of(const Parsed& c) const {
@@ -1104,11 +1109,12 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
     // and holds no claim or token that it still has to get, so this ends.
     coro::CoroTask<void> await_parses() {
         for (InFlight& piece : in_flight_) {
-            if (piece.parsed) continue;
+            if (piece.is_parsed) continue;
 #if DFTRACER_UTILS_TEST_PROBES
             g_parses_awaited.fetch_add(1);
 #endif
-            piece.parsed = co_await std::move(piece.parse);
+            co_await std::move(piece.parse);
+            piece.is_parsed = true;
         }
     }
 
@@ -1576,11 +1582,13 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
 
     // Steps the folds with the oldest chunk in flight.
     coro::CoroTask<void> step_oldest() {
-        InFlight oldest = std::move(in_flight_.front());
+        // A stop of this wait must leave the piece in the queue for its parse.
+        InFlight& oldest = in_flight_.front();
+        if (!oldest.is_parsed) co_await std::move(oldest.parse);
+        dstd::UniquePtr<Parsed> piece = std::move(oldest.piece);
         in_flight_.pop_front();
-        if (!oldest.parsed) oldest.parsed = co_await std::move(oldest.parse);
         chained_ = chained_ || ahead();
-        co_await step_parsed(std::move(oldest.parsed));
+        co_await step_parsed(std::move(piece));
     }
 
     dstd::SharedPtr<const ParseConfig> config_;
@@ -1600,10 +1608,12 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
     std::uint64_t values_seen_ = 0;
     std::uint64_t values_new_ = 0;
     std::size_t next_slot_ = 0;
-    // A piece parsed ahead: its parse, then what that made once it is awaited.
+    // A piece parsed ahead. Only its parse uses the piece until that is
+    // awaited.
     struct InFlight {
-        coro::SpawnFuture<dstd::UniquePtr<Parsed>> parse;
-        dstd::UniquePtr<Parsed> parsed;
+        dstd::UniquePtr<Parsed> piece;
+        coro::SpawnFuture<void> parse;
+        bool is_parsed = false;
     };
     dstd::Deque<InFlight> in_flight_;
     struct BloomStep {

@@ -173,6 +173,37 @@ dstd::Result<OutputOptions> options_of(
     return o;
 }
 
+coro::CoroTask<dstd::Result<OutputSummary>> write_frames(
+    const LazyFrame& plan, OutputWriter& out, std::int64_t* batches) {
+    auto stream = plan.stream(0);
+    for (;;) {
+        auto pulling = stream.next();
+        auto frame = co_await std::move(pulling);
+        if (!frame) break;
+        if (!*frame) co_return (*frame).error();
+        auto writing = out.write(**frame);
+        auto written = co_await std::move(writing);
+        if (!written) co_return written.error();
+        if (batches != nullptr) ++*batches;
+    }
+    auto closing = out.close();
+    co_return co_await std::move(closing);
+}
+
+coro::CoroTask<dstd::Result<OutputSummary>> write_or_abort(
+    const LazyFrame& plan, OutputWriter& out, std::int64_t* batches) {
+    auto writing = write_frames(plan, out, batches);
+    auto settled = co_await coro::settle(std::move(writing));
+    if (settled.error || settled.stopped || !*settled.value) {
+        auto aborting = out.abort();
+        co_await std::move(aborting);
+        if (settled.stopped) co_await coro::stop_here();
+        if (settled.error) co_return *settled.error;
+        co_return (*settled.value).error();
+    }
+    co_return std::move(*settled.value);
+}
+
 // Writes what the plan below streams, then yields one summary row.
 class OutputCursor final : public Cursor {
    public:
@@ -181,59 +212,29 @@ class OutputCursor final : public Cursor {
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         if (!summary_) {
-            auto running = coro::with_scope(
-                [this](coro::Scope& scope) { return run(&scope); });
-            auto ran = co_await std::move(running);
-            if (!ran) co_return ran.error();
+            auto running = run();
+            auto summary = co_await std::move(running);
+            if (!summary) co_return summary.error();
+            summary_ = std::move(*summary);
         }
         auto next_task = summary_->next(max_rows);
         co_return co_await std::move(next_task);
     }
 
    private:
-    coro::CoroTask<dstd::Result<OutputSummary>> write_all(
-        OutputWriter& out, std::int64_t& batches) {
-        auto stream = inner_.stream(0);
-        for (;;) {
-            auto pulling = stream.next();
-            auto frame = co_await std::move(pulling);
-            if (!frame) break;
-            if (!*frame) co_return (*frame).error();
-            auto writing = out.write(**frame);
-            auto written = co_await std::move(writing);
-            if (!written) co_return written.error();
-            ++batches;
-        }
-        auto closing = out.close();
-        co_return co_await std::move(closing);
-    }
-
-    coro::CoroTask<dstd::Result<void>> run(coro::Scope* scope) {
+    coro::CoroTask<dstd::Result<dstd::UniquePtr<Cursor>>> run() {
         options_.memory_budget = memory::resolve_spill_budget(
             options_.memory_budget != 0 ? options_.memory_budget
                                         : inner_.memory_budget());
-        inner_ = inner_.memory_budget(
-            split_sink_budget(options_.memory_budget).scan);
-        auto opening = OutputWriter::open(options_);
-        if (!opening) co_return opening.error();
-        OutputWriter out = std::move(*opening);
-        out.bind_scope(*scope);
         std::int64_t batches = 0;
-        auto writing = write_all(out, batches);
-        auto settled = co_await coro::settle(std::move(writing));
-        if (settled.error || settled.stopped || !*settled.value) {
-            auto aborting = out.abort();
-            co_await std::move(aborting);
-            if (settled.stopped) co_await coro::stop_here();
-            if (settled.error) co_return *settled.error;
-            co_return (*settled.value).error();
-        }
-        OutputSummary& closed = **settled.value;
+        auto writing = write_plan(inner_, options_, &batches);
+        auto closed = co_await std::move(writing);
+        if (!closed) co_return closed.error();
         if (options_.build_index) {
-            if (auto indexed = index_output(closed, options_); !indexed)
+            if (auto indexed = index_output(*closed, options_); !indexed)
                 co_return indexed.error();
         }
-        rows_ = static_cast<std::int64_t>(closed.rows);
+        rows_ = static_cast<std::int64_t>(closed->rows);
         batches_ = batches;
         DataFrame summary;
         summary.names.emplace_back("rows");
@@ -242,8 +243,7 @@ class OutputCursor final : public Cursor {
         summary.columns.push_back(Series::flat_i64(&batches_, 1));
         auto scanned = dataframe::InMemorySource(std::move(summary)).scan({});
         if (!scanned) co_return scanned.error();
-        summary_ = std::move(scanned->cursor);
-        co_return dstd::Result<void>{};
+        co_return std::move(scanned->cursor);
     }
 
     LazyFrame inner_;
@@ -283,6 +283,23 @@ class OutputSource final : public dataframe::Source {
 };
 
 }  // namespace
+
+coro::CoroTask<dstd::Result<OutputSummary>> write_plan(LazyFrame plan,
+                                                       OutputOptions options,
+                                                       std::int64_t* batches) {
+    options.memory_budget = memory::resolve_spill_budget(options.memory_budget);
+    plan = plan.memory_budget(split_sink_budget(options.memory_budget).scan);
+    auto opening = OutputWriter::open(std::move(options));
+    if (!opening) co_return opening.error();
+    // The tasks of the scope read the writer, so it goes after the join.
+    OutputWriter out = std::move(*opening);
+    const auto body = [&](coro::Scope& scope) {
+        out.bind_scope(scope);
+        return write_or_abort(plan, out, batches);
+    };
+    auto running = coro::with_scope(body);
+    co_return co_await std::move(running);
+}
 
 dstd::Result<LazyFrame> output_sink_plan(
     const LazyFrame& plan, OutputRows rows, dstd::Path path,

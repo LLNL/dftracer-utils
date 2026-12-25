@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <coro/collect.h>
+#include <coro/owner_watch.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/stream.h>
@@ -325,6 +326,22 @@ TEST_CASE("with_item_timeout gives items in time and ends a slow wait") {
     REQUIRE_FALSE(items.back());
     CHECK(items.back().error().condition() == dstd::Condition::Timeout);
     CHECK(dstd::steady_now() - start < 5s);
+}
+
+TEST_CASE("with_item_timeout keeps its source until a stopped wait ends") {
+    coro_test::OwnerWatch watch;
+    auto source = [](coro_test::OwnerWatch* w) -> AsyncGenerator<int> {
+        coro_test::OwnerWatch::Owner owner(*w);
+        co_await sleep(1ms);
+        w->hold();
+        co_yield 1;
+    };
+    Runtime runtime(2);
+    CHECK(dftu_utils_test::ok(runtime.block_on(
+        watch.run(collect(with_item_timeout(source(&watch), 60s))))));
+    runtime.shutdown();
+    CHECK(watch.held());
+    CHECK(watch.gone());
 }
 
 TEST_CASE("a dropped stream ends a source blocked in a long wait") {

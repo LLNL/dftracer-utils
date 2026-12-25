@@ -2,9 +2,9 @@
 #ifndef DFTRACER_UTILS_TRACE_CHUNK_VERIFIER_UTILITY_H
 #define DFTRACER_UTILS_TRACE_CHUNK_VERIFIER_UTILITY_H
 
+#include <dftracer/utils/coro/combinators.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
-#include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -137,20 +137,14 @@ class ChunkVerifierUtility {
         std::uint64_t input_hash = input_hasher_(input.metadata);
 
         // Spawn parallel event collection for each chunk
-        dstd::Vector<coro::SpawnFuture<dstd::Vector<EventType>>> futures;
-        futures.reserve(input.chunks.size());
-
-        for (const auto& chunk : input.chunks) {
-            auto* collector = &event_collector_;
-            futures.push_back(ctx.spawn_future(
-                [collector, chunk,
-                 &ctx]() -> coro::CoroTask<dstd::Vector<EventType>> {
-                    co_return (*collector)(ctx, chunk);
-                }));
-        }
-
-        // Wait for all collections to complete
-        auto chunk_results = co_await coro::when_all(std::move(futures));
+        const auto collect =
+            [this,
+             &ctx](ChunkType chunk) -> coro::CoroTask<dstd::Vector<EventType>> {
+            co_return event_collector_(ctx, chunk);
+        };
+        const coro::ParallelOptions all{.max_in_flight = input.chunks.size()};
+        auto collecting = coro::parallel_map(input.chunks, collect, all);
+        auto chunk_results = co_await std::move(collecting);
 
         // Flatten results
         dstd::Vector<EventType> output_events;

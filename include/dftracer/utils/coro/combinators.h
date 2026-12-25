@@ -94,6 +94,10 @@ struct ParallelMapState {
         : items(std::move(input)), fn(std::move(function)) {
         results.resize(items.size());
     }
+    // A stop leaves results that no one reads, error results too.
+    ~ParallelMapState() {
+        for (const auto& result : results) dstd::discard_unread(result);
+    }
 
     dstd::Vector<T> items;
     Fn fn;

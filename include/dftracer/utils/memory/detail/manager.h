@@ -486,6 +486,9 @@ Reporter set_reporter(Reporter reporter) noexcept;
  */
 void set_exit_check(bool enabled) noexcept;
 
+/// Whether the exit check is on.
+bool exit_check_enabled() noexcept;
+
 /**
  * @brief Print one line at exit with the peak, live, measured and limit bytes.
  *

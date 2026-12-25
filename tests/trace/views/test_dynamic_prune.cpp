@@ -14,12 +14,15 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/builder.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/plan/chunk_pruner.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/view_plan.h>
@@ -29,6 +32,7 @@
 #include <dftracer/utils/trace/views/view_source.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
+#include <memory/fresh_process.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
@@ -277,6 +281,35 @@ TEST_SUITE("Dynamic filter pushdown") {
         auto gamma_b = matching_names(fold_b, intern_b, "gamma");
         CHECK(gamma_a.size() >= 40);
         CHECK(gamma_a == gamma_b);
+    }
+
+    TEST_CASE("cursors opened after the shutdown" * doctest::skip()) {
+        memory::detail::set_exit_check(false);
+        TestEnvironment env(200);
+        const auto grouped = index_grouped_trace(env, "after_exit", 20);
+        const views::detail::scan::ScanPlan plan = grouped.plan();
+        REQUIRE(views::detail::resolve_record_schema(*plan).has_value());
+        const auto src = dstd::make_shared<ViewSource>(plan);
+        fresh_process::announce();
+        dstd::shutdown();
+        dataframe::ScanRequest req;
+        req.projection = {"pid"};
+        dstd::Vector<dstd::UniquePtr<dataframe::Cursor>> cursors;
+        cursors.push_back(
+            std::move(dftu_utils_test::ok(src->scan(req)).cursor));
+        auto batch = dftu_utils_test::ok(src->open_batch({src, src}, 1 << 20));
+        REQUIRE(batch.has_value());
+        for (auto& cursor : *batch) cursors.push_back(std::move(cursor));
+        Runtime rt(1);
+        for (auto& cursor : cursors) {
+            REQUIRE(cursor);
+            CHECK_FALSE(rt.submit(cursor->next(8)).get().has_value());
+        }
+    }
+
+    TEST_CASE("a cursor opened after the shutdown ends with an error") {
+        CHECK(fresh_process::run("cursors opened after the shutdown", 60000)
+                  .ok());
     }
 
     TEST_CASE(

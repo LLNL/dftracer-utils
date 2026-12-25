@@ -33,6 +33,7 @@
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/line.h>
 #include <dftracer/utils/json/record_parser.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/record_schema_yaml.h>
 #include <dftracer/utils/trace/index/source.h>
@@ -885,8 +886,10 @@ struct RegistryState {
 dstd::Result<Registry*> try_registry() {
     Registry& r = dstd::Singleton<Registry>::get();
     [[maybe_unused]] static const bool hooked = [] {
+        // A plan holds its schema by pointer, and a thread can still open one.
         dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            dstd::Singleton<Registry>::get().release();
+            if (memory::detail::exit_check_enabled())
+                dstd::Singleton<Registry>::get().release();
         });
         return true;
     }();

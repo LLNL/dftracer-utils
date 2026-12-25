@@ -4,9 +4,9 @@
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/coro/async_semaphore.h>
+#include <dftracer/utils/coro/combinators.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/scope.h>
-#include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/domains/workload/genesis/genesis.h>
@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <type_traits>
 #include <utility>
 
@@ -1637,6 +1638,16 @@ constexpr std::size_t REPLAY_TASKS = 16;
 // process_group.
 constexpr std::size_t WALK_WAYS = 64;
 
+// Runs `fn(0)` to `fn(n - 1)` at once and gives their results in order. What
+// they borrow from the caller's frame lives until the last one ended.
+template <class Fn>
+auto run_all(std::size_t n, Fn fn) {
+    dstd::Vector<std::size_t> ids(n);
+    std::iota(ids.begin(), ids.end(), std::size_t{0});
+    return coro::parallel_map(std::move(ids), std::move(fn),
+                              coro::ParallelOptions{.max_in_flight = n});
+}
+
 // Replays every call in file order into the sorter of its process's part
 // (process p into sorters[p % sorters.size()]). A group whose calls fit the
 // sort buffer is replayed in one pass and sorted in memory. A larger one is
@@ -1644,8 +1655,7 @@ constexpr std::size_t WALK_WAYS = 64;
 // the same time, each with its part of the sort buffer, so the spilled chunks
 // are read back in parallel. Each part's merge gives the same order either
 // way, because the order is total.
-coro::CoroTask<GResult<void>> replay(coro::Scope& ctx,
-                                     dstd::Vector<FilePart>& parts,
+coro::CoroTask<GResult<void>> replay(dstd::Vector<FilePart>& parts,
                                      dstd::Vector<GroupReader::IdMap> maps,
                                      const GroupReader& r,
                                      const dstd::Deque<SetAcc>& sets,
@@ -1672,36 +1682,31 @@ coro::CoroTask<GResult<void>> replay(coro::Scope& ctx,
     for (std::size_t j = 1; j < refs.size() && starts.size() < tasks; ++j)
         if (refs[j].seq >= calls / tasks * starts.size()) starts.push_back(j);
     starts.push_back(refs.size());
-    dstd::Vector<coro::SpawnFuture<GResult<void>>> runs;
-    for (std::size_t t = 0; t + 1 < starts.size(); ++t) {
-        const ChunkRef* first = refs.data() + starts[t];
-        const std::size_t n = starts[t + 1] - starts[t];
-        runs.push_back(ctx.spawn_future(
-            [&parts, &maps, &r, &sets, &sorters, &mem, first, n, cap, ways,
-             progress]() -> coro::CoroTask<GResult<void>> {
-                dstd::Vector<dstd::Vector<SortRec>> bufs(ways);
-                auto st =
-                    replay_chunks(parts, maps, r, sets, mem, first, n, progress,
-                                  [&](const SortRec& s) -> GResult<void> {
-                                      const std::size_t w = s.proc % ways;
-                                      auto& buf = bufs[w];
-                                      if (buf.capacity() == 0) buf.reserve(cap);
-                                      buf.push_back(s);
-                                      if (buf.size() < cap) return {};
-                                      auto added = sorters[w].add_run(buf);
-                                      if (!added)
-                                          return fail_from(added.error());
-                                      return {};
-                                  });
-                for (std::size_t w = 0; st && w < ways; ++w) {
-                    if (bufs[w].empty()) continue;
-                    auto added = sorters[w].add_run(bufs[w]);
-                    if (!added) st = fail_from(added.error());
-                }
-                co_return st;
-            }));
-    }
-    auto done = co_await coro::when_all(std::move(runs));
+    const auto replay_range =
+        [&](std::size_t t) -> coro::CoroTask<GResult<void>> {
+        dstd::Vector<dstd::Vector<SortRec>> bufs(ways);
+        auto st =
+            replay_chunks(parts, maps, r, sets, mem, refs.data() + starts[t],
+                          starts[t + 1] - starts[t], progress,
+                          [&](const SortRec& s) -> GResult<void> {
+                              const std::size_t w = s.proc % ways;
+                              auto& buf = bufs[w];
+                              if (buf.capacity() == 0) buf.reserve(cap);
+                              buf.push_back(s);
+                              if (buf.size() < cap) return {};
+                              auto added = sorters[w].add_run(buf);
+                              if (!added) return fail_from(added.error());
+                              return {};
+                          });
+        for (std::size_t w = 0; st && w < ways; ++w) {
+            if (bufs[w].empty()) continue;
+            auto added = sorters[w].add_run(bufs[w]);
+            if (!added) st = fail_from(added.error());
+        }
+        co_return st;
+    };
+    auto running = run_all(starts.size() - 1, replay_range);
+    auto done = co_await std::move(running);
     for (auto& st : done) {
         if (!st) {
             // The first error stands for the batch.
@@ -1737,7 +1742,7 @@ dstd::String RunOutput::lines() const {
     return out;
 }
 
-coro::CoroTask<GroupResult> process_group(coro::Scope& ctx, RunGroup group,
+coro::CoroTask<GroupResult> process_group(coro::Scope& /*ctx*/, RunGroup group,
                                           std::uint64_t memory_share,
                                           GroupProgress* progress,
                                           const BorrowFn* borrow) {
@@ -1762,14 +1767,11 @@ coro::CoroTask<GroupResult> process_group(coro::Scope& ctx, RunGroup group,
     const std::uint64_t total_slots =
         std::max<std::uint64_t>(1, (memory_share / 4) / READER_BYTES);
     coro::AsyncSemaphore slots(total_slots);
-    dstd::Vector<coro::SpawnFuture<FilePart>> reads;
-    reads.reserve(g.files.size());
-    for (const auto& f : g.files)
-        reads.push_back(ctx.spawn_future(
-            [f, mem_ptr = &mem, slots_ptr = &slots, total_slots, progress]() {
-                return read_file(f, mem_ptr, slots_ptr, total_slots, progress);
-            }));
-    auto parts = co_await coro::when_all(std::move(reads));
+    const auto read = [&](std::size_t i) {
+        return read_file(g.files[i], &mem, &slots, total_slots, progress);
+    };
+    auto reading = run_all(g.files.size(), read);
+    auto parts = co_await std::move(reading);
     if (progress) progress->enter(GroupProgress::Phase::Sort);
 
     dstd::Vector<GroupReader::IdMap> maps;
@@ -1813,7 +1815,7 @@ coro::CoroTask<GroupResult> process_group(coro::Scope& ctx, RunGroup group,
     for (std::size_t w = 0; w < ways; ++w)
         sorters.emplace_back(
             SortLess{}, std::max<std::uint64_t>(1, mem.sort_budget / ways));
-    auto replayed = co_await replay(ctx, parts, std::move(maps), r, partials[0],
+    auto replayed = co_await replay(parts, std::move(maps), r, partials[0],
                                     sorters, mem, progress);
     if (!replayed) {
         result.over_budget = replayed.error().over_budget;
@@ -1826,29 +1828,23 @@ coro::CoroTask<GroupResult> process_group(coro::Scope& ctx, RunGroup group,
         *mem.state,
         memory_share / 4 + (mem.calls->limit() - mem.calls->reserved()));
     if (progress) progress->enter(GroupProgress::Phase::Walk);
-    dstd::Vector<coro::SpawnFuture<dstd::Result<void>>> walks;
-    walks.reserve(ways);
-    for (std::size_t w = 0; w < ways; ++w)
-        walks.push_back(ctx.spawn_future(
-            [&sorters, &partials, &r, w,
-             progress]() -> coro::CoroTask<dstd::Result<void>> {
-                dstd::Deque<SetAcc>& part_sets = partials[w];
-                std::uint64_t fed = 0;
-                auto walked = sorters[w].drain([&](const SortRec& s) {
-                    part_sets[static_cast<std::size_t>(r.procs[s.proc].set)]
-                        .feed(s);
-                    if (progress && ++fed == CHUNK_CALLS) {
-                        progress->walked.fetch_add(fed,
-                                                   std::memory_order_relaxed);
-                        progress->updated();
-                        fed = 0;
-                    }
-                });
-                if (progress)
-                    progress->walked.fetch_add(fed, std::memory_order_relaxed);
-                co_return walked;
-            }));
-    auto walked = co_await coro::when_all(std::move(walks));
+    const auto walk = [&](std::size_t w) -> coro::CoroTask<dstd::Result<void>> {
+        dstd::Deque<SetAcc>& part_sets = partials[w];
+        std::uint64_t fed = 0;
+        auto drained = sorters[w].drain([&](const SortRec& s) {
+            part_sets[static_cast<std::size_t>(r.procs[s.proc].set)].feed(s);
+            if (progress && ++fed == CHUNK_CALLS) {
+                progress->walked.fetch_add(fed, std::memory_order_relaxed);
+                progress->updated();
+                fed = 0;
+            }
+        });
+        if (progress)
+            progress->walked.fetch_add(fed, std::memory_order_relaxed);
+        co_return drained;
+    };
+    auto walking = run_all(ways, walk);
+    auto walked = co_await std::move(walking);
     for (auto& st : walked) {
         if (!st) {
             // The first error stands for the walk.
