@@ -7,12 +7,14 @@
 // a path-decoded record becomes one at the scan boundary. Internal to the
 // server.
 
+#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/index/record_schema.h>
@@ -36,34 +38,27 @@ inline auto parse_string(Parser& parser, dstd::String& s) {
     return result;
 }
 
-// The value at dotted `path` under `root`.
+// The value at the dotted `path` under `root`. A key can hold dots itself, and
+// a nested value wins over one. A bracket is a part of its key.
 inline dstd::Optional<simdjson::dom::element> find_path(
     simdjson::dom::element root, dstd::StringView path) {
-    simdjson::dom::element cur = root;
-    std::size_t start = 0;
-    while (start <= path.size()) {
-        const auto dot = path.find('.', start);
-        const auto key = path.substr(start, dot == dstd::StringView::npos
-                                                ? path.size() - start
-                                                : dot - start);
-        if (!key.empty()) {
-            if (!cur.is_object()) return dstd::nullopt;
-            auto next = cur[key];
-            if (next.error()) return dstd::nullopt;
-            cur = next.value_unsafe();
-        }
-        if (dot == dstd::StringView::npos) break;
-        start = dot + 1;
-    }
-    return cur;
+    dstd::String scratch;
+    const auto value = json::JsonValue(root).at_column(
+        common::column_name_view(path, scratch));
+    if (!value.exists()) return dstd::nullopt;
+    return value.raw();
 }
+
+// `v` as String(v) of JavaScript gives it, which the viewer groups single
+// events by.
+dstd::String js_number_text(double v);
 
 // A scalar as display text; "" for null, objects and arrays.
 inline dstd::String scalar_text(simdjson::dom::element el) {
     if (el.is_string()) return dstd::String(el.get_string().value_unsafe());
     if (el.is_int64()) return dstd::to_string(el.get_int64().value_unsafe());
     if (el.is_uint64()) return dstd::to_string(el.get_uint64().value_unsafe());
-    if (el.is_double()) return dstd::to_string(el.get_double().value_unsafe());
+    if (el.is_double()) return js_number_text(el.get_double().value_unsafe());
     if (el.is_bool()) return el.get_bool().value_unsafe() ? "true" : "false";
     return "";
 }
@@ -77,6 +72,9 @@ inline std::int64_t lane_id(simdjson::dom::element el) {
         const double d = el.get_double().value_unsafe();
         if (auto whole = dftracer::utils::trace::index::whole_int64(d))
             return *whole;
+        // Not the display text, so the number 1.25 and the text "1.25" have a
+        // lane each.
+        return dftracer::utils::trace::index::entity_id(dstd::to_string(d));
     }
     return dftracer::utils::trace::index::entity_id(scalar_text(el));
 }

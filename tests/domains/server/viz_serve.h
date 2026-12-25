@@ -9,12 +9,14 @@
 #include <dftracer/utils/domains/server/trace_api.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz_api.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
@@ -116,6 +118,19 @@ inline dstd::UniquePtr<Served> serve(dstd::StringView name,
 
 inline dstd::String get(Served& s, dstd::StringView target) {
     return get_body(s.router, target);
+}
+
+/// The groups the blocks of a density body carry, "" for none.
+inline dstd::Set<dstd::String> block_groups(dstd::StringView body) {
+    simdjson::dom::parser parser;
+    auto root = parser.parse(simdjson::padded_string(body)).value();
+    dstd::Set<dstd::String> out;
+    for (auto block : root["density"].get_array()) {
+        auto group = block["group"];
+        out.insert(group.error() ? dstd::String()
+                                 : dstd::String(group.get_string().value()));
+    }
+    return out;
 }
 
 }  // namespace dftracer::utils::domains::server::viz_test

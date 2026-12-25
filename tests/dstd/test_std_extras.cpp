@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <string>
 #include <system_error>
@@ -227,6 +228,39 @@ TEST_CASE("to_chars writes integers and the shortest float that reads back") {
     char tiny[2];
     CHECK(dstd::to_chars(tiny, tiny + sizeof(tiny), 0.125).ec ==
           std::errc::value_too_large);
+}
+
+TEST_CASE("to_chars_scientific writes the fewest digits that read back") {
+    struct Number {
+        double value;
+        dstd::StringView text;
+    };
+    const Number numbers[] = {
+        {0.0, "0e+00"},
+        {2.0, "2e+00"},
+        {-0.1, "-1e-01"},
+        {1234567.5, "1.2345675e+06"},
+        {0.1 + 0.2, "3.0000000000000004e-01"},
+        {5e-324, "5e-324"},
+        // One digit that starts with a nine.
+        {9.4e-323, "9.4e-323"},
+        {-9.1e-310, "-9.1e-310"},
+        // Powers of two, where the nearest text of 16 digits does not read
+        // back.
+        {6.189700196426902e26, "6.189700196426902e+26"},
+        {9.007199254740992e15, "9.007199254740992e+15"},
+        {std::numeric_limits<double>::max(), "1.7976931348623157e+308"},
+        {std::numeric_limits<double>::infinity(), "inf"}};
+    for (const Number& n : numbers) {
+        char buf[32];
+        char* const end =
+            dstd::to_chars_scientific(buf, buf + sizeof(buf), n.value);
+        REQUIRE(end != nullptr);
+        CHECK(dstd::StringView(buf, end) == n.text);
+    }
+    char tiny[5];
+    CHECK(dstd::to_chars_scientific(tiny, tiny + 4, 2.0) == nullptr);
+    CHECK(dstd::to_chars_scientific(tiny, tiny + 5, 2.0) == tiny + 5);
 }
 
 TEST_CASE("from_chars stops at the first byte that is not part of a number") {

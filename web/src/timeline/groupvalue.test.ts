@@ -5,6 +5,7 @@ import {
   collectGroupColumns,
   compareGroupKeys,
   eventGroupValue,
+  groupKeyColumn,
   NONE_GROUP,
   resolveGroup,
   takeRow,
@@ -38,6 +39,49 @@ describe("eventGroupValue", () => {
   it("walks dotted paths", () => {
     expect(eventGroupValue(ev({}), "args.ret")).toBe("64");
     expect(eventGroupValue(ev({}), "args.nested.deep")).toBe("x");
+  });
+
+  it("reads the field a column names, as the server does", () => {
+    const both = ev({ b: 5, args: { b: 1 } });
+    expect(eventGroupValue(both, "b")).toBe("5");
+    expect(eventGroupValue(both, "args.b")).toBe("1");
+    expect(eventGroupValue(ev({ b: 5, args: {} }), "args.b")).toBe(NONE_GROUP);
+
+    const flat = ev({ args: { "a.b": 3 } });
+    expect(eventGroupValue(flat, "a.b")).toBe("3");
+    expect(eventGroupValue(flat, "args.a.b")).toBe("3");
+    const nestedWins = ev({ args: { "a.b": 3, a: { b: 2 } } });
+    expect(eventGroupValue(nestedWins, "a.b")).toBe("2");
+    expect(eventGroupValue(nestedWins, "args.a.b")).toBe("2");
+    const ownWins = ev({ "a.b": 7, args: { a: { b: 2 } } });
+    expect(eventGroupValue(ownWins, "a.b")).toBe("7");
+    expect(eventGroupValue(ownWins, "args.a.b")).toBe("2");
+
+    const inner = ev({ args: { args: { b: 9 } } });
+    expect(eventGroupValue(inner, "args.args.b")).toBe("9");
+    expect(eventGroupValue(inner, "args.b")).toBe(NONE_GROUP);
+  });
+
+  it("reads own keys only, and no text key of a list", () => {
+    const list = ev({ args: { tags: ["x"], "tags.length": 7 } });
+    expect(eventGroupValue(list, "tags.length")).toBe("7");
+    expect(eventGroupValue(list, "args.tags.0")).toBe("x");
+    const other = ev({ args: { "resolved.service": "api" } });
+    expect(eventGroupValue(other, "resolved.service")).toBe("api");
+    const inherited = ev({ args: { o: {}, "o.constructor.name": "c" } });
+    expect(eventGroupValue(inherited, "o.constructor.name")).toBe("c");
+  });
+
+  it("groups a resolved column on its hash key", () => {
+    expect(groupKeyColumn("resolved.fhash.path")).toBe("fhash");
+    expect(groupKeyColumn("resolved.cwd.path")).toBe("cwd");
+    expect(groupKeyColumn("resolved.service")).toBe("resolved.service");
+    expect(groupKeyColumn("toString")).toBe("toString");
+    expect(eventGroupValue(ev({ args: { fhash: "f1" } }), "resolved.fhash.path")).toBe("f1");
+  });
+
+  it("takes a null of the record over an arg, as the server does", () => {
+    expect(eventGroupValue(ev({ b: null, args: { b: 1 } }), "b")).toBe(NONE_GROUP);
   });
 
   it("groups missing columns under (none)", () => {

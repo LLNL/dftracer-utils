@@ -6,6 +6,7 @@
 // CounterAcc fold, and the ph=2 counter-series fold, plus group-value
 // extraction and containment-depth assignment. Internal to the server.
 
+#include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
 #include <dftracer/utils/domains/server/viz/record_event.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -22,6 +23,7 @@
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
+#include <dftracer/utils/json/value_path.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/reserved_args.h>
 #include <simdjson.h>
 
@@ -98,46 +100,6 @@ using DensityMap = dstd::HashMap<DensityKey, DensityAgg, DensityKeyHash>;
 // group_by ("cat,fhash") into one lane key. Never appears in field values.
 static constexpr char GROUP_SEP = '\x1f';
 
-// Value of `col` in the event for group_by, as a display string. Dotted paths
-// walk nested objects; a path the event lacks is looked up under "args" (the
-// canonical home of domain fields, and a path record's own fields). Anything
-// missing or non-scalar yields "" so events are never dropped - the client
-// renders those under "(none)".
-inline dstd::String extract_one_group_value(simdjson::dom::element root,
-                                            dstd::StringView col) {
-    if (auto v = find_path(root, col)) return scalar_text(*v);
-    auto args = root["args"];
-    if (args.error()) return "";
-    if (auto v = find_path(args.value_unsafe(), col)) return scalar_text(*v);
-    return "";
-}
-
-// The value at dotted `path` under `root`, read on demand: `fn(value)` runs
-// on it and its result comes back; false when the path is absent. Empty
-// segments are skipped, and every step but the last needs an object.
-template <typename Fn>
-inline bool with_value_at(json::Value& root, dstd::StringView path, Fn&& fn) {
-    dstd::Optional<json::Value> holder;
-    json::Value* cur = &root;
-    std::size_t start = 0;
-    while (start <= path.size()) {
-        const auto dot = path.find('.', start);
-        const auto key = path.substr(start, dot == dstd::StringView::npos
-                                                ? path.size() - start
-                                                : dot - start);
-        if (!key.empty()) {
-            if (cur->type() != json::Value::Type::Object) return false;
-            auto next = cur->find(key);
-            if (!next) return false;
-            holder = std::move(next);
-            cur = &*holder;
-        }
-        if (dot == dstd::StringView::npos) break;
-        start = dot + 1;
-    }
-    return fn(*cur);
-}
-
 // A scalar as display text; "" for null, objects and arrays. An integer past
 // int64 keeps its digits.
 inline dstd::String scalar_text(json::Value& v) {
@@ -156,7 +118,7 @@ inline dstd::String scalar_text(json::Value& v) {
                 token.find_first_of(".eE") == dstd::StringView::npos)
                 return dstd::String(token);
             const auto d = v.as_double();
-            return d ? dstd::to_string(*d) : dstd::String();
+            return d ? js_number_text(*d) : dstd::String();
         }
         case json::Value::Type::Bool: {
             const auto b = v.as_bool();
@@ -167,17 +129,39 @@ inline dstd::String scalar_text(json::Value& v) {
     }
 }
 
-inline dstd::String extract_one_group_value(json::Value& root,
-                                            dstd::StringView col) {
-    dstd::String out;
-    auto text = [&out](json::Value& v) {
-        out = scalar_text(v);
-        return true;
-    };
-    if (with_value_at(root, col, text)) return out;
-    auto args = root.find("args");
-    if (!args) return "";
-    if (with_value_at(*args, col, text)) return out;
+// The group of the value at `path` below `node`, absent when nothing is there.
+inline dstd::Optional<dstd::String> text_at(simdjson::dom::element node,
+                                            dstd::StringView path) {
+    if (auto v = find_path(node, path)) return scalar_text(*v);
+    return dstd::nullopt;
+}
+
+inline dstd::Optional<dstd::String> text_at(json::Value& node,
+                                            dstd::StringView path) {
+    if (path.find('.') != dstd::StringView::npos)
+        return json::at_raw_path(node, path,
+                                 [](json::Value& v) { return scalar_text(v); });
+    if (auto v = node.find(path)) return scalar_text(*v);
+    return dstd::nullopt;
+}
+
+inline auto find_args(simdjson::dom::element root) {
+    return find_path(root, "args");
+}
+inline auto find_args(json::Value& root) { return root.find("args"); }
+
+// Value of `col` in the event for group_by, as a display string. "args.x" is
+// the arg only; any other name is the event's own field, else the arg.
+// Anything missing or non-scalar yields "" so events are never dropped - the
+// client renders those under "(none)".
+template <typename Root>
+inline dstd::String extract_one_group_value(Root&& root, dstd::StringView col) {
+    if (col.empty()) return "";
+    if (!common::has_args_prefix(col))
+        if (auto text = text_at(root, col)) return std::move(*text);
+    if (auto args = find_args(root))
+        if (auto text = text_at(*args, common::strip_args_prefix(col)))
+            return std::move(*text);
     return "";
 }
 

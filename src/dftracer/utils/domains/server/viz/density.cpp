@@ -5,10 +5,12 @@
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
+#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 
 namespace dftracer::utils::domains::server {
@@ -23,6 +25,44 @@ static dstd::Result<duql::Query> parsed_query(dstd::StringView text) {
         return common::make_error(duql::DuqlErrc::Parse,
                                   parsed.error().format());
     return std::move(*parsed);
+}
+
+dstd::String js_number_text(double v) {
+    if (std::isnan(v)) return "NaN";
+    if (std::isinf(v)) return v < 0 ? "-Infinity" : "Infinity";
+    if (v == 0) return "0";
+    // |v| is 0.<digits> times ten to the `point`.
+    char buf[32];
+    const dstd::StringView number(
+        buf, dstd::to_chars_scientific(buf, buf + sizeof(buf), std::fabs(v)));
+    const std::size_t mark = number.find('e');
+    const bool plus = number[mark + 1] == '+';
+    int point = 0;
+    dstd::from_chars(number.substr(mark + 1 + (plus ? 1 : 0)), point);
+    ++point;
+    dstd::String digits;
+    for (const char c : number.substr(0, mark))
+        if (c != '.') digits.push_back(c);
+
+    const int count = static_cast<int>(digits.size());
+    dstd::String out = v < 0 ? "-" : "";
+    if (point > 21 || point <= -6) {
+        out.push_back(digits.front());
+        if (count > 1) out.append(".").append(digits, 1);
+        const int exponent = point - 1;
+        out.append(exponent < 0 ? "e-" : "e+");
+        out.append(dstd::to_string(std::abs(exponent)));
+    } else if (point <= 0) {
+        out.append("0.").append(static_cast<std::size_t>(-point), '0');
+        out.append(digits);
+    } else if (count <= point) {
+        out.append(digits);
+        out.append(static_cast<std::size_t>(point - count), '0');
+    } else {
+        out.append(digits, 0, static_cast<std::size_t>(point)).append(".");
+        out.append(digits, static_cast<std::size_t>(point));
+    }
+    return out;
 }
 
 coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
@@ -424,10 +464,8 @@ struct RowSetField {
     dstd::StringView value;
 };
 
-// Canonicalize one group column ("args.x" to "x"), and set `rt` when it
-// holds keys of one of the dftracer source's row sets.
-static dstd::String canonicalize_group_col(dstd::String col,
-                                           dstd::Optional<RowSetField>& rt) {
+// The row set whose keys the group column `col` holds, if any.
+static dstd::Optional<RowSetField> row_set_of(dstd::StringView col) {
     static constexpr dstd::Pair<dstd::StringView, RowSetField> KEYS[] = {
         {"fhash", {"files", "fhash", "path"}},
         {"cwd", {"files", "fhash", "path"}},
@@ -435,11 +473,9 @@ static dstd::String canonicalize_group_col(dstd::String col,
         {"exec_hash", {"strings", "shash", "value"}},
         {"cmd_hash", {"strings", "shash", "value"}},
     };
-    col = dstd::String(common::strip_args_prefix(col));
-    rt = dstd::nullopt;
     for (const auto& [field, rs] : KEYS)
-        if (col == field) rt = rs;
-    return col;
+        if (common::strip_args_prefix(col) == field) return rs;
+    return dstd::nullopt;
 }
 
 // GET /api/viz/density: like /viz/events, but instead of dropping sub-pixel
@@ -477,27 +513,19 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
 
     // Dictionary key columns auto-resolve for display: group values stay raw
     // keys, and a group_names map (key -> value) rides along in the metadata.
-    // group_by may list several comma-separated columns; canonicalize each
-    // and record its row set column so the composite value's components
-    // resolve independently.
+    // group_by may list several comma-separated columns; record the row set
+    // column of each so the composite value's components resolve independently.
     dstd::Vector<dstd::Optional<RowSetField>> resolve_types;
     {
-        dstd::String rebuilt;
+        const dstd::StringView cols = group_col;
         std::size_t start = 0;
-        while (start <= group_col.size()) {
-            auto comma = group_col.find(',', start);
-            dstd::String part(group_col.substr(
-                start, comma == dstd::String::npos ? group_col.size() - start
-                                                   : comma - start));
-            dstd::Optional<RowSetField> rt;
-            dstd::String canon = canonicalize_group_col(std::move(part), rt);
-            if (!rebuilt.empty()) rebuilt.push_back(',');
-            rebuilt += canon;
-            resolve_types.push_back(rt);
-            if (comma == dstd::String::npos) break;
+        while (start <= cols.size()) {
+            const auto comma = cols.find(',', start);
+            resolve_types.push_back(
+                row_set_of(cols.substr(start, comma - start)));
+            if (comma == dstd::StringView::npos) break;
             start = comma + 1;
         }
-        group_col = std::move(rebuilt);
     }
     bool any_resolve = false;
     for (const auto& rt : resolve_types)

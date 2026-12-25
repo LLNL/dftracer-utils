@@ -83,31 +83,33 @@ const MAX_COL_GROUPS = 120;
 // the server's GROUP_SEP so density blocks and big events land in the same lane.
 export const GROUP_SEP = "\x1f";
 
-// Raw value of a single column ("" when missing/null/non-scalar). Dotted paths
-// walk nested objects; bare names fall back into args.
-const RESOLVED_PREFIX = "resolved.";
+const ARGS_PREFIX = "args.";
 
-function rawGroupValue(rec: Record<string, unknown>, col: string): string {
-  // A resolved column groups on its key field; the server resolves the key.
-  if (col.startsWith(RESOLVED_PREFIX)) col = col.slice(RESOLVED_PREFIX.length).split(".")[0];
-  let v: unknown;
-  if (col.includes(".")) {
-    v = col
-      .split(".")
-      .reduce<unknown>(
-        (cur, key) =>
-          cur !== null && typeof cur === "object"
-            ? (cur as Record<string, unknown>)[key]
-            : undefined,
-        rec,
-      );
-  } else {
-    v = rec[col];
-    if (v == null) {
-      const args = rec["args"];
-      if (args !== null && typeof args === "object") v = (args as Record<string, unknown>)[col];
-    }
+// The value at dotted `path` below `node`. A key can hold dots itself, and a
+// nested value wins over one.
+function valueAt(node: unknown, path: string): unknown {
+  if (node === null || typeof node !== "object") return undefined;
+  const obj = node as Record<string, unknown>;
+  for (let dot = path.indexOf("."); dot !== -1; dot = path.indexOf(".", dot + 1)) {
+    const v = valueAt(ownValue(obj, path.slice(0, dot)), path.slice(dot + 1));
+    if (v !== undefined) return v;
   }
+  return ownValue(obj, path);
+}
+
+// A key of the record itself, not `length` of a list or an inherited member.
+function ownValue(obj: Record<string, unknown>, key: string): unknown {
+  if (Array.isArray(obj) && !/^\d+$/.test(key)) return undefined;
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
+// Raw value of a single column ("" when missing/null/non-scalar), read as the
+// server does: "args.x" is the arg only, any other name falls back into args.
+function rawGroupValue(rec: Record<string, unknown>, col: string): string {
+  col = groupKeyColumn(col);
+  const isArg = col.length > ARGS_PREFIX.length && col.startsWith(ARGS_PREFIX);
+  let v = isArg ? undefined : valueAt(rec, col);
+  if (v === undefined) v = valueAt(rec.args, isArg ? col.slice(ARGS_PREFIX.length) : col);
   if (v == null || typeof v === "object") return "";
   return String(v);
 }
@@ -135,11 +137,18 @@ const HASH_ALIAS: Record<string, string> = {
   cmd_hash: "resolved.cmd_hash.value",
   cwd: "resolved.cwd.path",
 };
+const KEY_OF_ALIAS = new Map(Object.entries(HASH_ALIAS).map(([key, alias]) => [alias, key]));
+
+// The field a column groups on: the hash key of a resolved.* alias, because no
+// record holds the alias. The server sends the names of the keys.
+export function groupKeyColumn(col: string): string {
+  return KEY_OF_ALIAS.get(col) ?? col;
+}
 
 // Add a column and, for hash columns, its resolved.* alias.
 export function addGroupColumn(into: Set<string>, name: string): void {
   into.add(name);
-  const bare = name.startsWith("args.") ? name.slice(5) : name;
+  const bare = name.startsWith(ARGS_PREFIX) ? name.slice(ARGS_PREFIX.length) : name;
   if (HASH_ALIAS[bare]) into.add(HASH_ALIAS[bare]);
 }
 

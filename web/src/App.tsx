@@ -34,6 +34,7 @@ import { entityClause, laneClause, setEntityLabels, setSchema, textClause } from
 import { onHostMessage, post } from "./data/vscode";
 import {
   eventGroupValue,
+  groupKeyColumn,
   Timeline,
   type CounterHoverInfo,
   type CounterRangeStat,
@@ -996,7 +997,7 @@ export default function App() {
           duql: appliedDuql(),
           lookback: maxDurSeen,
           width: timeline?.viewportWidth(),
-          groupBy: flatColumns().join(",") || undefined,
+          groupBy: flatColumns().map(groupKeyColumn).join(",") || undefined,
         },
         ac.signal,
       );

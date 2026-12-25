@@ -7,6 +7,7 @@
 #include <dftracer/utils/domains/server/router.h>
 #include <dftracer/utils/domains/server/signal_handler.h>
 #include <dftracer/utils/domains/server/trace_index.h>
+#include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
 #include <dftracer/utils/domains/server/viz/record_event.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
@@ -469,6 +470,18 @@ static void note_last(dstd::HashMap<std::int64_t, double>& last,
     if (!fresh) it->second = std::max(it->second, t);
 }
 
+// The group value of "fhash", which `hold` keeps when it is not text of `root`.
+static dstd::StringView file_hash_of(simdjson::dom::element root,
+                                     dstd::String& hold) {
+    auto value = find_path(root, "fhash");
+    if (!value)
+        if (auto args = find_args(root)) value = find_path(*args, "fhash");
+    if (!value) return {};
+    if (value->is_string()) return value->get_string().value_unsafe();
+    hold = scalar_text(*value);
+    return hold;
+}
+
 static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     dftracer::utils::json::RecordParser& parser = b.parsers[w];
     dstd::String& buf = b.parse_bufs[w];
@@ -731,6 +744,9 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     // A path record without a time falls in no window of a live scan.
     if (b.fields.by_path && root["ts"].error()) return;
 
+    dstd::String fhash_text;
+    const dstd::StringView fhash = file_hash_of(root, fhash_text);
+
     // Analyze aggregates: whole-trace, ts-independent so they match a live
     // scan.
     {
@@ -757,12 +773,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             pidkey.assign(dstd::to_string(pid));
         }
         fold_group(b.g_pid[w], pidkey, dur);
-        auto ar = root["args"];
-        if (!ar.error() && ar.is_object()) {
-            auto fr = ar["fhash"];
-            if (!fr.error() && fr.is_string())
-                fold_group(b.g_fhash[w], fr.get_string().value_unsafe(), dur);
-        }
+        if (!fhash.empty()) fold_group(b.g_fhash[w], fhash, dur);
     }
 
     auto tr = root["ts"];
@@ -840,11 +851,9 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
         atomic_add_double(b.cwrite[bi], bytes);
     else if (!outside && is_read)
         atomic_add_double(b.cread[bi], bytes);
-    if ((is_read || is_write) && !args.error() && args.is_object()) {
-        auto fr = args["fhash"];
-        if (!fr.error() && fr.is_string())
-            b.io_fh[w].emplace(dstd::String(fr.get_string().value_unsafe()));
-    }
+    if ((is_read || is_write) && !fhash.empty() &&
+        b.io_fh[w].find(fhash) == b.io_fh[w].end())
+        b.io_fh[w].emplace(dstd::String(fhash));
 }
 
 // The traced run, [first start record, last end record], from the dftracer
