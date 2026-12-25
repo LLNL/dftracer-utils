@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-25
+
 ### Changed
 
 - Require Python 3.10 or later, and publish wheels for Python 3.15.
@@ -1906,7 +1908,8 @@ Initial release.
 - Add gzip block-boundary-aware reading with prefix-based hashes and checkpointing.
 - Add Python packaging and Sphinx documentation with a C++ API reference.
 
-[Unreleased]: https://github.com/llnl-asr/dftracer-utils/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/llnl-asr/dftracer-utils/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/llnl-asr/dftracer-utils/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.14...v0.1.0
 [0.0.14]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.13...v0.0.14
 [0.0.13]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.12...v0.0.13
