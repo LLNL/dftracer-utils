@@ -71,7 +71,7 @@ class GroupFold {
 
     /// One row per group: the keys, then one column per aggregate, as
     /// `names`. An InvalidArgument error when a plugin reducer is not
-    /// registered or fails on a group.
+    /// registered or fails on a group. Call it once, after the last add.
     dstd::Result<dataframe::DataFrame> finish(dstd::Vector<dstd::String> names);
 
    private:

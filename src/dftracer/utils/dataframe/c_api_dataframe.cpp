@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>
 #include <dftracer/utils/dataframe/internal/lazyframe_handle.h>
@@ -72,13 +73,17 @@ using dftracer::utils::dataframe::DataFrame;
 using dftracer::utils::dataframe::GroupAgg;
 using dftracer::utils::dataframe::LazyFrame;
 using dftracer::utils::dataframe::Series;
+using dftracer::utils::dataframe::with_borrowed;
 
-dftu_dataframe* wrap(DataFrame&& df) {
-    return new dftu_dataframe(std::move(df));
+dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> key_names(
+    const char* const* keys, std::int32_t n) {
+    return dftracer::utils::dataframe::key_names(
+        {keys, static_cast<std::size_t>(n)});
 }
 
-dftu_dataframe* wrap(dftracer::utils::dstd::Result<DataFrame>&& df) {
-    return df ? wrap(std::move(*df)) : nullptr;
+template <class Frame>
+dftu_dataframe* wrap(Frame&& df) {
+    return dftracer::utils::dataframe::dataframe_handle_wrap(std::move(df));
 }
 
 dftu_series* release_or_null(dftracer::utils::dstd::Result<Series>&& s) {
@@ -88,14 +93,6 @@ dftu_series* release_or_null(dftracer::utils::dstd::Result<Series>&& s) {
 dftu_lazyframe* wrap_lazy(LazyFrame&& lf) {
     if (!lf.status()) return nullptr;
     return new dftu_lazyframe{{}, std::move(lf)};
-}
-
-dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> key_names(
-    const char* const* keys, std::int32_t n) {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> ks;
-    ks.reserve(static_cast<std::size_t>(n));
-    for (std::int32_t i = 0; i < n; ++i) ks.emplace_back(keys[i]);
-    return ks;
 }
 
 // As key_names, false when a name is null.
@@ -144,16 +141,6 @@ bool to_group_aggs(const dftu_group_agg* aggs, std::int32_t n,
 bool group_transform_args_ok(std::int32_t kind, std::int32_t rank_method) {
     return kind >= DFTU_GROUPWISE_CUMSUM && kind <= DFTU_GROUPWISE_CUMPROD &&
            rank_method >= DFTU_RANK_AVERAGE && rank_method <= DFTU_RANK_MAX;
-}
-
-// Run `fn(borrowed)` with a non-owning Series over `h`, without freeing `h`.
-template <class Fn>
-auto with_borrowed(const dftu_series* h, Fn&& fn) {
-    struct Borrowed {
-        Series s;
-        ~Borrowed() { s.release(); }
-    } b{Series{const_cast<dftu_series*>(h)}};
-    return fn(b.s);
 }
 
 // A dftu_agg_op code as the Agg it names, when it is one reduce() runs.
@@ -843,10 +830,7 @@ dftu_lazyframe* dftu_lazyframe_melt(const dftu_lazyframe* lf,
                                     std::int32_t n_id,
                                     const char* const* value_vars,
                                     std::int32_t n_val) {
-    if (!lf || n_id < 0 || n_val < 0) return nullptr;
-    auto ids = key_names(id_vars, n_id);
-    auto vals = key_names(value_vars, n_val);
-    return wrap_lazy(lf->lf.melt(std::move(ids), std::move(vals)));
+    return dftu_lazyframe_unpivot(lf, id_vars, n_id, value_vars, n_val);
 }
 
 dftu_lazyframe* dftu_lazyframe_topk(const dftu_lazyframe* lf, const char* name,

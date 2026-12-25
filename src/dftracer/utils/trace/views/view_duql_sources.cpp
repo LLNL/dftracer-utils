@@ -241,6 +241,8 @@ class FoldSource final : public dataframe::Source {
         coro::CoroTask<dataframe::MorselResult> next(
             std::int64_t max_rows) override {
             if (!rows_) {
+                if (std::exchange(folded_, true))
+                    co_return dataframe::MorselResult(dstd::nullopt);
                 for (;;) {
                     auto batch = co_await batches_.next();
                     if (!batch) break;
@@ -267,6 +269,7 @@ class FoldSource final : public dataframe::Source {
         dstd::Vector<dstd::String> names_;
         dstd::Vector<dstd::String> projection_;
         dstd::UniquePtr<dataframe::Cursor> rows_;
+        bool folded_ = false;
     };
 
     dataframe::LazyFrame inner_;

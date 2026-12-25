@@ -309,20 +309,9 @@ bool unregister_udf(dstd::StringView name) {
     return true;
 }
 
-Udf& Udf::operator=(Udf&& other) noexcept {
-    if (this != &other) {
-        if (is_owning_) unregister_udf(name_);
-        name_ = std::move(other.name_);
-        record_ = std::move(other.record_);
-        is_owning_ = other.is_owning_;
-        other.name_.clear();
-        other.is_owning_ = false;
-    }
-    return *this;
-}
-
-Udf::~Udf() {
-    if (is_owning_) unregister_udf(name_);
+template <>
+void detail::FunctionHandle<Udf>::unregister(dstd::StringView name) {
+    unregister_udf(name);
 }
 
 dstd::Result<Udf> make_udf(const dftu_udf_desc& desc, void* self) {

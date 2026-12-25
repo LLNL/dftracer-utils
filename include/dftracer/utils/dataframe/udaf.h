@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_UDAF_H
 
 #include <dftracer/utils/dataframe/c_api_udaf.h>
+#include <dftracer/utils/dataframe/detail/function_handle.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -13,6 +14,13 @@
 
 namespace dftracer::utils::dataframe {
 
+class Udaf;
+
+namespace detail {
+template <>
+void FunctionHandle<Udaf>::unregister(dstd::StringView name);
+}  // namespace detail
+
 /// A registered user-defined aggregate. Move-only.
 ///
 /// A handle from @ref make_udaf owns the registration: destroying it removes
@@ -20,34 +28,12 @@ namespace dftracer::utils::dataframe {
 /// name up and never removes it. Either way a copy of the record that was taken
 /// before keeps the UDAF callable, and so keeps the plugin library that holds
 /// it loaded.
-class Udaf {
+///
+/// `name()` is the name the UDAF is registered under, and `is_owning()` tells
+/// whether destroying this handle removes that name.
+class Udaf : public detail::FunctionHandle<Udaf> {
    public:
-    Udaf(dstd::String name, dstd::SharedPtr<const void> record,
-         bool is_owning) noexcept
-        : name_(std::move(name)),
-          record_(std::move(record)),
-          is_owning_(is_owning) {}
-    Udaf(Udaf&& other) noexcept
-        : name_(std::move(other.name_)),
-          record_(std::move(other.record_)),
-          is_owning_(other.is_owning_) {
-        other.name_.clear();
-        other.is_owning_ = false;
-    }
-    Udaf& operator=(Udaf&& other) noexcept;
-    Udaf(const Udaf&) = delete;
-    Udaf& operator=(const Udaf&) = delete;
-    ~Udaf();
-
-    dstd::StringView name() const noexcept { return name_; }
-
-    /// Whether destroying this handle removes the name from the registry.
-    bool is_owning() const noexcept { return is_owning_; }
-
-   private:
-    dstd::String name_;
-    dstd::SharedPtr<const void> record_;
-    bool is_owning_;
+    using FunctionHandle::FunctionHandle;
 };
 
 /// Registers the UDAF record `desc` like dftu_svc_ops::register_udaf, for code
@@ -63,7 +49,7 @@ dstd::Result<Udaf> make_udaf(const dftu_udaf_desc& desc, void* self = nullptr);
 template <NamedUdafType A>
 dstd::Result<Udaf> make_udaf() {
     const dftu_udaf_desc desc =
-        detail::udaf_desc_of<A>(A::NAME, detail::udaf_options_of<A>());
+        detail::udaf_desc_of<A>(A::NAME, detail::options_of<UdafOptions, A>());
     return make_udaf(desc, nullptr);
 }
 

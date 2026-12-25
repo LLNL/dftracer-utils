@@ -44,6 +44,10 @@ struct VectorColumn {
     const duql::Term* term = nullptr;
 };
 
+/// The rows of `parts`, at least one, in one column.
+dstd::Result<dataframe::Series> join_parts(
+    dstd::Vector<dataframe::Series> parts);
+
 /// `t` as a column expression over `columns` with duql's meaning: an unknown
 /// result is a null cell. A field that no column names, and an operand of the
 /// wrong type, compile to a null column. With `args_fallback`, a bare name no

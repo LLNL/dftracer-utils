@@ -8,7 +8,9 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 
 // Shared radix-partitioned dedup helpers for the EAGER batch ops, mirroring
 // the pattern already proven in the lazy cursors (lazyframe.cpp
@@ -24,6 +26,23 @@ constexpr std::size_t RADIX_DEDUP_PARTITIONS = 32;
 /// Below this row count, the partition/fan-out bookkeeping costs more than the
 /// serial hash-set/map it would replace.
 constexpr std::int64_t RADIX_DEDUP_MIN_ROWS = 1 << 14;
+
+/// Turns `counts`, how many rows each of `chunks` chunks has for each of
+/// `buckets` buckets (chunk by chunk), into the place of each chunk's first row
+/// in each bucket: bucket by bucket, and in chunk order within one. Gives the
+/// start of each bucket, and the end of the last.
+inline dstd::Vector<std::size_t> bucket_starts(dstd::Span<std::size_t> counts,
+                                               std::size_t chunks,
+                                               std::size_t buckets) {
+    dstd::Vector<std::size_t> start(buckets + 1, 0);
+    std::size_t total = 0;
+    for (std::size_t k = 0; k < buckets; ++k) {
+        for (std::size_t c = 0; c < chunks; ++c)
+            total += std::exchange(counts[c * buckets + k], total);
+        start[k + 1] = total;
+    }
+    return start;
+}
 
 /// Partitions positions [0, m) by hash(key_of(j)) into
 /// `RADIX_DEDUP_PARTITIONS` disjoint buckets and calls `per_bucket(positions)`

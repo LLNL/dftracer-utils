@@ -112,20 +112,9 @@ bool unregister_udaf(dstd::StringView name) {
            }) != nullptr;
 }
 
-Udaf& Udaf::operator=(Udaf&& other) noexcept {
-    if (this != &other) {
-        if (is_owning_) unregister_udaf(name_);
-        name_ = std::move(other.name_);
-        record_ = std::move(other.record_);
-        is_owning_ = other.is_owning_;
-        other.name_.clear();
-        other.is_owning_ = false;
-    }
-    return *this;
-}
-
-Udaf::~Udaf() {
-    if (is_owning_) unregister_udaf(name_);
+template <>
+void detail::FunctionHandle<Udaf>::unregister(dstd::StringView name) {
+    unregister_udaf(name);
 }
 
 dstd::Result<Udaf> make_udaf(const dftu_udaf_desc& desc, void* self) {

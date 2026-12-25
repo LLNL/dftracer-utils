@@ -187,22 +187,8 @@ dftu_udaf_desc udaf_desc_of(dstd::CStringView name,
             return done ? DFTU_OK : report(ctx, done.error());
         };
     }
-    d.free_bound = [](void* bound) noexcept {
-        dstd::UniquePtr<A> owner(static_cast<A*>(bound));
-    };
+    d.free_bound = &free_bound_thunk<A>;
     return d;
-}
-
-template <NamedUdafType A>
-constexpr UdafOptions udaf_options_of() noexcept {
-    UdafOptions o;
-    if constexpr (requires { A::FLAGS; }) o.flags = A::FLAGS;
-    if constexpr (requires { A::MIN_ARGS; }) o.min_args = A::MIN_ARGS;
-    if constexpr (requires { A::MAX_ARGS; })
-        o.max_args = A::MAX_ARGS;
-    else if constexpr (requires { A::MIN_ARGS; })
-        o.max_args = A::MIN_ARGS;
-    return o;
 }
 
 }  // namespace detail

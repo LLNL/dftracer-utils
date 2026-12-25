@@ -135,13 +135,11 @@ dftu_series* make_u64(const dftu_series* v,
     return out;
 }
 
-// Flat String output column from one string per row (size == v->length); shares
-// v's validity so null rows stay null (their bytes are ignored). Always
+// Flat String output column from one string per row, with no nulls. Always
 // narrow (int32 offsets): a derived per-row transform's total size is its own
 // fresh sizing question, not a width the source column forces on it. nullptr
 // when the bytes pass INT32_MAX.
 dftu_series* make_string(
-    const dftu_series* v,
     dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> parts) {
     std::size_t total = 0;
     for (const dftracer::utils::dstd::String& p : parts) total += p.size();
@@ -149,25 +147,32 @@ dftu_series* make_string(
     auto* out = new dftu_series();
     out->type = TypeId::String;
     out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    std::size_t off_bytes =
-        static_cast<std::size_t>(v->length + 1) * sizeof(std::int32_t);
-    out->offsets = new_buffer(off_bytes);
+    out->length = static_cast<std::int64_t>(parts.size());
+    out->offsets = new_buffer((parts.size() + 1) * sizeof(std::int32_t));
     out->data = new_buffer(total);
     std::int32_t* od = reinterpret_cast<std::int32_t*>(writable(out->offsets));
     char* bd =
         total != 0 ? reinterpret_cast<char*>(writable(out->data)) : nullptr;
     std::int32_t pos = 0;
     od[0] = 0;
-    for (std::int64_t i = 0; i < v->length; ++i) {
-        const dftracer::utils::dstd::String& p =
-            parts[static_cast<std::size_t>(i)];
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const dftracer::utils::dstd::String& p = parts[i];
         if (!p.empty()) std::memcpy(bd + pos, p.data(), p.size());
         pos += static_cast<std::int32_t>(p.size());
         od[i + 1] = pos;
     }
+    return out;
+}
+
+// As above, with the nulls of `v`, which has one row per part. The bytes of a
+// null row are ignored.
+dftu_series* make_string(
+    const dftu_series* v,
+    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> parts) {
+    dftu_series* out = make_string(parts);
+    if (!out) return nullptr;
+    out->null_count = v->null_count;
+    out->validity = v->validity;
     return out;
 }
 
@@ -706,14 +711,23 @@ dftu_series* dftu_series_str_rstrip(const dftu_series* v) {
 
 namespace {
 
-dftu_series* replace_literal_rows(const dftu_series* v,
-                                  dftracer::utils::dstd::StringView pat,
-                                  dftracer::utils::dstd::StringView repl,
-                                  bool all) {
-    return string_transform(
-        v, [pat, repl, all](dftracer::utils::dstd::StringView s) {
-            return replace_literal(s, pat, repl, all);
-        });
+using ReplaceFn = dftu_series* (*)(const dftu_series*, const char*,
+                                   std::int32_t, const char*, std::int32_t);
+
+// The entry of a replace of the first `from` of each row, or of all of them.
+template <ReplaceFn Self, bool All>
+dftu_series* replace_entry(const dftu_series* v,
+                           dftracer::utils::dstd::StringView from,
+                           dftracer::utils::dstd::StringView to) {
+    const auto again = [&](const dftu_series* s) {
+        return Self(s, from.data(), static_cast<std::int32_t>(from.size()),
+                    to.data(), static_cast<std::int32_t>(to.size()));
+    };
+    DFTU_DICTIONARY_ELEMENTWISE(v, again);
+    DFTU_FLAT_OPERAND(v, flat_v, again(flat_v));
+    return string_transform(v, [from, to](dftracer::utils::dstd::StringView s) {
+        return replace_literal(s, from, to, All);
+    });
 }
 
 }  // namespace
@@ -721,35 +735,17 @@ dftu_series* replace_literal_rows(const dftu_series* v,
 dftu_series* dftu_series_str_replace(const dftu_series* v, const char* pat,
                                      std::int32_t pat_size, const char* repl,
                                      std::int32_t repl_size) {
-    DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_replace, pat, pat_size, repl,
-                                repl_size);
-    DFTU_FLAT_OPERAND(
-        v, flat_v,
-        dftu_series_str_replace(flat_v, pat, pat_size, repl, repl_size));
-
-    return replace_literal_rows(v,
-                                dftracer::utils::dstd::StringView(
-                                    pat, static_cast<std::size_t>(pat_size)),
-                                dftracer::utils::dstd::StringView(
-                                    repl, static_cast<std::size_t>(repl_size)),
-                                false);
+    return replace_entry<dftu_series_str_replace, false>(
+        v, {pat, static_cast<std::size_t>(pat_size)},
+        {repl, static_cast<std::size_t>(repl_size)});
 }
 dftu_series* dftu_series_str_replace_all(const dftu_series* v, const char* pat,
                                          std::int32_t pat_size,
                                          const char* repl,
                                          std::int32_t repl_size) {
-    DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_replace_all, pat, pat_size,
-                                repl, repl_size);
-    DFTU_FLAT_OPERAND(
-        v, flat_v,
-        dftu_series_str_replace_all(flat_v, pat, pat_size, repl, repl_size));
-
-    return replace_literal_rows(v,
-                                dftracer::utils::dstd::StringView(
-                                    pat, static_cast<std::size_t>(pat_size)),
-                                dftracer::utils::dstd::StringView(
-                                    repl, static_cast<std::size_t>(repl_size)),
-                                true);
+    return replace_entry<dftu_series_str_replace_all, true>(
+        v, {pat, static_cast<std::size_t>(pat_size)},
+        {repl, static_cast<std::size_t>(repl_size)});
 }
 
 namespace {
@@ -773,30 +769,8 @@ dftu_series* list_transform_w(const dftu_series* v, Fn fn) {
         list_off[static_cast<std::size_t>(i + 1)] =
             static_cast<std::int32_t>(all_parts.size());
     }
-    std::size_t ctotal = 0;
-    for (const dftracer::utils::dstd::String& p : all_parts) ctotal += p.size();
-    if (!fits_int32_offsets(ctotal)) return nullptr;
-
-    auto* child = new dftu_series();
-    child->type = TypeId::String;
-    child->encoding = Encoding::Flat;
-    child->length = static_cast<std::int64_t>(all_parts.size());
-    std::size_t coff_bytes =
-        static_cast<std::size_t>(all_parts.size() + 1) * sizeof(std::int32_t);
-    child->offsets = new_buffer(coff_bytes);
-    child->data = new_buffer(ctotal);
-    std::int32_t* cod =
-        reinterpret_cast<std::int32_t*>(writable(child->offsets));
-    char* cbd =
-        ctotal != 0 ? reinterpret_cast<char*>(writable(child->data)) : nullptr;
-    std::int32_t cpos = 0;
-    cod[0] = 0;
-    for (std::size_t k = 0; k < all_parts.size(); ++k) {
-        const dftracer::utils::dstd::String& p = all_parts[k];
-        if (!p.empty()) std::memcpy(cbd + cpos, p.data(), p.size());
-        cpos += static_cast<std::int32_t>(p.size());
-        cod[k + 1] = cpos;
-    }
+    dftu_series* child = make_string(all_parts);
+    if (!child) return nullptr;
 
     auto* out = new dftu_series();
     out->type = TypeId::List;
@@ -1741,6 +1715,18 @@ dftu_series* pad_entry(const dftu_series* v, std::int64_t width, char fill) {
     return pad_impl(v, width, fill, Side);
 }
 
+// The entry of a remove of a prefix, or of a suffix.
+template <dftu_series* (*Self)(const dftu_series*, const char*, std::int32_t),
+          bool Prefix>
+dftu_series* affix_entry(const dftu_series* v,
+                         dftracer::utils::dstd::StringView affix) {
+    if (!v || !is_string_kind(v->type)) return nullptr;
+    const auto len = static_cast<std::int32_t>(affix.size());
+    DFTU_DICTIONARY_ELEMENTWISE(v, Self, affix.data(), len);
+    DFTU_FLAT_OPERAND(v, flat_v, Self(flat_v, affix.data(), len));
+    return remove_affix_impl(v, affix, Prefix);
+}
+
 }  // namespace
 
 dftu_series* dftu_series_str_slice(const dftu_series* v, std::int64_t start,
@@ -1852,27 +1838,15 @@ dftu_series* dftu_series_str_count(const dftu_series* v, const char* pat,
 dftu_series* dftu_series_str_remove_prefix(const dftu_series* v,
                                            const char* prefix,
                                            std::int32_t len) {
-    if (!v || !is_string_kind(v->type)) return nullptr;
-    DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_remove_prefix, prefix, len);
-    DFTU_FLAT_OPERAND(v, flat_v,
-                      dftu_series_str_remove_prefix(flat_v, prefix, len));
-    return remove_affix_impl(v,
-                             dftracer::utils::dstd::StringView(
-                                 prefix, static_cast<std::size_t>(len)),
-                             true);
+    return affix_entry<dftu_series_str_remove_prefix, true>(
+        v, {prefix, static_cast<std::size_t>(len)});
 }
 
 dftu_series* dftu_series_str_remove_suffix(const dftu_series* v,
                                            const char* suffix,
                                            std::int32_t len) {
-    if (!v || !is_string_kind(v->type)) return nullptr;
-    DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_remove_suffix, suffix, len);
-    DFTU_FLAT_OPERAND(v, flat_v,
-                      dftu_series_str_remove_suffix(flat_v, suffix, len));
-    return remove_affix_impl(v,
-                             dftracer::utils::dstd::StringView(
-                                 suffix, static_cast<std::size_t>(len)),
-                             false);
+    return affix_entry<dftu_series_str_remove_suffix, false>(
+        v, {suffix, static_cast<std::size_t>(len)});
 }
 
 dftu_series* dftu_series_str_repeat(const dftu_series* v, std::int64_t n) {

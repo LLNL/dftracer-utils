@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
+#include <dftracer/utils/dataframe/internal/radix_dedup.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -157,18 +158,8 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
         }
     });
     if (unkeyed.load()) return false;
-    // base[c * PARTS + p]: where chunk c's stretch of part p starts.
-    dstd::Vector<std::size_t> start(PARTS + 1, 0);
-    for (std::size_t p = 0; p < PARTS; ++p) {
-        std::size_t total = start[p];
-        for (std::int64_t c = 0; c < chunks; ++c) {
-            std::size_t& at = base[static_cast<std::size_t>(c) * PARTS + p];
-            const std::size_t count = at;
-            at = total;
-            total += count;
-        }
-        start[p + 1] = total;
-    }
+    const dstd::Vector<std::size_t> start =
+        bucket_starts(base, static_cast<std::size_t>(chunks), PARTS);
     // A chunk's walk of its rows in order, with each row's place in its
     // part.
     const auto replay = [&](auto body) {
@@ -455,18 +446,8 @@ struct Builder {
                 ++hist[p];
             }
         });
-        dstd::Vector<std::size_t> start(PARTS + 1, 0);
-        for (std::size_t p = 0; p < PARTS; ++p) {
-            std::size_t total = start[p];
-            for (std::int64_t c = 0; c < chunks; ++c) {
-                std::size_t& at =
-                    cursor[static_cast<std::size_t>(c) * PARTS + p];
-                const std::size_t count = at;
-                at = total;
-                total += count;
-            }
-            start[p + 1] = total;
-        }
+        const dstd::Vector<std::size_t> start =
+            bucket_starts(cursor, static_cast<std::size_t>(chunks), PARTS);
         dstd::Vector<std::uint32_t> rows(static_cast<std::size_t>(rest));
         for_each_chunk([&](std::int64_t c, std::int64_t lo, std::int64_t hi) {
             std::size_t* at =

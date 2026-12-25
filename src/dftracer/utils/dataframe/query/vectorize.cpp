@@ -1185,6 +1185,21 @@ dstd::Result<dataframe::Series> quantify(
                                    valid.data());
 }
 
+dstd::Result<dataframe::Series> join_parts(
+    dstd::Vector<dataframe::Series> parts) {
+    dstd::Vector<dataframe::DataFrame> frames(parts.size());
+    dstd::Vector<const dataframe::DataFrame*> ptrs;
+    const dstd::SharedString value_name{"v"};
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        frames[i].names.push_back(value_name);
+        frames[i].columns.push_back(std::move(parts[i]));
+        ptrs.push_back(&frames[i]);
+    }
+    dstd::Result<dataframe::DataFrame> all = dataframe::concat(ptrs);
+    if (!all) return all.error();
+    return std::move(all->columns.front());
+}
+
 dstd::Result<dataframe::Expr> vectorize_condition(
     const duql::Term& t, dstd::Span<const VectorColumn> columns,
     bool args_fallback) {
@@ -1335,14 +1350,12 @@ dstd::Vector<dstd::Pair<dstd::String, dataframe::Series>> object_fields(
     return out;
 }
 
-// The one column of the single-column frames `ptrs`, joined. Every part has the
-// element type call_type admitted, which concat always joins, so a failure
-// here is a broken contract.
-dataframe::Series joined_values(
-    dstd::Span<const dataframe::DataFrame* const> ptrs) {
-    dstd::Result<dataframe::DataFrame> all = dataframe::concat(ptrs);
+// The rows of `parts` in one column. Every part has the element type call_type
+// admitted, which concat always joins, so a failure here is a broken contract.
+dataframe::Series joined_values(dstd::Vector<dataframe::Series> parts) {
+    dstd::Result<dataframe::Series> all = join_parts(std::move(parts));
     if (!all) dstd::fatal("vectorize: the parts of a list do not join");
-    return std::move(all->columns.front());
+    return std::move(*all);
 }
 
 dataframe::Series members_column(dstd::Span<const dataframe::Series> args,
@@ -1376,17 +1389,12 @@ dataframe::Series members_column(dstd::Span<const dataframe::Series> args,
             valid);
     }
     const TypeId elem = type.fields.front().type.id;
-    dstd::Vector<dataframe::DataFrame> frames(fields.size());
-    dstd::Vector<const dataframe::DataFrame*> ptrs;
-    const dstd::SharedString value_name{"v"};
-    for (std::size_t k = 0; k < fields.size(); ++k) {
-        frames[k].names.push_back(value_name);
-        frames[k].columns.push_back(fields[k].second.type() == elem
-                                        ? fields[k].second.share()
-                                        : fields[k].second.cast(elem));
-        ptrs.push_back(&frames[k]);
-    }
-    dataframe::Series values = joined_values(ptrs).take(take);
+    dstd::Vector<dataframe::Series> parts;
+    parts.reserve(fields.size());
+    for (const auto& f : fields)
+        parts.push_back(f.second.type() == elem ? f.second.share()
+                                                : f.second.cast(elem));
+    dataframe::Series values = joined_values(std::move(parts)).take(take);
     return make_list(offsets, std::move(values), valid);
 }
 
@@ -1651,23 +1659,20 @@ dataframe::Series list_column(dstd::Span<const dataframe::Series> items,
     const dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(n), 1);
     if (items.empty())
         return make_list(offsets, dataframe::Series::nulls(elem, 0), valid);
-    dstd::Vector<dataframe::DataFrame> frames(items.size());
-    dstd::Vector<const dataframe::DataFrame*> ptrs;
-    const dstd::SharedString value_name{"v"};
+    dstd::Vector<dataframe::Series> parts;
+    parts.reserve(items.size());
     for (std::size_t k = 0; k < items.size(); ++k) {
         const dataframe::Series s = items[k].null_count() == n
                                         ? dataframe::Series::nulls(elem, n)
                                         : flat_of(items[k]);
-        frames[k].names.push_back(value_name);
-        frames[k].columns.push_back(s.type() == elem ? s.share()
-                                                     : s.cast(elem));
-        ptrs.push_back(&frames[k]);
+        parts.push_back(s.type() == elem ? s.share() : s.cast(elem));
     }
     dstd::Vector<std::int64_t> take;
     take.reserve(static_cast<std::size_t>(n * m));
     for (std::int64_t r = 0; r < n; ++r)
         for (std::int64_t k = 0; k < m; ++k) take.push_back(k * n + r);
-    return make_list(offsets, joined_values(ptrs).take(take), valid);
+    return make_list(offsets, joined_values(std::move(parts)).take(take),
+                     valid);
 }
 
 }  // namespace

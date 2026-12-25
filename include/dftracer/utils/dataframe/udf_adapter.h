@@ -222,6 +222,25 @@ dftu_status bind_thunk(dftu_ctx* ctx, void*, const dftu_type_info* args,
     return DFTU_OK;
 }
 
+/// Frees what @ref bind_thunk of `F` made.
+template <class F>
+void free_bound_thunk(void* bound) noexcept {
+    dstd::UniquePtr<F> owner(static_cast<F*>(bound));
+}
+
+/// The call options a self-named function type `F` declares.
+template <class Options, class F>
+constexpr Options options_of() noexcept {
+    Options o;
+    if constexpr (requires { F::FLAGS; }) o.flags = F::FLAGS;
+    if constexpr (requires { F::MIN_ARGS; }) o.min_args = F::MIN_ARGS;
+    if constexpr (requires { F::MAX_ARGS; })
+        o.max_args = F::MAX_ARGS;
+    else if constexpr (requires { F::MIN_ARGS; })
+        o.max_args = F::MIN_ARGS;
+    return o;
+}
+
 template <UdfType U>
 dftu_udf_desc udf_desc_of(dstd::CStringView name, UdfOptions options) noexcept {
     dftu_udf_desc d{};
@@ -241,22 +260,8 @@ dftu_udf_desc udf_desc_of(dstd::CStringView name, UdfOptions options) noexcept {
         *out = made->release();
         return DFTU_OK;
     };
-    d.free_bound = [](void* bound) noexcept {
-        dstd::UniquePtr<U> owner(static_cast<U*>(bound));
-    };
+    d.free_bound = &free_bound_thunk<U>;
     return d;
-}
-
-template <NamedUdfType U>
-constexpr UdfOptions udf_options_of() noexcept {
-    UdfOptions o;
-    if constexpr (requires { U::FLAGS; }) o.flags = U::FLAGS;
-    if constexpr (requires { U::MIN_ARGS; }) o.min_args = U::MIN_ARGS;
-    if constexpr (requires { U::MAX_ARGS; })
-        o.max_args = U::MAX_ARGS;
-    else if constexpr (requires { U::MIN_ARGS; })
-        o.max_args = U::MIN_ARGS;
-    return o;
 }
 
 }  // namespace detail

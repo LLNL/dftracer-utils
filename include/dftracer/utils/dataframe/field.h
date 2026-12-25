@@ -389,19 +389,15 @@ class FieldExpr {
         switch (n.kind) {
             case FKind::Cmp:
                 return cmp_to_duql(n);
-            case FKind::And: {
-                dstd::Result<duql::Expr> a = to_query_expr(*n.a);
-                if (!a.has_value()) return a.error();
-                dstd::Result<duql::Expr> b = to_query_expr(*n.b);
-                if (!b.has_value()) return b.error();
-                return duql::all_of(std::move(*a), std::move(*b));
-            }
+            case FKind::And:
             case FKind::Or: {
                 dstd::Result<duql::Expr> a = to_query_expr(*n.a);
                 if (!a.has_value()) return a.error();
                 dstd::Result<duql::Expr> b = to_query_expr(*n.b);
                 if (!b.has_value()) return b.error();
-                return duql::any_of(std::move(*a), std::move(*b));
+                return n.kind == FKind::And
+                           ? duql::all_of(std::move(*a), std::move(*b))
+                           : duql::any_of(std::move(*a), std::move(*b));
             }
             case FKind::Not: {
                 dstd::Result<duql::Expr> a = to_query_expr(*n.a);
@@ -510,13 +506,19 @@ class FieldExpr {
                 return expr_lit(n.ival);
             case FKind::LitF:
                 return expr_lit(n.dval);
-            case FKind::Bin: {
+            case FKind::Bin:
+            case FKind::And:
+            case FKind::Or: {
                 dstd::Result<Expr> a = to_value_expr(*n.a, index);
                 if (!a.has_value()) return a.error();
                 dstd::Result<Expr> b = to_value_expr(*n.b, index);
                 if (!b.has_value()) return b.error();
-                return expr_binary(static_cast<BinaryOp>(n.op), std::move(*a),
-                                   std::move(*b));
+                if (n.kind == FKind::Bin)
+                    return expr_binary(static_cast<BinaryOp>(n.op),
+                                       std::move(*a), std::move(*b));
+                return expr_logical(
+                    n.kind == FKind::And ? LogicalOp::And : LogicalOp::Or,
+                    std::move(*a), std::move(*b));
             }
             case FKind::Prim: {
                 dstd::Result<Expr> a = to_value_expr(*n.a, index);
@@ -533,22 +535,6 @@ class FieldExpr {
                               n.dval)
                         : ::dftracer::utils::dataframe::detail::expr_scalar_i(
                               n.ival));
-            }
-            case FKind::And: {
-                dstd::Result<Expr> a = to_value_expr(*n.a, index);
-                if (!a.has_value()) return a.error();
-                dstd::Result<Expr> b = to_value_expr(*n.b, index);
-                if (!b.has_value()) return b.error();
-                return expr_logical(LogicalOp::And, std::move(*a),
-                                    std::move(*b));
-            }
-            case FKind::Or: {
-                dstd::Result<Expr> a = to_value_expr(*n.a, index);
-                if (!a.has_value()) return a.error();
-                dstd::Result<Expr> b = to_value_expr(*n.b, index);
-                if (!b.has_value()) return b.error();
-                return expr_logical(LogicalOp::Or, std::move(*a),
-                                    std::move(*b));
             }
             case FKind::Not: {
                 dstd::Result<Expr> a = to_value_expr(*n.a, index);

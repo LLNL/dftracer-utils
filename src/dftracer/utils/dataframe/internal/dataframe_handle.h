@@ -4,8 +4,13 @@
 
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
 
 #include <cstdint>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 
@@ -14,6 +19,16 @@ namespace dftracer::utils::dataframe {
 // handle without re-declaring the opaque struct. Caller owns the result; free
 // with dftu_dataframe_free.
 dftu_dataframe* dataframe_handle_wrap(DataFrame&& df);
+// As above; null for an error.
+inline dftu_dataframe* dataframe_handle_wrap(dstd::Result<DataFrame>&& df) {
+    return df ? dataframe_handle_wrap(std::move(*df)) : nullptr;
+}
+
+// The names a C caller passed.
+inline dstd::Vector<dstd::String> key_names(
+    dstd::Span<const char* const> names) {
+    return {names.begin(), names.end()};
+}
 
 // The reverse bridge: consume `h` (deleting it) and return its DataFrame by
 // value. Lets a consumer in another translation unit (the plugin provider
