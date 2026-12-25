@@ -6,6 +6,7 @@
 // Int64 column, read a column back as optional cells and hand a frame to the
 // C ABI.
 
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -36,6 +37,16 @@ DataFrame frame(dstd::Vector<dstd::String> names, Cols&&... cols) {
     out.names = dstd::make_shared_strings(names);
     (out.columns.push_back(std::forward<Cols>(cols)), ...);
     return out;
+}
+
+/// Checks each cell of `got` and `want` as text, whatever holds the columns.
+inline void check_cell_texts(const DataFrame& got, const DataFrame& want) {
+    REQUIRE(got.num_rows() == want.num_rows());
+    REQUIRE(got.columns.size() == want.columns.size());
+    for (std::size_t c = 0; c < want.columns.size(); ++c) {
+        CAPTURE(want.names[c]);
+        CHECK(cell_texts(got.columns[c]) == cell_texts(want.columns[c]));
+    }
 }
 
 template <class Cells>
@@ -137,6 +148,18 @@ inline dstd::Vector<S> texts(const Series& s) {
         out.push_back(s.is_null(i) ? dstd::nullopt
                                    : dstd::Optional<dstd::String>(
                                          dstd::String(s.string_at(i))));
+    return out;
+}
+
+/// `df` with the text columns `names` made again by `make`.
+inline DataFrame make_frame_with_texts(const DataFrame& df,
+                                       dstd::Span<const dstd::StringView> names,
+                                       Series (*make)(dstd::Span<const S>)) {
+    DataFrame out = df.share();
+    for (const dstd::StringView name : names)
+        for (std::size_t c = 0; c < out.names.size(); ++c)
+            if (out.names[c].view() == name)
+                out.columns[c] = make(texts(out.columns[c].materialize()));
     return out;
 }
 

@@ -16,16 +16,40 @@
 inline dftracer::utils::dstd::String repr(
     const dftracer::utils::dataframe::Series& in, std::int64_t i) {
     using dftracer::utils::dataframe::TypeId;
+    using dftracer::utils::dstd::to_string;
     if (in.is_null(i)) return "<null>";
-    switch (in.type()) {
+    // A Float16 is told apart by its bits.
+    switch (dftracer::utils::dataframe::physical_type(in.type())) {
+        case TypeId::Int8:
+            return to_string(std::int64_t{in.data<std::int8_t>()[i]});
+        case TypeId::Int16:
+            return to_string(std::int64_t{in.data<std::int16_t>()[i]});
+        case TypeId::Int32:
+            return to_string(std::int64_t{in.data<std::int32_t>()[i]});
         case TypeId::Int64:
-            return dftracer::utils::dstd::to_string(in.data<std::int64_t>()[i]);
+            return to_string(in.data<std::int64_t>()[i]);
+        case TypeId::Uint8:
+            return to_string(std::uint64_t{in.data<std::uint8_t>()[i]});
+        case TypeId::Uint16:
+        case TypeId::Float16:
+            return to_string(std::uint64_t{in.data<std::uint16_t>()[i]});
+        case TypeId::Uint32:
+            return to_string(std::uint64_t{in.data<std::uint32_t>()[i]});
+        case TypeId::Uint64:
+            return to_string(in.data<std::uint64_t>()[i]);
+        case TypeId::Float32:
+            return to_string(static_cast<double>(in.data<float>()[i]));
         case TypeId::Float64:
-            return dftracer::utils::dstd::to_string(in.data<double>()[i]);
+            return to_string(in.data<double>()[i]);
         case TypeId::Bool:
             return bit(in, i) ? "T" : "F";
-        default:
-            return dftracer::utils::dstd::String(in.string_at(i));
+        default: {
+            const dftracer::utils::dstd::StringView text = in.string_at(i);
+            // So that the text "<null>" is not taken for a null.
+            return text.starts_with('<')
+                       ? dftracer::utils::dstd::fmt<"<{}">(text)
+                       : dftracer::utils::dstd::String(text);
+        }
     }
 }
 

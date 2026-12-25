@@ -8,6 +8,7 @@
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/dataframe/agg.h>
@@ -2912,4 +2913,145 @@ TEST_CASE("a large group whose disk fails is an error and leaves no file") {
         CHECK(dir.empty());
     }
     check_same(by_key(ok(collected(plan, 4096))), want);
+}
+
+namespace {
+
+// `num_rows` texts of `value_count` values: short and long ones, an empty one
+// and nulls.
+test_types::Cells make_text_cells(std::int64_t num_rows,
+                                  std::int64_t value_count) {
+    test_types::Cells out;
+    for (std::int64_t r = 0; r < num_rows; ++r) {
+        const std::int64_t v = (r * 7919 + r / 5) % value_count;
+        if (v % 23 == 3)
+            out.emplace_back(dstd::nullopt);
+        else if (v == 4)
+            out.emplace_back("");
+        else
+            out.emplace_back(v % 2 ? dstd::fmt<"t{}">(v)
+                                   : dstd::fmt<"a text past 12 bytes {}">(v));
+    }
+    return out;
+}
+
+// The cells of each column as text, so that layouts and widths compare. Both
+// frames have each key once.
+void check_cells(const DataFrame& got, const DataFrame& want) {
+    REQUIRE(got.num_rows() == want.num_rows());
+    REQUIRE(got.columns.size() == want.columns.size());
+    const auto keys = cell_texts(got.columns[0]);
+    const auto want_keys = cell_texts(want.columns[0]);
+    dstd::Vector<std::size_t> at, want_at;
+    for (std::size_t r = 0; r < keys.size(); ++r) {
+        at.push_back(r);
+        want_at.push_back(r);
+    }
+    std::sort(at.begin(), at.end(),
+              [&](std::size_t a, std::size_t b) { return keys[a] < keys[b]; });
+    std::sort(want_at.begin(), want_at.end(),
+              [&](std::size_t a, std::size_t b) {
+                  return want_keys[a] < want_keys[b];
+              });
+    for (std::size_t c = 0; c < want.columns.size(); ++c) {
+        const auto a = cell_texts(got.columns[c]);
+        const auto b = cell_texts(want.columns[c]);
+        std::int64_t wrong_count = 0;
+        for (std::size_t r = 0; r < at.size(); ++r)
+            wrong_count += a[at[r]] != b[want_at[r]];
+        CAPTURE(want.names[c]);
+        CHECK(wrong_count == 0);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("text of each layout spills to the groups of its plain rows") {
+    constexpr std::int64_t NUM_ROWS = 1200;
+    constexpr std::int64_t MORSEL_ROW_COUNT = 200;
+    DataFrame plain = make_frame(NUM_ROWS, 150);
+    plain.columns[0] = test_types::make_string(make_text_cells(NUM_ROWS, 150));
+    plain.columns[4] = test_types::make_string(make_text_cells(NUM_ROWS, 400));
+    dstd::Vector<GroupAgg> aggs = exact_aggs();
+    aggs.push_back(agg(Agg::ArgMin, "t", "argmin", 0.0, "i"));
+    aggs.push_back(agg(Agg::CountValid, "t", "texts"));
+    aggs.push_back(agg(Agg::Distinct, "t", "distinct"));
+    const DataFrame want = eager(plain, aggs);
+    const SpillDir dir;
+    for (const test_types::TextLayout& layout : test_types::TEXT_LAYOUTS)
+        for (const dstd::Vector<dstd::StringView>& columns :
+             {dstd::Vector<dstd::StringView>{"k"},
+              dstd::Vector<dstd::StringView>{"t"},
+              dstd::Vector<dstd::StringView>{"k", "t"}}) {
+            INFO("layout ", dstd::String(layout.name));
+            CAPTURE(columns.back());
+            CAPTURE(columns[0]);
+            const DataFrame in =
+                test_types::make_frame_with_texts(plain, columns, layout.make);
+            check_cells(eager(in, aggs), want);
+            const LazyFrame plan =
+                scan(in, {MORSEL_ROW_COUNT}).group_by(by_k(), aggs);
+            {
+                const Counts before;
+                check_cells(ok(collected(plan.memory_budget(16 << 10),
+                                         MORSEL_ROW_COUNT)),
+                            want);
+                CHECK(before.since().written > 0);
+            }
+            const std::size_t cap = cap_with(1024 * MIB);
+            const Forced forced;
+            exec::sink_run_probe().spill_at = SinkRunProbe::EVERY;
+            exec::sink_run_probe().refuse_at = 1;
+            exec::sink_run_probe().refusals = 2;
+            const CapGuard guard(cap);
+            const Counts before;
+            check_cells(ok(collected(plan, MORSEL_ROW_COUNT)), want);
+            CHECK(before.since().written > 0);
+            // A fold went on after both refusals.
+            if (cap_holds()) CHECK(exec::sink_run_probe().most_asks > 2);
+            CHECK(dir.empty());
+        }
+}
+
+TEST_CASE("a large group with text of each layout is sorted on disk") {
+    constexpr std::int64_t HOT_ROW_COUNT = 200'000;
+    DataFrame plain = hot_frame(1, HOT_ROW_COUNT, 40);
+    test_types::Cells keys;
+    for (const std::int64_t k : test_types::ints(plain.columns[0]))
+        keys.push_back(k == 7  ? test_types::S{}
+                       : k % 2 ? dstd::fmt<"k{}">(k)
+                               : dstd::fmt<"a key past 12 bytes {}">(k));
+    plain.columns[0] = test_types::make_string(keys);
+    plain.columns[1] =
+        test_types::make_string(make_text_cells(plain.num_rows(), 97));
+    dstd::Vector<GroupAgg> aggs = median_aggs();
+    aggs.push_back(agg(Agg::First, "i", "first"));
+    aggs.push_back(agg(Agg::Last, "i", "last"));
+    aggs.push_back(agg(Agg::ArgMax, "i", "argmax", 0.0, "y"));
+    aggs.push_back(agg(Agg::Distinct, "i", "distinct"));
+    const DataFrame want = eager(plain, aggs);
+    const SpillDir dir;
+    const auto check = [&](const LazyFrame& plan) {
+        const Counts before;
+        check_cells(ok(collected(plan, 4096)), want);
+        const Counts did = before.since();
+        CHECK(did.sorted == 1);
+        CHECK(did.sort_runs > 1);
+        CHECK(did.sliced > 0);
+        CHECK(dir.empty());
+    };
+    for (const test_types::TextLayout& layout : test_types::TEXT_LAYOUTS) {
+        INFO("layout ", dstd::String(layout.name));
+        const Forced forced;
+        ops::group_by_probe().max_depth = 0;
+        ops::group_by_probe().sort_bytes = 64 << 10;
+        const dstd::StringView columns[] = {"k", "i"};
+        const LazyFrame plan =
+            scan(test_types::make_frame_with_texts(plain, columns, layout.make),
+                 {4096})
+                .group_by(by_k(), aggs);
+        check(plan.memory_budget(MIB));
+        const CapGuard guard(cap_with(1024 * MIB));
+        check(plan.memory_budget(MIB));
+    }
 }

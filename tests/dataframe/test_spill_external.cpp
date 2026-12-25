@@ -5,6 +5,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
 #include <dataframe/hooked_source.h>
+#include <dataframe/spill_slot.h>
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -48,14 +49,6 @@ constexpr std::int64_t LOOK_AT = 60;
 constexpr std::size_t GLOBAL_BUDGET = MIB;
 constexpr std::size_t SORT_BUDGET = GLOBAL_BUDGET / 2;
 constexpr std::size_t SMALL_SORT_BUDGET = SORT_BUDGET / 4;
-
-std::size_t spill_slot_bytes() {
-    std::size_t total = 0;
-    for (const memory::detail::ExternalStats& e :
-         memory::detail::external_stats())
-        if (e.name == "spill") total += e.bytes;
-    return total;
-}
 
 // One splitmix64 step to spread bits, so spill files do not compress and their
 // size follows the row count on every codec.
@@ -107,7 +100,7 @@ TEST_CASE("spill bytes show as external") {
     const bool on_disk = !dftracer::utils::common::is_memory_filesystem(
         dftracer::utils::common::filesystem_kind(dstd::String(var.dir.str())));
     Budget budget(GLOBAL_BUDGET);
-    REQUIRE(spill_slot_bytes() == 0);
+    REQUIRE(test_types::spill_slot_bytes() == 0);
 
     std::size_t seen = 0;
     std::size_t stats_external = 0;
@@ -115,7 +108,7 @@ TEST_CASE("spill bytes show as external") {
     memory::Status reserved = memory::Status::SlotTableFull;
     auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t i) {
         if (i != LOOK_AT) return;
-        seen = spill_slot_bytes();
+        seen = test_types::spill_slot_bytes();
         stats_external = memory::detail::Manager::get().stats().external;
         memory::detail::Manager& m = memory::detail::Manager::get();
         const std::size_t held = m.root().reserved();
@@ -143,15 +136,15 @@ TEST_CASE("spill bytes show as external") {
     } else {
         MESSAGE("the working directory is tmpfs; spill bytes count there");
     }
-    CHECK(spill_slot_bytes() == 0);
+    CHECK(test_types::spill_slot_bytes() == 0);
 }
 
 TEST_CASE("merged sort runs leave the spill slot before the query ends") {
     SpillDirVar var;
-    REQUIRE(spill_slot_bytes() == 0);
+    REQUIRE(test_types::spill_slot_bytes() == 0);
     std::size_t before_merge = 0;
     auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t i) {
-        if (i == MORSELS - 1) before_merge = spill_slot_bytes();
+        if (i == MORSELS - 1) before_merge = test_types::spill_slot_bytes();
     });
     // The small budget cuts about 64 runs and merges them four at a time, so
     // two merge passes run before the first row comes out.
@@ -163,7 +156,7 @@ TEST_CASE("merged sort runs leave the spill slot before the query ends") {
     dstd::Optional<Morsel> first = dftu_utils_test::ok(
         dftracer::utils::default_runtime().submit(cursor->next(ROWS)).get());
     REQUIRE(first.has_value());
-    const std::size_t after_merge = spill_slot_bytes();
+    const std::size_t after_merge = test_types::spill_slot_bytes();
     REQUIRE(before_merge > 0);
     CHECK(after_merge > 0);
     // Without a release the merged runs add to the runs they replace, which
@@ -171,5 +164,5 @@ TEST_CASE("merged sort runs leave the spill slot before the query ends") {
     CHECK(after_merge < before_merge + before_merge / 2);
     first.reset();
     cursor.reset();
-    CHECK(spill_slot_bytes() == 0);
+    CHECK(test_types::spill_slot_bytes() == 0);
 }

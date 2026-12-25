@@ -5,7 +5,9 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
@@ -751,4 +753,95 @@ TEST_CASE("under a cap the windows refuse nothing the copy has room for") {
     }
     MESSAGE("finished " << finished << " fell back " << fell_back);
     CHECK(fell_back > 0);
+}
+
+TEST_CASE("text of each layout folds by window as its plain rows do") {
+    constexpr std::int64_t NUM_ROWS = 3 * MORSEL + 77;
+    const Views all = make_views(NUM_ROWS, 40, false);
+    test_types::Cells names, texts;
+    for (std::int64_t g = 0; g < 1000; ++g) {
+        names.push_back(g % 2 ? dstd::fmt<"k{}">(g)
+                              : dstd::fmt<"a key past 12 bytes {}">(g));
+        texts.push_back(g % 7 ? dstd::fmt<"a value past 12 bytes {}">(g % 300)
+                              : dstd::fmt<"v{}">(g % 300));
+    }
+    names[8] = names[13] = texts[9] = texts[16] = dstd::nullopt;
+    names[10] = texts[12] = "";
+    dstd::Vector<std::int64_t> at, text_at;
+    test_types::Cells key_rows, text_rows;
+    for (std::int64_t i = 0; i < NUM_ROWS; ++i) {
+        at.push_back((i * 104729 + i / 3) % 1000);
+        // The text differs between the rows of a key.
+        text_at.push_back((at.back() + i / 500) % 1000);
+        key_rows.push_back(names[static_cast<std::size_t>(at.back())]);
+        text_rows.push_back(texts[static_cast<std::size_t>(text_at.back())]);
+    }
+    for (const auto* rows : {&key_rows, &text_rows}) {
+        CHECK(std::count(rows->begin(), rows->end(), dstd::nullopt) > 0);
+        CHECK(std::count(rows->begin(), rows->end(), test_types::S{""}) > 0);
+    }
+    // The columns of the rows, or a selection of them from fewer rows.
+    const auto views = [&](Series (*make)(test_types::CellSpan),
+                           bool is_selected) {
+        Views out;
+        out.values.push_back(all.values[INT].share());
+        if (!is_selected) {
+            out.key = make(key_rows);
+            out.values.insert(out.values.begin(), make(text_rows));
+            return out;
+        }
+        const auto rows_of = [&](test_types::CellSpan cells,
+                                 dstd::Span<const std::int64_t> rows) {
+            const Series base = make(cells);
+            return std::move(select_rows(
+                {&base, 1}, Series::flat_i64(rows.data(), NUM_ROWS))[0]);
+        };
+        out.key = rows_of(names, at);
+        out.values.insert(out.values.begin(), rows_of(texts, text_at));
+        return out;
+    };
+    dstd::Vector<AggSpec> specs{{AggOp::First, 0, "first"},
+                                {AggOp::Last, 0, "last"},
+                                {AggOp::CountValid, 0, "valid"},
+                                {AggOp::Sum, 1, "sum"}};
+    const dstd::Vector<AggSpec> no_lists = specs;
+    specs.push_back({AggOp::ListSorted, 0, "list", 3, 1});
+    Views plain;
+    plain.key = test_types::make_string(key_rows);
+    plain.values.push_back(test_types::make_string(text_rows));
+    plain.values.push_back(all.values[INT].materialize());
+    const DataFrame want = dftu_utils_test::ok(group(plain, specs));
+    const DataFrame want_no_lists = dftu_utils_test::ok(group(plain, no_lists));
+    REQUIRE(want.num_rows() > 500);
+    const test_types::Cells first = test_types::texts(want.column("first"));
+    const test_types::Cells last = test_types::texts(want.column("last"));
+    std::size_t differ_count = 0;
+    for (std::size_t g = 0; g < first.size(); ++g)
+        differ_count += first[g] != last[g];
+    CHECK(differ_count > first.size() / 2);
+    for (const test_types::TextLayout& layout : test_types::TEXT_LAYOUTS) {
+        for (const bool is_selected : {false, true}) {
+            INFO("layout ", dstd::String(layout.name));
+            CAPTURE(is_selected);
+            const Views in = views(layout.make, is_selected);
+            test_types::check_cell_texts(dftu_utils_test::ok(group(in, specs)),
+                                         want);
+            const AlwaysWindows windows;
+            const std::uint64_t run_count = runs();
+            const std::uint64_t fallback_count =
+                agg_window_probe().fallbacks.load();
+            const std::uint64_t column_run_count = left_memory();
+            test_types::check_cell_texts(dftu_utils_test::ok(group(in, specs)),
+                                         want);
+            // A sorted list counts each row that it could hold.
+            const CapGuard guard(cap_with(std::size_t{512} << 20));
+            test_types::check_cell_texts(
+                dftu_utils_test::ok(group(in, no_lists)), want_no_lists);
+            CHECK(runs() == run_count + 2);
+            // Neither run was refused and then made a flat copy or went to
+            // disk.
+            CHECK(agg_window_probe().fallbacks.load() == fallback_count);
+            CHECK(left_memory() == column_run_count);
+        }
+    }
 }
