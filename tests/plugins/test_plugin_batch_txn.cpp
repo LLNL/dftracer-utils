@@ -1227,6 +1227,9 @@ TEST_CASE("a batch of value sets asks for its room") {
 
 TEST_CASE("a batch after a spill asks for its room") {
     commits_with(Shape::AfterSpill, 52);
+}
+
+TEST_CASE("a wide batch after a spill asks for its room") {
     commits_with(Shape::WideAfterSpill, 128);
 }
 

@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <utility>
 
 #if defined(__SANITIZE_THREAD__)
 #define DFTRACER_UTILS_MEMORY_TSAN 1
@@ -228,10 +229,66 @@ constexpr std::size_t add_sat(std::size_t a, std::size_t b) noexcept {
     return b > ALL - a ? ALL : a + b;
 }
 
+struct Counts {
+    std::ptrdiff_t bytes = 0;
+    std::ptrdiff_t blocks = 0;
+
+    static Counts from_word(std::int64_t word) noexcept {
+        return {attrib_bytes(word), attrib_blocks(word)};
+    }
+    bool is_zero() const noexcept { return bytes == 0 && blocks == 0; }
+    Counts& operator+=(Counts other) noexcept {
+        bytes += other.bytes;
+        blocks += other.blocks;
+        return *this;
+    }
+};
+
+// One count from a read before and a read after the walk over the places its
+// parts can move to or come from. A part that moved during the walk then adds
+// too few bytes or too many blocks, as attrib_move states.
+constexpr Counts settle(Counts before, Counts after) noexcept {
+    return {std::min(before.bytes, after.bytes),
+            std::max(before.blocks, after.blocks)};
+}
+
+void count_read_probe() noexcept {
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::CountRead);
+#endif
+}
+
+// Calls @p fn with a pool id and the Counts of each entry of each thread. The
+// caller settles the pools' own counters around it. A scope switch moves counts
+// from the hot entry to another one, so the hot entry is read on both sides. A
+// scope met only by the second read adds no bytes, because a free that the
+// thread made before them can be in an entry the walk has passed.
 template <class Fn>
-void for_each_entry(AttribCache& cache, Fn&& fn) noexcept {
-    fn(cache.hot);
-    for (AttribEntry& e : cache.entries) fn(e);
+void for_each_count(Fn&& fn) noexcept {
+    const auto read = [](const AttribEntry& e) {
+        const std::uint32_t id = e.id.load(std::memory_order_acquire);
+        return std::pair{
+            id, Counts::from_word(e.word.load(std::memory_order_acquire))};
+    };
+    count_read_probe();
+    for (AttribCache* c = g_attrib_caches.load(std::memory_order_acquire);
+         c != nullptr; c = c->next.load(std::memory_order_relaxed)) {
+        const auto [id, before] = read(c->hot);
+        count_read_probe();
+        for (const AttribEntry& e : c->entries) {
+            const auto [entry_id, counts] = read(e);
+            fn(entry_id, counts);
+        }
+        count_read_probe();
+        const auto [now, after] = read(c->hot);
+        if (now == id) {
+            fn(id, settle(before, after));
+        } else {
+            fn(id, settle(before, {}));
+            fn(now, settle({}, after));
+        }
+    }
+    count_read_probe();
 }
 
 // A sum past the range counts as the whole range.
@@ -366,11 +423,12 @@ struct PoolInternals {
     static Snapshot snapshot(Manager& m);
     static void credit(Pool& p, std::ptrdiff_t bytes,
                        std::ptrdiff_t blocks) noexcept {
-        p.live_.fetch_add(bytes, std::memory_order_relaxed);
-        p.blocks_.fetch_add(blocks, std::memory_order_relaxed);
+        p.live_.fetch_add(bytes, std::memory_order_release);
+        p.blocks_.fetch_add(blocks, std::memory_order_release);
     }
-    static std::ptrdiff_t live_of(const Pool& p) noexcept {
-        return p.live_.load(std::memory_order_relaxed);
+    static Counts counters(const Pool& p) noexcept {
+        return {p.live_.load(std::memory_order_acquire),
+                p.blocks_.load(std::memory_order_acquire)};
     }
     static bool is_open(const Pool& p) noexcept {
         return p.state_.load(std::memory_order_acquire) == STATE_OPEN;
@@ -430,8 +488,7 @@ struct PoolInternals {
     static void sub_marked(Manager& m, Pool* held, std::size_t bytes,
                            std::uint32_t waiters) noexcept;
     static void sub_reserved(Pool* held, std::size_t bytes) noexcept;
-    static void own_totals(Manager& m, std::uint16_t id, std::ptrdiff_t& bytes,
-                           std::ptrdiff_t& blocks) noexcept;
+    static Counts own_totals(Manager& m, std::uint16_t id) noexcept;
     static bool reapable(Manager& m, Pool& p) noexcept;
     static bool take_closed(Manager& m, Pool& p) noexcept;
     static void retire(Manager& m, Pool& p) noexcept;
@@ -448,20 +505,23 @@ PoolInternals::Snapshot PoolInternals::snapshot(Manager& m) {
     s.own_blocks.assign(n, 0);
     s.sub_bytes.assign(n, 0);
     s.sub_blocks.assign(n, 0);
+    // The sums hold the first read of the counters until the walk ends, because
+    // an array of its own can be memory that this read counts.
     for (std::size_t i = 0; i < n; ++i) {
-        Pool& p = ManagerAccess::slot(m, i);
-        s.own_bytes[i] = p.live_.load(std::memory_order_relaxed);
-        s.own_blocks[i] = p.blocks_.load(std::memory_order_relaxed);
+        const Counts before = counters(ManagerAccess::slot(m, i));
+        s.sub_bytes[i] = before.bytes;
+        s.sub_blocks[i] = before.blocks;
     }
-    for (AttribCache* c = g_attrib_caches.load(std::memory_order_acquire);
-         c != nullptr; c = c->next.load(std::memory_order_relaxed)) {
-        for_each_entry(*c, [&](AttribEntry& e) {
-            std::uint32_t id = e.id.load(std::memory_order_relaxed);
-            if (id >= n) return;
-            std::int64_t word = e.word.load(std::memory_order_relaxed);
-            s.own_bytes[id] += attrib_bytes(word);
-            s.own_blocks[id] += attrib_blocks(word);
-        });
+    const auto add = [&](std::size_t id, Counts counts) {
+        if (id >= n) return;
+        s.own_bytes[id] += counts.bytes;
+        s.own_blocks[id] += counts.blocks;
+    };
+    for_each_count(add);
+    for (std::size_t i = 0; i < n; ++i) {
+        add(i, settle({std::exchange(s.sub_bytes[i], 0),
+                       std::exchange(s.sub_blocks[i], 0)},
+                      counters(ManagerAccess::slot(m, i))));
     }
     for (std::size_t i = 0; i < n; ++i) {
         if (s.own_bytes[i] == 0 && s.own_blocks[i] == 0) continue;
@@ -709,12 +769,7 @@ void ManagerAccess::exit_check() noexcept {
     if (active_backend() == Backend::System) system_return_credit();
     const std::uint16_t exempt = g_exit_exempt.load(std::memory_order_relaxed);
     std::ptrdiff_t live = attrib_live_total() - exported_total(m);
-    if (exempt != 0) {
-        std::ptrdiff_t bytes = 0;
-        std::ptrdiff_t blocks = 0;
-        PoolInternals::own_totals(m, exempt, bytes, blocks);
-        live -= bytes;
-    }
+    if (exempt != 0) live -= PoolInternals::own_totals(m, exempt).bytes;
     bool leaked = m.leaked_.load(std::memory_order_relaxed);
     if (live == 0 && !leaked) return;
     char text[REPORT_BYTES];
@@ -726,11 +781,9 @@ void ManagerAccess::exit_check() noexcept {
                                         sizeof(text) - 1)});
     std::size_t slots = slot_count(m);
     for (std::size_t i = 0; i < slots; ++i) {
-        std::ptrdiff_t bytes = 0;
-        std::ptrdiff_t blocks = 0;
-        PoolInternals::own_totals(m, static_cast<std::uint16_t>(i), bytes,
-                                  blocks);
-        if ((bytes == 0 && blocks == 0) || i == exempt) continue;
+        const Counts held =
+            PoolInternals::own_totals(m, static_cast<std::uint16_t>(i));
+        if (held.is_zero() || i == exempt) continue;
         char where[REPORT_BYTES / 2];
         std::size_t size = PoolInternals::path(m, static_cast<std::uint16_t>(i),
                                                where, sizeof(where) - 1);
@@ -738,8 +791,8 @@ void ManagerAccess::exit_check() noexcept {
         n = std::snprintf(text, sizeof(text),
                           "dftracer-utils memory: leak: pool %s holds %lld "
                           "bytes in %lld blocks\n",
-                          where, static_cast<long long>(bytes),
-                          static_cast<long long>(blocks));
+                          where, static_cast<long long>(held.bytes),
+                          static_cast<long long>(held.blocks));
         report({text, std::min<std::size_t>(static_cast<std::size_t>(n),
                                             sizeof(text) - 1)});
     }
@@ -878,13 +931,36 @@ void attrib_register(AttribCache& cache) noexcept {
         head, &cache, std::memory_order_release, std::memory_order_relaxed));
 }
 
+// Moves the counts @p word of @p from to where @p add puts them. A read during
+// the move may show too few bytes or too many blocks, never the opposite: too
+// many bytes refuse work that fits, and too few blocks give away the slot of a
+// pool that still holds one. So new bytes and freed blocks leave the old place
+// first, and the others leave it last.
+template <class Add>
+static void attrib_move(AttribEntry& from, std::int64_t word,
+                        Add add) noexcept {
+    const std::int64_t last =
+        std::min<std::int64_t>(attrib_bytes(word), 0) +
+        std::max<std::int64_t>(attrib_blocks(word), 0) * ATTRIB_BLOCK;
+    from.word.store(last, std::memory_order_release);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::CountMoving);
+#endif
+    add();
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::CountMoving);
+#endif
+    from.word.store(0, std::memory_order_release);
+}
+
 void attrib_flush(AttribEntry& entry) noexcept {
     std::int64_t word = entry.word.load(std::memory_order_relaxed);
     if (word == 0) return;
     Pool& p = ManagerAccess::slot(Manager::get(),
                                   entry.id.load(std::memory_order_relaxed));
-    PoolInternals::credit(p, attrib_bytes(word), attrib_blocks(word));
-    entry.word.store(0, std::memory_order_relaxed);
+    attrib_move(entry, word, [&] {
+        PoolInternals::credit(p, attrib_bytes(word), attrib_blocks(word));
+    });
 }
 
 void attrib_direct(std::uint16_t id, std::ptrdiff_t bytes,
@@ -895,7 +971,7 @@ void attrib_direct(std::uint16_t id, std::ptrdiff_t bytes,
 
 void attrib_switch(AttribEntry& entry, std::uint16_t id) noexcept {
     attrib_flush(entry);
-    entry.id.store(id, std::memory_order_relaxed);
+    entry.id.store(id, std::memory_order_release);
 }
 
 // Pools whose ids share a home slot, such as a task pool and general, must not
@@ -923,13 +999,14 @@ void attrib_set_scope(AttribCache& cache, std::uint16_t id) noexcept {
         if (park.id.load(std::memory_order_relaxed) != leaving)
             attrib_switch(park, leaving);
         std::int64_t parked = park.word.load(std::memory_order_relaxed) + word;
-        park.word.store(parked, std::memory_order_relaxed);
-        hot.word.store(0, std::memory_order_relaxed);
+        attrib_move(hot, word, [&] {
+            park.word.store(parked, std::memory_order_release);
+        });
         std::int64_t bytes = attrib_bytes(parked);
         if (bytes >= ATTRIB_FLUSH_BYTES || bytes <= -ATTRIB_FLUSH_BYTES)
             attrib_flush(park);
     }
-    hot.id.store(id, std::memory_order_relaxed);
+    hot.id.store(id, std::memory_order_release);
     cache.scope = id;
     cache.tag_id = 0xffff;
 }
@@ -942,18 +1019,17 @@ std::optional<std::ptrdiff_t> attrib_live_total_if_ready() noexcept {
 
 std::ptrdiff_t attrib_live_total() noexcept {
     Manager& m = Manager::get();
-    std::ptrdiff_t total = 0;
-    std::size_t n = ManagerAccess::slot_count(m);
-    for (std::size_t i = 0; i < n; ++i) {
-        total += PoolInternals::live_of(ManagerAccess::slot(m, i));
-    }
-    for (AttribCache* c = g_attrib_caches.load(std::memory_order_acquire);
-         c != nullptr; c = c->next.load(std::memory_order_relaxed)) {
-        for_each_entry(*c, [&](AttribEntry& e) {
-            total += attrib_bytes(e.word.load(std::memory_order_relaxed));
-        });
-    }
-    return total;
+    const std::size_t n = ManagerAccess::slot_count(m);
+    const auto pools = [&] {
+        Counts total;
+        for (std::size_t i = 0; i < n; ++i)
+            total += PoolInternals::counters(ManagerAccess::slot(m, i));
+        return total;
+    };
+    const Counts before = pools();
+    Counts cached;
+    for_each_count([&](std::uint32_t, Counts counts) { cached += counts; });
+    return cached.bytes + settle(before, pools()).bytes;
 }
 
 Manager& Manager::get() noexcept {
@@ -1685,32 +1761,23 @@ void PoolInternals::sub_reserved(Pool* held, std::size_t bytes) noexcept {
 static_assert(PoolAccess::UNFLUSHED_PER_THREAD == 2 * ATTRIB_FLUSH_BYTES);
 
 std::ptrdiff_t PoolAccess::own_bytes(const Pool& p) noexcept {
-    std::ptrdiff_t bytes = 0;
-    std::ptrdiff_t blocks = 0;
-    PoolInternals::own_totals(Manager::get(), p.id_, bytes, blocks);
-    return bytes;
+    return PoolInternals::own_totals(Manager::get(), p.id_).bytes;
 }
 
-void PoolInternals::own_totals(Manager& m, std::uint16_t id,
-                               std::ptrdiff_t& bytes,
-                               std::ptrdiff_t& blocks) noexcept {
-    Pool& p = ManagerAccess::slot(m, id);
-    bytes = p.live_.load(std::memory_order_relaxed);
-    blocks = p.blocks_.load(std::memory_order_relaxed);
-    for (AttribCache* c = g_attrib_caches.load(std::memory_order_acquire);
-         c != nullptr; c = c->next.load(std::memory_order_relaxed)) {
-        for_each_entry(*c, [&](AttribEntry& e) {
-            if (e.id.load(std::memory_order_relaxed) != id) return;
-            std::int64_t word = e.word.load(std::memory_order_relaxed);
-            bytes += attrib_bytes(word);
-            blocks += attrib_blocks(word);
-        });
-    }
+Counts PoolInternals::own_totals(Manager& m, std::uint16_t id) noexcept {
+    const Pool& p = ManagerAccess::slot(m, id);
+    const Counts before = counters(p);
+    Counts total;
+    for_each_count([&](std::uint32_t entry_id, Counts counts) {
+        if (entry_id == id) total += counts;
+    });
+    total += settle(before, counters(p));
+    return total;
 }
 
-// A slot is reused only when no block, reservation, child or export names it. A
-// flush during the read can show a total twice or not at all, so two reads in a
-// row must agree on zero.
+// A slot is reused only when no block, reservation, child or export names it.
+// One count that moves during a read never hides a block. Two that move on
+// different threads can, so two reads in a row must agree on zero.
 bool PoolInternals::reapable(Manager& m, Pool& p) noexcept {
     if (p.children_.load(std::memory_order_acquire) != 0 ||
         (p.reserved_.load(std::memory_order_relaxed) & ~POOL_LOCK) != 0 ||
@@ -1719,10 +1786,7 @@ bool PoolInternals::reapable(Manager& m, Pool& p) noexcept {
         return false;
     }
     for (int read = 0; read < 2; ++read) {
-        std::ptrdiff_t bytes = 0;
-        std::ptrdiff_t blocks = 0;
-        own_totals(m, p.id_, bytes, blocks);
-        if (bytes != 0 || blocks != 0) return false;
+        if (!own_totals(m, p.id_).is_zero()) return false;
         full_fence();
     }
     return true;
@@ -1827,27 +1891,27 @@ void PoolInternals::close(Pool& p, std::uint32_t generation) noexcept {
     char where[REPORT_BYTES / 2];
     std::size_t where_size = path(m, p.id_, where, sizeof(where) - 1);
     where[where_size] = '\0';
-    std::ptrdiff_t bytes = 0;
-    std::ptrdiff_t blocks = 0;
-    own_totals(m, p.id_, bytes, blocks);
+    Counts held = own_totals(m, p.id_);
     // A thread stopped inside a flush or a scope switch shows a charge twice or
     // not at all for as long as it stays stopped, so equal reads prove nothing.
-    // A real leak never reaches zero, so it alone is left after the wait.
+    // A real leak always shows its blocks. Its bytes can be zero, or below it
+    // while a larger free moves.
     // Only a scratch pool reports a leak; other pools may close holding blocks.
-    for (int read = 0; p.kind_ == PoolKind::Scratch && read < CLOSE_READS &&
-                       (bytes != 0 || blocks != 0);
+    for (int read = 0;
+         p.kind_ == PoolKind::Scratch && read < CLOSE_READS && !held.is_zero();
          ++read) {
         ::nanosleep(&CLOSE_READ_WAIT, nullptr);
         full_fence();
-        own_totals(m, p.id_, bytes, blocks);
+        held = own_totals(m, p.id_);
     }
-    if (p.kind_ == PoolKind::Scratch && (bytes != 0 || blocks != 0)) {
+    if (p.kind_ == PoolKind::Scratch && held.blocks > 0) {
         int n = std::snprintf(
             text, sizeof(text),
             "dftracer-utils memory: leak: pool %s closed with %lld live "
             "bytes in %lld blocks\n",
-            where, static_cast<long long>(bytes),
-            static_cast<long long>(blocks));
+            where,
+            static_cast<long long>(std::max<std::ptrdiff_t>(held.bytes, 0)),
+            static_cast<long long>(held.blocks));
         m.leaked_.store(true, std::memory_order_relaxed);
         report({text, std::min<std::size_t>(static_cast<std::size_t>(n),
                                             sizeof(text) - 1)});

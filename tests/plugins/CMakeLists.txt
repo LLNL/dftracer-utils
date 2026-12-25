@@ -68,8 +68,8 @@ set(PLUGINS_TEST_SOURCES
     plugin/test_plugin_frame.cpp
 )
 
-set(batch_txn_firsts 1 13 14 16 17)
-set(batch_txn_lasts 12 13 15 16 100000)
+set(batch_txn_firsts 1 13 14 15 17 18)
+set(batch_txn_lasts 12 13 14 16 17 100000)
 foreach(test_file ${PLUGINS_TEST_SOURCES})
   # Extract path and filename
   string(REPLACE ".cpp" "" bin_exec ${test_file})
