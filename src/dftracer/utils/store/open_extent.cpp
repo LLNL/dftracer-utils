@@ -18,7 +18,6 @@
 #include <cerrno>
 #include <coroutine>
 #include <cstring>
-#include <limits>
 #include <mutex>
 #include <utility>
 
@@ -404,7 +403,7 @@ void ExtentWriter::latch_error(int error_number) {
                                            std::memory_order_acquire);
 }
 
-dstd::Error ExtentWriter::latched_error() const {
+dstd::Error ExtentWriter::error() const {
     return dstd::Error::from_format<"store extent write failed with errno {}">(
         dstd::Condition::Io, latched_errno_.load(std::memory_order_acquire));
 }
@@ -450,10 +449,8 @@ struct ExtentWriter::IdleWait {
             executor->unpark(park);
             park = nullptr;
         }
-        const int latched =
-            writer.latched_errno_.load(std::memory_order_acquire);
-        if (latched != 0) {
-            return dstd::Unexpected<dstd::Error>(writer.latched_error());
+        if (writer.failed()) {
+            return dstd::Unexpected<dstd::Error>(writer.error());
         }
         return {};
     }
@@ -555,6 +552,7 @@ void ExtentWriter::start_extent_write(OpenExtent* extent) {
         release_in_flight();
     };
     for (const OpenSegment& open : extent->segments) {
+        if (open.segment.length == 0) continue;
         const auto* raw = extent->buffer.data() + open.segment.offset_in_extent;
         if (!append_segment_spans(
                 dstd::ByteView{reinterpret_cast<const std::byte*>(raw),
@@ -589,7 +587,9 @@ void ExtentWriter::start_extent_write(OpenExtent* extent) {
     pending->written.segments.reserve(extent->segments.size());
     pending->written.contexts.reserve(extent->segments.size());
     for (OpenSegment& open : extent->segments) {
-        pending->written.segments.push_back(std::move(open.segment));
+        if (open.segment.length != 0) {
+            pending->written.segments.push_back(std::move(open.segment));
+        }
         pending->written.contexts.push_back(open.context);
     }
     extent->segments.clear();
@@ -598,22 +598,35 @@ void ExtentWriter::start_extent_write(OpenExtent* extent) {
 }
 
 dstd::Expected<void, dstd::Error> ExtentWriter::append_run(
-    std::uint32_t namespace_id, dstd::ByteView segment_bytes,
-    ExtentSegment info, void* context, PageCodec codec) {
+    std::uint32_t namespace_id, std::size_t length,
+    dstd::Span<AppendSegment> group, PageCodec codec) {
+    dstd::Vector<std::uint8_t> run(length);
     dstd::Vector<SegmentSpan> spans;
-    if (!append_segment_spans(segment_bytes, 0, spans)) return invalid_error();
-    const std::uint32_t length =
-        static_cast<std::uint32_t>(segment_bytes.size());
-    const dstd::Vector<std::uint32_t> starts = page_starts(spans, length);
+    std::uint32_t used = 0;
+    for (AppendSegment& member : group) {
+        if (member.length == 0) continue;
+        std::uint8_t* const out = run.data() + used;
+        member.write(member.write_context, out);
+        if (!append_segment_spans(
+                dstd::ByteView(reinterpret_cast<const std::byte*>(out),
+                               member.length),
+                used, spans)) {
+            return invalid_error();
+        }
+        member.info.offset_in_extent = used;
+        member.info.length = static_cast<std::uint32_t>(member.length);
+        used += member.info.length;
+    }
+    const dstd::Vector<std::uint32_t> starts = page_starts(spans, used);
     dstd::SharedPtr<const PageDict> dict;
     if (codec == PageCodec::Zstd) {
-        dict = page_dict(
-            *find_slot(namespace_id, codec),
-            reinterpret_cast<const std::uint8_t*>(segment_bytes.data()), length,
-            starts);
+        dict = page_dict(*find_slot(namespace_id, codec), run.data(), used,
+                         starts);
     }
-    auto stored = encode_extent(segment_bytes, starts, EXTENT_ALIGN_BYTES,
-                                codec, dict.get());
+    auto stored = encode_extent(
+        dstd::ByteView(reinterpret_cast<const std::byte*>(run.data()),
+                       run.size()),
+        starts, EXTENT_ALIGN_BYTES, codec, dict.get());
     if (!stored) return dstd::Unexpected<dstd::Error>(stored.error());
     const std::uint32_t stored_size =
         static_cast<std::uint32_t>(stored->size());
@@ -624,10 +637,14 @@ dstd::Expected<void, dstd::Error> ExtentWriter::append_run(
         file_.reserve_range(stored_size, EXTENT_ALIGN_BYTES);
     pending->written.length = stored_size;
     pending->written.crc = crc32(0, pending->buffer.data(), stored_size);
-    info.offset_in_extent = 0;
-    info.length = length;
-    pending->written.segments.push_back(std::move(info));
-    pending->written.contexts.push_back(context);
+    pending->written.segments.reserve(group.size());
+    pending->written.contexts.reserve(group.size());
+    for (AppendSegment& member : group) {
+        if (member.length != 0) {
+            pending->written.segments.push_back(std::move(member.info));
+        }
+        pending->written.contexts.push_back(member.context);
+    }
     begin_write();
     submit(pending);
     return {};
@@ -636,39 +653,42 @@ dstd::Expected<void, dstd::Error> ExtentWriter::append_run(
 dstd::Expected<void, dstd::Error> ExtentWriter::append(
     std::uint32_t namespace_id, dstd::ByteView segment_bytes,
     ExtentSegment info, void* context, PageCodec codec) {
-    return append_with(
-        namespace_id, segment_bytes.size(), std::move(info), context, codec,
-        [](void* bytes, std::uint8_t* out) {
-            const dstd::ByteView& view =
-                *static_cast<const dstd::ByteView*>(bytes);
-            std::memcpy(out, view.data(), view.size());
-        },
-        &segment_bytes);
+    AppendSegment one;
+    one.length = segment_bytes.size();
+    one.info = std::move(info);
+    one.context = context;
+    one.write = [](void* bytes, std::uint8_t* out) {
+        const dstd::ByteView& view = *static_cast<const dstd::ByteView*>(bytes);
+        std::memcpy(out, view.data(), view.size());
+    };
+    one.write_context = &segment_bytes;
+    return append_group(namespace_id, dstd::Span<AppendSegment>(&one, 1),
+                        codec);
 }
 
-dstd::Expected<void, dstd::Error> ExtentWriter::append_with(
-    std::uint32_t namespace_id, std::size_t segment_size, ExtentSegment info,
-    void* context, PageCodec codec, SegmentWriteFn write, void* write_context,
-    bool own_extent) {
-    const int latched = latched_errno_.load(std::memory_order_acquire);
-    if (latched != 0) return dstd::Unexpected<dstd::Error>(latched_error());
-    if (segment_size == 0 ||
-        segment_size > std::numeric_limits<std::uint32_t>::max()) {
-        return invalid_error();
+dstd::Expected<void, dstd::Error> ExtentWriter::append_group(
+    std::uint32_t namespace_id, dstd::Span<AppendSegment> group,
+    PageCodec codec, bool own_extent) {
+    if (failed()) return dstd::Unexpected<dstd::Error>(error());
+    std::size_t total = 0;
+    for (const AppendSegment& member : group) {
+        if (member.length > EXTENT_MAX_RAW_BYTES - total) {
+            return invalid_error();
+        }
+        total += member.length;
     }
+    if (total == 0) return invalid_error();
     const std::size_t capacity = extent_size_ - EXTENT_HEADER_BYTES;
-    if (own_extent || segment_size >= capacity) {
-        dstd::Vector<std::uint8_t> run(segment_size);
-        write(write_context, run.data());
-        return append_run(
-            namespace_id,
-            dstd::ByteView(reinterpret_cast<const std::byte*>(run.data()),
-                           run.size()),
-            std::move(info), context, codec);
+    if (own_extent || total >= capacity ||
+        group.size() > OPEN_EXTENT_MAX_SLOTS) {
+        return append_run(namespace_id, total, group, codec);
     }
 
     NamespaceSlot* slot = find_slot(namespace_id, codec);
-    const std::uint32_t length = static_cast<std::uint32_t>(segment_size);
+    const std::uint64_t slots = group.size();
+    // One reservation covers every member, so no seal can split the group.
+    const std::uint64_t reserved =
+        total + OPEN_EXTENT_WRITER_ONE + slots * OPEN_EXTENT_SLOT_ONE;
     for (;;) {
         OpenExtent* extent = slot->extent.load(std::memory_order_acquire);
         if (extent == nullptr) extent = publish_extent(*slot, nullptr);
@@ -681,23 +701,30 @@ dstd::Expected<void, dstd::Error> ExtentWriter::append_with(
                 (state & OPEN_EXTENT_WRITER_MASK) >> 32U;
             const std::uint64_t claimed =
                 (state & OPEN_EXTENT_SLOT_MASK) >> 48U;
-            if (used + length > capacity ||
-                writers == OPEN_EXTENT_MAX_WRITERS ||
-                claimed == OPEN_EXTENT_MAX_SLOTS) {
+            if (used + total > capacity || writers == OPEN_EXTENT_MAX_WRITERS ||
+                claimed + slots > OPEN_EXTENT_MAX_SLOTS) {
                 break;
             }
             if (extent->state.compare_exchange_weak(
-                    state,
-                    state + length + OPEN_EXTENT_WRITER_ONE +
-                        OPEN_EXTENT_SLOT_ONE,
-                    std::memory_order_acq_rel, std::memory_order_acquire)) {
-                write(write_context, extent->buffer.data() + used);
-                info.offset_in_extent = static_cast<std::uint32_t>(used);
-                info.length = length;
-                OpenSegment open;
-                open.segment = std::move(info);
-                open.context = context;
-                put_segment(extent, claimed, std::move(open));
+                    state, state + reserved, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                std::uint32_t offset = static_cast<std::uint32_t>(used);
+                std::uint64_t at = claimed;
+                for (AppendSegment& member : group) {
+                    const auto length =
+                        static_cast<std::uint32_t>(member.length);
+                    if (length != 0) {
+                        member.write(member.write_context,
+                                     extent->buffer.data() + offset);
+                    }
+                    member.info.offset_in_extent = offset;
+                    member.info.length = length;
+                    OpenSegment open;
+                    open.segment = std::move(member.info);
+                    open.context = member.context;
+                    put_segment(extent, at++, std::move(open));
+                    offset += length;
+                }
                 leave_extent(extent);
                 return {};
             }
@@ -714,8 +741,7 @@ dstd::Expected<void, dstd::Error> ExtentWriter::seal_all() {
 }
 
 dstd::Expected<void, dstd::Error> ExtentWriter::seal_lanes(std::uint32_t bits) {
-    const int latched = latched_errno_.load(std::memory_order_acquire);
-    if (latched != 0) return dstd::Unexpected<dstd::Error>(latched_error());
+    if (failed()) return dstd::Unexpected<dstd::Error>(error());
     for (NamespaceSlot* slot = namespaces_.load(std::memory_order_acquire);
          slot != nullptr; slot = slot->next) {
         if ((slot->id & bits) != bits) continue;
@@ -744,8 +770,7 @@ dstd::Expected<void, dstd::Error> ExtentWriter::wait_idle() {
         std::unique_lock<std::mutex> lock(idle_mutex_);
         idle_cv_.wait(lock, [this] { return in_flight_ == 0; });
     }
-    const int latched = latched_errno_.load(std::memory_order_acquire);
-    if (latched != 0) return dstd::Unexpected<dstd::Error>(latched_error());
+    if (failed()) return dstd::Unexpected<dstd::Error>(error());
     return {};
 }
 

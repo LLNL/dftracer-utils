@@ -16,18 +16,24 @@
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/plugins/abi.h>
+#include <dftracer/utils/plugins/host/fold_adapter/batch_txn.h>
 #include <dftracer/utils/plugins/host/plugin_memory.h>
 #include <dftracer/utils/plugins/host/state_registry.h>
 #include <dftracer/utils/plugins/result_registry.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/views/fold.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace dftracer::utils::dataframe {
+class AggState;
+}
 
 // Adapts a loaded C-ABI plugin to the internal fold interface so N plugins ride
 // one fused scan. A task on_finalize hands back is awaited by finalize.
@@ -79,6 +85,7 @@ struct Job {
 // dft.ext.agg accumulator; defined in the .cpp to keep agg.h out of this
 // header.
 struct AggAccum;
+struct AggFrame;
 
 // One live instance of a plugin-registered dftu_state_desc; defined in
 // fold_adapter/state.cpp.
@@ -213,14 +220,20 @@ class PluginFold : public trace::views::detail::Fold {
     void bind_port_bus(FoldPortBus* bus) override { port_bus_ = bus; }
 
     // No-ops / NULL when no bus is bound (e.g. a unit test without the driver).
-    void port_publish(std::uint64_t key, const void* data, std::uint32_t len) {
-        if (port_bus_) port_bus_->publish(key, data, len);
-    }
+    // A publish of a batch reaches the bus when the batch commits; until then
+    // only this fold reads it.
+    // A publish that a hard cap has no room for fails the batch.
+    void port_publish(std::uint64_t key, const void* data, std::uint32_t len);
     bool has_port_bus() const { return port_bus_ != nullptr; }
     std::size_t port_bus_bytes() const {
-        return port_bus_ ? port_bus_->size_bytes() : 0;
+        if (!port_bus_) return 0;
+        return port_bus_->size_bytes() +
+               (txn_->is_open() ? txn_->port_bytes() : 0);
     }
     const void* port_consume(std::uint64_t key, std::uint32_t* out_size) const {
+        if (port_bus_ && txn_->is_open()) {
+            if (const void* own = txn_->consume(key, out_size)) return own;
+        }
         if (port_bus_) return port_bus_->consume(key, out_size);
         if (out_size) *out_size = 0;
         return nullptr;
@@ -234,7 +247,8 @@ class PluginFold : public trace::views::detail::Fold {
     // Get-or-create this slice's named dft.svc.agg accumulator; fails on a bad
     // op code or a missing output name. A name seen before keeps its
     // creation-time specs. agg_accumulate skips a batch missing any referenced
-    // column.
+    // column. Inside a step the fold reaches the accumulator when the batch
+    // commits.
     dstd::Result<dftu_agg*> agg_new(dstd::StringView name,
                                     dstd::Span<const char* const> key_names,
                                     dstd::Span<const dftu_agg_col> specs);
@@ -247,6 +261,9 @@ class PluginFold : public trace::views::detail::Fold {
     /// memory, or when there is no such accumulator). The observable signal
     /// that the memory budget engaged.
     std::size_t agg_spill_runs(dstd::StringView name) const;
+    /// How often a batch of other column types copied the live state of the
+    /// accumulator named `name`.
+    std::size_t agg_state_copies(dstd::StringView name) const;
 
     /// Spill runs written by the registered state named `name`; the same
     /// budget-engaged signal as agg_spill_runs, for a tier-2 state.
@@ -295,17 +312,24 @@ class PluginFold : public trace::views::detail::Fold {
 
     /// The store of the scan's index root (dftu.svc.store), opened on the
     /// first call and freed with the fold; fails until a unit names its index.
+    /// Safe on many threads at once.
     dftu_status store_for(::dftu_ctx* ctx, ::dftu_store_t** out);
     /// The store directory this fold lends. Every fold over one index root
     /// names the same one, since the store state is shared per directory, and a
     /// handle the host made carries it so another directory's fold can refuse
     /// it.
     dstd::PathView store_identity() const { return store_dir_; }
+    /// Commits `batches` as one group; the error names their namespaces.
+    dstd::Result<void> commit_store(dstd::Vector<StagedStoreBatch> batches);
     /// Flushes the plugin's store once, from finalize, so a reader in another
     /// process sees what the fold committed; the error is the run's. A slice
     /// that used the store left its handle behind, so the master opens the
     /// shared state here and flushes it.
     dstd::Result<void> store_flush();
+    /// The batch that is open, if one is.
+    BatchTxn& txn() { return *txn_; }
+    /// The same, for a handle that can outlive the fold.
+    const dstd::SharedPtr<BatchTxn>& shared_txn() const { return txn_; }
     /// Notes the index path of a unit the scan hands this fold. The first one
     /// names the index root the store service opens; a unit of a second root is
     /// a conflict the store call reports, since one store serves one root.
@@ -346,7 +370,8 @@ class PluginFold : public trace::views::detail::Fold {
             store_conflict_ = other.store_conflict_;
             store_conflict_dir_ = other.store_conflict_dir_;
         }
-        if (other.store_used_) store_used_ = true;
+        if (other.store_used_.load(std::memory_order_relaxed))
+            store_used_.store(true, std::memory_order_relaxed);
     }
 
     /// The plugin's name for an error message.
@@ -377,9 +402,35 @@ class PluginFold : public trace::views::detail::Fold {
     // Finalize each merged accumulator to a frame and emit it under its name.
     dstd::Result<void> materialize_aggs();
 
+    const AggAccum* find_agg(dstd::StringView name) const;
+
+    // Applies the open batch: the registered states take `df` (null for a call
+    // outside a step), then every store batch commits as one group, then the
+    // accumulators and the ports follow. On an error no store, accumulator or
+    // port holds a part of it, and a state that does is refused.
+    dstd::Result<void> commit_batch(const dftu_dataframe* df);
+    // Does all that can fail before a batch reaches `acc`.
+    dstd::Result<void> agg_prepare(AggAccum& acc);
+    dstd::Result<void> agg_apply(AggAccum& acc);
+    dstd::Result<void> agg_fold(AggAccum& acc, dataframe::AggState& into,
+                                const AggFrame& frame);
+    dstd::Result<void> agg_fold_delta(AggAccum& acc, const AggFrame& frame);
+    // Moves the staged frames into a delta.
+    dstd::Result<void> agg_unstage(AggAccum& acc);
+    // Reserves `bytes` for a fold under a hard cap, or fails the batch.
+    dstd::Result<void> agg_ask_room(AggAccum& acc, std::size_t bytes);
+    // Merges the accumulator of a slice.
+    dstd::Result<void> agg_join(AggAccum& to, AggAccum& from);
+    // Spills the live state when it and `extra` more bytes pass the budget.
+    dstd::Result<void> agg_make_room(AggAccum& acc, std::size_t extra);
+    dstd::Error port_error(std::size_t need) const;
+    dstd::Error agg_error(const AggAccum& acc, dstd::StringView what,
+                          const dstd::Error& error) const;
+
     // The registered-state half of step/merge/finalize; see
     // fold_adapter/state.cpp.
     dstd::Result<void> states_update(const dftu_dataframe* df);
+    void states_fail(const dstd::Error& error);
     dstd::Result<void> states_merge(PluginFold& other);
     dstd::Result<void> states_finalize();
 
@@ -409,6 +460,8 @@ class PluginFold : public trace::views::detail::Fold {
     // dft.ext.agg accumulators; unique_ptr keeps each handed-out dftu_agg*
     // stable and lets the header forward-declare AggAccum.
     StableRegistry<dstd::UniquePtr<AggAccum>> aggs_;
+    // Shared with the store batch handles of the plugin.
+    dstd::SharedPtr<BatchTxn> txn_ = dstd::make_shared<BatchTxn>();
 
     // One live instance per registered state type, parallel to *states_.
     const StateRegistry* states_ = nullptr;
@@ -462,8 +515,10 @@ class PluginFold : public trace::views::detail::Fold {
     /// The index path note_index_path saw last, so a batch of the same unit
     /// skips resolving its store directory again.
     dstd::Path last_index_path_;
-    bool store_used_ = false;
-    ::dftu_store_t* store_ = nullptr;
+    std::atomic<bool> store_used_{false};
+    std::atomic<::dftu_store_t*> store_{nullptr};
+    /// Held for the open of `store_`, which two threads can ask for at once.
+    std::mutex store_mutex_;
 };
 
 }  // namespace dftracer::utils::plugins::host

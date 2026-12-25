@@ -88,6 +88,43 @@ It has ``make_slice`` / ``on_batch`` or
 .. doxygenfile:: dftracer/utils/plugins/abi/value.h
    :project: dftracer-utils
 
+.. _plugin-batch-commit:
+
+A batch is all or nothing
+-------------------------
+
+The host applies what ``on_batch`` or ``transform`` asked for after the callback returns ``DFTU_OK``:
+
+#. It checks that the memory has room for the batch, and spills an accumulator over the budget.
+#. It updates the registered states.
+#. It commits the store groups as one group.
+#. It folds the batch into the accumulators.
+#. It publishes to the ports and hands a rewritten batch on.
+
+A batch fails when:
+
+- the callback fails
+- the host refuses an ``agg_accumulate``, or a ``put``, ``fold``, ``erase``, ``erase_range`` or ``commit`` of the store, also when the callback ignored the error
+- a batch handle of the store is freed or committed a second time
+- the store refuses the group, or a registered state fails to update
+- a hard memory limit (``DFTRACER_UTILS_MEM_HARD_LIMIT``) leaves no room for what the batch can add
+
+Another call that fails, such as ``agg_new``, does not fail the batch when the callback goes on.
+
+When a batch fails, no store write, no accumulator row and no port publish of the batch happens, and the scan ends with the error.
+The batches before it keep their results.
+
+A task that ``on_batch`` waits for can write and commit store batches on another thread.
+Do not leave a thread or a task behind that writes, commits or frees them after the callback returned.
+The host has closed the batch by then, so such a commit is in no batch or in a later one.
+
+The host cannot take these back when a batch fails:
+
+- a channel send
+- a latest or phase value
+- memory of the plugin's own slice
+- a registered state that already updated, which then gives no result
+
 Service groups
 --------------
 
@@ -232,12 +269,33 @@ A name is refused with ``DFTU_E_INVALID`` and a message that names it when it:
 - starts with ``dftu.`` or ``server.``
 - holds a byte outside ``[a-z0-9_.-]``
 
+``commit`` takes one batch.
+``commit_group`` takes an array of batch handles and their count, of any namespaces and scopes of the plugin.
+The whole group commits or none of it does, and a reader sees all of it or nothing.
+A host whose ``struct_size`` is smaller than the one you built with has no ``commit_group``.
+The batches apply in the order of the array.
+
+.. code-block:: c
+
+   dftu_store_batch_t* group[2] = {runs, totals};
+   dftu_status status = store->commit_group(ctx, host->h, group, 2);
+
+In ``on_batch`` and ``transform`` the host commits every group of the call as one, after the callback returns (see :ref:`plugin-batch-commit`).
+A refusal by the store, such as a batch that joins a copy with other parameters, then fails the batch, and the call returns only the error of a bad handle or count.
+In any other callback the call writes at once and returns the error of the group.
+
+A group of more than 1 GiB is refused with ``DFTU_E_INVALID``, and so is a handle that is in the group twice.
+A commit consumes every batch of the group whether it commits or is refused, so free none of them after the call.
+In ``on_batch`` and ``transform`` a second ``commit`` or free of a handle is refused and fails the batch.
+In any other callback the handle is gone after the first one, so never pass it again.
+Two threads can use different batch handles at the same time, but never let two calls name one batch handle at once.
+
 A commit is not durable by itself.
 A snapshot of the same process sees the
-batch once its bytes reach a published extent.
+group once its bytes reach a published extent.
 A reader in another process
 sees it after the host flushes its writer at the end of the fold, or earlier
-once the batch's extent fills or when the batch starts the copy of its scope.
+once the group's extent fills.
 A snapshot can be up to a second old, so read a
 value back in a later fold, not in the call that wrote it.
 
@@ -245,10 +303,8 @@ The plugin has no flush of its own, because the host holds the one writer of the
 The host flushes that writer once, from the fold's finalize, whichever fold of the
 plugin committed.
 A failed flush fails the run.
-``commit`` consumes its
-batch whether it commits or is refused.
-Only a durable namespace is synced to disk, so a machine crash
-can still lose a committed batch of any other namespace.
+A group is synced to disk when one of its namespaces is durable, so a machine
+crash can still lose a committed group of other namespaces.
 
 The store is the one writer per process of that directory, so a batch needs no
 open or close of its own. A scan covers one index root: a unit of a second root

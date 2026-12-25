@@ -44,6 +44,14 @@ class FoldPortBus {
     void clear();
     /// The bytes published since the last clear.
     std::size_t size_bytes() const { return arena_.size(); }
+    /// What reserve() of `added` bytes allocates.
+    std::size_t reserve_room(std::size_t added) const {
+        return added <= arena_.capacity() - arena_.size()
+                   ? 0
+                   : arena_.size() + added;
+    }
+    /// Takes `added` more bytes of publishes without a new allocation.
+    void reserve(std::size_t added) { arena_.reserve(arena_.size() + added); }
 
     /// The batch as a frame after the last transforming fold, for every fold
     /// stepped after it in the same batch; unset until a fold rewrites it,

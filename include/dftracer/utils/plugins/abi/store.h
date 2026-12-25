@@ -36,22 +36,37 @@
  * id. A NULL handle of any of them, and of a cursor, is refused with
  * DFTU_E_INVALID and a message that names it.
  *
+ * Which thread: threads may use different batch handles at the same time, but
+ * two calls that name one batch handle must not run at once.
+ *
  * Which host: a fold callback's host answers this group. A handle's cursor
  * host and the build host answer NULL, because neither runs over one trace
  * folder. A fold answers it from its first unit on, since the unit's index
  * carries the root; a call before that fails with DFTU_E_INVALID.
  *
- * commit commits the batch, and the store's reader rule applies from then on: a
- * snapshot of this process sees it once its bytes reach a published extent, and
- * a reader in another process sees it after the host's flush at the end of the
- * fold, or earlier once the batch's extent fills. A snapshot can be up to a
- * second old, so read a value back in a later fold rather than in the call that
- * wrote it. The plugin has no flush of its own, since the host holds the one
- * writer of the directory; the host flushes that writer once, from the fold's
- * finalize, whichever fold of the plugin committed, and a failed flush fails
- * the run. Only a durable namespace is synced, so a machine crash can still
- * lose a committed batch of any other namespace. commit consumes its batch
- * whether it commits or is refused. A batch left uncommitted writes nothing.
+ * commit_group takes a group of batches, of any of the plugin's namespaces, and
+ * commits all of them or none: a reader and a crash never see a part of the
+ * group. In on_batch and transform it hands the group to the host, which
+ * commits every group of that call as one after the callback returns DFTU_OK
+ * and before the batch joins an accumulator or a port (see
+ * dftu_plugin::on_batch). A refusal by the store, such as a batch that joins a
+ * copy with other parameters, then fails the batch and with it the scan; the
+ * call itself reports only a bad handle or count. In any other callback the
+ * call commits at once and returns the store's error. The store's reader rule
+ * applies from then on: a snapshot of this process sees the group once its
+ * bytes reach a published extent, and a reader in another process sees it after
+ * the host's flush at the end of the fold, or earlier once the group's extent
+ * fills. A snapshot can be up to a second old, so read a value back in a later
+ * fold rather than in the call that wrote it. The plugin has no flush of its
+ * own, since the host holds the one writer of the directory; the host flushes
+ * that writer once, from the fold's finalize, whichever fold of the plugin
+ * committed, and a failed flush fails the run. A group is synced when one of
+ * its namespaces is durable, so a machine crash can still lose a committed
+ * group of other namespaces. commit is commit_group of one batch, and both
+ * consume every batch whether it commits or is refused. A batch left
+ * uncommitted writes nothing. In on_batch and transform a refused put, fold,
+ * erase or erase_range, and a second commit or free of one batch, fail the
+ * plugin's batch too.
  */
 
 #include <dftracer/utils/plugins/abi/core.h>
@@ -94,8 +109,7 @@ typedef struct dftu_svc_store {
     dftu_status (*erase_range)(dftu_ctx* ctx, dftu_store_batch_t* batch,
                                const uint8_t* begin, uint64_t begin_size,
                                const uint8_t* end, uint64_t end_size);
-    /** dftu_store_batch_commit; consumes `batch`. Durable from the call; the
-     *  host flushes its writer once when the fold ends. */
+    /** commit_group of the one batch `batch`. */
     dftu_status (*commit)(dftu_ctx* ctx, void* h, dftu_store_batch_t* batch);
     /** dftu_store_batch_free. NULL is a no-op. */
     void (*batch_free)(dftu_store_batch_t* batch);
@@ -156,6 +170,14 @@ typedef struct dftu_svc_store {
                              dftu_store_bytes* out);
     /** dftu_store_value_list_free. NULL is a no-op. */
     void (*value_list_free)(dftu_store_value_list_t* list);
+
+    /** dftu_store_batch_commit: commits `count` batches as one group, all or
+     *  none, and consumes every one. In a batch callback the commit runs after
+     *  the callback, as this file's head says. The host flushes its writer once
+     *  when the fold ends. A host with a smaller struct_size lacks it. */
+    dftu_status (*commit_group)(dftu_ctx* ctx, void* h,
+                                dftu_store_batch_t* const* batches,
+                                uint64_t count);
 } dftu_svc_store;
 
 #ifdef __cplusplus

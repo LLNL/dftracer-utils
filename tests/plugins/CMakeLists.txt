@@ -15,6 +15,7 @@ set(PLUGINS_TEST_SOURCES
     test_plugin_results.cpp
     test_plugin_agg.cpp
     test_plugin_agg_spill.cpp
+    test_plugin_batch_txn.cpp
     test_plugin_ops.cpp
     test_plugin_udf.cpp
     test_plugin_udaf.cpp
@@ -67,6 +68,8 @@ set(PLUGINS_TEST_SOURCES
     plugin/test_plugin_frame.cpp
 )
 
+set(batch_txn_firsts 1 13 14 16 17)
+set(batch_txn_lasts 12 13 15 16 100000)
 foreach(test_file ${PLUGINS_TEST_SOURCES})
   # Extract path and filename
   string(REPLACE ".cpp" "" bin_exec ${test_file})
@@ -101,6 +104,24 @@ foreach(test_file ${PLUGINS_TEST_SOURCES})
   set(test_working_directory
       "${CMAKE_CURRENT_BINARY_DIR}/workdirs/${target_name}")
   file(MAKE_DIRECTORY "${test_working_directory}")
+
+  # It sweeps hard caps, too slow under a sanitizer for one time limit. The
+  # parts run cases in file order, and the last takes all the cases past it.
+  if(bin_exec STREQUAL "test_plugin_batch_txn")
+    set(part 0)
+    foreach(part_first part_last IN ZIP_LISTS batch_txn_firsts batch_txn_lasts)
+      set(part_name plugins/${bin_exec}_part${part})
+      add_test(NAME ${part_name}
+               COMMAND ${target_name} --order-by=file --first=${part_first}
+                       --last=${part_last})
+      set(part_dir "${test_working_directory}/part${part}")
+      file(MAKE_DIRECTORY "${part_dir}")
+      set_tests_properties(${part_name} PROPERTIES WORKING_DIRECTORY
+                                                   "${part_dir}")
+      math(EXPR part "${part} + 1")
+    endforeach()
+    continue()
+  endif()
 
   add_test(NAME plugins/${bin_exec} COMMAND ${target_name})
   set_tests_properties(plugins/${bin_exec} PROPERTIES

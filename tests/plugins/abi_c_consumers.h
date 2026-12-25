@@ -120,7 +120,8 @@ dftu_status dftu_test_store_make_batch(dftu_ctx*, const dftu_plugin_host*,
                                        const char* path, dftu_store_batch_t**,
                                        dftu_store_report*);
 void dftu_test_store_commit(dftu_ctx*, const dftu_plugin_host*,
-                            const dftu_test_harness*, dftu_store_batch_t*,
+                            const dftu_test_harness*,
+                            dftu_store_batch_t* const* batches, uint64_t count,
                             dftu_store_report*);
 void dftu_test_store_probe_ns(dftu_ctx*, const dftu_plugin_host*,
                               const dftu_test_harness*, const char* ns,

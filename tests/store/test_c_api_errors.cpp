@@ -75,7 +75,7 @@ TEST_CASE("cursor_next returns the failure of a scan that cannot read") {
                     reinterpret_cast<const std::uint8_t*>(value.data()),
                     value.size(), nullptr) == DFTU_OK);
     }
-    REQUIRE(dftu_store_batch_commit(batch, nullptr) == DFTU_OK);
+    REQUIRE(dftu_store_batch_commit(&batch, 1, nullptr) == DFTU_OK);
     REQUIRE(dftu_store_close(writer, nullptr) == DFTU_OK);
     dftu_store_ns_free(ns);
     dftu_store_free(writer);

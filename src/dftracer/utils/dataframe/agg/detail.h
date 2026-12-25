@@ -1962,9 +1962,14 @@ class AggState : public dstd::HeapObject {
     DFTRACER_UTILS_ALWAYS_INLINE FieldStat field_stat(std::size_t i) const {
         return light_on ? light_stat(i) : fstats[i];
     }
+    /// The stats settle_light() makes while the light rows still stand; 0
+    /// when there is nothing to settle.
+    std::size_t settled_cells() const {
+        return light_on ? static_cast<std::size_t>(ngroups()) * nf : 0;
+    }
     void settle_light() {
         if (!light_on) return;
-        dstd::Vector<FieldStat> settled_stats(ngroups() * nf);
+        dstd::Vector<FieldStat> settled_stats(settled_cells());
         const auto groups = static_cast<std::size_t>(ngroups());
         for (std::size_t g = 0; g < groups; ++g)
             for (std::size_t fld = 0; fld < nf; ++fld)

@@ -118,9 +118,13 @@ enum {
    and a name that ever needs a version carries it in the name. The bus resets
    between batches. A consume result is borrowed until the current on_batch
    returns (copy to retain) and NULL if the producer has not published this
-   batch. The host runs a producer before every consumer of its ports; that
-   order comes from the plugins' declared dftu_plugin::provides /
-   dftu_plugin::consumes, not from registration order.
+   batch. The other plugins see a publish once the publisher's batch commits
+   (see dftu_plugin::on_batch), and the publisher sees it at once. A channel
+   send, a latest value and a phase value are not part of the batch: they
+   happen in the call, also when the batch fails later. The host runs a producer
+   before every consumer of its ports; that order comes from the plugins'
+   declared dftu_plugin::provides / dftu_plugin::consumes, not from registration
+   order.
  */
 typedef struct dftu_svc_ports {
     uint32_t struct_size; /**< sizeof(dftu_svc_ports) */

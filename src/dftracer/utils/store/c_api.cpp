@@ -86,6 +86,8 @@ struct dftu_store_batch_s : dstd::HeapObject {
         : store(std::move(s)), batch(std::move(b)) {}
     Store store;
     Batch batch;
+    /// Set by the commit that consumes it, which finds a handle given twice.
+    bool taken = false;
 };
 
 struct dftu_store_snapshot_s : dstd::HeapObject {
@@ -342,13 +344,38 @@ dftu_status dftu_store_batch_erase_range(dftu_store_batch_t* batch,
     return DFTU_OK;
 }
 
-dftu_status dftu_store_batch_commit(dftu_store_batch_t* batch,
-                                    dftu_error* err) {
-    if (!batch) return invalid_argument(err, "batch is NULL");
-    Store store = batch->store;
-    Batch owned = std::move(batch->batch);
-    delete batch;
-    auto committed = block(store.commit(std::move(owned)));
+dftu_status dftu_store_batch_commit(dftu_store_batch_t* const* batches,
+                                    std::uint64_t count, dftu_error* err) {
+    if (count == 0) return DFTU_OK;
+    if (!batches) return invalid_argument(err, "batches is NULL with a count");
+    dstd::Vector<dstd::UniquePtr<dftu_store_batch_t>> handles;
+    if (count > handles.max_size()) {
+        return invalid_argument(err, "batch count is too large");
+    }
+    // Every handle is taken before the first check, so a refused group frees
+    // all of them.
+    const auto size = static_cast<std::size_t>(count);
+    handles.reserve(size);
+    bool null = false;
+    for (std::size_t i = 0; i < size; ++i) {
+        dftu_store_batch_t* const batch = batches[i];
+        null = null || batch == nullptr;
+        if (batch == nullptr || batch->taken) continue;
+        batch->taken = true;
+        handles.emplace_back(batch);
+    }
+    if (null) return invalid_argument(err, "a batch is NULL");
+    if (handles.size() != size) {
+        return invalid_argument(err, "a batch is in the group twice");
+    }
+    Store store = handles[0]->store;
+    dstd::Vector<Batch> group;
+    group.reserve(size);
+    for (const auto& handle : handles)
+        group.push_back(std::move(handle->batch));
+    handles.clear();
+    auto committed =
+        block(store.commit(dstd::Span<Batch>(group.data(), group.size())));
     if (!committed) return common::fill_error(err, committed.error());
     return DFTU_OK;
 }

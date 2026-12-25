@@ -66,7 +66,9 @@ typedef struct dftu_state_desc {
     /** A fresh empty state into `*out_state`; `self` is the pointer given to
        register_state. */
     dftu_status (*init)(dftu_ctx* ctx, void* self, void** out_state);
-    /** Fold one batch in. `batch` is host-owned and borrowed for the call. */
+    /** Fold one batch in, after on_batch returned. `batch` is host-owned and
+       borrowed for the call. A batch that fails later leaves the state with a
+       part of it, so the host refuses the state from then on. */
     dftu_status (*update)(dftu_ctx* ctx, void* state,
                           const dftu_dataframe* batch);
     /** Fold `other` into `into`; must be associative. `other` stays valid and
@@ -106,8 +108,10 @@ typedef struct dftu_svc_agg {
                            dftu_agg** out);
     /** Fold one batch into `a`: each key and value column is looked up by name
        in `df` (host-owned, borrowed for the call) and accumulated. A batch
-       missing any referenced column is skipped. Serial per accumulator; one
-       slice's accumulator is touched by one thread. */
+       missing any referenced column is skipped. A refused call fails the
+       plugin's batch, also when the plugin ignores the error. The rows join `a`
+       when the batch commits (see dftu_plugin::on_batch). Serial per
+       accumulator; one slice's accumulator is touched by one thread. */
     dftu_status (*agg_accumulate)(dftu_ctx* ctx, void* h, dftu_agg* a,
                                   const dftu_dataframe* df);
     /** The cross-worker-merged, finalized result of the accumulator named

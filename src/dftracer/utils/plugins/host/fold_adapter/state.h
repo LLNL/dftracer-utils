@@ -43,8 +43,8 @@ class StateAccum {
     /// `budget` is the scan's out-of-core budget in bytes, resolved through
     /// memory::resolve_spill_budget: 0 means auto and memory::NO_SPILL_BUDGET
     /// disables spilling. `plugin` names the plugin in error messages. A
-    /// failed init is kept and returned by the first update, merge or
-    /// finalize.
+    /// failed init or fail() is kept and returned by every later update, merge
+    /// and finalize.
     StateAccum(const RegisteredState& reg, std::uint64_t budget,
                dstd::StringView plugin);
     ~StateAccum();
@@ -59,8 +59,11 @@ class StateAccum {
     bool spill_refused() const { return spill_refused_; }
 
     dstd::Result<void> update(const dftu_dataframe* df);
+    /// Ends the state: it holds a part of a batch that failed with `cause`.
+    void fail(const dstd::Error& cause);
     /// Fold `other` in, taking over its runs; `other` keeps its state, which
-    /// its own destructor releases.
+    /// its own destructor releases. An `other` that ended ends this state too,
+    /// which would else give a result without the batches of `other`.
     dstd::Result<void> merge(StateAccum& other);
     /// Merge every run back and finalize; false when there is nothing to
     /// finalize, an error when the plugin reported failure.
@@ -77,7 +80,7 @@ class StateAccum {
 
     const RegisteredState* reg_;
     dstd::String plugin_;
-    dstd::Optional<dstd::Error> init_error_;
+    dstd::Optional<dstd::Error> error_;
     std::uint64_t budget_;
     void* state_ = nullptr;
     bool spill_refused_ = false;

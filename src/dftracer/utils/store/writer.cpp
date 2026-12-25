@@ -27,7 +27,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <random>
 #include <utility>
 
@@ -56,21 +55,6 @@ dstd::Unexpected<dstd::Error> invalid_error(dstd::StringView message) {
 dstd::Unexpected<dstd::Error> closed_error() {
     return dstd::Unexpected<dstd::Error>(
         dstd::Error(WriterErrc::Closed, "store: the writer is closed"));
-}
-
-/// Whether a writer can start on a batch: the writer is open, its commits work
-/// and the batch is its own and has no error.
-dstd::Expected<void, dstd::Error> takes_batch(
-    const std::atomic<bool>& closed, const Committer& committer, bool own,
-    const dstd::Optional<dstd::Error>& batch_error) {
-    if (closed.load(std::memory_order_acquire)) return closed_error();
-    if (committer.failed()) {
-        return dstd::Unexpected<dstd::Error>(committer.error());
-    }
-    if (!own)
-        return invalid_error("store: the batch was made by another writer");
-    if (batch_error) return dstd::Unexpected<dstd::Error>(*batch_error);
-    return {};
 }
 
 /// The bytes one writer may hold in extents when the caller names no quota: the
@@ -144,13 +128,6 @@ std::uint64_t random_bits() {
     return rng() ^ (rng() << 32U);
 }
 
-struct KeyGroup {
-    std::size_t begin = 0;
-    std::size_t end = 0;
-    std::size_t key_size = 0;
-    std::uint64_t value_size = 0;
-};
-
 /// Frees a batch whose extent no write carried and releases the bytes it
 /// charged, so no wait outlives the failure. A discard means a failed write or
 /// a writer going away, so the count latches too.
@@ -223,6 +200,22 @@ void Writer::latch(const dstd::Error& error) {
     if (!latched_error_) latched_error_ = error;
 }
 
+void Writer::stop_locked(const dstd::Error& error) {
+    if (!latched_error_) latched_error_ = error;
+    committer_.latch(error);
+    // The extent writer never releases the bytes it still holds, so a wait for
+    // them has to end here.
+    extent_bytes_.latch();
+}
+
+dstd::Optional<dstd::Error> Writer::failure_locked() {
+    if (extents_.failed() && !committer_.failed()) {
+        stop_locked(extents_.error());
+    }
+    if (committer_.failed()) return committer_.error();
+    return latched_error_;
+}
+
 dstd::Optional<dstd::Error> Writer::latched() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return latched_error_;
@@ -231,6 +224,9 @@ dstd::Optional<dstd::Error> Writer::latched() const {
 dstd::Expected<void, dstd::Error> Writer::status() const {
     if (committer_.failed()) {
         return dstd::Unexpected<dstd::Error>(committer_.error());
+    }
+    if (extents_.failed()) {
+        return dstd::Unexpected<dstd::Error>(extents_.error());
     }
     if (auto error = latched()) return dstd::Unexpected<dstd::Error>(*error);
     return {};
@@ -545,6 +541,11 @@ bool WriterTestHook::locked(const Writer& writer) {
     return !lock.owns_lock();
 }
 
+std::size_t WriterTestHook::scopes(const Writer& writer) {
+    std::lock_guard<std::mutex> lock(writer.mutex_);
+    return writer.scopes_.size();
+}
+
 Writer::NamespaceEntry* Writer::find_namespace(std::uint32_t id) {
     for (NamespaceEntry& entry : namespaces_) {
         if (entry.id.value == id) return &entry;
@@ -685,14 +686,13 @@ std::uint64_t Writer::generation_of(const NamespaceSpec& spec,
 dstd::Expected<NamespaceId, dstd::Error> Writer::add_namespace(
     const NamespaceSpec& spec) {
     if (closed_.load(std::memory_order_acquire)) return closed_error();
-    if (committer_.failed()) {
-        return dstd::Unexpected<dstd::Error>(committer_.error());
-    }
     if (spec.name.empty())
         return invalid_error("store: a namespace needs a name");
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (latched_error_) return dstd::Unexpected<dstd::Error>(*latched_error_);
+    if (auto failed = failure_locked()) {
+        return dstd::Unexpected<dstd::Error>(*failed);
+    }
     const dstd::StringView name(spec.name.data(), spec.name.size());
     NamespaceEntry* existing = find_namespace(name);
     if (existing != nullptr) {
@@ -875,9 +875,6 @@ bool Writer::stages(NamespaceId namespace_id, const ScopeKey& scope,
 dstd::Expected<void, dstd::Error> Writer::apply(
     dstd::Span<const CopyChange> changes, std::uint64_t tag) {
     if (closed_.load(std::memory_order_acquire)) return closed_error();
-    if (committer_.failed()) {
-        return dstd::Unexpected<dstd::Error>(committer_.error());
-    }
     auto shaped = shape_error(changes);
     if (!shaped) return shaped;
     dstd::Vector<QueuedChange> queued;
@@ -885,8 +882,8 @@ dstd::Expected<void, dstd::Error> Writer::apply(
     std::uint64_t admission = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (latched_error_) {
-            return dstd::Unexpected<dstd::Error>(*latched_error_);
+        if (auto failed = failure_locked()) {
+            return dstd::Unexpected<dstd::Error>(*failed);
         }
         if (closed_.load(std::memory_order_acquire)) return closed_error();
         dstd::Vector<NamespaceEntry*> namespaces;
@@ -950,16 +947,22 @@ dstd::Expected<void, dstd::Error> Writer::apply(
     return {};
 }
 
+void Writer::name_pending(PendingBatch& pending,
+                          const NamespaceEntry& namespace_entry,
+                          const ScopeEntry& scope_entry) {
+    pending.namespace_id = namespace_entry.id.value;
+    pending.namespace_item =
+        namespace_item(namespace_entry.spec, namespace_entry.id);
+    pending.scope_id = scope_entry.id;
+    pending.durable = namespace_entry.spec.durable;
+}
+
 PendingBatch* Writer::new_pending(const NamespaceEntry& namespace_entry,
                                   const ScopeEntry& scope_entry,
                                   const ScopeKey& scope) {
     auto* pending = new PendingBatch;
-    pending->namespace_id = namespace_entry.id.value;
-    pending->namespace_item =
-        namespace_item(namespace_entry.spec, namespace_entry.id);
-    pending->scope_id = scope_entry.id;
+    name_pending(*pending, namespace_entry, scope_entry);
     pending->scope_item = scope_item(scope, scope_entry.id);
-    pending->durable = namespace_entry.spec.durable;
     return pending;
 }
 
@@ -1055,19 +1058,14 @@ void Writer::wrote_extent(void* context, WrittenExtent&& extent) {
     writer->committer_.on_extent(std::move(extent));
 }
 
-dstd::Expected<SegmentBytes, dstd::Error> Writer::build_segment(
-    const Batch& batch, std::uint64_t* carried) {
-    SegmentBytes segment;
-    if (batch.entries_.empty()) return segment;
-
+void Writer::size_segment(const Batch& batch, GroupMember& member) {
+    if (batch.entries_.empty()) return;
     const auto key_of = [&batch](std::size_t index) {
         return batch.entries_[index].key;
     };
-    const auto value_of = [&batch](std::size_t index) {
-        return batch.entries_[index].value;
-    };
 
-    dstd::Vector<std::size_t> order(batch.entries_.size());
+    dstd::Vector<std::size_t>& order = member.order;
+    order.resize(batch.entries_.size());
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
     const auto before = [&key_of](std::size_t a, std::size_t b) {
         const int cmp = compare_bytes(key_of(a), key_of(b));
@@ -1078,187 +1076,256 @@ dstd::Expected<SegmentBytes, dstd::Error> Writer::build_segment(
         std::sort(order.begin(), order.end(), before);
     }
 
-    dstd::Vector<KeyGroup> groups;
-    groups.reserve(order.size());
+    SegmentSizer sizer;
     for (std::size_t i = 0; i < order.size();) {
         std::size_t end = i + 1U;
         while (end < order.size() &&
                compare_bytes(key_of(order[end]), key_of(order[i])) == 0) {
             ++end;
         }
-        KeyGroup group;
-        group.begin = i;
-        group.end = end;
-        group.key_size = batch.entries_[order[i]].key.size();
+        const std::size_t key_size = key_of(order[i]).size();
+        std::uint64_t value_size = 8;
         if (batch.fold_ == FoldKind::Concat) {
-            std::uint64_t total = 0;
+            value_size = 0;
             for (std::size_t at = i; at < end; ++at) {
-                total += batch.entries_[order[at]].value.size();
+                value_size += batch.entries_[order[at]].value.size();
             }
-            group.value_size = total;
         } else if (batch.fold_ == FoldKind::None ||
                    batch.fold_ == FoldKind::Last) {
-            group.value_size = batch.entries_[order[end - 1U]].value.size();
-        } else {
-            group.value_size = 8;
+            value_size = batch.entries_[order[end - 1U]].value.size();
         }
-        groups.push_back(group);
+        sizer.add(key_size, encoded_entry_size(key_size, value_size));
+        member.has_big = member.has_big || value_size > BIG_VALUE_BYTES;
         i = end;
     }
+    member.length = sizer.size();
+}
 
-    SegmentSizer sizer;
-    for (const KeyGroup& group : groups) {
-        sizer.add(group.key_size,
-                  encoded_entry_size(group.key_size, group.value_size));
+dstd::Expected<void, dstd::Error> Writer::plan_segment(const Batch& batch,
+                                                       GroupMember& member) {
+    if (member.length == 0) return {};
+    SegmentBuilder& builder = member.builder;
+    for (const std::size_t index : member.order) {
+        const Batch::Entry& entry = batch.entries_[index];
+        builder.add_ref(entry.key, entry.value);
     }
-    if (sizer.size() >
-        static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
-        return invalid_error("store: a segment is larger than 4 GiB");
+    member.order = dstd::Vector<std::size_t>();
+    BigPlacement placement{this, &member.big_runs};
+    auto planned =
+        builder.plan(fold_fn(batch.fold_), &Writer::place_big, &placement);
+    if (!planned) return dstd::Unexpected<dstd::Error>(planned.error());
+    if (*planned != member.length) {
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error(dstd::Condition::Internal,
+                        "store segment size differs from its plan"));
     }
+    member.first_key = copy_bytes(builder.first_key());
+    member.last_key = copy_bytes(builder.last_key());
+    return {};
+}
+
+dstd::Expected<void, dstd::Error> Writer::group_error(
+    dstd::Span<const Batch> group) {
+    if (extents_.failed() || committer_.failed()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return dstd::Unexpected<dstd::Error>(*failure_locked());
+    }
+    for (const Batch& batch : group) {
+        if (batch.writer_serial_ != serial_)
+            return invalid_error("store: the batch was made by another writer");
+        if (batch.error_) return dstd::Unexpected<dstd::Error>(*batch.error_);
+        if (batch.building_ != group[0].building_) {
+            return invalid_error(
+                "store: a group holds both building and plain batches");
+        }
+    }
+    return {};
+}
+
+dstd::Expected<void, dstd::Error> Writer::build_group(
+    dstd::Span<const Batch> group, PreparedGroup& out) {
+    if (closed_.load(std::memory_order_acquire)) return closed_error();
+    if (auto refused = group_error(group); !refused) return refused;
+    if (group.empty()) return {};
+    if (!group[0].building_) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto failed = failure_locked()) {
+            return dstd::Unexpected<dstd::Error>(*failed);
+        }
+        for (const Batch& batch : group) {
+            if (find_namespace(batch.namespace_id_) == nullptr) {
+                return invalid_error(
+                    "store: a batch names a namespace that is not registered");
+            }
+        }
+    }
+
+    out.owner_ = this;
+    out.members_.resize(group.size());
+    const dstd::Span<GroupMember> members = out.members_.span();
+    std::uint64_t charged = 0;
+    bool has_big = false;
+    for (std::size_t i = 0; i < group.size(); ++i) {
+        size_segment(group[i], members[i]);
+        const auto length = static_cast<std::uint64_t>(members[i].length);
+        if (length > EXTENT_MAX_RAW_BYTES - charged) {
+            return invalid_error("store: a commit holds more than 1 GiB");
+        }
+        charged += length;
+        has_big = has_big || members[i].has_big;
+    }
+    if (charged == 0) return {};
 
     // Charged before the seal places big values and before any id is
     // assigned, so a Busy or OverCap commit changes no writer state.
-    const std::uint64_t charged = static_cast<std::uint64_t>(sizer.size());
     const WriterExtents::Take took = extent_bytes_.take(charged);
-    if (took == WriterExtents::Take::Busy) {
-        return dstd::Unexpected<dstd::Error>(dstd::Error(WriterErrc::Busy));
-    }
+    if (took == WriterExtents::Take::Busy) return busy_error();
     if (took == WriterExtents::Take::OverCap) {
         return dstd::Unexpected<dstd::Error>(
             dstd::Error(dstd::Condition::OutOfMemory,
                         "store: the hard memory cap refused a segment"));
     }
+    out.charged_ = charged;
 
-    const FoldFn fold = fold_fn(batch.fold_);
-    SegmentBuilder& builder = segment.builder;
-    for (std::size_t i = 0; i < order.size(); ++i) {
-        builder.add_ref(key_of(order[i]), value_of(order[i]));
-    }
     // Big values go to the data file now, so they count as an admitted
     // batch: a flush or a close waits for them, and none starts after
     // the close flag.
-    bool has_big = false;
-    for (const KeyGroup& group : groups) {
-        has_big = has_big || group.value_size > BIG_VALUE_BYTES;
-    }
-    std::uint64_t big_admission = 0;
     if (has_big) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (closed_.load(std::memory_order_acquire)) {
-            extent_bytes_.release(charged);
-            return closed_error();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_.load(std::memory_order_acquire)) return closed_error();
+            out.admission_ = admit_locked();
         }
-        big_admission = admit_locked();
-    }
-    // Lands on every failure. On success with `carried` the caller lands
-    // it once the rest of the batch is in an extent.
-    const auto big_landed = dstd::defer([this, &big_admission] {
-        if (big_admission != 0) land(big_admission);
-    });
 #if DFTRACER_UTILS_TEST_PROBES
-    if (has_big) {
         if (auto* probe = g_big_write_probe.load(std::memory_order_acquire)) {
             probe();
         }
-    }
 #endif
-    BigPlacement placement{this, &segment.big_runs};
-    auto sealed = builder.plan(fold, &Writer::place_big, &placement);
-    if (auto error = latched()) {
-        extent_bytes_.release(charged);
-        return dstd::Unexpected<dstd::Error>(*error);
     }
-    if (!sealed) {
-        extent_bytes_.release(charged);
-        return dstd::Unexpected<dstd::Error>(sealed.error());
+    dstd::Expected<void, dstd::Error> planned;
+    for (std::size_t i = 0; planned && i < group.size(); ++i) {
+        planned = plan_segment(group[i], members[i]);
     }
-    if (*sealed != charged) {
-        extent_bytes_.release(charged);
-        return dstd::Unexpected<dstd::Error>(
-            dstd::Error(dstd::Condition::Internal,
-                        "store segment size differs from its plan"));
-    }
-
-    segment.length = *sealed;
-    segment.entry_count = builder.entry_count();
-    segment.first_key = copy_bytes(builder.first_key());
-    segment.last_key = copy_bytes(builder.last_key());
-    if (carried != nullptr) {
-        *carried = big_admission;
-        big_admission = 0;
-    }
-    return segment;
+    if (auto error = latched()) return dstd::Unexpected<dstd::Error>(*error);
+    return planned;
 }
 
-dstd::Expected<void, dstd::Error> Writer::prepare(const Batch& batch,
-                                                  PendingBatch& pending,
-                                                  PlainCopy mode,
-                                                  std::uint64_t floor) {
-    NamespaceEntry* namespace_entry = find_namespace(batch.namespace_id_);
-    if (namespace_entry == nullptr)
-        return invalid_error(
-            "store: a batch names a namespace that is not registered");
-    ScopeEntry* scope_entry = find_scope(batch.scope_);
-    if (scope_entry == nullptr) scope_entry = add_scope(batch.scope_);
-
-    CopyEntry* copy_entry = nullptr;
-    if (batch.building_) {
-        copy_entry = find_build_copy(
-            owner(batch), copy_key(batch.namespace_id_, scope_entry->id));
-        if (copy_entry == nullptr) {
-            copy_entry = add_build_copy(*namespace_entry, *scope_entry,
-                                        batch.scope_, owner(batch));
+dstd::Expected<void, dstd::Error> Writer::check_group_locked(
+    dstd::Span<const Batch> group, dstd::Span<GroupMember> members) {
+    // The batch of this group that starts each copy, by copy_key. Made for the
+    // first one only, because an empty map holds a heap block.
+    dstd::Optional<dstd::HashMap<std::uint64_t, const Batch*>> starts;
+    // The same for a scope with no id yet, by namespace and scope.
+    dstd::Optional<
+        dstd::HashMap<const Batch*, const Batch*, NewCopyHash, NewCopyEqual>>
+        new_starts;
+    for (std::size_t i = 0; i < group.size(); ++i) {
+        const Batch& batch = group[i];
+        GroupMember& member = members[i];
+        member.namespace_entry = find_namespace(batch.namespace_id_);
+        if (member.namespace_entry == nullptr) {
+            return invalid_error(
+                "store: a batch names a namespace that is not registered");
         }
-    } else {
-        const CopyEntry* current =
-            find_copy(batch.namespace_id_, scope_entry->id);
+        ScopeEntry* scope_entry = find_scope(batch.scope_);
+        member.scope_entry = scope_entry;
+        if (batch.building_) continue;
+        CopyEntry* current =
+            scope_entry == nullptr
+                ? nullptr
+                : find_copy(batch.namespace_id_, scope_entry->id);
         if (current != nullptr && current->staged != 0) {
             return invalid_error(
                 "store: a plain batch was written to a copy that is being "
                 "built");
         }
+        // An empty plain batch starts no copy, so it takes no generation.
+        if (batch.entries_.empty() && batch.erases_.empty()) continue;
+        member.copy_entry = current;
+
+        bool same = true;
+        if (current != nullptr && current->live && current->announced) {
+            same = current->params_hash == batch.params_hash_ &&
+                   same_sources(current->sources, batch.sources_);
+        } else if (group.size() > 1) {
+            const Batch* first = nullptr;
+            if (scope_entry == nullptr) {
+                if (!new_starts) new_starts.emplace();
+                first = new_starts->emplace(&batch, &batch).first->second;
+            } else {
+                if (!starts) starts.emplace();
+                first = starts
+                            ->emplace(
+                                copy_key(batch.namespace_id_, scope_entry->id),
+                                &batch)
+                            .first->second;
+            }
+            same = first == &batch ||
+                   (first->params_hash_ == batch.params_hash_ &&
+                    same_sources(first->sources_, batch.sources_));
+        }
+        if (!same) {
+            return invalid_error(
+                "store: a batch has other parameters or sources than the "
+                "copy it joins");
+        }
+    }
+    return {};
+}
+
+void Writer::prepare_locked(const Batch& batch, GroupMember& member,
+                            PlainCopy mode, std::uint64_t floor) {
+    const NamespaceEntry& namespace_entry = *member.namespace_entry;
+    if (member.scope_entry == nullptr) {
+        // A batch before this one of the group may have added it.
+        member.scope_entry = find_scope(batch.scope_);
+        if (member.scope_entry == nullptr) {
+            member.scope_entry = add_scope(batch.scope_);
+        }
+    }
+    const ScopeEntry& scope_entry = *member.scope_entry;
+    PendingBatch& pending = *member.pending;
+    name_pending(pending, namespace_entry, scope_entry);
+    CopyEntry* copy_entry = nullptr;
+    if (batch.building_) {
+        copy_entry = find_build_copy(
+            owner(batch), copy_key(batch.namespace_id_, scope_entry.id));
+        if (copy_entry == nullptr) {
+            copy_entry = add_build_copy(namespace_entry, scope_entry,
+                                        batch.scope_, owner(batch));
+        }
+    } else {
         if (floor != 0) {
-            raise_locked(*namespace_entry, *scope_entry, batch.scope_, floor);
+            raise_locked(namespace_entry, scope_entry, batch.scope_, floor);
         } else if (mode == PlainCopy::Fenced) {
             // The fence read no floor above 0, which still decides a live
             // copy that waits for one.
-            settle_floor_locked(namespace_entry->id.value, scope_entry->id, 0);
+            settle_floor_locked(namespace_entry.id.value, scope_entry.id, 0);
         }
-        const bool starts = current == nullptr || !current->live;
-        copy_entry = find_or_add_copy(namespace_entry->spec,
-                                      NamespaceId{batch.namespace_id_},
-                                      batch.scope_, scope_entry->id);
-        if (starts) {
+        copy_entry = member.copy_entry;
+        if (copy_entry == nullptr) {
+            // A batch before this one of the group may have added it.
+            copy_entry = find_copy(batch.namespace_id_, scope_entry.id);
+        }
+        if (copy_entry == nullptr || !copy_entry->live) {
+            copy_entry =
+                find_or_add_copy(namespace_entry.spec, namespace_entry.id,
+                                 batch.scope_, scope_entry.id);
             copy_entry->floor_pending =
                 mode == PlainCopy::Deferred && deferred_floors_;
         }
         pending.floor_pending = copy_entry->floor_pending;
-        if (copy_entry->announced) {
-            if (copy_entry->params_hash != batch.params_hash_ ||
-                !same_sources(copy_entry->sources, batch.sources_)) {
-                return invalid_error(
-                    "store: a batch has other parameters or sources than the "
-                    "copy it joins");
-            }
-        } else {
+        if (!copy_entry->announced) {
             copy_entry->params_hash = batch.params_hash_;
             copy_entry->sources = batch.sources_;
             copy_entry->announced = true;
         }
     }
-
-    pending.namespace_id = namespace_entry->id.value;
-    pending.namespace_item =
-        namespace_item(namespace_entry->spec, namespace_entry->id);
-    pending.scope_id = scope_entry->id;
-    pending.scope_item = scope_item(batch.scope_, scope_entry->id);
-    pending.copy_item = copy_item(
-        copy_entry->copy_id, namespace_entry->id.value, scope_entry->id,
-        copy_entry->params_hash, copy_entry->generation,
-        batch.building_ ? CopyState::Building : CopyState::Ready,
-        copy_entry->sources);
-    pending.durable = namespace_entry->spec.durable;
-    return {};
+    pending.copy_item =
+        copy_item(copy_entry->copy_id, namespace_entry.id.value, scope_entry.id,
+                  copy_entry->params_hash, copy_entry->generation,
+                  batch.building_ ? CopyState::Building : CopyState::Ready,
+                  copy_entry->sources);
 }
 
 dstd::Vector<EraseItem> Writer::erase_items(const Batch& batch,
@@ -1290,197 +1357,195 @@ dstd::Optional<NamespaceSpec> Writer::spec_when_no_copy(
     return namespace_entry->spec;
 }
 
-dstd::Expected<void, dstd::Error> Writer::commit(Batch&& batch, PlainCopy mode,
-                                                 std::uint64_t floor) {
-    if (auto takes = takes_batch(closed_, committer_,
-                                 batch.writer_serial_ == serial_, batch.error_);
-        !takes) {
-        return dstd::Unexpected<dstd::Error>(takes.error());
-    }
-    if (!batch.building_) {
-        // An empty plain batch starts no copy, so it takes no generation.
-        const bool empty = batch.entries_.empty() && batch.erases_.empty();
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (latched_error_) {
-            return dstd::Unexpected<dstd::Error>(*latched_error_);
-        }
-        if (find_namespace(batch.namespace_id_) == nullptr) {
-            return invalid_error(
-                "store: a batch names a namespace that is not registered");
-        }
-        if (empty) {
-            const ScopeEntry* scope_entry = find_scope(batch.scope_);
-            const CopyEntry* current =
-                scope_entry == nullptr
-                    ? nullptr
-                    : find_copy(batch.namespace_id_, scope_entry->id);
-            if (current != nullptr && current->staged != 0) {
-                return invalid_error(
-                    "store: a plain batch was written to a copy that is being "
-                    "built");
-            }
-            return {};
-        }
-    }
-
-    // The admission of the big values lasts until the rest of the batch is
+dstd::Expected<void, dstd::Error> Writer::commit_group(
+    dstd::Span<Batch> group, PlainCopy mode,
+    dstd::Span<const std::uint64_t> floors) {
+    // The admission of the big values lasts until the rest of the group is
     // in an extent, so a close that comes between waits for all of it.
-    std::uint64_t carried = 0;
-    auto segment = build_segment(batch, &carried);
-    if (!segment) {
-        if (segment.error().is_code(WriterErrc::Busy)) return busy_error();
-        return dstd::Unexpected<dstd::Error>(segment.error());
-    }
+    PreparedGroup built;
+    const dstd::Span<const Batch> batches(group.data(), group.size());
+    auto done = build_group(batches, built);
+    if (!done || group.empty()) return done;
 #if DFTRACER_UTILS_TEST_PROBES
-    if (carried != 0) {
+    if (built.admission_ != 0) {
         if (auto* probe = g_big_placed_probe.load(std::memory_order_acquire)) {
             probe();
         }
     }
 #endif
-    return commit_segment(std::move(batch), std::move(*segment), mode, floor,
-                          carried);
+    return commit_built(batches, built, mode, floors, 0);
 }
 
-dstd::Expected<Writer::PreparedSegment, dstd::Error> Writer::prepare_segment(
-    const Batch& batch) {
-    if (auto takes = takes_batch(closed_, committer_,
-                                 batch.writer_serial_ == serial_, batch.error_);
-        !takes) {
-        return dstd::Unexpected<dstd::Error>(takes.error());
-    }
-    auto segment = build_segment(batch);
-    if (!segment) {
-        if (segment.error().is_code(WriterErrc::Busy)) return busy_error();
-        return dstd::Unexpected<dstd::Error>(segment.error());
-    }
-    PreparedSegment prepared;
-    prepared.owner_ = this;
-    prepared.charged_ = static_cast<std::uint64_t>(segment->length);
-    prepared.bytes_ = std::move(*segment);
-    return prepared;
+dstd::Expected<Writer::PreparedGroup, dstd::Error> Writer::prepare_group(
+    dstd::Span<const Batch> group) {
+    PreparedGroup built;
+    auto done = build_group(group, built);
+    if (!done) return dstd::Unexpected<dstd::Error>(done.error());
+    // The caller settles the writer before it commits the group, and that
+    // waits for every admission.
+    built.land();
+    return built;
 }
 
-Writer::PreparedSegment::PreparedSegment(PreparedSegment&& other) noexcept
+Writer::PreparedGroup::PreparedGroup() = default;
+
+Writer::PreparedGroup::PreparedGroup(PreparedGroup&& other) noexcept
     : owner_(other.owner_),
       charged_(other.charged_),
-      bytes_(std::move(other.bytes_)) {
-    other.owner_ = nullptr;
+      admission_(other.admission_),
+      members_(std::move(other.members_)) {
     other.charged_ = 0;
+    other.admission_ = 0;
 }
 
-Writer::PreparedSegment::~PreparedSegment() {
-    if (owner_ != nullptr && charged_ != 0) {
-        owner_->extent_bytes_.release(charged_);
-    }
+Writer::PreparedGroup::~PreparedGroup() {
+    if (charged_ != 0) owner_->extent_bytes_.release(charged_);
+    land();
+}
+
+void Writer::PreparedGroup::land() {
+    if (admission_ == 0) return;
+    owner_->land(admission_);
+    admission_ = 0;
 }
 
 dstd::Expected<void, dstd::Error> Writer::commit_prepared(
-    Batch&& batch, PreparedSegment&& prepared, PlainCopy mode,
-    std::uint64_t floor, std::uint64_t tag) {
-    if (prepared.owner_ != this) {
-        return invalid_error("store: the segment was made by another writer");
-    }
-    if (closed_.load(std::memory_order_acquire)) return closed_error();
-    if (committer_.failed()) {
-        return dstd::Unexpected<dstd::Error>(committer_.error());
-    }
-    if (batch.writer_serial_ != serial_)
-        return invalid_error("store: the batch was made by another writer");
-    // From here commit_segment owns the charge.
-    prepared.owner_ = nullptr;
-    prepared.charged_ = 0;
-    return commit_segment(std::move(batch), std::move(prepared.bytes_), mode,
-                          floor, 0, tag);
+    dstd::Span<Batch> group, PreparedGroup&& prepared, PlainCopy mode,
+    dstd::Span<const std::uint64_t> floors, std::uint64_t tag) {
+    // Its charge and its admission end on every return below.
+    PreparedGroup built(std::move(prepared));
+    const dstd::Span<const Batch> batches(group.data(), group.size());
+    if (auto refused = group_error(batches); !refused) return refused;
+    if (group.empty()) return {};
+    return commit_built(batches, built, mode, floors, tag);
 }
 
-dstd::Expected<void, dstd::Error> Writer::commit_segment(
-    Batch&& batch, SegmentBytes&& built, PlainCopy mode, std::uint64_t floor,
-    std::uint64_t carried, std::uint64_t tag) {
-    SegmentBytes* segment = &built;
-    const std::uint64_t segment_bytes =
-        static_cast<std::uint64_t>(segment->length);
-    const bool charged = segment_bytes != 0;
-
-    // A carried admission lands on every return below.
-    std::uint64_t admission = carried;
-    const auto landed_on_exit = dstd::defer([this, &admission] {
-        if (admission != 0) land(admission);
-    });
-    auto* pending = new PendingBatch;
+dstd::Expected<void, dstd::Error> Writer::commit_built(
+    dstd::Span<const Batch> group, PreparedGroup& built, PlainCopy mode,
+    dstd::Span<const std::uint64_t> floors, std::uint64_t tag) {
+    if (built.owner_ != this || built.members_.size() != group.size() ||
+        (!floors.empty() && floors.size() != group.size())) {
+        return invalid_error(
+            "store: the segments or the floors are not those of the group");
+    }
+    const dstd::Span<GroupMember> members = built.members_.span();
+    // Made before the lock, which every other commit waits for.
+    for (std::size_t i = 0; i < group.size(); ++i) {
+        const Batch& batch = group[i];
+        if (batch.building_ || !batch.entries_.empty() ||
+            !batch.erases_.empty()) {
+            members[i].pending = dstd::make_unique<PendingBatch>();
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (latched_error_) {
-            if (charged) extent_bytes_.release(segment_bytes);
-            delete pending;
-            return dstd::Unexpected<dstd::Error>(*latched_error_);
+        if (auto failed = failure_locked()) {
+            return dstd::Unexpected<dstd::Error>(*failed);
         }
-        // Under the lock that close sets the flag under, so a batch admitted
-        // here lands before close seals. A carried admission came before
-        // the flag, and the close waits for it.
-        if (carried == 0 && closed_.load(std::memory_order_acquire)) {
-            if (charged) extent_bytes_.release(segment_bytes);
-            delete pending;
+        // Under the lock that close sets the flag under, so a group admitted
+        // here lands before close seals. An admission for big values came
+        // before the flag, and the close waits for it.
+        if (built.admission_ == 0 && closed_.load(std::memory_order_acquire)) {
             return closed_error();
         }
-        auto prepared = prepare(batch, *pending, mode, floor);
-        if (!prepared) {
-            if (charged) extent_bytes_.release(segment_bytes);
-            delete pending;
-            return prepared;
+        // Every batch is checked before the first copy changes, so a refused
+        // group leaves the copies as they were.
+        if (auto checked = check_group_locked(group, members); !checked) {
+            return checked;
         }
-        if (carried == 0) admission = admit_locked();
+        bool any = false;
+        for (std::size_t i = 0; i < group.size(); ++i) {
+            GroupMember& member = members[i];
+            if (!member.pending) continue;
+            prepare_locked(group[i], member, mode,
+                           floors.empty() ? 0 : floors[i]);
+            member.pending->tag = tag;
+            any = true;
+        }
+        if (!any) return {};
+        if (built.admission_ == 0) built.admission_ = admit_locked();
     }
-    pending->tag = tag;
 #if DFTRACER_UTILS_TEST_PROBES
     if (auto* probe = g_admitted_probe.load(std::memory_order_acquire)) {
         probe();
     }
 #endif
 
-    if (!charged) {
-        if (batch.erases_.empty()) {
-            delete pending;
-            return {};
+    OneOrMany<AppendSegment> segments(group.size());
+    std::size_t used = 0;
+    const PendingBatch* named = nullptr;
+    // One range for the whole group, so no other commit orders between two of
+    // its batches. A number that no batch takes is a gap that nothing reads.
+    std::uint64_t ordinal =
+        next_ordinal_.fetch_add(group.size(), std::memory_order_relaxed);
+    for (std::size_t i = 0; i < group.size(); ++i) {
+        GroupMember& member = members[i];
+        if (!member.pending) continue;
+        PendingBatch& pending = *member.pending;
+        if (member.length == 0 && group[i].erases_.empty()) {
+            member.pending.reset();
+            continue;
         }
-        committer_.on_erase(
-            pending,
-            erase_items(batch, pending->copy_item.local_id,
-                        next_ordinal_.fetch_add(1, std::memory_order_relaxed)));
+        pending.scope_item = scope_item(group[i].scope_, pending.scope_id);
+        AppendSegment& segment = segments.span()[used++];
+        segment.length = member.length;
+        segment.context = &pending;
+        segment.info.copy_id = pending.copy_item.local_id;
+#if DFTRACER_UTILS_TEST_PROBES
+        if (used > 1) {
+            if (auto* probe =
+                    g_member_ordinal_probe.load(std::memory_order_acquire)) {
+                probe();
+            }
+        }
+#endif
+        segment.info.ordinal = ordinal++;
+        // On the batch of the segment, so the record that lists the extent
+        // lists them too. A reader or a crash never sees the erases without
+        // the puts.
+        pending.erases =
+            erase_items(group[i], segment.info.copy_id, segment.info.ordinal);
+        if (member.length != 0) {
+            if (named == nullptr) named = &pending;
+            pending.extents = &extent_bytes_;
+            pending.charged_bytes = static_cast<std::uint64_t>(member.length);
+            pending.big_runs = std::move(member.big_runs);
+            segment.info.entry_count = member.builder.entry_count();
+            segment.info.first_key = std::move(member.first_key);
+            segment.info.last_key = std::move(member.last_key);
+            segment.write = [](void* builder, std::uint8_t* out) {
+                static_cast<const SegmentBuilder*>(builder)->write_to(out);
+            };
+            segment.write_context = &member.builder;
+        }
+    }
+    if (used == 0) return {};
+
+    if (named == nullptr) {
+        dstd::Vector<PendingBatch*> erased;
+        erased.reserve(members.size());
+        for (GroupMember& member : members) {
+            if (member.pending) erased.push_back(member.pending.release());
+        }
+        committer_.on_erases(
+            dstd::Span<PendingBatch* const>(erased.data(), erased.size()));
         return {};
     }
 
-    pending->extents = &extent_bytes_;
-    pending->charged_bytes = segment_bytes;
-    pending->big_runs = std::move(segment->big_runs);
-
-    ExtentSegment info;
-    info.copy_id = pending->copy_item.local_id;
-    info.entry_count = segment->entry_count;
-    info.ordinal = next_ordinal_.fetch_add(1, std::memory_order_relaxed);
-    // On the batch of the segment, so the record that lists the extent lists
-    // them too. A reader or a crash never sees the erases without the puts.
-    pending->erases = erase_items(batch, info.copy_id, info.ordinal);
-    info.first_key = std::move(segment->first_key);
-    info.last_key = std::move(segment->last_key);
-
-    // A tagged segment is written alone, so its record takes no other batch.
-    auto appended = extents_.append_with(
-        lane(pending->namespace_id, batch.building_), segment->length,
-        std::move(info), pending,
-        static_cast<PageCodec>(pending->namespace_item.codec),
-        [](void* builder, std::uint8_t* out) {
-            static_cast<const SegmentBuilder*>(builder)->write_to(out);
-        },
-        &segment->builder, tag != 0);
+    // One extent holds the whole group, so one record shows it. A tagged group
+    // is written alone, so its record takes no other batch.
+    auto appended = extents_.append_group(
+        lane(named->namespace_id, group[0].building_),
+        segments.span().subspan(0, used),
+        static_cast<PageCodec>(named->namespace_item.codec), tag != 0);
     if (!appended) {
-        extent_bytes_.release(segment_bytes);
-        // The extent writer reports this error from every later append, so a
-        // wait for bytes it will never release has to end here.
-        extent_bytes_.latch();
-        delete pending;
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_locked(appended.error());
         return appended;
     }
+    // The extent owns the batches and their charge now.
+    for (GroupMember& member : members) (void)member.pending.release();
+    built.charged_ = 0;
     // A waiter needs a release. A write in flight brings one. With none in
     // flight, this append's extent must be sealed or the waiter waits forever.
     // Sealing only then keeps extents full under steady back pressure.
@@ -1546,15 +1611,12 @@ dstd::Expected<void, dstd::Error> Writer::drop(NamespaceId namespace_id,
                                                ByteView begin, ByteView end,
                                                std::uint64_t build) {
     if (closed_.load(std::memory_order_acquire)) return closed_error();
-    if (committer_.failed()) {
-        return dstd::Unexpected<dstd::Error>(committer_.error());
-    }
     PendingBatch* pending = nullptr;
     std::uint64_t admission = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (latched_error_) {
-            return dstd::Unexpected<dstd::Error>(*latched_error_);
+        if (auto failed = failure_locked()) {
+            return dstd::Unexpected<dstd::Error>(*failed);
         }
         if (closed_.load(std::memory_order_acquire)) return closed_error();
         NamespaceEntry* namespace_entry = find_namespace(namespace_id.value);
@@ -1602,9 +1664,6 @@ dstd::Expected<bool, dstd::Error> Writer::erase(
     ByteView end, std::uint64_t build, bool live_when_unstaged,
     bool staged_only, std::uint64_t floor, std::uint64_t tag) {
     if (closed_.load(std::memory_order_acquire)) return closed_error();
-    if (committer_.failed()) {
-        return dstd::Unexpected<dstd::Error>(committer_.error());
-    }
     auto* pending = new PendingBatch;
     EraseItem item;
     {
@@ -1612,9 +1671,9 @@ dstd::Expected<bool, dstd::Error> Writer::erase(
         // publish that ends a building copy queues its record after the
         // erase, or the erase finds no building copy.
         std::lock_guard<std::mutex> lock(mutex_);
-        if (latched_error_) {
+        if (auto failed = failure_locked()) {
             delete pending;
-            return dstd::Unexpected<dstd::Error>(*latched_error_);
+            return dstd::Unexpected<dstd::Error>(*failed);
         }
         if (closed_.load(std::memory_order_acquire)) {
             delete pending;
@@ -1674,9 +1733,8 @@ dstd::Expected<bool, dstd::Error> Writer::erase(
         // A live copy whose generation is still to be decided takes it at
         // the record, from the fenced floor, as its first batch does.
         pending->floor_pending = !staged && copy_entry->floor_pending;
-        dstd::Vector<EraseItem> items;
-        items.push_back(std::move(item));
-        committer_.on_erase(pending, std::move(items));
+        pending->erases.push_back(std::move(item));
+        committer_.on_erases(dstd::Span<PendingBatch* const>(&pending, 1));
     }
     return true;
 }
@@ -1754,7 +1812,8 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::close() {
     dstd::Expected<void, dstd::Error> file_closed;
     {
         coro::BlockingRegion blocking;
-        file_closed = close_file();
+        // A close after a failed record would write the items of that record.
+        file_closed = recorded ? close_file() : abandon_file();
     }
     if (!recorded) {
         // The record error comes first and is the one the caller sees.

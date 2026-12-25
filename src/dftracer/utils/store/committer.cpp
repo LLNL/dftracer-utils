@@ -342,11 +342,22 @@ void Committer::on_drop(PendingBatch* batch, dstd::Vector<std::uint8_t>&& begin,
     add_entry(std::move(entry));
 }
 
-void Committer::on_erase(PendingBatch* batch, dstd::Vector<EraseItem>&& items) {
-    PendingEntry entry;
-    entry.batch = batch;
-    entry.erases = std::move(items);
-    add_entry(std::move(entry));
+void Committer::on_erases(dstd::Span<PendingBatch* const> batches) {
+    bool wake_now = false;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        for (PendingBatch* batch : batches) {
+            PendingEntry entry;
+            entry.batch = batch;
+            entry.number = ++last_number_;
+            entries_.push_back(std::move(entry));
+        }
+        wake_now = pending_bytes_ >= commit_bytes_;
+    }
+#if DFTRACER_UTILS_TEST_PROBES
+    entry_count().fetch_add(batches.size(), std::memory_order_relaxed);
+#endif
+    if (wake_now) wake();
 }
 
 void Committer::on_changes(dstd::Span<const QueuedChange> changes) {
@@ -835,7 +846,7 @@ dstd::Expected<void, dstd::Error> Committer::record_locked(
             item.end_key = std::move(entry.end_key);
             file_.add(std::move(item));
         }
-        for (EraseItem& erase : entry.erases) file_.add(std::move(erase));
+        for (EraseItem& erase : batch.erases) file_.add(std::move(erase));
     }
 
     dstd::Expected<void, dstd::Error> recorded;

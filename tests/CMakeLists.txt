@@ -720,6 +720,7 @@ set(TEST_CPP_SOURCES
     store/test_scope_filter.cpp
     store/test_extent_size.cpp
     store/test_open_extent.cpp
+    store/test_commit_group.cpp
     store/test_concurrent.cpp
     store/test_backpressure.cpp
     store/test_crash.cpp

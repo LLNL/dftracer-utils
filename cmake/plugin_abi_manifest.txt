@@ -969,6 +969,7 @@ field dftu_svc_sketch.struct_size offset 0 size 4
 field dftu_svc_store.batch offset 24 size 8
 field dftu_svc_store.batch_free offset 72 size 8
 field dftu_svc_store.commit offset 64 size 8
+field dftu_svc_store.commit_group offset 200 size 8
 field dftu_svc_store.cursor_free offset 152 size 8
 field dftu_svc_store.cursor_key offset 136 size 8
 field dftu_svc_store.cursor_next offset 128 size 8
@@ -1301,6 +1302,7 @@ fnptr dftu_svc_sketch.sketch_result dftu_quantiles (*)(void*, const dftu_sketch*
 fnptr dftu_svc_store.batch dftu_status (*)(dftu_ctx*, void*, const dftu_store_ns_t*, const dftu_store_scope*, uint64_t, const dftu_store_source_stat*, uint64_t, dftu_store_batch_t**)
 fnptr dftu_svc_store.batch_free void (*)(dftu_store_batch_t*)
 fnptr dftu_svc_store.commit dftu_status (*)(dftu_ctx*, void*, dftu_store_batch_t*)
+fnptr dftu_svc_store.commit_group dftu_status (*)(dftu_ctx*, void*, dftu_store_batch_t* const*, uint64_t)
 fnptr dftu_svc_store.cursor_free void (*)(dftu_store_cursor_t*)
 fnptr dftu_svc_store.cursor_key dftu_store_bytes (*)(const dftu_store_cursor_t*)
 fnptr dftu_svc_store.cursor_next dftu_status (*)(dftu_ctx*, dftu_store_cursor_t*)
@@ -1428,7 +1430,7 @@ struct dftu_svc_ports size 152 align 8
 struct dftu_svc_providers size 16 align 8
 struct dftu_svc_result size 16 align 8
 struct dftu_svc_sketch size 48 align 8
-struct dftu_svc_store size 200 align 8
+struct dftu_svc_store size 208 align 8
 struct dftu_svc_task size 136 align 8
 struct dftu_svc_trace size 40 align 8
 struct dftu_type_info size 8 align 4

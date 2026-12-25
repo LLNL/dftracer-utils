@@ -2027,14 +2027,16 @@ struct Store::State {
     template <typename T>
     static coro::TaskResult<T> run_blocking(coro::CoroTask<T> task);
 
+    /// Commits `one` when it is set, which spares it a heap block, or else
+    /// `group`.
     static coro::CoroTask<dstd::Expected<void, dstd::Error>> commit_task(
-        dstd::SharedPtr<State> self, Batch batch);
-    /// commit_task() of a plain batch that enters the fence: one that starts
-    /// a copy, above every generation of the scope on disk, or that erases in
-    /// a live copy. Flushed before it returns.
+        dstd::SharedPtr<State> self, dstd::Optional<Batch> one,
+        dstd::Vector<Batch> group = {});
+    /// commit_task() of a plain group that enters the fence, since one of its
+    /// batches erases keys in a live copy. Flushed before it returns.
     static coro::CoroTask<dstd::Expected<void, dstd::Error>> plain_fenced_task(
         dstd::SharedPtr<State> self, dstd::SharedPtr<engine::Writer> writer,
-        Batch batch);
+        dstd::Vector<Batch> group);
     static coro::CoroTask<GroupResults> publish_groups_task(
         dstd::SharedPtr<State> self, dstd::Vector<GroupWork> groups);
     /// publish_groups_task() of one group, with its one result.
@@ -2883,19 +2885,20 @@ dstd::Expected<void, dstd::Error> Store::State::close_blocking(
         .get();
 }
 
-/// A plain batch that has to enter the fence. It joins the live copy of
-/// this writer, or starts one above the generations of the scope on disk. With
-/// erases its live copy must be the current copy of the scope. Its segment is
-/// built before the fence, so the fence holds only the copy pick, the floor,
-/// the append, its write and the record.
+/// A plain group that has to enter the fence. Each batch joins the live copy
+/// of this writer, or starts one above the generations of the scope on disk.
+/// With erases its live copy must be the current copy of the scope. The
+/// segments are built before the fence, so the fence holds only the copy pick,
+/// the floors, the append, its write and the record.
 struct Store::State::PlainChange final : Store::State::Change {
-    PlainChange(dstd::SharedPtr<engine::Writer> on, NamespaceSpec of,
-                Batch&& made, engine::Writer::PreparedSegment&& built,
-                std::uint64_t upto)
+    PlainChange(dstd::SharedPtr<engine::Writer> on,
+                dstd::Vector<NamespaceSpec>&& of, dstd::Vector<Batch>&& made,
+                engine::Writer::PreparedGroup&& built, std::uint64_t upto)
         : writer(std::move(on)),
-          spec(std::move(of)),
-          batch(std::move(made)),
-          segment(std::move(built)) {
+          specs(std::move(of)),
+          group(std::move(made)),
+          segments(std::move(built)),
+          group_floors(group.size(), 0) {
         through = upto;
     }
 
@@ -2903,56 +2906,36 @@ struct Store::State::PlainChange final : Store::State::Change {
 
     ViewNeed view_need() const override {
         // Only a fresh view shows the copy this writer announced last.
-        return batch.erases_.empty() ? ViewNeed::Floors : ViewNeed::Fresh;
+        for (const Batch& batch : group) {
+            if (!batch.erases_.empty()) return ViewNeed::Fresh;
+        }
+        return ViewNeed::Floors;
     }
 
     dstd::Expected<Step, dstd::Error> resolve(
         const dstd::SharedPtr<const engine::Snapshot>& view) override {
-        const engine::NamespaceId id{batch.namespace_id_};
-        bool unannounced = false;
-        const dstd::Optional<std::uint32_t> live =
-            writer->live_copy(id, batch.scope_, &unannounced);
-        // A copy no record showed yet takes its generation above this view
-        // at this record, so it is the current copy.
-        if (!batch.erases_.empty() && !(live && unannounced)) {
-            if (live) {
-                auto current = view->is_current_copy(
-                    spec, batch.scope_, writer->path().filename(), *live);
-                if (!current.has_value())
-                    return dstd::Unexpected<dstd::Error>(current.error());
-                if (!*current)
-                    return dstd::Unexpected<dstd::Error>(foreign_copy_error());
-            } else {
-                // A copy it starts holds none of the erased keys. In a
-                // namespace that is not shared, a current copy elsewhere
-                // keeps them.
-                if (!spec.shared && view->copy_info(spec, batch.scope_).state ==
-                                        ScopeState::Ready) {
-                    return dstd::Unexpected<dstd::Error>(foreign_copy_error());
-                }
-                batch.erases_.clear();
-            }
+        bool any = false;
+        for (std::size_t i = 0; i < group.size(); ++i) {
+            auto changes = resolve_batch(*view, i);
+            if (!changes.has_value())
+                return dstd::Unexpected<dstd::Error>(changes.error());
+            any = any || *changes;
         }
-        if (batch.entries_.empty() && batch.erases_.empty()) return Step::Skip;
-        // A copy it starts, or joins before any record decided it, takes a
-        // generation above this view.
-        if (!live || unannounced) {
-            auto top = view->highest_generation(spec, batch.scope_);
-            if (!top) return dstd::Unexpected<dstd::Error>(top.error());
-            floor = *top;
-        }
-        return Step::Count;
+        return any ? Step::Count : Step::Skip;
     }
 
     engine::Writer* records_on() override { return writer.get(); }
 
     coro::CoroTask<dstd::Expected<void, dstd::Error>> apply() override {
-        // The batch's extent holds it alone, so the record takes no batch
+        // The group's extent holds it alone, so the record takes no batch
         // that came after the floors were read.
         const std::uint64_t tag = writer->next_tag();
-        auto result =
-            writer->commit_prepared(std::move(batch), std::move(segment),
-                                    engine::PlainCopy::Fenced, floor, tag);
+        auto result = writer->commit_prepared(
+            dstd::Span<Batch>(group.data(), group.size()), std::move(segments),
+            engine::PlainCopy::Fenced,
+            dstd::Span<const std::uint64_t>(group_floors.data(),
+                                            group_floors.size()),
+            tag);
         if (!result) co_return result;
         auto written = co_await writer->write_fenced(false);
         if (!written) co_return written;
@@ -2963,11 +2946,68 @@ struct Store::State::PlainChange final : Store::State::Change {
                                             floors.data(), floors.size()));
     }
 
+    /// Checks batch `i` against its copy and reads its floor. False when it
+    /// changes nothing.
+    dstd::Expected<bool, dstd::Error> resolve_batch(
+        const engine::Snapshot& view, std::size_t i) {
+        Batch& batch = group[i];
+        const NamespaceSpec& spec = specs[i];
+        const engine::NamespaceId id{batch.namespace_id_};
+        bool unannounced = false;
+        const dstd::Optional<std::uint32_t> live =
+            writer->live_copy(id, batch.scope_, &unannounced);
+        // A copy no record showed yet takes its generation above this view
+        // at this record, so it is the current copy. So does the copy that an
+        // earlier batch of the group starts.
+        const bool current =
+            live ? unannounced : !batch.erases_.empty() && started_before(i);
+        if (!batch.erases_.empty() && !current) {
+            if (live) {
+                auto shown = view.is_current_copy(
+                    spec, batch.scope_, writer->path().filename(), *live);
+                if (!shown.has_value())
+                    return dstd::Unexpected<dstd::Error>(shown.error());
+                if (!*shown)
+                    return dstd::Unexpected<dstd::Error>(foreign_copy_error());
+            } else {
+                // A copy it starts holds none of the erased keys. In a
+                // namespace that is not shared, a current copy elsewhere
+                // keeps them.
+                if (!spec.shared && view.copy_info(spec, batch.scope_).state ==
+                                        ScopeState::Ready) {
+                    return dstd::Unexpected<dstd::Error>(foreign_copy_error());
+                }
+                batch.erases_.clear();
+            }
+        }
+        if (batch.entries_.empty() && batch.erases_.empty()) return false;
+        // A copy it starts, or joins before any record decided it, takes a
+        // generation above this view.
+        if (!live || unannounced) {
+            auto top = view.highest_generation(spec, batch.scope_);
+            if (!top) return dstd::Unexpected<dstd::Error>(top.error());
+            group_floors[i] = *top;
+        }
+        return true;
+    }
+
+    /// True when a batch before `i` puts keys in the scope of batch `i`.
+    bool started_before(std::size_t i) const {
+        for (std::size_t at = 0; at < i; ++at) {
+            if (group[at].namespace_id_ == group[i].namespace_id_ &&
+                !group[at].entries_.empty() &&
+                group[at].scope_ == group[i].scope_) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     dstd::SharedPtr<engine::Writer> writer;
-    NamespaceSpec spec;
-    Batch batch;
-    engine::Writer::PreparedSegment segment;
-    std::uint64_t floor = 0;
+    dstd::Vector<NamespaceSpec> specs;
+    dstd::Vector<Batch> group;
+    engine::Writer::PreparedGroup segments;
+    dstd::Vector<std::uint64_t> group_floors;
 };
 
 /// A change that writes the items of a writer up to `upto` as a record and
@@ -3149,20 +3189,33 @@ struct Store::State::LiveErase final : Store::State::Change {
 };
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::commit_task(
-    dstd::SharedPtr<State> self, Batch batch) {
+    dstd::SharedPtr<State> self, dstd::Optional<Batch> one,
+    dstd::Vector<Batch> group) {
+    const dstd::Span<Batch> batches =
+        one ? dstd::Span<Batch>(&*one, 1)
+            : dstd::Span<Batch>(group.data(), group.size());
+    if (batches.empty()) co_return {};
     auto opened = self->writer_for_use();
     if (!opened) co_return dstd::Unexpected<dstd::Error>(opened.error());
     const dstd::SharedPtr<engine::Writer> writer = *opened;
-    if (!batch.building_ && !batch.erases_.empty() && !batch.error_) {
-        co_return co_await plain_fenced_task(self, writer, std::move(batch));
+    bool erases = false;
+    bool plain = true;
+    for (const Batch& batch : batches) {
+        erases = erases || !batch.erases_.empty();
+        // The writer reports the error of a bad batch.
+        plain = plain && !batch.building_ && !batch.error_;
+    }
+    if (erases && plain) {
+        if (one) group.push_back(std::move(*one));
+        co_return co_await plain_fenced_task(self, writer, std::move(group));
     }
     fence_probe(internal::FencePoint::BatchChecked);
-    // No fence: a copy this batch starts takes its generation at the fenced
+    // No fence: a copy this group starts takes its generation at the fenced
     // record that first shows it, as readers see a batch only from then.
-    auto result = writer->commit(std::move(batch), engine::PlainCopy::Deferred);
+    auto result = writer->commit_group(batches, engine::PlainCopy::Deferred);
     while (!result && result.error().is_code(engine::WriterErrc::Busy)) {
         co_await writer->space();
-        result = writer->commit(std::move(batch), engine::PlainCopy::Deferred);
+        result = writer->commit_group(batches, engine::PlainCopy::Deferred);
     }
     self->bump_version();
     co_return result;
@@ -3171,31 +3224,37 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::commit_task(
 coro::CoroTask<dstd::Expected<void, dstd::Error>>
 Store::State::plain_fenced_task(dstd::SharedPtr<State> self,
                                 dstd::SharedPtr<engine::Writer> writer,
-                                Batch batch) {
-    dstd::Optional<NamespaceSpec> spec;
+                                dstd::Vector<Batch> group) {
+    dstd::Vector<NamespaceSpec> specs;
+    specs.reserve(group.size());
     {
         std::lock_guard<std::mutex> lock(self->mutex);
-        for (const Namespace& known : self->namespaces) {
-            if (known.id == batch.namespace_id_) spec = known.spec;
+        for (const Batch& batch : group) {
+            for (const Namespace& known : self->namespaces) {
+                if (known.id != batch.namespace_id_) continue;
+                specs.push_back(known.spec);
+                break;
+            }
         }
     }
-    if (!spec) co_return invalid_error();
+    if (specs.size() != group.size()) co_return invalid_error();
     // The sort, the big values and the byte charge come before the fence.
-    auto built = writer->prepare_segment(batch);
+    const dstd::Span<const Batch> batches(group.data(), group.size());
+    auto built = writer->prepare_group(batches);
     while (!built && built.error().is_code(engine::WriterErrc::Busy)) {
         co_await writer->space();
-        built = writer->prepare_segment(batch);
+        built = writer->prepare_group(batches);
     }
     if (!built) co_return dstd::Unexpected<dstd::Error>(built.error());
     // The data queued so far is written and synced outside the fence, so
-    // the fence records it with this batch and syncs none of it.
+    // the fence records it with this group and syncs none of it.
     auto settling = writer->settle();
     auto settled = co_await settling;
     self->bump_version();
     if (!settled) co_return settled;
     const std::uint64_t cutoff = writer->cutoff();
     if (auto synced = writer->sync_queued(cutoff); !synced) co_return synced;
-    PlainChange change(writer, std::move(*spec), std::move(batch),
+    PlainChange change(writer, std::move(specs), std::move(group),
                        std::move(*built), cutoff);
     auto running = fenced(*self, change);
     auto done = co_await running;
@@ -4190,6 +4249,14 @@ void Store::abandon(std::uint64_t build) {
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::commit(Batch batch) {
     return State::commit_task(state_, std::move(batch));
+}
+
+coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::commit(
+    dstd::Span<Batch> group) {
+    dstd::Vector<Batch> owned;
+    owned.reserve(group.size());
+    for (Batch& batch : group) owned.push_back(std::move(batch));
+    return State::commit_task(state_, dstd::nullopt, std::move(owned));
 }
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::publish_owned(

@@ -233,13 +233,17 @@ DFTU_EXPORT dftu_status dftu_store_batch_erase_range(
     dftu_store_batch_t* batch, const uint8_t* begin, uint64_t begin_size,
     const uint8_t* end, uint64_t end_size, dftu_error* err);
 
-/** Commit and consume the batch: the handle is freed whether the call
- * succeeds or fails, so do not use or free it afterward. Waits for writer
- * space when the writer is busy. A reader sees the batch after
+/** Commit and consume `count` batches of one store as one group, of any
+ * namespaces and scopes: a reader sees all of them or none, and a failure
+ * writes none. They apply in their order. Every handle is freed whether the
+ * call succeeds or fails, so do not use or free one afterward. Waits for writer
+ * space when the writer is busy. A reader sees the group after
  * dftu_store_flush, dftu_store_publish or dftu_store_close, or once its extent
- * fills. A NULL batch fails with DFTU_E_INVALID. */
-DFTU_EXPORT dftu_status dftu_store_batch_commit(dftu_store_batch_t* batch,
-                                                dftu_error* err);
+ * fills. A NULL batch, a batch given twice, a batch of another store, a mix of
+ * building and plain batches and a group over 1 GiB fail with DFTU_E_INVALID.
+ * `count` 0 does nothing. */
+DFTU_EXPORT dftu_status dftu_store_batch_commit(
+    dftu_store_batch_t* const* batches, uint64_t count, dftu_error* err);
 
 /** Discard a batch that was not committed. NULL is a no-op. */
 DFTU_EXPORT void dftu_store_batch_free(dftu_store_batch_t* batch);

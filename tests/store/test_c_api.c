@@ -64,7 +64,7 @@ static void commit_pairs(dftu_store_t* store, const dftu_store_ns_t* ns,
                          const char* const* pairs, int count) {
     dftu_store_batch_t* b = new_batch(store, ns, scope);
     for (int i = 0; i < count; i += 2) put_str(b, pairs[i], pairs[i + 1]);
-    check_ok(dftu_store_batch_commit(b, NULL));
+    check_ok(dftu_store_batch_commit(&b, 1, NULL));
 }
 
 /* A namespace without folds holding the pairs in the file scope. */
@@ -124,7 +124,7 @@ static void test_null_arguments(void) {
 
     check_invalid(dftu_store_flush(NULL, NULL));
     check_invalid(dftu_store_close(NULL, NULL));
-    check_invalid(dftu_store_batch_commit(NULL, NULL));
+    check_invalid(dftu_store_batch_commit(NULL, 1, NULL));
     check_invalid(dftu_store_batch_put(NULL, NULL, 0, NULL, 0, NULL));
     dftu_store_pack_report report;
     check_invalid(dftu_store_pack(NULL, NULL, &report, NULL));
@@ -290,7 +290,7 @@ static void test_erase_hides_a_key(void) {
     check_ok(dftu_store_batch_erase(b, (const uint8_t*)"a", 1, NULL));
     check_ok(dftu_store_batch_erase_range(b, (const uint8_t*)"c", 1,
                                           (const uint8_t*)"d", 1, NULL));
-    check_ok(dftu_store_batch_commit(b, NULL));
+    check_ok(dftu_store_batch_commit(&b, 1, NULL));
 
     dftu_store_snapshot_t* snap = take_snapshot(store);
     expect_value(snap, ns, &FILE_SCOPE, "a", NULL);
@@ -354,7 +354,7 @@ static void test_fold_namespace_sums(void) {
                                    (const uint8_t*)&one, sizeof(one), NULL));
     check_ok(dftu_store_batch_fold(b, (const uint8_t*)"n", 1,
                                    (const uint8_t*)&two, sizeof(two), NULL));
-    check_ok(dftu_store_batch_commit(b, NULL));
+    check_ok(dftu_store_batch_commit(&b, 1, NULL));
 
     dftu_store_snapshot_t* snap = take_snapshot(store);
     dftu_store_value_t* r = NULL;
@@ -370,7 +370,7 @@ static void test_fold_namespace_sums(void) {
     b = new_batch(store, ns, &ROOT_SCOPE);
     put_str(b, "n", "x");
     dftu_error err = DFTU_ERROR_INIT;
-    TEST_ASSERT_EQUAL_INT(DFTU_E_INVALID, dftu_store_batch_commit(b, &err));
+    TEST_ASSERT_EQUAL_INT(DFTU_E_INVALID, dftu_store_batch_commit(&b, 1, &err));
     TEST_ASSERT_EQUAL_INT(DFTU_E_INVALID, err.status);
     dftu_error_release(&err);
 
@@ -393,7 +393,7 @@ static void test_building_batch_publish_and_copy_info(void) {
     dftu_store_batch_t* br = NULL;
     check_ok(dftu_store_building_batch(store, ns, &FILE_SCOPE, &br, NULL));
     put_str(br, "k", "built");
-    check_ok(dftu_store_batch_commit(br, NULL));
+    check_ok(dftu_store_batch_commit(&br, 1, NULL));
 
     snap = take_snapshot(store);
     expect_value(snap, ns, &FILE_SCOPE, "k", NULL);
@@ -450,7 +450,7 @@ static dftu_status commit_plain(dftu_store_t* store, const dftu_store_ns_t* ns,
                                 const char* value) {
     dftu_store_batch_t* b = new_batch(store, ns, &FILE_SCOPE);
     put_str(b, "k", value);
-    return dftu_store_batch_commit(b, NULL);
+    return dftu_store_batch_commit(&b, 1, NULL);
 }
 
 static void test_building_erase_before_publish(void) {
@@ -460,10 +460,10 @@ static void test_building_erase_before_publish(void) {
     dftu_store_batch_t* b = building(store, ns);
     put_str(b, "x", "built");
     put_str(b, "y", "built");
-    check_ok(dftu_store_batch_commit(b, NULL));
+    check_ok(dftu_store_batch_commit(&b, 1, NULL));
     b = building(store, ns);
     check_ok(dftu_store_batch_erase(b, (const uint8_t*)"x", 1, NULL));
-    check_ok(dftu_store_batch_commit(b, NULL));
+    check_ok(dftu_store_batch_commit(&b, 1, NULL));
     /* A plain batch waits for the publish of the staged copy. */
     TEST_ASSERT_NOT_EQUAL_INT(DFTU_OK, commit_plain(store, ns, "early"));
 
@@ -485,7 +485,7 @@ static void test_fail_and_drop_end_the_staged_copy(void) {
     for (int way = 0; way < 4; ++way) {
         dftu_store_batch_t* b = building(store, ns);
         put_str(b, "k", "half");
-        check_ok(dftu_store_batch_commit(b, NULL));
+        check_ok(dftu_store_batch_commit(&b, 1, NULL));
         if (way == 0)
             check_ok(dftu_store_fail(store, ns, &FILE_SCOPE, 5, NULL));
         if (way == 1) check_ok(dftu_store_drop(store, ns, &FILE_SCOPE, NULL));
@@ -519,10 +519,10 @@ static void test_second_handle_keeps_its_staged_copy(void) {
         make_ns(second, "dftu.test.handles", DFTU_STORE_FOLD_NONE);
     dftu_store_batch_t* b = building(first, ns1);
     put_str(b, "k", "first");
-    check_ok(dftu_store_batch_commit(b, NULL));
+    check_ok(dftu_store_batch_commit(&b, 1, NULL));
     b = building(second, ns2);
     put_str(b, "k", "second");
-    check_ok(dftu_store_batch_commit(b, NULL));
+    check_ok(dftu_store_batch_commit(&b, 1, NULL));
 
     check_ok(dftu_store_fail(first, ns1, &FILE_SCOPE, 5, NULL));
     check_ok(dftu_store_drop(first, ns1, &FILE_SCOPE, NULL));

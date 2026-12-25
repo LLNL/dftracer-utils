@@ -11,6 +11,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/sketch.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -48,6 +49,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -1322,7 +1324,8 @@ void PluginFold::bind_ports(PortHub* hub, dstd::String port_namespace) {
 }
 
 PluginFold::~PluginFold() {
-    if (store_ != nullptr) ::dftu_store_free(store_);
+    if (::dftu_store_t* const store = store_.load(std::memory_order_acquire))
+        ::dftu_store_free(store);
     if (slice_) plugin_->destroy_slice(slice_);
     memory_->release_tagged(this);
 }
@@ -1445,11 +1448,9 @@ dstd::Result<void> PluginFold::step(const FoldBatch& batch) {
 
     dftu_dataframe* cdf = share_as_c_frame(df);
     dstd::Result<void> stepped;
-    {
-        BatchCallbackScope in_batch;
-        stepped = states_update(cdf);
-    }
-    if (stepped && has_transform) {
+    BatchTxnScope open_batch(*txn_);
+    dstd::Optional<dataframe::DataFrame> rewritten;
+    if (has_transform) {
         plugins::AbiContext ctx;
         ::dftu_dataframe* out = nullptr;
         BatchCallbackScope in_batch;
@@ -1463,24 +1464,18 @@ dstd::Result<void> PluginFold::step(const FoldBatch& batch) {
             // Every fold after this one in the batch reads the rewrite; with
             // no bus (a fold driven alone) there is no one to hand it to.
             if (port_bus_) {
-                dataframe::DataFrame rewritten =
-                    dataframe::dataframe_handle_take(out);
-                dstd::Result<void> checked;
+                rewritten = dataframe::dataframe_handle_take(out);
                 // The label is built only while checking, which is off for a
                 // shipped scan.
                 if (dataframe::plugin_check_enabled())
-                    checked = check_plugin_frame(
-                        rewritten,
+                    stepped = check_plugin_frame(
+                        *rewritten,
                         dstd::fmt<"plugin '{}' transform">(plugin_label()));
-                if (checked)
-                    port_bus_->frame = std::move(rewritten);
-                else
-                    stepped = dstd::Unexpected(checked.error());
             } else {
                 dftu_dataframe_free(out);
             }
         }
-    } else if (stepped && has_on_batch) {
+    } else if (has_on_batch) {
         plugins::AbiContext ctx;
         BatchCallbackScope in_batch;
         const dftu_status status =
@@ -1490,10 +1485,207 @@ dstd::Result<void> PluginFold::step(const FoldBatch& batch) {
                                      ctx.message());
         }
     }
+    if (stepped) stepped = commit_batch(cdf);
+    if (stepped && rewritten) port_bus_->frame = std::move(rewritten);
     dftu_dataframe_free(cdf);
     poll_reclaim();
     return stepped;
 }
+
+void PluginFold::port_publish(std::uint64_t key, const void* data,
+                              std::uint32_t len) {
+    if (!port_bus_) return;
+    if (!txn_->is_open()) {
+        port_bus_->publish(key, data, len);
+        return;
+    }
+    if (memory::explicit_hard_cap() != 0) {
+        const std::size_t need = txn_->publish_room(len);
+        if (!memory::detail::current_pool().try_reserve(need)) {
+            txn_->fail(port_error(need));
+            return;
+        }
+    }
+    txn_->publish(key, data, len);
+}
+
+dstd::Error PluginFold::port_error(std::size_t need) const {
+    return dstd::Error::from_format<
+        "plugin '{}' port publish: no memory for {} bytes">(
+        dstd::Condition::OutOfMemory, plugin_label(), need);
+}
+
+dstd::Result<void> PluginFold::commit_batch(const ::dftu_dataframe* df) {
+    auto group = txn_->take_store_batches();
+    if (!group) return group.error();
+    for (AggAccum* acc : txn_->touched()) {
+        if (auto ready = agg_prepare(*acc); !ready) return ready;
+    }
+    memory::Reservation port_room;
+    if (txn_->port_bytes() != 0 && memory::explicit_hard_cap() != 0) {
+        const std::size_t added = txn_->port_bytes();
+        const std::size_t need = dstd::bits::add_sat(
+            port_bus_->reserve_room(added), txn_->port_entry_bytes());
+        port_room = memory::detail::current_pool().try_reserve(need);
+        if (!port_room) return port_error(need);
+        // Grown once here, so no publish grows it after the store commit.
+        port_room.release();
+        port_bus_->reserve(added);
+        port_room = memory::detail::current_pool().try_reserve(
+            txn_->port_entry_bytes());
+        if (!port_room) return port_error(txn_->port_entry_bytes());
+    }
+    const bool states = df != nullptr && !state_accums_.empty();
+    if (states) {
+        // Last before the store, since nothing can take a batch back out of a
+        // state that updated.
+        BatchCallbackScope in_batch;
+        if (auto updated = states_update(df); !updated) {
+            states_fail(updated.error());
+            return updated;
+        }
+    }
+    if (!group->empty()) {
+        if (auto stored = commit_store(std::move(*group)); !stored) {
+            const dstd::Error error =
+                callback_error(plugin_label(), "store commit",
+                               common::to_status(stored.error().condition()),
+                               stored.error().message());
+            if (states) states_fail(error);
+            return error;
+        }
+    }
+    // Nothing from here on is refused: an accumulator holds a checked delta, or
+    // frames that fold surely, and the room for either was asked under a hard
+    // cap.
+    for (AggAccum* acc : txn_->touched()) {
+        if (auto applied = agg_apply(*acc); !applied) return applied;
+    }
+    port_room.release();
+    txn_->each_publish(
+        [this](std::uint64_t key, const void* data, std::uint32_t len) {
+            port_bus_->publish(key, data, len);
+        });
+    return {};
+}
+
+void BatchTxn::open(bool takes_store) {
+    publishes_.clear();
+    port_bytes_.clear();
+    open_ = true;
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_.reset();
+    takes_store_ = takes_store;
+}
+
+void BatchTxn::close() {
+    // Only this thread writes the flag, and no other thread touches `store_`
+    // once it is off, so a batch that committed needs no lock here.
+    if (takes_store_) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        takes_store_ = false;
+    }
+    store_.clear();
+    retired_.clear();
+    for (AggAccum* acc : touched_) {
+        acc->staged.clear();
+        acc->delta.reset();
+        acc->next.reset();
+        acc->room.release();
+        acc->touched = false;
+    }
+    touched_.clear();
+    open_ = false;
+}
+
+void BatchTxn::fail(const dstd::Error& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (takes_store_ && !error_) error_ = error;
+}
+
+dstd::Optional<dstd::Error> BatchTxn::error() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return error_;
+}
+
+bool BatchTxn::stage(dstd::Vector<StagedStoreBatch>& batches) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!takes_store_) return false;
+    store_.reserve(store_.size() + batches.size());
+    for (StagedStoreBatch& batch : batches) store_.push_back(std::move(batch));
+    return true;
+}
+
+void BatchTxn::retire(dstd::UniquePtr<Owned> handle) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (takes_store_) retired_.push_back(std::move(handle));
+}
+
+dstd::Result<dstd::Vector<StagedStoreBatch>> BatchTxn::take_store_batches() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    takes_store_ = false;
+    if (error_) return *error_;
+    return std::exchange(store_, {});
+}
+
+void BatchTxn::touch(AggAccum& acc) {
+    if (acc.touched) return;
+    acc.touched = true;
+    touched_.push_back(&acc);
+}
+
+void BatchTxn::publish(std::uint64_t key, const void* data, std::uint32_t len) {
+    const auto* bytes = static_cast<const std::byte*>(data);
+    publishes_.push_back({key, port_bytes_.size(), len});
+    port_bytes_.insert(port_bytes_.end(), bytes, bytes + len);
+}
+
+std::size_t BatchTxn::publish_room(std::size_t len) const {
+    // The list of publishes is small beside a publish it is worth asking for.
+    const std::size_t held = port_bytes_.size();
+    const std::size_t capacity = port_bytes_.capacity();
+    if (len <= capacity - held) return 0;
+    // A vector grows to twice its size or, with some libraries, its capacity.
+    return std::max(dstd::bits::mul_sat(capacity, std::size_t{2}),
+                    dstd::bits::add_sat(held, len));
+}
+
+std::size_t BatchTxn::port_entry_bytes() const {
+    // An entry of the bus and its slot, while its table grows.
+    constexpr std::size_t ENTRY_BYTES = 128;
+    return dstd::bits::mul_sat(publishes_.size(), ENTRY_BYTES);
+}
+
+const void* BatchTxn::consume(std::uint64_t key,
+                              std::uint32_t* out_size) const {
+    for (std::size_t i = publishes_.size(); i-- > 0;) {
+        if (publishes_[i].key != key) continue;
+        if (out_size) *out_size = publishes_[i].len;
+        // Null would read as no publish, and an empty vector has no data.
+        static constexpr std::byte NO_BYTES{};
+        if (port_bytes_.empty()) return &NO_BYTES;
+        return port_bytes_.data() + publishes_[i].offset;
+    }
+    return nullptr;
+}
+
+namespace {
+
+thread_local BatchTxn* t_open_batch = nullptr;
+
+}  // namespace
+
+BatchTxnScope::BatchTxnScope(BatchTxn& txn)
+    : txn_(txn), outer_(std::exchange(t_open_batch, &txn)) {
+    txn_.open();
+}
+
+BatchTxnScope::~BatchTxnScope() {
+    txn_.close();
+    t_open_batch = outer_;
+}
+
+BatchTxn* BatchTxnScope::current() noexcept { return t_open_batch; }
 
 void PluginFold::watch_memory_requests() { memory_watch_.watch(*memory_); }
 
@@ -1567,13 +1759,7 @@ dstd::Result<void> PluginFold::merge(Fold& other) {
         if (!dst) {
             aggs_.push(key, std::move(src));
         } else if ((*dst)->state) {
-            dataframe::agg_merge(*(*dst)->state, *src->state);
-            // The worker's spilled runs are part of its aggregate, so the
-            // master takes them over with the in-memory half.
-            (*dst)->spiller.adopt(src->spiller);
-            if (auto spilled = (*dst)->spiller.maybe_spill((*dst)->state);
-                !spilled.has_value())
-                return spilled.error();
+            if (auto joined = agg_join(**dst, *src); !joined) return joined;
         }
     }
     return {};

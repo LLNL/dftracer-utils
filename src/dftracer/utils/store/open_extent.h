@@ -48,14 +48,27 @@ inline std::atomic<std::uint64_t> g_lane_seals{0};
 /// One written block of a data file: an extent of segments, or the run of a
 /// segment too big for an extent, in its stored form. `length` is the stored
 /// length rounded up to @ref EXTENT_ALIGN_BYTES. `crc` covers all `length`
-/// bytes. Segment offsets count from the raw bytes. `contexts` runs parallel to
-/// `segments`.
+/// bytes. Segment offsets count from the raw bytes. `contexts` holds the
+/// context of every segment, and of every AppendSegment that had no bytes.
 struct WrittenExtent {
     std::uint64_t offset = 0;
     std::uint32_t length = 0;
     std::uint32_t crc = 0;
     dstd::Vector<ExtentSegment> segments;
     dstd::Vector<void*> contexts;
+};
+
+/// One member of ExtentWriter::append_group(). `write` puts `length` bytes at
+/// `out`, called once before the append returns. A member of length 0 has no
+/// segment, and only its `context` travels with the others.
+struct AppendSegment {
+    using WriteFn = void (*)(void* write_context, std::uint8_t* out);
+
+    std::size_t length = 0;
+    ExtentSegment info;
+    void* context = nullptr;
+    WriteFn write = nullptr;
+    void* write_context = nullptr;
 };
 
 /// Receives an extent after its write completed. Runs on an I/O backend thread,
@@ -102,16 +115,15 @@ class ExtentWriter {
                                              ExtentSegment info, void* context,
                                              PageCodec codec = PageCodec::Zstd);
 
-    using SegmentWriteFn = void (*)(void* context, std::uint8_t* out);
-
-    /// append() for a segment that `write` writes straight into the open
-    /// extent, or into the buffer of its run, before this returns: `length`
-    /// bytes at `out`, called once. With `own_extent` the segment is a run
-    /// of its own whatever its length, written at once.
-    dstd::Expected<void, dstd::Error> append_with(
-        std::uint32_t namespace_id, std::size_t length, ExtentSegment info,
-        void* context, PageCodec codec, SegmentWriteFn write,
-        void* write_context, bool own_extent = false);
+    /// append() of every member of `group` into one extent, so one
+    /// WrittenExtent or one discard carries all of them. The members write
+    /// straight into the open extent of `namespace_id`, or into one run when
+    /// together they are an extent long or longer. With `own_extent` they are
+    /// a run whatever their length, written at once. A group with no bytes is
+    /// InvalidArgument. An error takes no member.
+    dstd::Expected<void, dstd::Error> append_group(
+        std::uint32_t namespace_id, dstd::Span<AppendSegment> group,
+        PageCodec codec, bool own_extent = false);
 
     /// Seals every open extent that holds bytes and starts its write, leaving a
     /// fresh open extent per namespace for later appends. An open extent with
@@ -135,6 +147,13 @@ class ExtentWriter {
     /// True while an extent write is in flight, whose completion releases
     /// bytes, so a caller under back pressure need not seal a partial extent.
     bool writing();
+
+    /// True once a write failed. Every later append and seal reports error().
+    bool failed() const noexcept {
+        return latched_errno_.load(std::memory_order_acquire) != 0;
+    }
+    /// The first write error. Only after failed().
+    dstd::Error error() const;
 
    private:
     friend struct ExtentWriterTestHook;
@@ -166,11 +185,9 @@ class ExtentWriter {
     /// Retires a sealed extent whose writers have all left. The extent is
     /// deleted with the writer.
     void retire(OpenExtent* extent);
-    dstd::Expected<void, dstd::Error> append_run(std::uint32_t namespace_id,
-                                                 dstd::ByteView segment_bytes,
-                                                 ExtentSegment info,
-                                                 void* context,
-                                                 PageCodec codec);
+    dstd::Expected<void, dstd::Error> append_run(
+        std::uint32_t namespace_id, std::size_t length,
+        dstd::Span<AppendSegment> group, PageCodec codec);
     void submit(PendingWrite* pending);
     /// Counts one write in flight. Called before a seal becomes visible, and
     /// by each write that starts without a seal, so that no wait can return in
@@ -179,7 +196,6 @@ class ExtentWriter {
     void release_in_flight();
     void discard(OpenExtent* extent);
     void latch_error(int error_number);
-    dstd::Error latched_error() const;
     static void on_write_done(runtime::io::IoOp& op) noexcept;
 
     DataFileWriter& file_;
