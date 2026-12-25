@@ -166,12 +166,12 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   # subcases the others do not name.
   if(bin_exec IN_LIST cap_sweeps)
     if(bin_exec STREQUAL "test_group_kept")
-      set(part_firsts 1 11 11 11 12 14 17 17 17 17 18 18 19 19 19 19 20 21 21
-                      21 21 22 26 27 28 30 35 37 37 37 37 37 37 37 37 38 40 40
-                      40 40 40 40 40 41)
-      set(part_lasts 10 11 11 11 13 16 17 17 17 17 18 18 19 19 19 19 20 21 21
-                     21 21 25 26 27 29 34 36 37 37 37 37 37 37 37 37 39 40 40
-                     40 40 40 40 40 100000)
+      set(part_firsts 1 11 11 11 12 14 17 17 17 17 18 18 18 18 18 19 19 19 19
+                      20 21 21 21 21 22 26 27 28 30 35 37 37 37 37 37 37 37 37
+                      38 40 40 40 40 40 40 40 41)
+      set(part_lasts 10 11 11 11 13 16 17 17 17 17 18 18 18 18 18 19 19 19 19
+                     20 21 21 21 21 25 26 27 29 34 36 37 37 37 37 37 37 37 37
+                     39 40 40 40 40 40 40 40 100000)
       set(part_split 11 17 18 19 21 37 40)
       set(keys_a "spread and unique keys")
       set(keys_b "short range and spread integer keys")
@@ -180,6 +180,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
       set(rooms_c "rooms from the third step")
       set(rooms_d "rooms from the fourth step")
       set(window_a "a tumbling window")
+      set(window_b "sliding windows")
       set(lower_a "the length of each value")
       set(lower_b "the last value")
       set(ops_a "wrap of tabs")
@@ -194,7 +195,10 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
           "--subcase=${rooms_c}"
           "--subcase-exclude=${rooms_a},${rooms_b},${rooms_c}"
           "--subcase=${window_a}"
-          "--subcase-exclude=${window_a}"
+          "--subcase=${window_b},${rooms_a}"
+          "--subcase=${window_b},${rooms_b}"
+          "--subcase=${window_b},${rooms_c}"
+          "--subcase-exclude=${window_a},${rooms_a},${rooms_b},${rooms_c}"
           "--subcase=${rooms_a}"
           "--subcase=${rooms_b}"
           "--subcase=${rooms_c}"

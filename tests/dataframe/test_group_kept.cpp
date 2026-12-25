@@ -1272,9 +1272,15 @@ TEST_CASE("a lazy group by dynamic out of memory as one frame streams") {
         return out;
     };
     std::int64_t period = 0;
+    std::size_t first = 0;
+    std::size_t sweeps = 1;
     SUBCASE("a tumbling window") { period = 1; }
     // Each row opens 3 windows.
-    SUBCASE("sliding windows") { period = 3; }
+    SUBCASE("sliding windows") {
+        period = 3;
+        first = first_step();
+        sweeps = SWEEPS;
+    }
     REQUIRE(period > 0);
     CAPTURE(period);
     auto free = collect(period);
@@ -1288,7 +1294,8 @@ TEST_CASE("a lazy group by dynamic out of memory as one frame streams") {
     std::size_t folded = 0;
     const std::size_t step = std::size_t{32} << 20;
     const std::size_t last = std::size_t{1} << 30;
-    for (std::size_t room = step; room <= last && streamed == 0; room += step) {
+    for (std::size_t room = (first + 1) * step; room <= last && streamed == 0;
+         room += sweeps * step) {
         CAPTURE(room);
         memory::Config capped;
         capped.hard_cap = base + room;
