@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 
 #include <cstdlib>
 
@@ -16,14 +17,6 @@ using namespace dftracer::utils;
 namespace {
 
 constexpr std::size_t MIB = std::size_t{1} << 20;
-
-struct EnvVar {
-    EnvVar(dstd::CStringView var, dstd::CStringView value) : name(var.c_str()) {
-        ::setenv(var.c_str(), value.c_str(), 1);
-    }
-    ~EnvVar() { ::unsetenv(name); }
-    const char* name;
-};
 
 void clear_memory_env() {
     for (const char* name :
@@ -53,10 +46,10 @@ struct MemoryEnv {
           spill_var(dftracer::utils::common::constants::memory_settings::
                         SPILL_HEADROOM_ENV,
                     spill) {}
-    EnvVar budget_var;
-    EnvVar cap_var;
-    EnvVar limit_var;
-    EnvVar spill_var;
+    dftu_utils_test::ScopedEnv budget_var;
+    dftu_utils_test::ScopedEnv cap_var;
+    dftu_utils_test::ScopedEnv limit_var;
+    dftu_utils_test::ScopedEnv spill_var;
 };
 
 }  // namespace
@@ -92,7 +85,7 @@ TEST_CASE("a bad value is refused and names its variable") {
           dftracer::utils::common::constants::memory_settings::
               SPILL_HEADROOM_ENV}) {
         for (const char* bad : {"12 parsecs", "-5", "lots"}) {
-            EnvVar var(name, bad);
+            dftu_utils_test::ScopedEnv var(name, bad);
             auto config = common::memory_config_from_env();
             REQUIRE_FALSE(config);
             CHECK(config.error().is_code(common::ErrorCode::InvalidArgument));

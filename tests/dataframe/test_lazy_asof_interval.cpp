@@ -39,6 +39,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <instrumentation.h>
+#include <scoped_env.h>
 #include <span_list.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -48,7 +49,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <random>
 #include <thread>
@@ -342,16 +342,13 @@ struct SpillDirGuard {
         : dir(dstd::fs::temp_directory() /
               dstd::fmt<"dftu_interval_{}_{}">(name, ::getpid())) {
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        ::setenv("DFTRACER_UTILS_SPILL_DIR", dir.c_str(), 1);
     }
-    ~SpillDirGuard() {
-        ::unsetenv("DFTRACER_UTILS_SPILL_DIR");
-        dstd::fs::remove_all(dir).discard();
-    }
+    ~SpillDirGuard() { dstd::fs::remove_all(dir).discard(); }
     SpillDirGuard(const SpillDirGuard&) = delete;
     SpillDirGuard& operator=(const SpillDirGuard&) = delete;
     bool empty() const { return dftu_utils_test::list_dir(dir).empty(); }
     dstd::Path dir;
+    dftu_utils_test::ScopedEnv var{"DFTRACER_UTILS_SPILL_DIR", dir};
 };
 
 // Takes all the room left under the hard cap but `keep` bytes.

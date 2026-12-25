@@ -42,6 +42,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <doctest/doctest.h>
 #include <plugins/fold_harness.h>
+#include <scoped_env.h>
 #include <store/test_support.h>
 #include <sys/resource.h>
 #include <testing_utilities.h>
@@ -365,27 +366,6 @@ dstd::String noise(std::size_t size) {
     return out;
 }
 
-/// `name` = `value` in the environment while it lives.
-class ScopedEnv {
-   public:
-    ScopedEnv(dstd::CStringView name, dstd::CStringView value) : name_(name) {
-        if (const char* const old = std::getenv(name.c_str())) old_ = old;
-        ::setenv(name.c_str(), value.c_str(), 1);
-    }
-    ~ScopedEnv() {
-        if (old_)
-            ::setenv(name_.c_str(), old_->c_str(), 1);
-        else
-            ::unsetenv(name_.c_str());
-    }
-    ScopedEnv(const ScopedEnv&) = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-
-   private:
-    dstd::CStringView name_;
-    dstd::Optional<dstd::String> old_;
-};
-
 /// Caps the heap at what it holds now and `room` more bytes while it lives. The
 /// cap also keeps back room for each thread heap, which grows with the
 /// processors, so that part comes on top.
@@ -649,8 +629,8 @@ TEST_CASE("a spill that fails refuses the batch before the store commit") {
     Run run(1);
     REQUIRE(run.step(full_batch("k1"), 10).has_value());
     {
-        const ScopedEnv no_dir(common::constants::SPILL_DIR_ENV,
-                               "/dev/null/spill");
+        const dftu_utils_test::ScopedEnv no_dir(
+            common::constants::SPILL_DIR_ENV, "/dev/null/spill");
         for (const bool with_store : {true, false}) {
             Batch bad = full_batch("k2");
             if (!with_store) bad.key.clear();

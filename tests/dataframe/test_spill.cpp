@@ -25,6 +25,7 @@
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <memory/fresh_process.h>
+#include <scoped_env.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -33,7 +34,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <thread>
 #include <utility>
 
@@ -389,12 +389,6 @@ TEST_SUITE("spill") {
     }
 
     TEST_CASE("compressed morsels read back exactly and take less room") {
-        struct Env {
-            explicit Env(dstd::CStringView v) {
-                ::setenv("DFTRACER_UTILS_SPILL_COMPRESS", v.c_str(), 1);
-            }
-            ~Env() { ::unsetenv("DFTRACER_UTILS_SPILL_COMPRESS"); }
-        };
         constexpr std::int64_t N = 20000;
         dstd::Vector<std::int64_t> a(N);
         dstd::Vector<dstd::String> s(N);
@@ -415,7 +409,8 @@ TEST_SUITE("spill") {
         cols.push_back(Series::strings(s));
 
         auto round_trip = [&](dstd::CStringView mode, std::uintmax_t* bytes) {
-            Env env(mode);
+            const dftu_utils_test::ScopedEnv env(
+                "DFTRACER_UTILS_SPILL_COMPRESS", mode);
             const auto dir_owner = make_dir();
             const dstd::Path path = dir_owner->run_path(0);
             auto writer = open_writer(path);
@@ -499,7 +494,7 @@ TEST_SUITE("spill errors") {
                                 dstd::fmt<"dftu_agg_spill_fail_{}">(::getpid());
         REQUIRE(dstd::fs::remove_all(root).has_value());
         REQUIRE(dstd::fs::create_directories(root).has_value());
-        ::setenv("DFTRACER_UTILS_SPILL_DIR", root.c_str(), 1);
+        const dftu_utils_test::ScopedEnv var("DFTRACER_UTILS_SPILL_DIR", root);
 
         dstd::Vector<std::int64_t> keys{1, 2, 3};
         dstd::Vector<std::int64_t> vals{4, 5, 6};
@@ -534,7 +529,6 @@ TEST_SUITE("spill errors") {
             spiller.drain(*state, dstd::Vector<dstd::String>{"k"});
         CHECK(drained.has_value());
 
-        ::unsetenv("DFTRACER_UTILS_SPILL_DIR");
         dstd::fs::remove_all(root).discard();
     }
 

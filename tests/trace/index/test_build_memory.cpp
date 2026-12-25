@@ -35,6 +35,7 @@
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
 #include <runtime/cap_wait.h>
+#include <scoped_env.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
@@ -45,7 +46,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <limits>
 #include <thread>
 #include <utility>
@@ -186,16 +186,6 @@ using dftu_utils_test::SLOW_BUILD;
 // The args keys of a trace of thousands of chunks, whose records are read back
 // in full.
 constexpr int MANY_PATHS = SLOW_BUILD ? 100 : 600;
-
-struct ScopedEnv {
-    ScopedEnv(dstd::CStringView env, dstd::CStringView value) : name(env) {
-        ::setenv(name.c_str(), value.c_str(), 1);
-    }
-    ~ScopedEnv() { ::unsetenv(name.c_str()); }
-    ScopedEnv(const ScopedEnv&) = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-    dstd::CStringView name;
-};
 
 struct Budget {
     explicit Budget(std::size_t bytes) {
@@ -1096,7 +1086,7 @@ TEST_SUITE("IndexBuildMemory") {
     TEST_CASE("small members take no buffer each while they wait") {
         dftu_utils_test::TestEnvironment env(10);
         // The smallest ranges, so each worker has some.
-        const ScopedEnv ranges(
+        const dftu_utils_test::ScopedEnv ranges(
             common::constants::indexer::INDEX_RANGE_BYTES_ENV, "65536");
         constexpr std::size_t SMALL = SLOW_BUILD ? 2000 : 4000;
         const dstd::Path few = write_trace(env.dir(), "few", 100, 6);

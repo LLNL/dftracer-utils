@@ -19,6 +19,7 @@
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 #include <stdlib.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -44,17 +45,15 @@ DataFrame run(dftracer::utils::coro::CoroTask<dstd::Result<DataFrame>> t) {
 
 struct SpillDirVar {
     dstd::Path dir;
+    dstd::Optional<dftu_utils_test::ScopedEnv> var;
     explicit SpillDirVar(dstd::StringView name) {
         dir =
             dstd::fs::temp_directory() / (dstd::fmt<"{}_{}">(name, ::getpid()));
         REQUIRE(dstd::fs::remove_all(dir).has_value());
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        ::setenv(DIR_VAR, dir.c_str(), 1);
+        var.emplace(DIR_VAR, dir);
     }
-    ~SpillDirVar() {
-        ::unsetenv(DIR_VAR);
-        dstd::fs::remove_all(dir).discard();
-    }
+    ~SpillDirVar() { dstd::fs::remove_all(dir).discard(); }
     std::size_t entries() const {
         std::size_t n = 0;
         for (const auto& e : dftu_utils_test::list_dir(dir)) {

@@ -27,6 +27,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
+#include <scoped_env.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -52,8 +53,8 @@ constexpr std::size_t MIB = std::size_t{1} << 20;
 
 struct SpillDir {
     dstd::TempDir dir = dftu_utils_test::make_temp_dir("dftu_group_dynamic_");
-    SpillDir() { ::setenv("DFTRACER_UTILS_SPILL_DIR", dir.path().c_str(), 1); }
-    ~SpillDir() { ::unsetenv("DFTRACER_UTILS_SPILL_DIR"); }
+    dftu_utils_test::ScopedEnv var{"DFTRACER_UTILS_SPILL_DIR", dir.path()};
+    SpillDir() = default;
     SpillDir(const SpillDir&) = delete;
     SpillDir& operator=(const SpillDir&) = delete;
     bool empty() const { return dftu_utils_test::list_dir(dir.path()).empty(); }

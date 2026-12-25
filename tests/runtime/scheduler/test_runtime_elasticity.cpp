@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,28 +25,6 @@ using namespace dftracer::utils;
 namespace {
 
 constexpr std::size_t THREADS = 4;
-
-// Save and restore DFTRACER_UTILS_ELASTIC so a case setting it does not leak
-// into the next (the test preset sets it process-wide).
-class ElasticEnv {
-   public:
-    explicit ElasticEnv(dstd::CStringView value) {
-        const auto prev = common::Env::get("DFTRACER_UTILS_ELASTIC");
-        had_ = prev.has_value();
-        if (had_) prev_ = *prev;
-        setenv("DFTRACER_UTILS_ELASTIC", value.c_str(), 1);
-    }
-    ~ElasticEnv() {
-        if (had_)
-            setenv("DFTRACER_UTILS_ELASTIC", prev_.c_str(), 1);
-        else
-            unsetenv("DFTRACER_UTILS_ELASTIC");
-    }
-
-   private:
-    bool had_ = false;
-    dstd::String prev_;
-};
 
 std::size_t live_workers() {
     return default_runtime().progress().workers.size();
@@ -79,7 +58,7 @@ std::size_t first_runtime_workers(dstd::CStringView env) {
     const pid_t child = ::fork();
     REQUIRE(child >= 0);
     if (child == 0) {
-        ElasticEnv set(env);
+        const dftu_utils_test::ScopedEnv set("DFTRACER_UTILS_ELASTIC", env);
         configure_default_runtime({.threads = THREADS});
         ::_exit(static_cast<int>(live_workers()));
     }

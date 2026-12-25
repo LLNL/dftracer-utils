@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 
@@ -49,25 +50,12 @@ class DiskDir {
     dstd::Path path_;
 };
 
-struct EnvGuard {
-    EnvGuard() {
-        ::unsetenv(dftracer::utils::common::constants::SPILL_DIR_ENV);
-    }
-    explicit EnvGuard(dstd::CStringView value) {
-        ::setenv(dftracer::utils::common::constants::SPILL_DIR_ENV,
-                 value.c_str(), 1);
-    }
-    ~EnvGuard() {
-        ::unsetenv(dftracer::utils::common::constants::SPILL_DIR_ENV);
-    }
-};
-
 }  // namespace
 
 TEST_CASE("a set variable is the spill directory and is created") {
     DiskDir d("spill_dir_env");
     const dstd::Path want = d.path() / "nested" / "spill";
-    EnvGuard env(want.c_str());
+    dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV, want);
     auto dir = dftracer::utils::common::spill_dir();
     REQUIRE(dir.has_value());
     CHECK(dir->str() == want);
@@ -78,7 +66,7 @@ TEST_CASE("a set variable that cannot be used is an error naming it") {
     DiskDir d("spill_dir_bad");
     const dstd::Path file = d.path() / "file";
     dftu_utils_test::FileOut(file) << "x";
-    EnvGuard env(file.c_str());
+    dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV, file);
     auto dir = dftracer::utils::common::spill_dir();
     REQUIRE_FALSE(dir.has_value());
     CHECK(dir.error().message().find("DFTRACER_UTILS_SPILL_DIR") !=
@@ -86,7 +74,7 @@ TEST_CASE("a set variable that cannot be used is an error naming it") {
 }
 
 TEST_CASE("an unset variable gives a writable directory that is not RAM") {
-    EnvGuard env;
+    dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV);
     auto dir = dftracer::utils::common::spill_dir();
     REQUIRE(dir.has_value());
     CHECK(dstd::fs::is_directory(dir->c_str()).value());
@@ -158,7 +146,8 @@ TEST_CASE("no usable spill directory is an error naming the variable") {
 
 TEST_CASE("the sweep removes dead directories of this host only") {
     DiskDir root("sweep_host");
-    EnvGuard env(root.path().c_str());
+    dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV,
+                                   root.path());
     char host[256] = {};
     ::gethostname(host, sizeof(host) - 1);
     dstd::String tag(host);
@@ -196,7 +185,7 @@ TEST_CASE("a spill dir on tmpfs warns once") {
     const dstd::String ram =
         dstd::fmt<"/dev/shm/dftu_spill_warn_{}">(::getpid());
     {
-        EnvGuard env(ram.c_str());
+        dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV, ram);
         REQUIRE(dftracer::utils::common::spill_dir().has_value());
         CHECK(dftracer::utils::common::spill_dir_in_memory(ram.c_str()));
         REQUIRE(dftracer::utils::common::spill_dir().has_value());

@@ -17,6 +17,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <refused_lines.h>
+#include <scoped_env.h>
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_runtime.h>
@@ -1188,19 +1189,12 @@ dstd::String busy_trace() {
     return t;
 }
 
-struct SpillDirGuard {
-    explicit SpillDirGuard(const dstd::Path& dir) {
-        ::setenv("DFTRACER_UTILS_SPILL_DIR", dir.c_str(), 1);
-    }
-    ~SpillDirGuard() { ::unsetenv("DFTRACER_UTILS_SPILL_DIR"); }
-};
-
 }  // namespace
 
 TEST_CASE("a share that keeps nothing in memory gives the same output") {
     dftu_utils_test::ScopedTestDir d("genesis_share");
     dftu_utils_test::ScopedTestDir spill("genesis_share_spill");
-    SpillDirGuard guard(spill.path());
+    dftu_utils_test::ScopedEnv guard("DFTRACER_UTILS_SPILL_DIR", spill.path());
     matrix_run(d, 2, busy_trace());
     auto disc = discover_dir(d);
     REQUIRE(disc.groups.size() == 1);
@@ -1234,7 +1228,7 @@ dstd::Vector<memory::detail::PoolStats> genesis_pools() {
 TEST_CASE("a tiny share spills on its group pools and closes them clean") {
     dftu_utils_test::ScopedTestDir d("genesis_pools");
     dftu_utils_test::ScopedTestDir spill("genesis_pools_spill");
-    SpillDirGuard guard(spill.path());
+    dftu_utils_test::ScopedEnv guard("DFTRACER_UTILS_SPILL_DIR", spill.path());
     matrix_run(d, 2, busy_trace());
     auto disc = discover_dir(d);
     REQUIRE(disc.groups.size() == 1);
@@ -1269,7 +1263,7 @@ TEST_CASE("a group that must spill names the spill directory when it fails") {
     const dstd::Path blocked = d.path() / "blocked";
     REQUIRE(
         dstd::fs::write_file(blocked.view(), "not a directory").has_value());
-    SpillDirGuard guard(blocked);
+    dftu_utils_test::ScopedEnv guard("DFTRACER_UTILS_SPILL_DIR", blocked);
     auto disc = discover_dir(d);
     REQUIRE(disc.groups.size() == 1);
     auto r = process(disc.groups[0], TINY_SHARE);
