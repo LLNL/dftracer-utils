@@ -1277,7 +1277,7 @@ def test_a_repeated_member_gives_the_value_its_first_member_reaches(tmp_path, fm
 
 
 @pytest.mark.parametrize("bloom", [None, "a.b"])
-def test_a_root_value_and_its_args_twin_in_one_query_fail_loudly(tmp_path, bloom):
+def test_a_root_value_and_its_args_twin_do_not_mix_in_one_query(tmp_path, bloom):
     path = tmp_path / "rec.pfw.gz"
     event = {"id": 1, "name": "r", "cat": "c", "pid": 1, "tid": 1, "ts": 1, "dur": 1, "ph": "X"}
     with gzip.open(path, "wt") as f:
@@ -1286,9 +1286,9 @@ def test_a_root_value_and_its_args_twin_in_one_query_fail_loudly(tmp_path, bloom
         viewer = dftu.trace.TraceViewer(str(path))
     else:
         viewer = _bloom_index(str(path), _mkdir(tmp_path / "index"), bloom)
-    for query in ("select a.b, args.a.b", "derive x = a.b + args.a.b | select x"):
-        with pytest.raises(dftu.errors.DFTUtilsError, match="one column"):
-            viewer.duql(query).collect()
+    with pytest.raises(dftu.errors.DFTUtilsError, match="one column"):
+        viewer.duql("select a.b, args.a.b").collect()
+    assert _cells(viewer, "derive x = a.b + args.a.b | select x") == [[6]]
     assert _cells(viewer, "select a.b") == [[5]]
     assert _cells(viewer, "select args.a.b") == [[1]]
 
@@ -1334,14 +1334,10 @@ def test_a_time_range_on_any_path_with_a_backtick_fails_loudly(tmp_path, kind, i
 
 SHARED_READS = [
     "select b.c, args.b.c",
-    "derive x = b.c + args.b.c | select x",
     "group pid { m = max(b.c), n = max(args.b.c) }",
     "where b.c == 7 | group pid { m = max(b.c), n = max(args.b.c) }",
     "group pid { m = max(a[0]), n = max(args.a.0) }",
     "group b.c, args.b.c { n = count() }",
-    "derive x = b.c + args.b.c, y = type(b) | select x, y",
-    "derive y = type(b) | derive x = b.c + args.b.c | select x, y",
-    "group pid { x = max(b.c + 0), y = max(args.b.c + 0), z = count(b) }",
 ]
 
 
@@ -1356,6 +1352,26 @@ def test_two_names_of_one_column_fail_loudly_on_every_route(tmp_path, warm, inde
         with pytest.raises(dftu.errors.DFTUtilsError, match="one column"):
             viewer.duql(query).collect()
     assert _cells(viewer, "group pid { m = max(b.c), n = min(b.c) }") == [[1], [7], [7]]
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    ("query", "want"),
+    [
+        ("derive x = b.c + args.b.c | select x", [[12]]),
+        ("derive x = b.c + args.b.c, y = len(name) | select x, y", [[12], [1]]),
+        ("derive y = type(b.c) | derive x = b.c + args.b.c | select x, y", [[12], ["number"]]),
+        ("group pid { x = max(b.c + 0), y = max(args.b.c + 0) }", [[1], [5], [7]]),
+    ],
+)
+def test_two_names_of_one_column_read_apart_after_the_scan(tmp_path, warm, indexed, query, want):
+    field = "b.c" if indexed else None
+    viewer = _root_trace(tmp_path, '"b":{"c":5}', '{"b":{"c":7}}', field)
+    if warm:
+        assert _cells(viewer, "select b.c") == [[5]]
+    for _ in range(2):
+        assert _cells(viewer, query) == want
 
 
 def _root_trace(tmp_path, root, args, field):

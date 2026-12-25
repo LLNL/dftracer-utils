@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/host/plugins_internal.h>
+#include <dftracer/utils/plugins/plugin.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -25,6 +26,7 @@
 #include <task_result.h>
 #include <testing_utilities.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 
@@ -93,6 +95,30 @@ dftu_plugin make_count_plugin(CountState* st) {
     p.destroy = count_destroy;
     return p;
 }
+
+// Sums the column the bare name `b` gives, over the events the plugin gets.
+struct SumSlice {
+    std::int64_t sum = 0;
+
+    explicit SumSlice(const plugins::Config&) {}
+
+    static auto reads() { return std::array<const char*, 1>{"b"}; }
+
+    void step(dataframe::FrameView df, plugins::Host) {
+        const auto column = df.column("args.b");
+        if (!column) return;
+        const auto flat = column->flat();
+        if (!flat.has_value()) return;
+        const dataframe::ColumnView view{flat->get()};
+        const auto values = view.values<std::int64_t>();
+        for (std::size_t i = 0; i < values.size(); ++i)
+            if (!view.is_null(static_cast<std::int64_t>(i))) sum += values[i];
+    }
+    void merge(SumSlice& other) { sum += other.sum; }
+    dstd::Result<void> finalize(plugins::Host h) {
+        return h.emit_result("sum", dstd::to_string(sum));
+    }
+};
 
 // A single-category, single-name trace so a cat filter prunes the whole file.
 dstd::String make_homog_trace(dftu_utils_test::TestEnvironment& env,
@@ -227,6 +253,49 @@ TEST_SUITE("PluginPlannerUnion") {
 }
 
 TEST_SUITE("PluginPlannerScan") {
+    TEST_CASE("a plugin reads a bare name at the event root first") {
+        dftu_utils_test::TestEnvironment env;
+        const dstd::Path pfw = env.dir() / "root.pfw";
+        const dstd::Path gz = env.dir() / "root.pfw.gz";
+        REQUIRE(
+            dstd::fs::write_file(
+                pfw,
+                R"({"ph":1,"name":"r","ts":1,"b":5,"c":7,"args":{"b":1,"c":5}})"
+                "\n"
+                R"({"ph":1,"name":"r","ts":2,"args":{"b":2}})"
+                "\n"
+                R"({"ph":1,"name":"r","ts":3,"b":7,"c":5,"args":{"b":5,"c":1}})"
+                "\n")
+                .has_value());
+        dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
+        const View view =
+            View::from_files({test_plugin_common::index_trace(gz)});
+        const auto sum_of = [&](decltype(dftu_plugin::plan_duql) query) {
+            dftu_plugin* plugin = plugins::make_plugin<SumSlice>(nullptr);
+            plugin->plan_duql = query;
+            dstd::String sum;
+            {
+                auto set = plugins::host::build_injected_plugins({plugin});
+                REQUIRE(set.has_value());
+                auto run = test_plugin_common::run_set(*set, view);
+                const auto it = run.results.results().find("sum");
+                REQUIRE(it != run.results.results().end());
+                const auto& bytes =
+                    std::get<dstd::Vector<std::byte>>(it->second);
+                sum.assign(reinterpret_cast<const char*>(bytes.data()),
+                           bytes.size());
+            }
+            plugin->destroy(plugin->self);
+            return sum;
+        };
+        CHECK(sum_of(nullptr) == "14");
+        CHECK(sum_of([](void*) { return "b == 5"; }) == "5");
+        CHECK(sum_of([](void*) { return "args.b == 5"; }) == "7");
+        // The plugin declares no `c`, so only the query asks for it.
+        CHECK(sum_of([](void*) { return "c == 5"; }) == "7");
+        CHECK(sum_of([](void*) { return "args.c == 5"; }) == "5");
+    }
+
     // Two homogeneous files: STDIO-only and POSIX-only. A cat=="STDIO" union
     // must prune the POSIX file (fewer events scanned) while every plugin's
     // filtered count stays identical to an unpruned run.

@@ -30,6 +30,8 @@ class IndexRuleFold : public UnitlessFold {
     /// A pre-aggregated record carries its counts in its args.
     bool needs_args() const override { return true; }
 
+    dstd::Vector<dstd::String> extra_captures() const override;
+
     dstd::UniquePtr<Fold> slice() const override;
 
     dstd::Result<void> step(const FoldBatch& batch) override;

@@ -21,7 +21,7 @@ namespace dftracer::utils::trace::views::detail {
 template <class Src>
 dstd::Optional<double> derived_size_t(const Src& src) {
     auto as_i64 = [&](dstd::StringView k) -> dstd::Optional<std::int64_t> {
-        if (auto n = src.number(k)) return static_cast<std::int64_t>(*n);
+        if (auto n = src.arg_number(k)) return static_cast<std::int64_t>(*n);
         return dstd::nullopt;
     };
     auto s = trace::internal::derive_io_size(

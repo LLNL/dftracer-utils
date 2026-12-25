@@ -22,6 +22,8 @@ namespace dftracer::utils::trace::views::detail {
 struct FieldRef {
     enum class Kind { Pid, Tid, Ts, Dur, Name, Cat, Captured } kind;
     std::uint32_t key_id = 0xFFFFFFFF;
+    // key_id without the "args." of a name that has it.
+    std::uint32_t bare_id = 0xFFFFFFFF;
 };
 
 // The buffered per-event tuple: lane key + interval + label, plus the optional

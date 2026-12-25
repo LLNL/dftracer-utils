@@ -75,15 +75,19 @@ PoolCount build_counting_pool(dstd::Span<const dstd::Path> files,
 
 constexpr int CAPTURE_READS = 1000;
 
-// A record with the nested arg `<key>.x`, read CAPTURE_READS times by both
-// trace readers with that path as a capture; returns the allocations.
-std::uint64_t read_capturing(dstd::StringView key) {
+// Reads a record with the nested arg `<key>.x` CAPTURE_READS times, with that
+// path as a capture when `has_capture`, on demand or from a DOM tree; returns
+// the allocations. The args are not decoded, so only the capture reads the arg.
+std::uint64_t read_capturing(bool is_ondemand, dstd::StringView key,
+                             bool has_capture) {
     const dstd::String line = dstd::fmt<
         "{\"id\":1,\"name\":\"r\",\"cat\":\"c\",\"pid\":1,\"tid\":1,"
         "\"ph\":\"X\",\"ts\":1,\"dur\":1,\"args\":{\"{}\":{\"x\":7}}}">(key);
-    dstd::String name = "args.";
-    common::append_column_key(name, dstd::String(key) + ".x");
-    const dstd::Vector<dstd::String> captures{name};
+    dstd::Vector<dstd::String> captures;
+    if (has_capture) {
+        captures.push_back("args.");
+        common::append_column_key(captures[0], dstd::String(key) + ".x");
+    }
     dstd::StringIntern intern;
     dstd::InternCache cache(intern);
     trace::views::detail::FoldEvent ev;
@@ -92,14 +96,21 @@ std::uint64_t read_capturing(dstd::StringView key) {
     simdjson::dom::element root;
     REQUIRE_FALSE(parser.parse(padded).get(root));
     json::Document doc;
+    const auto read = [&] {
+        if (is_ondemand) {
+            auto value = doc.parse(line);
+            REQUIRE(value);
+            trace::views::detail::extract_fold_event_into(
+                ev, *value, intern, false, &cache, &captures);
+        } else {
+            trace::views::detail::extract_fold_event_into(ev, root, intern,
+                                                          false, &captures);
+        }
+        REQUIRE(ev.arg_captures.size() == captures.size());
+    };
+    read();
     const auto before = memory::detail::debug_allocation_count();
-    for (int i = 0; i < CAPTURE_READS; ++i) {
-        auto value = doc.parse(line);
-        REQUIRE(value);
-        trace::views::detail::extract_fold_event_into(ev, *value, intern, true,
-                                                      &cache, &captures);
-        trace::views::detail::capture_extra_field(ev, root, intern, name);
-    }
+    for (int i = 0; i < CAPTURE_READS; ++i) read();
     return memory::detail::debug_allocation_count() - before;
 }
 
@@ -257,12 +268,24 @@ TEST_SUITE("IndexParseAllocations") {
     }
 
     TEST_CASE("a long escaped capture name allocates nothing per record") {
+        // The allocator counts in its debug mode alone.
+        REQUIRE(memory::detail::debug_allocation_count() > 0);
         // Both keys are longer than a small string; only the bracket one
         // needs a decoded capture name.
-        const auto plain = read_capturing("a_key_name_longer_than_sso_");
-        const auto escaped = read_capturing("a_key_name_longer_than_sso]");
-        MESSAGE("allocations: plain " << plain << ", escaped " << escaped);
-        CHECK(escaped <= plain + 4);
+        for (const bool is_ondemand : {false, true}) {
+            CAPTURE(is_ondemand);
+            for (const dstd::StringView key : {"a_key_name_longer_than_sso_",
+                                               "a_key_name_longer_than_sso]"}) {
+                CAPTURE(key);
+                const auto none = least_of_three(
+                    [&] { return read_capturing(is_ondemand, key, false); });
+                const auto captured = least_of_three(
+                    [&] { return read_capturing(is_ondemand, key, true); });
+                MESSAGE("allocations: no capture " << none << ", capture "
+                                                   << captured);
+                CHECK(captured <= none + 4);
+            }
+        }
     }
 
     TEST_CASE("a dotted filter path decodes each escaped name once a record") {

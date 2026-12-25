@@ -158,7 +158,7 @@ dstd::Result<dstd::String> Applier::trace_refusal(
         }
         if (!missing.empty())
             return refuse<"has no column '{}'; the columns here are {}">(
-                missing, joined(names()));
+                missing, joined(visible_names()));
     }
     dstd::Vector<dstd::String> seen;
     for (const auto& k : g.keys) {
@@ -210,7 +210,7 @@ Status Applier::stage(const duql::PipelineGroup& group) {
         if (auto f = trace_field(a.arg)) reads.push_back(std::move(*f));
     if (const auto probe =
             detail::scan::select(detail::scan_plan_of(v_), std::move(reads));
-        probe->error)
+        scan_ && probe->error)
         return *probe->error;
     auto reason = trace_refusal(g, bucket);
     if (!reason) return reason.error();
@@ -329,7 +329,6 @@ Status Applier::stage(const duql::PipelineGroup& group) {
         finish_fill(g, *bucket);
     else if (keys.empty())
         finish_empty(g);
-    extras_.clear();
     return {};
 }
 

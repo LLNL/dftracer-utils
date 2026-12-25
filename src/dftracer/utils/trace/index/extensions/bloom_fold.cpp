@@ -55,9 +55,7 @@ std::size_t value_count(const JsonFeeder::AutoField& f) {
 BloomFold::BloomFold(
     dftracer::utils::dstd::StringIntern& intern,
     trace::index::schemas::dft::BloomCore::ChunkIndexerConfig config)
-    : intern_(&intern),
-      config_(std::move(config)),
-      feeder_(intern, config_, !config_.auto_prefix.empty()) {
+    : intern_(&intern), config_(std::move(config)), feeder_(intern, config_) {
     if (!config_.validate())
         dstd::fatal("BloomFold: the config was not validated");
 }

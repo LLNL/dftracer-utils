@@ -254,10 +254,12 @@ dstd::String describe(const trace::views::detail::FoldEvent& ev,
     };
     list("args", ev.args);
     list("top", ev.top_fields);
+    list("cap", ev.arg_captures);
     o += "specials:";
     for (const auto& sp : ev.specials)
         dstd::fmt_append<" {}/{}/{}">(o, text(sp.key),
-                                      static_cast<int>(sp.kind), sp.top);
+                                      static_cast<int>(sp.kind),
+                                      static_cast<int>(sp.side));
     o += "\nleaves:";
     for (const auto& [id, tag] : ev.schema_leaves)
         dstd::fmt_append<" {}#{}">(o, text(id), static_cast<int>(tag));

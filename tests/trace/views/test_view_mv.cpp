@@ -257,9 +257,9 @@ double count_of(const View& v, std::uint64_t& scanned) {
     return bnum(df, 0, "n");
 }
 
-// The key of a rollup that counts "size > 100" of `t`, without the
-// word that an old key lacks.
-dstd::String over_100_key(const SizedTrace& t, bool has_rows) {
+// The key of a rollup that counts "size > 100" of `t`, without the words that
+// an old key lacks.
+dstd::String over_100_key(const SizedTrace& t, bool has_reads, bool has_rows) {
     dstd::String key;
     const auto add = [&](dstd::StringView s) {
         key.append(s);
@@ -268,6 +268,7 @@ dstd::String over_100_key(const SizedTrace& t, bool has_rows) {
     common::InputFileStat st;
     REQUIRE(common::stat_input(t.gz, st));
     add("3");
+    if (has_reads) add("reads=root");
     add(dstd::to_string(
         dftu_utils_test::ok(
             dftracer::utils::trace::index::get_schema("dftracer"))
@@ -1481,44 +1482,52 @@ source: |
     }
 
     TEST_CASE("rollup - one saved under the old key of both is not used") {
-        const SizedTrace t(IndexMode::Full);
-        const dstd::Path root = t.env.dir() / "rollups";
-        const auto planned = [&](dstd::StringView query) {
-            return t.view().rollup_root(root).duql(query);
-        };
-        const auto save = [](const View& view) {
-            dftu_utils_test::ok(
-                view.agg({{AggOp::Count, "", "n"}}).materialize().get());
-        };
-        const auto open = [](const dstd::Path& dir) {
-            auto db = trace::index::cache::open_rollup_db(
-                dir, trace::index::cache::CacheStore::Mode::ReadWrite);
-            REQUIRE(db);
-            return db;
-        };
-        const auto only_sig = [](trace::index::cache::CacheStore& db) {
-            const auto saved = dftu_utils_test::ok(db.usage());
-            REQUIRE(saved.size() == 1);
-            return saved[0].sig;
-        };
-        // The old key must differ from a key of today by the lost word only.
-        const dstd::Path today = t.env.dir() / "today";
-        save(t.view().rollup_root(today).duql("size > 100"));
-        REQUIRE(only_sig(*open(today)) == rollup_sig(over_100_key(t, true)));
+        // An old key lacks the word on the rows, or the one on bare names.
+        for (const bool has_rows : {false, true}) {
+            CAPTURE(has_rows);
+            const SizedTrace t(IndexMode::Full);
+            const dstd::Path root = t.env.dir() / "rollups";
+            const auto planned = [&](dstd::StringView query) {
+                return t.view().rollup_root(root).duql(query);
+            };
+            const auto save = [](const View& view) {
+                dftu_utils_test::ok(
+                    view.agg({{AggOp::Count, "", "n"}}).materialize().get());
+            };
+            const auto open = [](const dstd::Path& dir) {
+                auto db = trace::index::cache::open_rollup_db(
+                    dir, trace::index::cache::CacheStore::Mode::ReadWrite);
+                REQUIRE(db);
+                return db;
+            };
+            const auto only_sig = [](trace::index::cache::CacheStore& db) {
+                const auto saved = dftu_utils_test::ok(db.usage());
+                REQUIRE(saved.size() == 1);
+                return saved[0].sig;
+            };
+            // The old key must differ from a key of today by the lost word
+            // only.
+            const dstd::Path today = t.env.dir() / "today";
+            save(t.view().rollup_root(today).duql("size > 100"));
+            REQUIRE(only_sig(*open(today)) ==
+                    rollup_sig(over_100_key(t, true, true)));
 
-        // The state of another query stands for the wrong rollup.
-        save(planned("size > 120"));
-        {
-            const auto db = open(root);
-            const auto wrong = dftu_utils_test::ok(
-                trace::index::cache::read_rollup(*db, only_sig(*db)));
-            const dstd::String old = over_100_key(t, false);
-            dftu_utils_test::ok(trace::index::cache::persist_rollup(
-                *db, rollup_sig(old), dstd::hash::xxh3_64(old), 0, {}, *wrong));
+            // The state of another query stands for the wrong rollup.
+            save(planned("size > 120"));
+            {
+                const auto db = open(root);
+                const auto wrong = dftu_utils_test::ok(
+                    trace::index::cache::read_rollup(*db, only_sig(*db)));
+                const dstd::String old = over_100_key(t, !has_rows, has_rows);
+                dftu_utils_test::ok(trace::index::cache::persist_rollup(
+                    *db, rollup_sig(old), dstd::hash::xxh3_64(old), 0, {},
+                    *wrong));
+            }
+
+            std::uint64_t scanned = 0;
+            CHECK(count_of(planned("size > 100"), scanned) == 50);
+            CHECK(count_of(planned("size > 100").phase(Phase::Any), scanned) ==
+                  51);
         }
-
-        std::uint64_t scanned = 0;
-        CHECK(count_of(planned("size > 100"), scanned) == 50);
-        CHECK(count_of(planned("size > 100").phase(Phase::Any), scanned) == 51);
     }
 }

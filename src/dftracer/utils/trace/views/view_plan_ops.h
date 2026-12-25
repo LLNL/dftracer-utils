@@ -68,8 +68,10 @@ dstd::Result<void> keep_scanned_catalogs(const ScanPlan& plan,
                                          detail::ScannedCatalogs kept);
 /// The leaves of the catalog, built first where missing.
 dstd::Result<dstd::Vector<SchemaLeaf>> schema_tree(const ScanPlan& plan);
-/// The leaves of the catalogs as they stand; scans nothing.
-dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan);
+/// The leaves of the catalogs as they stand; scans nothing. With
+/// `has_containers`, also each path that holds only empty objects or arrays.
+dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(
+    const ScanPlan& plan, bool has_containers = false);
 /// The first file of the plan whose index holds no path catalog (no index,
 /// or one built without its statistics tier), or nullopt.
 dstd::Result<dstd::Optional<dstd::Path>> file_without_catalog(

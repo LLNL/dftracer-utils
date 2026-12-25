@@ -103,6 +103,8 @@ void add_rest_fields(dstd::String& sig,
         sig.push_back('\0');
     };
     add(ROLLUP_FORMAT);
+    // A bare name reads the event root before the arg.
+    add("reads=root");
     // Dictionaries of the record schema resolve `resolved.*` fields, so a
     // rollup made under one schema must not serve another.
     if (!plan.record_schema)

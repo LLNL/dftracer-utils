@@ -94,9 +94,7 @@ class StreamRowFold : public Fold {
             fields.push_back(!by_path_ && n.starts_with("args.")
                                  ? arg_key_of(dstd::StringView(n).substr(5))
                                  : n);
-        if (branch_ && branch_->query)
-            for (dstd::StringView f : branch_->query->fields())
-                fields.emplace_back(f);
+        if (branch_) add_query_reads(branch_->query, fields);
         return row_fold_extra_captures(fields);
     }
 

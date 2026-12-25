@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -122,21 +123,24 @@ dstd::String pivot_name(const duql::TConst& c);
 // `closed`: a later stage sets the output columns (group, agg, select, pivot,
 // distinct keys) and no earlier stage compares whole rows, so the scan need
 // read only `fields`. `scalars`: the fields only group aggregates that skip a
-// list or object value read, each whole.
+// list or object value read, each whole. `objects`: the fields keys() or
+// values() reads.
 struct Reads {
     dstd::Vector<dstd::String> fields;
     dstd::Vector<dstd::String> arrays;
     dstd::Vector<dstd::String> scalars;
+    dstd::Vector<dstd::String> objects;
     bool closed = false;
 };
 
 // The record fields the stages read: every field a term names before an
-// earlier stage defines a column of that name. An array is a field `expand`
-// or a quantifier reads as a whole.
+// earlier stage defines a column of that name, or `defined` has it. `adds`
+// names the columns that a lookup or a union brings. An array is a field
+// `expand` or a quantifier reads as a whole.
 Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         const dstd::Function<dstd::Vector<dstd::String>(
-                            const duql::PipelineLookup&)>& adds,
-                        bool carried);
+                            const duql::PipelineStage&)>& adds,
+                        bool carried, dstd::Vector<dstd::String> defined = {});
 
 // The select token prefix of a list of JSON text elements.
 extern const dstd::String JSON_LIST;
@@ -149,11 +153,17 @@ dstd::Pair<dstd::String, dataframe::DataType> list_type(
 
 // What a narrowed scan reads for the field `f`: an array (`array`, or a
 // field the index saw only elements under) as one list column, added to
-// `arrays`; an object as its leaf columns; anything else by name.
+// `arrays`; an object as its leaf columns, beside those of lists too when
+// `is_object`; anything else by name.
 dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
                                       dstd::StringView f, bool array,
                                       dstd::Vector<dstd::String>& arrays,
-                                      bool args_fallback);
+                                      bool args_fallback,
+                                      bool is_object = false);
+
+// Whether the catalog says only that `leaf` holds an object or a list, one
+// that is empty or has too many members to list.
+bool is_container(const SchemaLeaf& leaf);
 
 dataframe::TypeId observed_type(dstd::StringView type);
 
@@ -316,6 +326,12 @@ struct Built {
     dstd::Vector<dataframe::query::VectorColumn> cols;
 };
 
+// The rows a union adds, and their part of the plan's text.
+struct UnionRows {
+    Built rows;
+    dstd::Vector<dstd::String> lines;
+};
+
 // What building a pipeline needs of the View it starts from.
 struct Ctx {
     dstd::SharedPtr<Sides> sides;
@@ -326,6 +342,17 @@ struct Ctx {
     dstd::Function<View(const duql::Input&)> input;
     dstd::Function<const trace::index::RecordSchema&(const View&)> schema;
 };
+
+// The column `name` of a lookup's side, else, with `args_fallback`, the arg's.
+dstd::Optional<std::size_t> side_column(
+    dstd::Span<const dataframe::query::VectorColumn> side,
+    dstd::StringView name, bool args_fallback);
+
+// The columns that the lookup `l` adds to the rows: those of its side but for
+// the keys and times it joins on, or the one of `into`.
+dstd::Vector<dstd::String> lookup_columns(const Ctx& ctx,
+                                          const duql::PipelineLookup& l,
+                                          bool args_fallback);
 
 // `p` as a View over its input: its build step, when it reads lookups, then
 // its scan filter and projection, then its stages. With `table`, the scan
@@ -349,13 +376,18 @@ class Applier {
 
     Status apply(const duql::PipelineStage& stage);
 
+    // The stages that follow the next one to apply; they outlive that call.
+    void set_later_stages(dstd::Span<const duql::PipelineStage> stages) {
+        later_ = stages;
+    }
+
     // Ends the scan, so the columns are those the stages give.
     void end_scan(dstd::StringView stage) { leave_scan(stage); }
 
     const dstd::Vector<dataframe::query::VectorColumn>& columns() const {
         return cols_;
     }
-    // Drops the fields the scan read only for the stages.
+    // Drops the columns the scan read only for the stages.
     Status finish_columns();
 
     // The scan applied a select, so its columns are fixed.
@@ -386,10 +418,17 @@ class Applier {
     dstd::Vector<dstd::String> fields_;
     dstd::Vector<dstd::String> arrays_;
     dstd::Vector<dstd::String> scalars_;
+    dstd::Vector<dstd::String> objects_;
     // Named scan columns that read a list or object value as null.
     dstd::Vector<dstd::String> scalar_reads_;
+    // The bare fields with a hidden column and no column of the arg, as in a
+    // narrow scan or one with no index. A pivot has them as keys until a stage
+    // takes the arg away.
+    dstd::Vector<dstd::String> only_hidden_;
+    dstd::Span<const duql::PipelineStage> later_;
+    // Built by an earlier stage that asked for their columns.
+    dstd::Map<const duql::PipelineUnion*, UnionRows> unions_;
     bool closed_ = false;
-    dstd::Vector<dstd::String> extras_;
     dstd::Optional<dstd::HashMap<dstd::String, dataframe::TypeId>> index_types_;
     dstd::Optional<dstd::Vector<SchemaLeaf>> tree_;
     dstd::Optional<dstd::Error> tree_error_;
@@ -415,8 +454,11 @@ class Applier {
         dstd::StringView base);
 
     // Whether the index lists field `f`, or a path under it; with `args`
-    // false, only at the root and not as its args twin.
+    // false, only at the root, not as its args twin, and as a container too.
     bool indexed(dstd::StringView f, bool args = true);
+
+    // Whether the event root may hold `f`, past the columns of the scan.
+    bool can_root_hold(dstd::StringView f);
 
     // The type of bare field `f` the root also holds, read root value first:
     // the root type, or Unknown when its args twin has another, so the data
@@ -433,6 +475,25 @@ class Applier {
                     dstd::Vector<dstd::String> scalar);
 
     dstd::Vector<dstd::String> names() const;
+
+    // The names the query can write: all but those of own_token columns, which
+    // the scan read for a field no other column gives.
+    dstd::Vector<dstd::String> visible_names() const;
+
+    // The columns as a term reads them: each own_token column under the name of
+    // its field, unless a visible column has that name.
+    dstd::Vector<dataframe::query::VectorColumn> term_columns() const;
+
+    // The hidden columns that read the arg column `name` where the root holds
+    // nothing.
+    dstd::Vector<dstd::String> hidden_reads(dstd::StringView name) const;
+
+    // Fills the nulls of the hidden_reads of each name in `side`, a name a
+    // lookup adds with the column that holds the side's value, and adds the
+    // new ones to `kept`.
+    void fill_hidden(
+        dstd::Span<const dstd::Pair<dstd::String, dstd::String>> side,
+        dstd::Vector<dstd::String>& kept);
 
     dstd::Vector<dataframe::DataType> types() const;
 
@@ -539,6 +600,15 @@ class Applier {
     Status with_column(dstd::StringView name, const dataframe::Expr& e,
                        dstd::StringView text);
 
+    // Drops the own_token columns that `is_dropped` names, those of the rows
+    // that `cols_` does not list among them.
+    Status drop_hidden(dstd::Function<bool(dstd::StringView)> is_dropped);
+
+    // Whether a pivot that reads no `c` has it as a key, unless a visible
+    // column has its name: the hidden column of a bare name, which stands for
+    // the column of the arg.
+    bool is_pivot_key(const dataframe::query::VectorColumn& c) const;
+
     // Keeps the `keep` columns. A keep that only drops the stages' own
     // columns keeps the columns the scan returns beyond the schema too.
     Status keep(dstd::Vector<dstd::String> keep, bool rest = true);
@@ -615,7 +685,13 @@ class Applier {
 
     void row_index(dstd::StringView name);
 
+    // The column a term reads for `field`: the visible one of that name, else
+    // its own_token column, else, for a bare name, the arg's.
     dstd::Optional<std::size_t> field_index(dstd::StringView field) const;
+
+    // The names of the columns that a stage folds away when it reads `field`:
+    // its column and, as the arg's column shows a bare name, that one too.
+    dstd::Vector<dstd::String> folded_columns(dstd::StringView field) const;
 
     struct WinSpec {
         dftu_window_func func;
@@ -736,6 +812,9 @@ class Applier {
 
     Status stage(const duql::PipelineLookup& l);
 
+    // The rows of `l`'s side joined to the rows.
+    Status join_side(const duql::PipelineLookup& l);
+
     // The type an as-of pair shares: the type itself, else the number type
     // both convert to.
     static dstd::Result<dataframe::DataType> asof_type(
@@ -750,6 +829,8 @@ class Applier {
         dstd::Vector<dstd::String> names;
         dstd::Vector<dstd::String> added;
         dstd::Vector<dstd::Pair<dstd::String, dstd::String>> fills;
+        // Each added column of the side with the name that holds its value.
+        dstd::Vector<dstd::Pair<dstd::String, dstd::String>> values;
         dstd::Vector<dataframe::query::VectorColumn> columns;
     };
     dstd::Result<SideValues> side_values(
@@ -784,6 +865,12 @@ class Applier {
     static View align(View v,
                       dstd::Span<const dataframe::query::VectorColumn> cols,
                       dstd::Span<const dataframe::query::VectorColumn> want);
+
+    // The rows of `u`, built once.
+    dstd::Result<UnionRows> build_union(const duql::PipelineUnion& u);
+    // The columns the rows of `u` show, none when they give an error, which the
+    // stage itself reports.
+    dstd::Vector<dstd::String> union_columns(const duql::PipelineUnion& u);
 
     Status stage(const duql::PipelineUnion& u);
 

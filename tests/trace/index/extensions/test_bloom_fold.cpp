@@ -700,7 +700,7 @@ TEST_SUITE("BloomCore") {
         trace::index::schemas::dft::BloomCore::init_chunk_state(c, config,
                                                                 dims);
         dstd::StringIntern intern;
-        JsonFeeder feeder(intern, config, true);
+        JsonFeeder feeder(intern, config);
         const dstd::Vector<dstd::String> names{
             trace::index::build::dimension_capture("a.0")};
         simdjson::dom::parser parser;

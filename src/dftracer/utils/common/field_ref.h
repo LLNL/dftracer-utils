@@ -21,10 +21,11 @@ inline dstd::StringView strip_args_prefix(dstd::StringView field) {
     return field;
 }
 
-/// True when `field` carries the explicit "args." prefix (and a non-empty
-/// remainder).
+/// True when the path `field` names a value below "args": `args.x`, or
+/// `args[0]` of args that are a list. Its flattened key starts with "args.".
 inline bool has_args_prefix(dstd::StringView field) {
-    return strip_args_prefix(field) != field;
+    return field.size() > ARGS_PREFIX.size() && field.starts_with("args") &&
+           (field[4] == '.' || field[4] == '[');
 }
 
 }  // namespace dftracer::utils::common

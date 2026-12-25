@@ -114,20 +114,18 @@ dstd::Vector<dstd::String> trace_names(dstd::Span<const dstd::String> names) {
 dstd::Vector<dstd::String> select_tokens(const detail::ViewPlan& plan,
                                          dstd::Span<const dstd::String> names) {
     const bool by_path = detail::plan_by_path(plan);
+    dstd::HashMap<dstd::String, dstd::StringView> tokens;
+    const auto add = [&](dstd::StringView sel) {
+        tokens.try_emplace(detail::canonical_row_column_name(sel, by_path),
+                           sel);
+    };
+    for (const dstd::String& sel : plan.select) add(sel);
+    for (const dataframe::Field& f : plan.named_columns) add(f.name);
     dstd::Vector<dstd::String> out;
     out.reserve(names.size());
     for (const auto& n : names) {
-        dstd::StringView token = n;
-        bool found = false;
-        const auto names_it = [&](dstd::StringView sel) {
-            if (found || detail::canonical_row_column_name(sel, by_path) != n)
-                return;
-            token = sel;
-            found = true;
-        };
-        for (const dstd::String& sel : plan.select) names_it(sel);
-        for (const dataframe::Field& f : plan.named_columns) names_it(f.name);
-        out.emplace_back(token);
+        const auto it = tokens.find(n);
+        out.emplace_back(it == tokens.end() ? dstd::StringView(n) : it->second);
     }
     return out;
 }
@@ -140,9 +138,10 @@ bool same_names(dstd::Span<const dstd::String> a,
                       });
 }
 
-// The query field a predicate over LazyFrame column `ci` names, or nullopt
-// when it cannot be pushed: an out-of-range column, or ts/dur under a
-// time_scale (the streamed morsel is scaled, the query matches the raw field).
+// The query field a predicate over LazyFrame column `ci` reads, whose select
+// token is `fnames[ci]`, or nullopt when it cannot be pushed: an out-of-range
+// column, one the scan computes, or ts/dur under a time_scale (the streamed
+// morsel is scaled, the query matches the raw field).
 dstd::Optional<dstd::String> pushable_field(
     std::int32_t ci, dstd::Span<const dstd::String> fnames, double time_scale) {
     if (ci < 0 || static_cast<std::size_t>(ci) >= fnames.size())
@@ -150,9 +149,9 @@ dstd::Optional<dstd::String> pushable_field(
     const dstd::String& col = fnames[static_cast<std::size_t>(ci)];
     if ((col == "ts" || col == "dur") && time_scale != 1.0)
         return dstd::nullopt;
-    // The query DSL names a nested arg field by its bare key; a top-level field
-    // is unchanged.
-    return dstd::String(dftracer::utils::common::strip_args_prefix(col));
+    if (detail::select_source_field(col) != dstd::StringView(col))
+        return dstd::nullopt;
+    return col;
 }
 
 // A `col <str pred> pattern` leaf. LIKE is the same glob on both sides, so it
@@ -703,7 +702,8 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::apply_filter(
         applied_filters_.end())
         return dstd::nullopt;
     dstd::Optional<Pushable> pushed =
-        translate_pred(predicate, trace_names(names()), plan_->time_scale);
+        translate_pred(predicate, select_tokens(*plan_, trace_names(names())),
+                       plan_->time_scale);
     if (!pushed) return dstd::nullopt;
     auto built = std::move(pushed->expr).build();
     if (!built.has_value()) return dstd::nullopt;
@@ -1690,8 +1690,8 @@ dstd::Result<dftracer::utils::dataframe::ScanResult> ViewSource::scan(
     // Streamable row query: translate each simple predicate into the scan
     // plan query (Exact) and push projection into detail::scan::select so the
     // fold harvests only those columns.
-    const dstd::Vector<dstd::String> fnames =
-        trace_names(req.projection.empty() ? names() : req.projection);
+    const dstd::Vector<dstd::String> fnames = select_tokens(
+        *plan_, trace_names(req.projection.empty() ? names() : req.projection));
     const double time_scale = plan_->time_scale;
     detail::ScanPlan v = plan_;
     for (std::size_t i = 0; i < req.filters.size(); ++i) {
@@ -1705,8 +1705,7 @@ dstd::Result<dftracer::utils::dataframe::ScanResult> ViewSource::scan(
                            ? dftracer::utils::dataframe::Pushed::Exact
                            : dftracer::utils::dataframe::Pushed::Inexact;
     }
-    if (!req.projection.empty())
-        v = detail::scan::select(v, select_tokens(*plan_, fnames));
+    if (!req.projection.empty()) v = detail::scan::select(v, fnames);
     if (req.ordered) v = detail::scan::ordered(v);
     // The scan's own gate then bounds the units in flight, not the core count.
     if (req.memory_budget != 0 &&

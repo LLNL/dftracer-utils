@@ -60,6 +60,7 @@ set(TRACE_TEST_SOURCES
     views/test_view_agg_scan.cpp
     views/test_view_mv.cpp
     views/test_coverage.cpp
+    views/test_field_reads.cpp
     views/test_fold.cpp
     views/test_fold_shapes.cpp
     views/test_fold_ondemand.cpp

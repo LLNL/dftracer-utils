@@ -54,6 +54,10 @@ Truth evaluate_truth(const detail::QueryNode& node, const OnDemandEvent& event,
 bool evaluate(const detail::QueryNode& node, const OnDemandEvent& event,
               bool args_fallback = true);
 
+/// Whether `key` of a flattened record holds an item of the array at `path`,
+/// `<path>.<k>`, which any(path) reads.
+bool is_position_of(dstd::StringView key, dstd::StringView path);
+
 /// The result of `node` on a flattened record.
 Truth evaluate_truth(const detail::QueryNode& node, const ValueMap& fields);
 

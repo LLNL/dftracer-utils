@@ -185,6 +185,7 @@ class PluginFold : public trace::views::detail::Fold {
     // step()), so a plugin fold always needs args extracted.
     bool needs_args() const override { return true; }
     bool reads_every_field() const override { return true; }
+    dstd::Vector<dstd::String> extra_captures() const override;
 
     dstd::UniquePtr<Fold> slice() const override {
         auto fold = dstd::make_unique<PluginFold>(

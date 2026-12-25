@@ -52,6 +52,7 @@ Applier::Applier(
       fields_(std::move(reads.fields)),
       arrays_(std::move(reads.arrays)),
       scalars_(std::move(reads.scalars)),
+      objects_(std::move(reads.objects)),
       closed_(reads.closed) {
     if (!frame) {
         columns_from_view(true);
@@ -81,16 +82,29 @@ Status Applier::apply(const duql::PipelineStage& stage) {
     return {};
 }
 
-Status Applier::finish_columns() {
-    dstd::Vector<dstd::String> rest;
-    bool dropped = false;
-    for (const auto& n : names()) {
-        if (std::find(extras_.begin(), extras_.end(), n) != extras_.end())
-            dropped = true;
-        else
-            rest.push_back(n);
-    }
-    if (dropped) return keep(std::move(rest));
+Status Applier::finish_columns() { return drop_hidden(detail::is_own_token); }
+
+Status Applier::drop_hidden(dstd::Function<bool(dstd::StringView)> is_dropped) {
+    dstd::Vector<dstd::String> kept = names();
+    const bool has_members = std::any_of(
+        cols_.begin(), cols_.end(),
+        [](const auto& c) { return !detail::member_object(c.name).empty(); });
+    std::erase_if(kept, [&is_dropped](const auto& n) { return is_dropped(n); });
+    if (kept.size() != cols_.size())
+        if (auto done = keep(std::move(kept)); !done) return done;
+    if (!has_members) return {};
+    map_rows(
+        [is_dropped = std::move(is_dropped)](
+            dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+            dataframe::DataFrame out;
+            for (std::size_t i = 0; i < f.names.size(); ++i) {
+                if (is_dropped(f.names[i].view())) continue;
+                out.names.push_back(std::move(f.names[i]));
+                out.columns.push_back(std::move(f.columns[i]));
+            }
+            return out;
+        },
+        cols_, "drop the fields of root objects");
     return {};
 }
 
@@ -230,24 +244,15 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
         lines.push_back(dstd::fmt<"scan filter: {} in (keys of {}) (pushed)">(
             f.base, l.name));
     });
-    auto adds = [&](const duql::PipelineLookup& l) {
-        dstd::Vector<dstd::String> out;
-        if (const auto* into = std::get_if<duql::PipelineNest>(&l.mode)) {
-            out.push_back(dstd::String(into->name));
-            return out;
-        }
-        if (const auto* o = std::get_if<duql::PipelineOverlap>(&l.mode);
-            o && !o->into.empty()) {
-            out.push_back(dstd::String(o->into));
-            return out;
-        }
-        if (l.kind == duql::syntax::LookupKind::Anti) return out;
-        for (const auto& c : ctx.sides->columns[l.side]) out.push_back(c.name);
-        return out;
-    };
+    const trace::index::RecordSchema& records = ctx.schema(v);
     Reads fields = referenced_fields(
-        p.stages, adds,
-        ctx.schema(v).decoder == dftracer::utils::trace::index::Decoder::Path);
+        p.stages,
+        [&](const duql::PipelineStage& stage) {
+            const auto* l = std::get_if<duql::PipelineLookup>(&stage);
+            return l ? lookup_columns(ctx, *l, records.args_fallback)
+                     : dstd::Vector<dstd::String>();
+        },
+        records.decoder == dftracer::utils::trace::index::Decoder::Path);
     if (!p.scan_select.empty()) {
         lines.push_back(dstd::fmt<"scan select: {}">(joined(p.scan_select)));
         dstd::Vector<dstd::String> select;
@@ -284,8 +289,11 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
               std::move(side_cols));
     if (auto kept = a.status(); !kept) return kept.error();
     if (!p.scan_select.empty()) a.selected_at_scan();
-    for (const auto& s : p.stages)
-        if (auto done = a.apply(s); !done) return done.error();
+    for (std::size_t i = 0; i < p.stages.size(); ++i) {
+        a.set_later_stages(
+            dstd::Span<const duql::PipelineStage>(p.stages).subspan(i + 1));
+        if (auto done = a.apply(p.stages[i]); !done) return done.error();
+    }
     if (table) a.end_scan("union");
     if (auto done = a.finish_columns(); !done) return done.error();
     if (auto kept = a.status(); !kept) return kept.error();

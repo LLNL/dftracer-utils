@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/when_all.h>
+#include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -32,12 +33,14 @@
 #include <dftracer/utils/trace/internal/parse_walks.h>
 #include <dftracer/utils/trace/views/event_source.h>
 #include <dftracer/utils/trace/views/fold.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view_aggregate.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -954,24 +957,26 @@ void insert_leaf(JsonNode& root, dstd::StringView rel, dstd::String text) {
     n->leaf = std::move(text);
 }
 
-// Members keyed 0..n-1 form an array, anything else an object. The keys are
-// distinct canonical indexes, so each item slot is set once.
-void put_node(dstd::String& out, const JsonNode& n) {
+// Members keyed 0..n-1 form an array unless `is_object`, anything else an
+// object. The keys are distinct canonical indexes, so each item slot is set
+// once.
+void put_node(dstd::String& out, const JsonNode& n, bool is_object = false) {
     if (n.is_leaf) {
         out += n.leaf;
         return;
     }
     dstd::Vector<const JsonNode*> items(n.kids.size(), nullptr);
-    bool array = true;
+    bool is_array = !is_object;
     for (const auto& [k, kid] : n.kids) {
         std::size_t at = 0;
-        if (!json::detail::read_digit_key(k, at) || at >= items.size()) {
-            array = false;
+        if (!is_array || !json::detail::read_digit_key(k, at) ||
+            at >= items.size()) {
+            is_array = false;
             break;
         }
         items[at] = &kid;
     }
-    if (array) {
+    if (is_array) {
         out += '[';
         dstd::fmt_append_join<",">(
             out, items,
@@ -1049,34 +1054,33 @@ bool is_json_text(FoldEvent::Special s) {
 dstd::Optional<dstd::String> container_text(
     const FoldEvent& ev, const dftracer::utils::dstd::StringIntern& intern,
     dstd::StringView path) {
-    const dstd::StringView bare = common::strip_args_prefix(path);
-    const std::array<dstd::StringView, 2> prefixes{path, bare};
-    const std::size_t tries = bare != path && !ev.by_path ? 2 : 1;
-    for (std::size_t t = 0; t < tries; ++t) {
-        const dstd::StringView prefix = prefixes[t];
-        auto rel = [&](std::uint32_t id) -> dstd::Optional<dstd::StringView> {
-            const dstd::StringView name = intern.resolve(id);
-            if (name.size() <= prefix.size() || !name.starts_with(prefix) ||
-                name[prefix.size()] != '.')
-                return dstd::nullopt;
-            return name.substr(prefix.size() + 1);
-        };
+    using Side = FoldEvent::Side;
+    const PodSource src(ev, intern);
+    const dstd::StringView prefix = src.below_args(path);
+    auto rel = [&](std::uint32_t id) -> dstd::Optional<dstd::StringView> {
+        const dstd::StringView name = intern.resolve(id);
+        if (name.size() <= prefix.size() || !name.starts_with(prefix) ||
+            name[prefix.size()] != '.')
+            return dstd::nullopt;
+        return name.substr(prefix.size() + 1);
+    };
+    for (const Side side : src.sides(path)) {
         JsonNode root;
-        for (const auto& [id, v] : ev.args)
+        for (const auto& [id, v] : values_of(ev, side))
             if (const auto r = rel(id))
                 insert_leaf(root, *r, arg_json(v, intern));
         for (const auto& s : ev.specials)
-            if (!s.top)
+            // Of a capture, a list or object is there item by item.
+            if (s.side == side && !(side != Side::Args && is_json_text(s.kind)))
                 if (const auto r = rel(s.key))
                     insert_leaf(root, *r,
                                 dstd::String(is_json_text(s.kind)
                                                  ? json_text(ev, intern, s.key)
                                                  : special_json(s.kind)));
-        if (!root.kids.empty()) {
-            dstd::String text;
-            put_node(text, root);
-            return text;
-        }
+        if (root.kids.empty()) continue;
+        dstd::String text;
+        put_node(text, root, src.is_object(path, side));
+        return text;
     }
     return dstd::nullopt;
 }
@@ -1226,7 +1230,7 @@ void extract_fold_event_into(FoldEvent& ev, simdjson::dom::element root,
                           leaves, nullptr, hints);
     if (extra_fields)
         for (const auto& name : *extra_fields)
-            capture_extra_field(ev, root, intern, name);
+            capture_extra_field(ev, root, intern, name, needs_args);
     if (capture_schema)
         capture_schema_leaves(ev, root, intern, leaves != nullptr, leaves);
 }
@@ -1459,8 +1463,7 @@ bool read_leaf(OnDemandValue& v, OnDemandType type, dstd::StringArena& arena,
 template <class Intern>
 void append_leaf_arg(ArenaVec<FoldEvent::Arg>& into,
                      ArenaVec<FoldEvent::SpecialValue>& specials,
-                     std::uint32_t key_id, const Leaf& leaf, Intern& intern,
-                     bool top = false) {
+                     std::uint32_t key_id, const Leaf& leaf, Intern& intern) {
     switch (leaf.kind) {
         case Leaf::Kind::String:
         case Leaf::Kind::Big:
@@ -1476,10 +1479,11 @@ void append_leaf_arg(ArenaVec<FoldEvent::Arg>& into,
             into.emplace_back(key_id, leaf.d);
             break;
         case Leaf::Kind::Bool:
-            append_bool_arg(into, specials, key_id, leaf.i != 0, top);
+            append_bool_arg(into, specials, key_id, leaf.i != 0,
+                            FoldEvent::Side::Args);
             break;
         case Leaf::Kind::Null:
-            specials.push_back({key_id, FoldEvent::Special::NullValue, top});
+            specials.push_back({key_id, FoldEvent::Special::NullValue});
             break;
     }
 }
@@ -1788,6 +1792,7 @@ class OnDemandReader {
         FoldScalars s;
         bool has_ph = false;
         std::uint32_t fixed = 0;
+        int members = 0;
         std::size_t top_pos = 0;
         NameBits top_bits;
         if (schema_) {
@@ -1804,6 +1809,7 @@ class OnDemandReader {
             const auto key = json::detail::read_key(field, arena_);
             if (!key) return false;
             OnDemandValue v = field.value();
+            ++members;
             bool leaf = schema_;
             bool counted = schema_;
             bool in_args = false;
@@ -1820,6 +1826,8 @@ class OnDemandReader {
                             return false;
                         leaf = counted = false;
                     } else if (is_key(*key, "id")) {
+                        if (!has_id_) --members;
+                        has_id_ = true;
                         leaf = counted = false;
                     }
                     break;
@@ -1860,11 +1868,17 @@ class OnDemandReader {
                         OnDemandType type;
                         if (v.type().get(type)) return false;
                         in_args = true;
-                        if (type != OnDemandType::object) break;
+                        if (type != OnDemandType::object) {
+                            has_decoded_args_ = false;
+                            break;
+                        }
                         trace::internal::parse_walks::args_walk();
                         if (has_ph) intern_head(s);
-                        if (schema_)
+                        if (schema_) {
+                            // Ends the leaves of the member before it.
+                            open_member(*key, top_bits);
                             args_deferred_at_ = scratch_->deferred.size();
+                        }
                         if (!read_args(v)) return false;
                         leaf = false;
                     }
@@ -1884,6 +1898,7 @@ class OnDemandReader {
         }
         set_fold_scalars(ev_, s, ids_, head_);
         has_event_ = true;
+        has_other_top_ = members > std::popcount(fixed);
         if (schema_) emit_deferred();
         return true;
     }
@@ -1896,6 +1911,9 @@ class OnDemandReader {
         json::Value& event, dstd::Span<const dstd::String> names) {
         for (std::size_t from = 0; from < names.size(); from += BATCH) {
             const std::size_t count = std::min(BATCH, names.size() - from);
+            if (std::none_of(names.data() + from, names.data() + from + count,
+                             [&](const auto& name) { return can_add(name); }))
+                continue;
             if (!capture_batch(event, names.data() + from, count, from))
                 return false;
         }
@@ -1904,6 +1922,19 @@ class OnDemandReader {
 
    private:
     enum class Step : std::uint8_t { Found, Missing, Error };
+
+    // Whether a capture of `name` can add to what run() read: decoded args
+    // hold every arg but the hashes, so only a root member can.
+    bool can_add(dstd::StringView name) const {
+        if (!has_decoded_args_ || is_left_out_of_args(name)) return true;
+        if (common::has_args_prefix(name)) return false;
+        const dstd::StringView first = name.substr(0, name.find_first_of(".["));
+        if (has_other_top_ || first.empty() ||
+            name.find('\\') != dstd::StringView::npos)
+            return true;
+        if (first == "id") return has_id_;
+        return first == "args" || (is_schema_field(first) && first != "type");
+    }
 
     bool open(json::Value& event, OnDemandValue& root) {
         json::detail::ValueWalk walk;
@@ -1969,24 +2000,25 @@ class OnDemandReader {
 
     static constexpr std::size_t BATCH = 32;
 
-    // A run of entries a capture added to the scratch event's lists.
+    // A run of entries a capture added to the scratch event's args, and the
+    // side they go to.
     struct Chunk {
         std::uint32_t args0 = 0, args1 = 0;
-        std::uint32_t top0 = 0, top1 = 0;
         std::uint32_t specials0 = 0, specials1 = 0;
         bool valid = false;
+        FoldEvent::Side side = FoldEvent::Side::Root;
     };
 
     struct Slot {
+        // Null for a name that can add nothing.
         const dstd::String* name = nullptr;
         dstd::CStringView path;
         std::size_t seg_size = 0;
         dstd::CStringView path_after_segment() const {
             return dstd::CStringView::unchecked(path.view().substr(seg_size));
         }
-        bool schema_field = false;
         // The args fallback applies to the name.
-        bool eligible = false;
+        bool is_eligible = false;
         // Resolved by the merged walks; else alone.
         bool merged = false;
         bool root_done = false;
@@ -1995,7 +2027,6 @@ class OnDemandReader {
         bool root_flat = false;
         bool args_flat = false;
         bool in_args = false;
-        bool whole_at_root = false;
         Chunk root;
         Chunk args;
         Chunk whole;
@@ -2006,61 +2037,45 @@ class OnDemandReader {
         return scratch;
     }
 
-    // The capture of `found` under `name`, appended to the sink.
-    bool emit_found(OnDemandValue& found, dstd::StringView name,
-                    bool schema_field) {
-        // Events hold flattened keys, so the capture is stored under the key
-        // `name` spells, as capture_extra_field does.
-        name = common::flat_key_view(name, emit_scratch());
-        const std::uint32_t key_id = ids_.get_or_insert(name);
-        auto& into = schema_field ? out_->top_fields : out_->args;
+    // The capture of `found` under `key`, appended to the args of the sink.
+    bool emit_found(OnDemandValue& found, dstd::StringView key) {
+        const std::uint32_t key_id = ids_.get_or_insert(key);
         OnDemandType type;
         if (found.type().get(type) || type == OnDemandType::unknown)
             return false;
-        const bool container =
-            type == OnDemandType::object || type == OnDemandType::array;
-        if (container && !schema_field) {
-            path_.assign(name);
-            return flatten<Walk::Plain>(found, type);
-        }
-        if (container) {
-            bool empty;
-            if (type == OnDemandType::object) {
-                simdjson::ondemand::object object;
-                if (found.get_object().get(object) ||
-                    object.is_empty().get(empty))
-                    return false;
-            } else {
-                simdjson::ondemand::array array;
-                if (found.get_array().get(array) || array.is_empty().get(empty))
-                    return false;
-            }
-            if (empty)
-                out_->specials.push_back({key_id,
-                                          type == OnDemandType::array
-                                              ? FoldEvent::Special::EmptyArray
-                                              : FoldEvent::Special::EmptyObject,
-                                          true});
+        if (type == OnDemandType::object || type == OnDemandType::array) {
+            const std::size_t from = out_->specials.size();
+            path_.assign(key);
+            if (!flatten<Walk::Plain>(found, type)) return false;
+            // An empty container has its special already.
+            if (out_->specials.size() != from + 1 ||
+                out_->specials[from].key != key_id)
+                out_->specials.push_back(
+                    {key_id, type == OnDemandType::array
+                                 ? FoldEvent::Special::JsonArray
+                                 : FoldEvent::Special::JsonObject});
             return true;
         }
         Leaf leaf;
         if (!read_leaf(found, type, arena_, leaf)) return false;
-        append_leaf_arg(into, out_->specials, key_id, leaf, ids_, schema_field);
+        append_leaf_arg(out_->args, out_->specials, key_id, leaf, ids_);
         return true;
     }
 
-    // emit_found into the scratch event, remembering where.
-    bool emit_chunk(OnDemandValue& found, Slot& slot, Chunk& chunk) {
+    // emit_found into the scratch event, remembering where. `at_root` says
+    // whether the event root holds `found`.
+    bool emit_chunk(OnDemandValue& found, Slot& slot, Chunk& chunk,
+                    bool at_root) {
         FoldEvent& scratch = capture_scratch();
         chunk.args0 = static_cast<std::uint32_t>(scratch.args.size());
-        chunk.top0 = static_cast<std::uint32_t>(scratch.top_fields.size());
         chunk.specials0 = static_cast<std::uint32_t>(scratch.specials.size());
         FoldEvent* const saved = out_;
         out_ = &scratch;
-        const bool ok = emit_found(found, *slot.name, slot.schema_field);
+        chunk.side = capture_side(*slot.name, at_root);
+        const bool ok = emit_found(
+            found, capture_key(*slot.name, chunk.side, emit_scratch()));
         out_ = saved;
         chunk.args1 = static_cast<std::uint32_t>(scratch.args.size());
-        chunk.top1 = static_cast<std::uint32_t>(scratch.top_fields.size());
         chunk.specials1 = static_cast<std::uint32_t>(scratch.specials.size());
         chunk.valid = true;
         return ok;
@@ -2070,7 +2085,7 @@ class OnDemandReader {
     // resolved alone, on the line read from its start. `at_root` says whether
     // the event root holds it.
     Step locate(json::Value& event, dstd::CStringView name, std::size_t id,
-                bool schema_field, OnDemandValue& found, bool& at_root) {
+                bool is_eligible, OnDemandValue& found, bool& at_root) {
         OnDemandValue root;
         if (!open(event, root)) return Step::Error;
         simdjson::ondemand::object root_object;
@@ -2078,8 +2093,7 @@ class OnDemandReader {
         Step step =
             resolve(root, name.c_str(), id, found, &root_object, &opened);
         at_root = step == Step::Found;
-        if (step == Step::Missing && !schema_field &&
-            !dftracer::utils::common::has_args_prefix(name)) {
+        if (step == Step::Missing && is_eligible) {
             OnDemandValue args;
             if (opened) {
                 if (root_object.reset().error()) return Step::Error;
@@ -2143,7 +2157,8 @@ class OnDemandReader {
                                   first_id_ + i, found, nullptr, nullptr, true);
         // A longer dotted member may hold it.
         if (step == Step::Missing) slot.merged = false;
-        if (step == Step::Found && !emit_chunk(found, slot, chunk))
+        if (step == Step::Found &&
+            !emit_chunk(found, slot, chunk, &chunk == &slot.root))
             return Step::Error;
         return step;
     }
@@ -2157,7 +2172,7 @@ class OnDemandReader {
         std::size_t open = 0;
         for (std::size_t i = 0; i < n; ++i) {
             Slot& slot = slots[i];
-            if (!slot.merged || !slot.eligible ||
+            if (!slot.merged || !slot.is_eligible ||
                 (slot.root_done && slot.root_found))
                 continue;
             if (type != OnDemandType::object) {
@@ -2197,7 +2212,8 @@ class OnDemandReader {
             const Slot& slot = slots[i];
             if (!slot.merged) continue;
             if (!slot.root_done) return false;
-            if (!slot.root_found && slot.eligible && !args_seen) return false;
+            if (!slot.root_found && slot.is_eligible && !args_seen)
+                return false;
         }
         return true;
     }
@@ -2209,18 +2225,18 @@ class OnDemandReader {
         Slot slots[BATCH];
         FoldEvent& scratch = capture_scratch();
         scratch.args.clear();
-        scratch.top_fields.clear();
         scratch.specials.clear();
-        bool any_eligible = false;
+        bool has_eligible = false;
         for (std::size_t i = 0; i < n; ++i) {
+            if (!can_add(names[i])) continue;
             Slot& slot = slots[i];
             slot.name = &names[i];
             slot.path = names[i];
-            slot.schema_field =
-                !is_nested_path(names[i]) && is_schema_field(names[i]);
-            slot.eligible = !slot.schema_field &&
-                            !dftracer::utils::common::has_args_prefix(names[i]);
-            any_eligible = any_eligible || slot.eligible;
+            slot.is_eligible =
+                (is_nested_path(names[i]) || !is_schema_field(names[i])) &&
+                !common::has_args_prefix(names[i]) &&
+                (!has_decoded_args_ || is_left_out_of_args(names[i]));
+            has_eligible = has_eligible || slot.is_eligible;
             const char* p = slot.path.c_str();
             while (*p && *p != '.' && *p != '[') ++p;
             slot.seg_size = static_cast<std::size_t>(p - slot.path.c_str());
@@ -2236,13 +2252,14 @@ class OnDemandReader {
             // The args member is read by the args walk, and one value is read
             // once; a name with the same first segment as an earlier one
             // cannot share it either.
-            bool taken = any_eligible && slot.seg_size == 4 &&
-                         std::memcmp(slot.path.c_str(), "args", 4) == 0;
-            for (std::size_t j = 0; j < i && !taken; ++j)
-                taken = slots[j].merged && slots[j].seg_size == slot.seg_size &&
-                        std::memcmp(slots[j].path.c_str(), slot.path.c_str(),
-                                    slot.seg_size) == 0;
-            slot.merged = !taken;
+            bool is_taken = has_eligible && slot.seg_size == 4 &&
+                            std::memcmp(slot.path.c_str(), "args", 4) == 0;
+            for (std::size_t j = 0; j < i && !is_taken; ++j)
+                is_taken = slots[j].merged &&
+                           slots[j].seg_size == slot.seg_size &&
+                           std::memcmp(slots[j].path.c_str(), slot.path.c_str(),
+                                       slot.seg_size) == 0;
+            slot.merged = !is_taken;
             merged += slot.merged ? 1 : 0;
         }
         if (merged > 0) {
@@ -2268,7 +2285,7 @@ class OnDemandReader {
                         slot.root_flat = true;
                     }
                 }
-                if (!args_seen && any_eligible && key.size() == 4 &&
+                if (!args_seen && has_eligible && key.size() == 4 &&
                     std::memcmp(key.data(), "args", 4) == 0) {
                     args_seen = true;
                     if (!walk_args(child, slots, n)) return false;
@@ -2283,13 +2300,14 @@ class OnDemandReader {
                 ((!slot.root_done && slot.root_flat) ||
                  (!slot.root_found && slot.args_flat && !slot.args_done)))
                 slot.merged = false;
-            if (slot.merged) continue;
+            if (slot.merged || !slot.name) continue;
             OnDemandValue found;
-            const Step step =
-                locate(event, *slot.name, first_id_ + i, slot.schema_field,
-                       found, slot.whole_at_root);
+            bool at_root = false;
+            const Step step = locate(event, *slot.name, first_id_ + i,
+                                     slot.is_eligible, found, at_root);
             if (step == Step::Error) return false;
-            if (step == Step::Found && !emit_chunk(found, slot, slot.whole))
+            if (step == Step::Found &&
+                !emit_chunk(found, slot, slot.whole, at_root))
                 return false;
         }
         for (std::size_t i = 0; i < n; ++i) {
@@ -2297,20 +2315,20 @@ class OnDemandReader {
             const Chunk& chunk = !slot.merged      ? slot.whole
                                  : slot.root_found ? slot.root
                                                    : slot.args;
-            if (!chunk.valid) continue;
-            if (!take_capture_key(
-                    ev_,
-                    ids_.get_or_insert(
-                        common::flat_key_view(*slot.name, cand_scratch())),
-                    slot.schema_field, *slot.name,
-                    slot.merged ? slot.root_found : slot.whole_at_root))
-                continue;
+            if (!slot.name || !chunk.valid) continue;
+            const std::uint32_t key_id = ids_.get_or_insert(
+                capture_key(*slot.name, chunk.side, cand_scratch()));
+            if (holds_flat_key(ev_, key_id, chunk.side)) continue;
+            const HeldKeys held(ev_, chunk.side);
+            auto& into = values_of(ev_, chunk.side);
             for (std::uint32_t k = chunk.args0; k < chunk.args1; ++k)
-                ev_.args.push_back(scratch.args[k]);
-            for (std::uint32_t k = chunk.top0; k < chunk.top1; ++k)
-                ev_.top_fields.push_back(scratch.top_fields[k]);
-            for (std::uint32_t k = chunk.specials0; k < chunk.specials1; ++k)
+                if (!held.contains(scratch.args[k].first))
+                    into.push_back(scratch.args[k]);
+            for (std::uint32_t k = chunk.specials0; k < chunk.specials1; ++k) {
+                if (held.contains(scratch.specials[k].key)) continue;
                 ev_.specials.push_back(scratch.specials[k]);
+                ev_.specials.back().side = chunk.side;
+            }
         }
         return true;
     }
@@ -2830,11 +2848,10 @@ class OnDemandReader {
         if (!any) {
             const std::uint32_t id = plain_.get_or_insert(path_);
             if (!admit<W>(id)) return true;
-            out_->specials.push_back({id,
-                                      type == OnDemandType::object
-                                          ? FoldEvent::Special::EmptyObject
-                                          : FoldEvent::Special::EmptyArray,
-                                      false});
+            out_->specials.push_back(
+                {id, type == OnDemandType::object
+                         ? FoldEvent::Special::EmptyObject
+                         : FoldEvent::Special::EmptyArray});
             note_leaf(id, path_, empty_tag(type == OnDemandType::array));
         }
         return true;
@@ -2968,7 +2985,8 @@ class OnDemandReader {
                 bool b;
                 if (v.get_bool().get(b)) return false;
                 tag = static_cast<std::uint8_t>(PathType::Bool);
-                append_bool_arg(out_->args, out_->specials, key_id, b, false);
+                append_bool_arg(out_->args, out_->specials, key_id, b,
+                                FoldEvent::Side::Args);
                 return true;
             }
             case OnDemandType::null: {
@@ -2976,7 +2994,7 @@ class OnDemandReader {
                 if (v.is_null().get(is_null) || !is_null) return false;
                 tag = static_cast<std::uint8_t>(PathType::NullValue);
                 out_->specials.push_back(
-                    {key_id, FoldEvent::Special::NullValue, false});
+                    {key_id, FoldEvent::Special::NullValue});
                 return true;
             }
             default:
@@ -2991,7 +3009,12 @@ class OnDemandReader {
     Ids ids_;
     Ids plain_;
     bool needs_args_;
+    // Whether the event holds its args, if any, decoded.
+    bool has_decoded_args_ = needs_args_;
     bool has_event_ = false;
+    // What the event root holds beside the fixed fields.
+    bool has_id_ = false;
+    bool has_other_top_ = false;
     const char* end_;
     dstd::StringArena& arena_;
     dstd::String path_;
@@ -4814,31 +4837,47 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
 }
 
 dstd::Vector<dstd::String> extra_capture_fields(const ViewPlan& plan) {
-    // Args come from needs_args, nested ones flattened; only top-level fields
-    // the POD does not carry (anything but the six scalars) and nested paths
-    // need capture, since a fold may not set needs_args.
-    auto is_pod_scalar = [](dstd::StringView f) {
-        return f == "name" || f == "cat" || f == "pid" || f == "tid" ||
-               f == "ts" || f == "dur";
-    };
-    dstd::Vector<dstd::String> out;
-    auto add = [&](dstd::StringView f) {
-        if (f.empty()) return;
-        for (const auto& e : out)
-            if (e == f) return;
-        out.emplace_back(f);
-    };
+    dstd::Vector<dstd::String> reads;
     for (const auto& gk : plan.group_by)
-        if (gk.kind == GroupKey::Kind::Field && !is_pod_scalar(gk.arg))
-            add(gk.arg);
+        if (gk.kind == GroupKey::Kind::Field) reads.push_back(gk.arg);
     for (const auto& c : plan.computed)
-        for (const auto& in : c.inputs)
-            if (is_nested_path(in)) add(in);
+        reads.insert(reads.end(), c.inputs.begin(), c.inputs.end());
+    // An aggregate reads these from other fields.
+    const auto add = [&](dstd::StringView f) {
+        if (f != "size" && f != "te") reads.emplace_back(f);
+    };
     for (const auto& spec : plan.agg) {
-        if (is_nested_path(spec.field)) add(spec.field);
-        if (spec.op == AggOp::ArgMax && is_nested_path(spec.by)) add(spec.by);
+        add(spec.field);
+        if (spec.op == AggOp::ArgMax) add(spec.by);
     }
-    return out;
+    return row_fold_extra_captures(reads);
+}
+
+void drop_decoded_args(dstd::Vector<dstd::String>& names) {
+    std::erase_if(names, [](dstd::StringView f) {
+        const dstd::StringView bare = common::strip_args_prefix(f);
+        if (bare == f || is_left_out_of_args(f)) return false;
+        const std::size_t end = bare.find_first_not_of("0123456789");
+        const bool is_list_step =
+            end != 0 && (end == dstd::StringView::npos || bare[end] == '.' ||
+                         bare[end] == '[');
+        return !is_list_step;
+    });
+}
+
+void order_captures(dstd::Vector<dstd::String>& names) {
+    dstd::stable_sort(names.begin(), names.end(),
+                      [](dstd::StringView a, dstd::StringView b) {
+                          return common::strip_args_prefix(a).size() >
+                                 common::strip_args_prefix(b).size();
+                      });
+}
+
+void add_query_reads(const dstd::Optional<duql::Query>& query,
+                     dstd::Vector<dstd::String>& out) {
+    if (!query) return;
+    for (dstd::StringView f : query->fields()) out.emplace_back(f);
+    out.insert(out.end(), query->any_paths().begin(), query->any_paths().end());
 }
 
 namespace {
@@ -5111,6 +5150,8 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
                 }
             if (!seen) extra_fields.push_back(c);
         }
+    if (any_needs_args && !vdef.by_path) drop_decoded_args(extra_fields);
+    order_captures(extra_fields);
 
     // Coarse fan-out: one worker coroutine per runtime slot draining the shared
     // unit queue, so under the elastic runtime live threads grow toward the

@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/duql/errc.h>
+#include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/canonical.h>
@@ -280,9 +281,11 @@ inline bool query_reads_any(const duql::Query& query, dstd::StringView key) {
 }
 
 // Stores the scalar elements of the array `val` under `<key>.<k>`, the keys
-// the evaluator reads for any(key). False when the array has a syntax error.
+// the evaluator reads for any(key), and under `also` when given. False when the
+// array has a syntax error.
 inline bool store_positions(duql::ValueMap& fields, dstd::StringView key,
-                            simdjson::ondemand::value val) {
+                            simdjson::ondemand::value val,
+                            dstd::StringView also = {}) {
     auto arr = val.get_array();
     if (arr.error()) return false;
     std::size_t k = 0;
@@ -298,6 +301,8 @@ inline bool store_positions(duql::ValueMap& fields, dstd::StringView key,
             case simdjson::ondemand::json_type::boolean: {
                 dstd::Optional<duql::Cell> cell;
                 if (!ondemand_to_cell(v, cell)) return false;
+                if (cell && !also.empty())
+                    fields[dstd::fmt<"{}.{}">(also, pos)] = *cell;
                 if (cell)
                     fields[dstd::fmt<"{}.{}">(key, pos)] = std::move(*cell);
                 break;
@@ -309,9 +314,24 @@ inline bool store_positions(duql::ValueMap& fields, dstd::StringView key,
     return true;
 }
 
+// Notes that the root holds `raw_key`, so no arg of that name stands in for
+// it, whichever comes first in the line. A field that no value replaces reads
+// as an object, which no comparison holds for.
+inline void hide_arg(duql::ValueMap& fields, const duql::Query& query,
+                     dstd::StringView raw_key) {
+    dstd::String scratch;
+    const dstd::StringView key = common::column_name_view(raw_key, scratch);
+    if (!query.references(key)) return;
+    if (query_reads_any(query, key))
+        std::erase_if(fields, [&](const auto& held) {
+            return duql::is_position_of(held.first, key);
+        });
+    fields[dstd::String(key)] = duql::Cell::json("{}", false);
+}
+
 // Stores field `key` of a record for the query: an array read as any(key)
 // by its positions, any other referenced field as one value (a null as a
-// null cell, so an args value of the same name cannot stand in for it).
+// null cell).
 // False when reading the field hits a syntax error: the caller drops the line.
 inline bool store_referenced(duql::ValueMap& fields, const duql::Query& query,
                              dstd::StringView raw_key,
@@ -319,6 +339,7 @@ inline bool store_referenced(duql::ValueMap& fields, const duql::Query& query,
                              simdjson::ondemand::json_type type) {
     dstd::String scratch;
     const dstd::StringView key = common::column_name_view(raw_key, scratch);
+    hide_arg(fields, query, raw_key);
     if (type == simdjson::ondemand::json_type::array &&
         query_reads_any(query, key)) {
         return store_positions(fields, key, val);
@@ -341,10 +362,10 @@ inline bool query_references_dotted(const duql::Query& query) {
 }
 
 // Store a nested field into the ValueMap under whichever form(s) the query
-// references: the bare child key (`ret`, the canonical form) and/or the dotted
-// path (`args.ret`). `check_dotted` should be query_references_dotted(query),
-// hoisted out of the per-event loop. Consumes `val` exactly once. False when
-// reading the value hits a syntax error.
+// references: the bare child key of an arg (`ret`, the canonical form) and/or
+// the dotted path (`args.ret`). `check_dotted` should be
+// query_references_dotted(query), hoisted out of the per-event loop. Consumes
+// `val` exactly once. False when reading the value hits a syntax error.
 inline bool store_referenced_nested(duql::ValueMap& fields,
                                     const duql::Query& query, bool check_dotted,
                                     dstd::StringView parent,
@@ -352,7 +373,9 @@ inline bool store_referenced_nested(duql::ValueMap& fields,
                                     simdjson::ondemand::value val) {
     dstd::String scratch;
     const dstd::StringView child = common::column_name_view(raw_child, scratch);
-    const bool want_bare = query.references(child);
+    // A root value of the same name wins, as the evaluator resolves it.
+    const bool want_bare =
+        parent == "args" && query.references(child) && !fields.contains(child);
     dstd::String dotted;
     bool want_dotted = false;
     if (check_dotted) {
@@ -365,18 +388,16 @@ inline bool store_referenced_nested(duql::ValueMap& fields,
     const auto type = val.type();
     if (type.error()) return false;
     if (type.value_unsafe() == simdjson::ondemand::json_type::array) {
-        // The evaluator also tries the bare key, so the positions of an args
-        // array are stored once, under whichever form the query names.
+        const dstd::StringView bare = want_bare ? child : dstd::StringView{};
         if (query_reads_any(query, dotted))
-            return store_positions(fields, dotted, val);
-        if (query_reads_any(query, child))
+            return store_positions(fields, dotted, val, bare);
+        if (want_bare && query_reads_any(query, child))
             return store_positions(fields, child, val);
         return true;
     }
     dstd::Optional<duql::Cell> cell;
     if (!ondemand_to_cell(val, cell)) return false;
     if (!cell) return true;
-    // A top-level field of the same name wins, as the evaluator resolves it.
     if (want_bare) fields.try_emplace(dstd::String(child), *cell);
     if (want_dotted) fields[std::move(dotted)] = std::move(*cell);
     return true;

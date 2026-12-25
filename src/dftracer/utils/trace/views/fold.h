@@ -191,10 +191,24 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
     const CoverageSet* covered = nullptr, std::uint64_t limit = 0,
     DynamicPrune* dyn_prune = nullptr, coro::AsyncSemaphore* gate = nullptr);
 
-/// Fields the scanner must capture into each event's args for this plan: the
-/// non-scalar Field group keys and nested agg fields the POD does not natively
-/// carry (type/ph, a.b, a[0]). Empty for a plain plan.
+/// Fields the scanner must capture into each event for this plan: the Field
+/// group keys, computed inputs and aggregate fields that the POD does not
+/// natively carry (b, type/ph, a.b, a[0]). Empty for a plain plan.
 dstd::Vector<dstd::String> extra_capture_fields(const ViewPlan& plan);
+
+/// Drops the captures named under `args.`, which decoded args already hold.
+/// Keeps those that is_left_out_of_args names and `args.0`: args that are a
+/// list are not decoded.
+void drop_decoded_args(dstd::Vector<dstd::String>& names);
+
+/// Order `names` so that a field is captured before an object that holds it.
+/// The first value under a key is the one read, and an object can hold a second
+/// value for the path of the field (`{"b.c": 1, "b": {"c": 2}}`).
+void order_captures(dstd::Vector<dstd::String>& names);
+
+/// Appends the fields pod_matches reads for `query`, if any.
+void add_query_reads(const dstd::Optional<duql::Query>& query,
+                     dstd::Vector<dstd::String>& out);
 
 }  // namespace dftracer::utils::trace::views::detail
 

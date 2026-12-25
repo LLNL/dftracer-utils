@@ -26,7 +26,7 @@ bool held_whole(const dftracer::utils::dstd::StringIntern& intern,
                 const trace::views::detail::FoldEvent& e, std::uint32_t key) {
     using Special = trace::views::detail::FoldEvent::Special;
     for (const auto& s : e.specials) {
-        if (s.top ||
+        if (s.side != trace::views::detail::FoldEvent::Side::Args ||
             (s.kind != Special::JsonObject && s.kind != Special::JsonArray))
             continue;
         const dstd::StringView whole = intern.resolve(s.key);
@@ -55,19 +55,12 @@ std::uint64_t next_event_stamp() {
 }  // namespace
 
 JsonFeeder::JsonFeeder(dftracer::utils::dstd::StringIntern& intern,
-                       const BloomCore::ChunkIndexerConfig& config,
-                       bool captures_nested)
+                       const BloomCore::ChunkIndexerConfig& config)
     : intern_(&intern), config_(&config) {
     extra_keys_.reserve(config.extra_dimensions.size());
-    // A nested dimension is captured under its flattened args key.
     for (const dstd::String& dim : config.extra_dimensions)
-        extra_keys_.push_back(intern_->get_or_insert(
-            captures_nested && build::is_nested_dimension(dim)
-                ? dstd::fmt<"args.{}">(dim)
-                : dim));
+        extra_keys_.push_back(intern_->get_or_insert(dim));
     auto_skip_.insert(extra_keys_.begin(), extra_keys_.end());
-    for (const dstd::String& dim : config.extra_dimensions)
-        auto_skip_.insert(intern_->get_or_insert(dim));
     auto_skip_.insert(intern_->get_or_insert("cmd_hash"));
     auto_skip_.insert(intern_->get_or_insert("exec_hash"));
     // An args key named like a fixed dimension would be written under the
@@ -189,20 +182,22 @@ void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
         // every value under it widens the stats; the event counts once.
         for (std::size_t x = 0; x < extra_keys_.size(); ++x) {
             bool seen = false;
-            for (const auto& [k, v] : e.args) {
-                if (k != extra_keys_[x]) continue;
-                if (seen) --chunk.extra_dim_stats[x].present;
-                seen = true;
-                if (const auto* i = std::get_if<std::int64_t>(&v))
-                    BV::observe_extra(chunk, x, *i);
-                else if (const auto* u = std::get_if<std::uint64_t>(&v))
-                    BV::observe_extra(chunk, x, *u);
-                else if (const auto* d = std::get_if<double>(&v))
-                    BV::observe_extra(chunk, x, *d);
-                else
-                    BV::observe_extra(
-                        chunk, x, intern_->resolve(std::get<std::uint32_t>(v)));
-            }
+            for (const auto* held : {&e.args, &e.arg_captures})
+                for (const auto& [k, v] : *held) {
+                    if (k != extra_keys_[x]) continue;
+                    if (seen) --chunk.extra_dim_stats[x].present;
+                    seen = true;
+                    if (const auto* i = std::get_if<std::int64_t>(&v))
+                        BV::observe_extra(chunk, x, *i);
+                    else if (const auto* u = std::get_if<std::uint64_t>(&v))
+                        BV::observe_extra(chunk, x, *u);
+                    else if (const auto* d = std::get_if<double>(&v))
+                        BV::observe_extra(chunk, x, *d);
+                    else
+                        BV::observe_extra(
+                            chunk, x,
+                            intern_->resolve(std::get<std::uint32_t>(v)));
+                }
             if (!e.specials.empty() &&
                 held_whole(*intern_, e, extra_keys_[x])) {
                 auto& ds = chunk.extra_dim_stats[x];

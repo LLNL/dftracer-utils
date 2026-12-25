@@ -312,11 +312,10 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
             needs_args_ |= f->needs_args();
             capture_schema_ |= f->wants_schema();
             skip_never_indexed_ &= !f->reads_never_indexed();
-            for (dstd::String& name : f->extra_captures())
-                if (std::find(extra_fields_.begin(), extra_fields_.end(),
-                              name) == extra_fields_.end())
-                    extra_fields_.push_back(std::move(name));
+            add_captures(*f);
         }
+        if (needs_args_) trace::views::detail::drop_decoded_args(extra_fields_);
+        trace::views::detail::order_captures(extra_fields_);
     }
 
     /// Decode records as `schema` says: by path with its declared fields, or
@@ -682,6 +681,12 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
     IndexFoldDriver& operator=(const IndexFoldDriver&) = delete;
 
    private:
+    void add_captures(const trace::views::detail::Fold& fold) {
+        for (dstd::String& name : fold.extra_captures())
+            if (std::find(extra_fields_.begin(), extra_fields_.end(), name) ==
+                extra_fields_.end())
+                extra_fields_.push_back(std::move(name));
+    }
     // The tier write reads the auto values after the last table goes, so the
     // bloom fold copies them once, when the file ends.
     void keep_values() {
@@ -1000,7 +1005,8 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
                     if (cfg.keep_lines) c.lines.push_back(line);
                     for (const auto& name : cfg.extra_fields)
                         trace::views::detail::capture_extra_field(
-                            c.batch->events_mut().back(), root, intern, name);
+                            c.batch->events_mut().back(), root, intern, name,
+                            cfg.needs_args);
                 },
                 [&](dstd::StringView line, std::size_t capacity) {
                     auto parsed = parse_refused(local, line, capacity);

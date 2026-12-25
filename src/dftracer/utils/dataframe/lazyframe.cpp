@@ -10308,6 +10308,10 @@ LazyFrame reads_within(LazyFrame inner, std::uint64_t budget) {
         std::move(inner), budget == memory::NO_SPILL_BUDGET ? 0 : budget);
 }
 
+LazyFrame unique_except(const LazyFrame& lf, dstd::Vector<dstd::String> skip) {
+    return PlanAccess::with_op(lf, LazyOp{UniqueOp{{}, std::move(skip)}});
+}
+
 const dstd::SharedPtr<const Source>& plan_source(const LazyFrame& lf) {
     return PlanAccess::source_ptr(lf);
 }
