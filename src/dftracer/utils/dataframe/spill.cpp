@@ -213,13 +213,16 @@ namespace {
 // Cursor replaying a Spool: in-memory morsels first, then the spilled run.
 class SpoolReader : public Cursor {
    public:
-    SpoolReader(const dstd::Vector<Morsel>* mem, dstd::UniquePtr<Reader> disk)
-        : mem_(mem), disk_(std::move(disk)) {}
+    SpoolReader(const dstd::Vector<Morsel>* mem, dstd::SharedPtr<Reader> disk,
+                const dstd::Vector<std::uint64_t>* offsets)
+        : mem_(mem), disk_(std::move(disk)), offsets_(offsets) {}
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         MorselResult mem;
         if (try_next(max_rows, mem)) co_return std::move(mem);
-        if (disk_) co_return co_await disk_->next(max_rows);
-        co_return dstd::nullopt;
+        if (at_ == offsets_->size()) co_return dstd::nullopt;
+        const auto sought = disk_->seek((*offsets_)[at_++]);
+        if (!sought) co_return sought.error();
+        co_return co_await disk_->next(max_rows);
     }
 
     // True only while replaying the in-memory prefix, which shares buffers and
@@ -239,7 +242,9 @@ class SpoolReader : public Cursor {
    private:
     const dstd::Vector<Morsel>* mem_;
     std::size_t pos_ = 0;
-    dstd::UniquePtr<Reader> disk_;
+    dstd::SharedPtr<Reader> disk_;
+    const dstd::Vector<std::uint64_t>* offsets_;
+    std::size_t at_ = 0;
 };
 
 // Cursor replaying two spool cursors in turn, the first to its end.
@@ -267,7 +272,7 @@ class SpoolRunPair : public Cursor {
 class SpoolReverseReader : public Cursor {
    public:
     SpoolReverseReader(const dstd::Vector<Morsel>* mem,
-                       dstd::UniquePtr<Reader> disk,
+                       dstd::SharedPtr<Reader> disk,
                        dstd::Vector<std::uint64_t> offsets)
         : mem_(mem),
           offsets_(std::move(offsets)),
@@ -293,7 +298,7 @@ class SpoolReverseReader : public Cursor {
     const dstd::Vector<Morsel>* mem_;
     dstd::Vector<std::uint64_t> offsets_;
     std::size_t left_;
-    dstd::UniquePtr<Reader> disk_;
+    dstd::SharedPtr<Reader> disk_;
 };
 
 }  // namespace
@@ -1220,20 +1225,67 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     co_return std::move(m);
 }
 
+RunFiles::RunFiles(dstd::SharedPtr<Dir> dir, std::size_t max_files,
+                   std::uint64_t memory)
+    : dir_(std::move(dir)), max_files_(max_files), memory_(memory) {}
+
+RunFiles::~RunFiles() {
+    for (File& f : files_) {
+        f.writer.reset();
+        dir_->remove_run(f.path);
+    }
+}
+
+dstd::Result<std::size_t> RunFiles::take() {
+    const std::size_t at = taken_ % max_files_;
+    if (at == files_.size()) {
+        dstd::Path path = dir_->run_path(dir_->next_run());
+        auto writer = Writer::open(path);
+        if (!writer) return writer.error();
+        files_.push_back({std::move(path),
+                          dstd::make_unique<Writer>(std::move(*writer)),
+                          nullptr});
+    }
+    ++taken_;
+    return at;
+}
+
+dstd::Result<dstd::SharedPtr<Reader>> RunFiles::reader(std::size_t file) {
+    File& f = files_[file];
+    if (!f.reader) {
+        auto closed = f.writer->close();
+        if (!closed) return closed.error();
+        f.writer.reset();
+        auto opened = Reader::open(f.path);
+        if (!opened) return opened.error();
+        f.reader = dstd::to_shared_ptr(std::move(*opened));
+    }
+    return f.reader;
+}
+
 Spool::Spool(std::uint64_t budget, dstd::SharedPtr<Dir> dir)
     : budget_(budget), dir_(std::move(dir)) {}
 
+Spool::Spool(std::uint64_t budget, dstd::SharedPtr<RunFiles> files)
+    : budget_(budget), files_(std::move(files)) {}
+
 Spool::~Spool() {
+    if (files_) files_->held_ -= bytes_;
     writer_.reset();
     if (!run_.empty()) dir_->remove_run(run_);
 }
 
 dstd::Result<void> Spool::add(dstd::Vector<Series> columns, std::int64_t rows) {
     if (read_) dstd::fatal("spool: a morsel was added after a reader");
+    const std::size_t bytes = columns_bytes(columns);
+    total_bytes_ += bytes;
+    if (!spilling_ && files_ && files_->held_ + bytes > files_->memory_) {
+        auto opened = open_run();
+        if (!opened) return opened;
+    }
     if (!spilling_) {
-        const std::size_t bytes = columns_bytes(columns);
         bytes_ += bytes;
-        total_bytes_ += bytes;
+        if (files_) files_->held_ += bytes;
         Morsel m;
         m.rows = rows;
         m.columns = std::move(columns);
@@ -1241,12 +1293,21 @@ dstd::Result<void> Spool::add(dstd::Vector<Series> columns, std::int64_t rows) {
         if (bytes_ > budget_) return open_run();  // later morsels go to disk
         return {};
     }
-    total_bytes_ += columns_bytes(columns);
-    offsets_.push_back(writer_->bytes());
-    return writer_->write(columns, rows);
+    Writer* const writer =
+        files_ ? files_->files_[file_].writer.get() : writer_.get();
+    if (!writer) dstd::fatal("spool: a run file was read before its last add");
+    offsets_.push_back(writer->bytes());
+    return writer->write(columns, rows);
 }
 
 dstd::Result<void> Spool::open_run() {
+    if (files_) {
+        auto file = files_->take();
+        if (!file) return file.error();
+        file_ = *file;
+        spilling_ = true;
+        return {};
+    }
     if (!dir_) {
         auto dir = Dir::create();
         if (!dir) return dir.error();
@@ -1261,7 +1322,7 @@ dstd::Result<void> Spool::open_run() {
 }
 
 dstd::Result<std::uint64_t> Spool::spill() {
-    if (read_ || (spilling_ && mem_.empty())) return std::uint64_t{0};
+    if (read_ || files_ || (spilling_ && mem_.empty())) return std::uint64_t{0};
     auto prefix = dstd::make_unique<Spool>(0, dir_);
     auto opened = prefix->open_run();
     if (!opened) return opened.error();
@@ -1288,23 +1349,26 @@ dstd::Result<std::uint64_t> Spool::spill() {
     return freed;
 }
 
-dstd::Result<dstd::UniquePtr<Reader>> Spool::open_disk() {
+dstd::Result<dstd::SharedPtr<Reader>> Spool::open_disk() {
     // The run is closed by the first reader; any number of readers may follow.
     read_ = true;
+    if (files_ && spilling_) return files_->reader(file_);
     if (writer_) {
         auto closed = writer_->close();
         if (!closed) return closed.error();
         writer_.reset();
     }
-    if (run_.empty()) return dstd::UniquePtr<Reader>();
-    return Reader::open(run_);
+    if (run_.empty()) return dstd::SharedPtr<Reader>();
+    auto opened = Reader::open(run_);
+    if (!opened) return opened.error();
+    return dstd::to_shared_ptr(std::move(*opened));
 }
 
 dstd::Result<dstd::UniquePtr<Cursor>> Spool::reader() {
     auto disk = open_disk();
     if (!disk) return disk.error();
     dstd::UniquePtr<Cursor> suffix =
-        dstd::make_unique<SpoolReader>(&mem_, std::move(*disk));
+        dstd::make_unique<SpoolReader>(&mem_, std::move(*disk), &offsets_);
     if (!prefix_) return suffix;
     auto first = prefix_->reader();
     if (!first) return first.error();

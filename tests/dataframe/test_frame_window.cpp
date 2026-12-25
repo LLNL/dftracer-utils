@@ -2,11 +2,16 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
 #include <dataframe/quantile_reference.h>
+#include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
+#include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/algorithm.h>
+#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
@@ -14,13 +19,22 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <instrumentation.h>
 #include <span_list.h>
+#include <sys/resource.h>
 #include <task_result.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -2491,4 +2505,963 @@ TEST_CASE("lag and lead read the row `offset` back or ahead in the partition") {
             }
         }
     }
+}
+
+// ---- partitions larger than their share of the budget ----
+
+namespace {
+
+using dftracer::utils::dataframe::lazy_internal::window_spills;
+constexpr std::int64_t ALL = DFTU_WINDOW_UNBOUNDED;
+
+// A spec has null for a column that its function does not read.
+const char* name_or_null(dstd::CStringView name) {
+    return name.empty() ? nullptr : name.c_str();
+}
+
+dftu_window_spec lazy_spec(dftu_window_func func, dstd::CStringView value,
+                           std::int64_t offset = 0) {
+    dftu_window_spec s{};
+    s.func = func;
+    s.value = name_or_null(value);
+    s.out = "out";
+    s.param.offset = offset;
+    return s;
+}
+
+dftu_window_spec lazy_frame(dftu_window_func func, dstd::CStringView value,
+                            std::int64_t preceding, std::int64_t following,
+                            bool range = false, std::int64_t min_count = 0,
+                            double q = 0.5, dstd::CStringView by = {}) {
+    dftu_window_spec s{};
+    s.func = func;
+    s.value = name_or_null(value);
+    s.out = "out";
+    s.param.frame = {
+        min_count, preceding,
+        following, range ? DFTU_WINDOW_FRAME_RANGE : DFTU_WINDOW_FRAME_ROWS,
+        q,         name_or_null(by)};
+    return s;
+}
+
+// `order` is a column, two with a comma between, or empty for none.
+struct OrderBy {
+    explicit OrderBy(dstd::CStringView order) : text(order.c_str()) {
+        if (text.empty()) return;
+        const std::size_t comma = text.find(',');
+        if (comma != dstd::String::npos) text[comma] = '\0';
+        names.push_back(text.c_str());
+        if (comma != dstd::String::npos)
+            names.push_back(text.c_str() + comma + 1);
+    }
+    dstd::String text;
+    dstd::Vector<const char*> names;
+};
+
+LazyFrame lazy_window(const DataFrame& df, dstd::CStringView order,
+                      dstd::Span<const dftu_window_spec> specs) {
+    const char* part[] = {"p"};
+    const OrderBy keys(order);
+    const dstd::Span<const char* const> by = keys.names;
+    OpArgs args;
+    args.strlist(1, part).strlist(2, by).winlist(3, specs);
+    dstd::Vector<dstd::String> names = dstd::to_strings(df.names);
+    for (const dftu_window_spec& s : specs) names.emplace_back(s.out);
+    return df.lazy().frame_op("dftu.frame.window", args, {}, names);
+}
+
+DataFrame eager_window(const DataFrame& df, dstd::CStringView order,
+                       dstd::Span<const dftu_window_spec> specs) {
+    const char* part[] = {"p"};
+    return dftu_utils_test::ok(
+        window_checked(df, part, OrderBy(order).names, specs));
+}
+
+// Whether row `i` of `a` and `b` hold the same bits. The sign of a NaN that a
+// sum makes depends on the order the compiler gives its operands.
+bool same_cell(const Series& a, const Series& b, std::int64_t i) {
+    if (a.is_null(i) || b.is_null(i)) return a.is_null(i) == b.is_null(i);
+    if (a.type() == TypeId::Float64 && std::isnan(a.data<double>()[i]))
+        return std::isnan(b.data<double>()[i]);
+    switch (a.type()) {
+        case TypeId::Bool:
+        case TypeId::Int32:
+        case TypeId::Float32:
+            return a.string_at(i) == b.string_at(i);
+        case TypeId::String:
+        case TypeId::List:
+            return a.string_at(i) == b.string_at(i);
+        default:
+            return a.data<std::uint64_t>()[i] == b.data<std::uint64_t>()[i];
+    }
+}
+
+// Two partitions of `big` rows between short ones, in mixed order: a key with
+// ties, a float key with NaN and nulls, and value columns of each kind.
+DataFrame large_partitions(std::int64_t big) {
+    // Under 3,000 rows a partition can come in one batch and need no disk.
+    const std::int64_t sizes[] = {3, big, 40,
+                                  std::max<std::int64_t>(big / 2, 3000), 1};
+    dstd::Vector<std::int64_t> parts;
+    for (std::int64_t p = 0; p < 5; ++p)
+        parts.insert(parts.end(), static_cast<std::size_t>(sizes[p]), p);
+    std::mt19937_64 rng(7);
+    std::shuffle(parts.begin(), parts.end(), rng);
+    const std::size_t n = parts.size();
+    dstd::Vector<std::int64_t> o(n), v(n), t(n), id(n);
+    dstd::Vector<double> g(n), f(n);
+    dstd::Vector<float> h(n);
+    dstd::Vector<std::int32_t> u(n);
+    dstd::Vector<std::uint64_t> w(n);
+    dstd::Vector<dstd::String> s(n);
+    dstd::Vector<std::uint8_t> b(n), some(n, 1), few(n, 1), keys(n, 1);
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t r = rng();
+        id[i] = static_cast<std::int64_t>(i);
+        o[i] = static_cast<std::int64_t>(r % (n / 4));
+        g[i] = static_cast<double>(r % 997) * 0.5;
+        if (r % 41 == 0) g[i] = std::nan("");
+        if (r % 43 == 0) keys[i] = 0;
+        v[i] = static_cast<std::int64_t>((r >> 8) % 501) - 250;
+        t[i] = static_cast<std::int64_t>((r >> 16) % 100000);
+        f[i] = static_cast<double>((r >> 12) % 4001) * 0.37 - 700.0;
+        if (r % 61 == 1) f[i] = 1e16;
+        if (r % 67 == 2) f[i] = std::nan("");
+        if (r % 71 == 3) f[i] = -std::numeric_limits<double>::infinity();
+        h[i] = static_cast<float>((r >> 20) % 811) * 0.3f - 90.0f;
+        u[i] = static_cast<std::int32_t>((r >> 24) % 13);
+        w[i] = (r >> 30) % 100000;
+        s[i] = dstd::fmt<"text-{}">((r >> 5) % 300);
+        b[i] = (r >> 7) & 1;
+        some[i] = r % 7 != 0;
+        few[i] = r % 5 == 0;
+    }
+    const auto rows = static_cast<std::int64_t>(n);
+    const dstd::Vector<std::uint8_t> some_bits = bits_of(some);
+    const dstd::Vector<std::uint8_t> few_bits = bits_of(few);
+    const dstd::Vector<std::uint8_t> b_bits = bits_of(b);
+    dstd::Vector<dstd::StringView> texts(s.begin(), s.end());
+    return test_types::frame(
+        {"p", "o", "g", "v", "f", "h", "u", "w", "s", "b", "t", "id"},
+        plain(parts), plain(o), f64s(g, keys), i64s(v, some), f64s(f, some),
+        Series::flat(TypeId::Float32, h.data(), rows, some_bits.data()),
+        Series::flat(TypeId::Int32, u.data(), rows),
+        Series::flat(TypeId::Uint64, w.data(), rows, few_bits.data()),
+        Series::strings(texts, some_bits.data()),
+        Series::flat(TypeId::Bool, b_bits.data(), rows, some_bits.data()),
+        Series::flat(TypeId::Timestamp, t.data(), rows, some_bits.data()),
+        plain(id));
+}
+
+const DataFrame& large_input() {
+    static const DataFrame df =
+        large_partitions(instrumentation::active() ? 3000 : 9000);
+    return df;
+}
+
+// `specs` over `df` under `budget` equals the kernel over the whole input, bit
+// for bit, and `spills` partitions went to disk.
+void check_lazy(const DataFrame& df, dstd::CStringView order,
+                dstd::Span<const dftu_window_spec> specs, std::uint64_t budget,
+                std::uint64_t spills) {
+    const DataFrame want = eager_window(df, order, specs);
+    const std::uint64_t before = window_spills();
+    const DataFrame got = test_types::run(
+        lazy_window(df, order, specs).memory_budget(budget).collect(512));
+    CHECK(window_spills() - before == spills);
+    REQUIRE(got.num_rows() == want.num_rows());
+    REQUIRE(got.columns.size() == want.columns.size());
+    for (std::size_t c = 0; c < want.columns.size(); ++c) {
+        CAPTURE(want.names[c]);
+        CHECK(got.names[c] == want.names[c]);
+        const Series a = got.columns[c].materialize();
+        const Series b = want.columns[c].materialize();
+        REQUIRE(a.type() == b.type());
+        std::int64_t wrong = 0, first = -1;
+        for (std::int64_t i = 0; i < b.length(); ++i) {
+            if (same_cell(a, b, i)) continue;
+            if (wrong++ == 0) first = i;
+        }
+        CAPTURE(first);
+        CHECK(wrong == 0);
+    }
+}
+
+// The same over large_input() under a budget far below its two large
+// partitions.
+void check_from_disk(dstd::CStringView order,
+                     dstd::Span<const dftu_window_spec> specs) {
+    check_lazy(large_input(), order, specs, 4096, 2);
+}
+
+}  // namespace
+
+TEST_CASE("window - every frame of a large partition is right from disk") {
+    struct Bounds {
+        std::int64_t preceding, following;
+    };
+    const Bounds all_bounds[] = {{ALL, ALL}, {ALL, 0},  {ALL, 90},
+                                 {0, ALL},   {70, ALL}, {2000, 1500}};
+    const auto each = [&](auto make) {
+        for (const bool range : {false, true})
+            for (const Bounds& b : all_bounds) {
+                CAPTURE(range);
+                CAPTURE(b.preceding);
+                CAPTURE(b.following);
+                const dftu_window_spec one =
+                    make(b.preceding, b.following, range);
+                check_from_disk(range ? "g" : "o", {&one, 1});
+            }
+    };
+    SUBCASE("quantile") {
+        each([](std::int64_t a, std::int64_t b, bool range) {
+            return lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", a, b, range, 0,
+                              0.3);
+        });
+    }
+    SUBCASE("quantile of floats") {
+        each([](std::int64_t a, std::int64_t b, bool range) {
+            return lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "f", a, b, range, 4,
+                              0.77);
+        });
+    }
+    SUBCASE("count_distinct") {
+        each([](std::int64_t a, std::int64_t b, bool range) {
+            return lazy_frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "s", a, b,
+                              range);
+        });
+    }
+    SUBCASE("arg_min") {
+        each([](std::int64_t a, std::int64_t b, bool range) {
+            return lazy_frame(DFTU_WINDOW_FRAME_ARG_MIN, "s", a, b, range, 2,
+                              0.5, "v");
+        });
+    }
+    SUBCASE("arg_max") {
+        each([](std::int64_t a, std::int64_t b, bool range) {
+            return lazy_frame(DFTU_WINDOW_FRAME_ARG_MAX, "id", a, b, range, 0,
+                              0.5, "f");
+        });
+    }
+}
+
+TEST_CASE("window - functions that stream go to disk with one that does not") {
+    // The quantile of the whole partition makes the window hold partitions.
+    const auto check = [](dstd::CStringView order,
+                          dstd::Vector<dftu_window_spec> specs) {
+        specs.push_back(lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "w", ALL, ALL));
+        dstd::Vector<dstd::String> names;
+        for (std::size_t i = 0; i < specs.size(); ++i)
+            names.push_back(dstd::fmt<"x{}">(i));
+        for (std::size_t i = 0; i < specs.size(); ++i)
+            specs[i].out = names[i].c_str();
+        check_from_disk(order, specs);
+    };
+    SUBCASE("frames") {
+        for (const bool range : {false, true}) {
+            CAPTURE(range);
+            for (const auto& [a, b] :
+                 {dstd::Pair<std::int64_t, std::int64_t>{ALL, ALL},
+                  {ALL, 3},
+                  {5, ALL},
+                  {40, 60}}) {
+                CAPTURE(a);
+                CAPTURE(b);
+                dstd::Vector<dftu_window_spec> specs;
+                for (const char* c : {"v", "f", "h", "u", "w", "b", "t"}) {
+                    specs.push_back(
+                        lazy_frame(DFTU_WINDOW_FRAME_SUM, c, a, b, range, 2));
+                    specs.push_back(
+                        lazy_frame(DFTU_WINDOW_FRAME_MEAN, c, a, b, range));
+                    specs.push_back(
+                        lazy_frame(DFTU_WINDOW_FRAME_VAR, c, a, b, range));
+                    specs.push_back(
+                        lazy_frame(DFTU_WINDOW_FRAME_STD, c, a, b, range, 5));
+                }
+                for (const char* c : {"v", "f", "s", "b", "t"}) {
+                    specs.push_back(
+                        lazy_frame(DFTU_WINDOW_FRAME_COUNT, c, a, b, range));
+                    specs.push_back(
+                        lazy_frame(DFTU_WINDOW_FRAME_MIN, c, a, b, range));
+                    specs.push_back(
+                        lazy_frame(DFTU_WINDOW_FRAME_MAX, c, a, b, range, 3));
+                }
+                check(range ? "g" : "o", std::move(specs));
+            }
+        }
+    }
+    SUBCASE("ranks, neighbours and running functions") {
+        dstd::Vector<dftu_window_spec> specs;
+        for (const dftu_window_func f :
+             {DFTU_WINDOW_ROW_NUMBER, DFTU_WINDOW_RANK, DFTU_WINDOW_DENSE_RANK,
+              DFTU_WINDOW_RUNNING_COUNT, DFTU_WINDOW_PERCENT_RANK,
+              DFTU_WINDOW_CUME_DIST})
+            specs.push_back(lazy_spec(f, ""));
+        for (const std::int64_t k : {0, 7, 5000})
+            specs.push_back(lazy_spec(DFTU_WINDOW_NTILE, "", k));
+        for (const char* c : {"v", "s", "f"}) {
+            for (const std::int64_t k : {0, 3, 1300, 1 << 20, -2})
+                for (const dftu_window_func f :
+                     {DFTU_WINDOW_LAG, DFTU_WINDOW_LEAD, DFTU_WINDOW_NTH_VALUE})
+                    specs.push_back(lazy_spec(f, c, k));
+            for (const dftu_window_func f :
+                 {DFTU_WINDOW_FIRST_VALUE, DFTU_WINDOW_LAST_VALUE,
+                  DFTU_WINDOW_RUNNING_MIN, DFTU_WINDOW_RUNNING_MAX,
+                  DFTU_WINDOW_FILL_FORWARD})
+                specs.push_back(lazy_spec(f, c));
+        }
+        for (const char* c : {"v", "f", "h", "u", "b"}) {
+            specs.push_back(lazy_spec(DFTU_WINDOW_RUNNING_SUM, c));
+            specs.push_back(lazy_spec(DFTU_WINDOW_RUNNING_PROD, c));
+            specs.push_back(lazy_spec(DFTU_WINDOW_DELTA, c));
+        }
+        for (const char* end : {static_cast<const char*>(nullptr), "o"}) {
+            dftu_window_spec s = lazy_spec(DFTU_WINDOW_SESSIONIZE, "");
+            s.param.session.time = "t";
+            s.param.session.end = end;
+            s.param.session.gap = 20000.0;
+            s.param.session.span = 90000.0;
+            specs.push_back(s);
+        }
+        dftu_window_spec rate = lazy_spec(DFTU_WINDOW_RATE, "v");
+        rate.param.rate = {"t", 1};
+        specs.push_back(rate);
+        check("o", specs);
+        check("g", specs);
+    }
+}
+
+TEST_CASE("window - a tie group larger than its share goes to disk") {
+    // Every row has the same order value, so no chunk can end inside it.
+    DataFrame df;
+    const DataFrame& in = large_input();
+    df.names = in.names;
+    for (const Series& c : in.columns) df.columns.push_back(c.share());
+    const dstd::Vector<std::int64_t> same(
+        static_cast<std::size_t>(in.num_rows()), 5);
+    df.columns[1] = plain(same);
+    dftu_window_spec specs[] = {
+        lazy_spec(DFTU_WINDOW_CUME_DIST, ""),
+        lazy_frame(DFTU_WINDOW_FRAME_SUM, "f", 1, 0, true)};
+    specs[1].out = "sum";
+    for (const dftu_window_spec& s : specs) {
+        CAPTURE(s.out);
+        const std::uint64_t before = window_spills();
+        const DataFrame got = test_types::run(
+            lazy_window(df, "o", {&s, 1}).memory_budget(4096).collect(512));
+        CHECK(window_spills() - before == 2);
+        const DataFrame want = eager_window(df, "o", {&s, 1});
+        const Series a = got.column(s.out).materialize();
+        const Series b = want.column(s.out).materialize();
+        REQUIRE(a.length() == b.length());
+        std::int64_t wrong = 0;
+        for (std::int64_t i = 0; i < b.length(); ++i)
+            wrong += same_cell(a, b, i) ? 0 : 1;
+        CHECK(wrong == 0);
+    }
+}
+
+TEST_CASE("window - a whole RANGE frame keeps rows with no order value apart") {
+    const DataFrame df = test_types::frame(
+        {"p", "o", "v"}, plain(span_of<std::int64_t>({1, 1, 1, 1})),
+        i64s({1, 2, dstd::nullopt, dstd::nullopt}), i64s({1, 2, 4, 8}));
+    const dftu_window_spec one =
+        lazy_frame(DFTU_WINDOW_FRAME_SUM, "v", ALL, ALL, true);
+    const Col want{3, 3, 12, 12};
+    CHECK(ints(eager_window(df, "o", {&one, 1}), "out") == want);
+    CHECK(ints(test_types::run(lazy_window(df, "o", {&one, 1})
+                                   .memory_budget(1 << 20)
+                                   .collect(2)),
+               "out") == want);
+}
+
+TEST_CASE("window - a quantile of equal zeros has the sign of the first row") {
+    // -0.0 and 0.0 are one value, so any of them could answer.
+    const std::int64_t n = 6000;
+    std::mt19937_64 rng(5);
+    dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 1), o(p.size());
+    dstd::Vector<double> v(p.size());
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    for (double& x : v) x = rng() % 2 ? 0.0 : -0.0;
+    for (const double first : {0.0, -0.0}) {
+        v[0] = first;
+        const DataFrame df = test_types::frame(
+            {"p", "o", "v"}, plain(p), plain(o), Series::flat_f64(v.data(), n));
+        const dftu_window_spec one =
+            lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL);
+        const std::uint64_t before = window_spills();
+        const DataFrame got = test_types::run(
+            lazy_window(df, "o", {&one, 1}).memory_budget(4096).collect(64));
+        CHECK(window_spills() - before == 1);
+        const DataFrame want = eager_window(df, "o", {&one, 1});
+        for (const DataFrame* d : {&got, &want}) {
+            const Series out = d->column("out").materialize();
+            CHECK(std::signbit(out.data<double>()[0]) == std::signbit(first));
+        }
+    }
+}
+
+TEST_CASE("window - errors of a large partition are those of the kernel") {
+    const std::int64_t n = 6000;
+    dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 1), o(p.size()),
+        v(p.size(), std::numeric_limits<std::int64_t>::max() / 8);
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    const DataFrame df =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(v));
+    const auto same_error = [&](dstd::Vector<dftu_window_spec> specs) {
+        specs.push_back(lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "o", ALL, ALL));
+        specs.back().out = "q";
+        const char* part[] = {"p"};
+        const char* order[] = {"o"};
+        const auto want = window_checked(df, part, order, specs);
+        const std::uint64_t before = window_spills();
+        const auto got =
+            default_runtime()
+                .submit(
+                    lazy_window(df, "o", specs).memory_budget(4096).collect(64))
+                .get();
+        CHECK(window_spills() - before == 1);
+        REQUIRE_FALSE(want.has_value());
+        REQUIRE_FALSE(got.has_value());
+        CHECK(dstd::String(got.error().c_str()) ==
+              dstd::String(want.error().c_str()));
+    };
+    same_error({lazy_frame(DFTU_WINDOW_FRAME_SUM, "v", ALL, 0)});
+    same_error({lazy_spec(DFTU_WINDOW_RUNNING_SUM, "v")});
+    same_error(
+        {lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, 0, false, 0, 1.5)});
+    same_error({lazy_frame(DFTU_WINDOW_FRAME_SUM, "v", -7, 0)});
+}
+
+namespace {
+
+std::size_t live_bytes() {
+    return memory::detail::Manager::get().root().live();
+}
+
+// The most bytes live beyond those live now while `work` runs.
+template <class Work>
+std::size_t peak_of(Work&& work) {
+    const std::size_t base = live_bytes();
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> high{base};
+    dstd::Thread watch([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            const std::size_t now = live_bytes();
+            if (now > high.load(std::memory_order_relaxed))
+                high.store(now, std::memory_order_relaxed);
+            DFTRACER_UTILS_CPU_PAUSE();
+        }
+    });
+    work();
+    stop.store(true, std::memory_order_release);
+    watch.join();
+    return high.load() - base;
+}
+
+// Reads `take` morsels of the plan, all when negative, and drops them.
+coro::CoroTask<dstd::Result<std::int64_t>> read_rows(LazyFrame plan,
+                                                     std::int64_t take) {
+    auto stream = plan.stream(4096);
+    std::int64_t rows = 0;
+    for (std::int64_t k = 0; take < 0 || k < take; ++k) {
+        auto part = co_await stream.next();
+        if (!part) break;
+        if (!part->has_value()) co_return part->error();
+        rows += (**part).num_rows();
+    }
+    co_return rows;
+}
+
+DataFrame one_partition(std::int64_t n) {
+    std::mt19937_64 rng(3);
+    dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 1), o(p.size()),
+        v(p.size());
+    dstd::Vector<dstd::String> pad(p.size());
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        o[i] = static_cast<std::int64_t>(i);
+        v[i] = static_cast<std::int64_t>(rng() % 100000);
+        pad[i] = dstd::fmt<"{}{}">(dstd::String(60, 'x'), rng());
+    }
+    return test_types::frame({"p", "o", "v", "pad"}, plain(p), plain(o),
+                             plain(v), Series::strings(pad));
+}
+
+}  // namespace
+
+TEST_CASE("window - one large partition stays within the budget") {
+    const bool slow = instrumentation::active();
+    const std::int64_t n = slow ? 20'000 : 400'000;
+    const std::uint64_t budget = slow ? 256 << 10 : 4 << 20;
+    const DataFrame df = one_partition(n);
+    const std::uint64_t held = 100 * static_cast<std::uint64_t>(n);
+    REQUIRE(held > 7 * budget);
+    dstd::Vector<dftu_window_spec> cases = {
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL),
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, 0),
+        lazy_frame(DFTU_WINDOW_FRAME_MIN, "v", 5, ALL, true),
+        lazy_frame(DFTU_WINDOW_FRAME_MAX, "pad", ALL, ALL),
+        lazy_frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "pad", 0, ALL),
+        lazy_frame(DFTU_WINDOW_FRAME_ARG_MAX, "pad", ALL, 0, false, 0, 0.5,
+                   "v"),
+        lazy_frame(DFTU_WINDOW_FRAME_VAR, "v", 5, ALL, true),
+        lazy_spec(DFTU_WINDOW_LEAD, "pad", n / 2)};
+    for (const dftu_window_spec& s : cases) {
+        CAPTURE(static_cast<int>(s.func));
+        const std::uint64_t before = window_spills();
+        std::int64_t rows = 0;
+        const std::size_t peak = peak_of([&] {
+            rows = dftu_utils_test::ok(
+                default_runtime()
+                    .submit(read_rows(
+                        lazy_window(df, "o", {&s, 1}).memory_budget(budget),
+                        -1))
+                    .get());
+        });
+        CHECK(rows == n);
+        CHECK(window_spills() - before == 1);
+        MESSAGE("func " << static_cast<int>(s.func) << " peak " << (peak >> 10)
+                        << " KiB of a budget of " << (budget >> 10) << " KiB");
+        if (!slow) CHECK(peak < 2 * budget);
+    }
+}
+
+TEST_CASE("window - a stream dropped inside a large partition frees it") {
+    const DataFrame df = one_partition(20'000);
+    const dftu_window_spec one =
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, 0);
+    const auto read = [&] {
+        const std::uint64_t before = window_spills();
+        CHECK(
+            dftu_utils_test::ok(
+                default_runtime()
+                    .submit(read_rows(
+                        lazy_window(df, "o", {&one, 1}).memory_budget(64 << 10),
+                        2))
+                    .get()) > 0);
+        CHECK(window_spills() - before == 1);
+        default_runtime().wait_all();
+        return live_bytes();
+    };
+    read();
+    const std::size_t first = read();
+    std::size_t last = first;
+    for (int i = 0; i < 3; ++i) last = read();
+    CHECK(last <= first + (std::size_t{256} << 10));
+}
+
+TEST_CASE("window - a hard cap holds a large partition and refuses a cell") {
+    // The large partition takes more than the 40 MiB that the cap leaves.
+    const std::int64_t n = instrumentation::active() ? 20'000 : 600'000;
+    const DataFrame large = one_partition(n);
+    const DataFrame small = one_partition(4'000);
+    dstd::Vector<dstd::String> wide(4'000, dstd::String(8, 'y'));
+    wide[3'000] = dstd::String(std::size_t{24} << 20, 'z');
+    DataFrame df;
+    df.names = small.names;
+    for (const Series& c : small.columns) df.columns.push_back(c.share());
+    df.columns[3] = Series::strings(wide);
+    dstd::Vector<dstd::String>().swap(wide);
+    const auto collect = [&](const DataFrame& in) {
+        const dftu_window_spec one =
+            lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL);
+        return default_runtime()
+            .submit(read_rows(
+                lazy_window(in, "o", {&one, 1}).memory_budget(64 << 10), -1))
+            .get();
+    };
+    default_runtime().wait_all();
+    memory::detail::trim(memory::detail::Mode::All);
+    memory::Config capped;
+    capped.hard_cap = memory::detail::backed_total() + (std::size_t{40} << 20);
+    memory::configure(capped);
+    const auto fits = collect(small);
+    const auto from_disk = collect(large);
+    const auto wide_cell = collect(df);
+    memory::configure(memory::Config{});
+    CHECK(dftu_utils_test::ok(fits) == 4'000);
+    CHECK(dftu_utils_test::ok(from_disk) == n);
+    // The run ends with the error, not the process.
+    REQUIRE_FALSE(wide_cell.has_value());
+    CHECK(wide_cell.error().condition() == dstd::Condition::OutOfMemory);
+    CHECK(dstd::StringView(wide_cell.error().c_str()).find("bytes") !=
+          dstd::StringView::npos);
+    CHECK(dftu_utils_test::ok(collect(df)) == 4'000);
+}
+
+TEST_CASE("window - a wide value that all rows share is written once") {
+    // 2,000 rows take the 256 KiB value, which is 500 MiB of result.
+    DataFrame df = one_partition(2'000);
+    dstd::Vector<dstd::String> wide(2'000, dstd::String(64, 'y'));
+    wide[1'000] = dstd::String(std::size_t{256} << 10, 'z');
+    df.columns[3] = Series::strings(wide);
+    dstd::Vector<dftu_window_spec> specs = {
+        lazy_frame(DFTU_WINDOW_FRAME_MAX, "pad", ALL, ALL),
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL)};
+    specs[1].out = "q";
+    const std::uint64_t before = window_spills();
+    std::int64_t rows = 0;
+    const std::size_t peak = peak_of([&] {
+        rows = dftu_utils_test::ok(
+            default_runtime()
+                .submit(read_rows(
+                    lazy_window(df, "o", specs).memory_budget(64 << 10), -1))
+                .get());
+    });
+    CHECK(rows == 2'000);
+    CHECK(window_spills() - before == 1);
+    if (!instrumentation::active()) CHECK(peak < (std::size_t{8} << 20));
+}
+
+TEST_CASE("window - a wide first row does not stop a rank of its partition") {
+    // The first row is wider than the share of a chunk of the 256 KiB budget.
+    const std::int64_t n = 6'000;
+    DataFrame df = one_partition(n);
+    dstd::Vector<dstd::String> wide(static_cast<std::size_t>(n), "x");
+    wide[0] = dstd::String(std::size_t{200} << 10, 'a');
+    df.columns[3] = Series::strings(wide);
+    dstd::Vector<dftu_window_spec> specs = {
+        lazy_spec(DFTU_WINDOW_RANK, ""), lazy_spec(DFTU_WINDOW_DENSE_RANK, ""),
+        lazy_spec(DFTU_WINDOW_DELTA, "v"),
+        lazy_spec(DFTU_WINDOW_LEAD, "pad", n + 1),
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL)};
+    const char* const names[] = {"rank", "dense", "delta", "lead", "median"};
+    for (std::size_t i = 0; i < specs.size(); ++i) specs[i].out = names[i];
+    check_lazy(df, "o", specs, 256 << 10, 1);
+    // The rank reads the wide column itself.
+    check_lazy(df, "pad", specs, 256 << 10, 1);
+}
+
+TEST_CASE("window - a running function over a key keeps its value at a cut") {
+    // Later rows have smaller values of `b` and of `i`, so the value so far
+    // sorts behind them.
+    // Fewer rows can come in one batch, which never goes to disk.
+    const std::int64_t n = 6'000;
+    const dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 3);
+    dstd::Vector<std::int64_t> a, b;
+    dstd::Vector<std::int32_t> i32;
+    dstd::Vector<std::uint8_t> ok;
+    for (std::int64_t r = 0; r < n; ++r) {
+        a.push_back(r / 50);
+        b.push_back(r == 0 ? 100 : 1 + r % 3);
+        i32.push_back(static_cast<std::int32_t>(b.back()));
+        ok.push_back(r % 7 != 1);
+    }
+    const dstd::Vector<std::uint8_t> bits = bits_of(ok);
+    const DataFrame df = test_types::frame(
+        {"p", "a", "b", "i"}, plain(p), plain(a), i64s(b, ok),
+        Series::flat(TypeId::Int32, i32.data(), n, bits.data()));
+    dftu_window_spec median =
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "a", ALL, ALL);
+    median.out = "median";
+    struct Read {
+        const char* value;
+        const char* order;
+    };
+    for (const dftu_window_func f :
+         {DFTU_WINDOW_RUNNING_MIN, DFTU_WINDOW_RUNNING_MAX,
+          DFTU_WINDOW_RUNNING_SUM, DFTU_WINDOW_RUNNING_PROD,
+          DFTU_WINDOW_FILL_FORWARD})
+        for (const Read& r :
+             {Read{"b", "a,b"}, Read{"b", "b"}, Read{"b", "a,i"},
+              Read{"i", "a,i"}, Read{"i", "i"}, Read{"p", "a,b"}}) {
+            INFO(static_cast<int>(f) << " of " << dstd::StringView(r.value)
+                                     << " by " << dstd::StringView(r.order));
+            const dftu_window_spec specs[] = {lazy_spec(f, r.value), median};
+            check_lazy(df, r.order, specs, 4096, 1);
+            // A product of int32 has no way across a cut. Any other function
+            // alone cuts the partition, so none of it goes to disk.
+            const bool cuts = f != DFTU_WINDOW_RUNNING_PROD ||
+                              dstd::StringView(r.value) != "i";
+            check_lazy(df, r.order, {specs, 1}, 4096, cuts ? 0 : 1);
+        }
+}
+
+TEST_CASE("window - a collect of a few rows lets its partition go to disk") {
+    dftu_window_spec specs[] = {
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL),
+        lazy_frame(DFTU_WINDOW_FRAME_COLLECT, "s", 0, 0),
+        lazy_frame(DFTU_WINDOW_FRAME_COLLECT, "v", 2, 1)};
+    specs[1].out = "one";
+    specs[2].out = "few";
+    check_from_disk("o", specs);
+    // One cell of this one is the partition.
+    specs[2] = lazy_frame(DFTU_WINDOW_FRAME_COLLECT, "v", ALL, ALL);
+    specs[2].out = "all";
+    check_lazy(one_partition(4'000), "o", {specs + 2, 1}, 4096, 0);
+}
+
+namespace {
+
+// No more than 256 files can be open while this lives.
+class FewFiles {
+   public:
+    FewFiles() {
+        REQUIRE(getrlimit(RLIMIT_NOFILE, &old_) == 0);
+        rlimit low = old_;
+        low.rlim_cur = std::min<rlim_t>(old_.rlim_cur, 256);
+        REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    }
+    ~FewFiles() { setrlimit(RLIMIT_NOFILE, &old_); }
+    FewFiles(const FewFiles&) = delete;
+    FewFiles& operator=(const FewFiles&) = delete;
+
+   private:
+    rlimit old_{};
+};
+
+// `count` functions, each copied from one of `kinds` in turn with a name of its
+// own, and a median that no chunk can cut.
+struct ManyResults {
+    ManyResults(dstd::Span<const dftu_window_spec> kinds, std::size_t count) {
+        for (std::size_t i = 0; i < count; ++i)
+            names.push_back(dstd::fmt<"x{}">(i));
+        for (std::size_t i = 0; i < count; ++i) {
+            specs.push_back(kinds[i % kinds.size()]);
+            specs.back().out = names[i].c_str();
+        }
+        specs.push_back(lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL));
+        specs.back().out = "median";
+    }
+    dstd::Vector<dstd::String> names;
+    dstd::Vector<dftu_window_spec> specs;
+};
+
+}  // namespace
+
+TEST_CASE("window - small results of a large partition open no file") {
+    const std::int64_t n = 4'000;
+    const DataFrame df = one_partition(n);
+    dstd::Vector<dstd::String> names;
+    for (int i = 0; i < 300; ++i) names.push_back(dstd::fmt<"x{}">(i));
+    dstd::Vector<dftu_window_spec> specs(
+        names.size(), lazy_spec(DFTU_WINDOW_FIRST_VALUE, "v"));
+    for (std::size_t i = 0; i < names.size(); ++i)
+        specs[i].out = names[i].c_str();
+    specs.push_back(lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL));
+    const std::uint64_t before = window_spills();
+    dstd::Result<DataFrame> got = [&] {
+        const FewFiles few;
+        return default_runtime()
+            .submit(lazy_window(df, "o", specs).memory_budget(4096).collect())
+            .get();
+    }();
+    CHECK(window_spills() - before == 1);
+    const DataFrame out = dftu_utils_test::ok(std::move(got));
+    const Series last = out.column("x299").materialize();
+    const std::int64_t want = df.columns[2].data<std::int64_t>()[0];
+    CHECK(last.data<std::int64_t>()[0] == want);
+    CHECK(last.data<std::int64_t>()[n - 1] == want);
+}
+
+TEST_CASE("window - the smallest offset of nth_value gives nulls from disk") {
+    const dftu_window_spec specs[] = {
+        lazy_spec(DFTU_WINDOW_NTH_VALUE, "v",
+                  std::numeric_limits<std::int64_t>::min()),
+        [] {
+            dftu_window_spec s =
+                lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL);
+            s.out = "median";
+            return s;
+        }()};
+    check_from_disk("o", specs);
+}
+
+TEST_CASE("window - a quantile gives the bits of the first zero or NaN") {
+    const double odd_nan = std::bit_cast<double>(0x7ff8000000000123ULL);
+    const double nan = std::nan("");
+    const double v[] = {3.0, -0.0, odd_nan, 0.0, nan, -1.0, 0.0, nan};
+    dstd::Vector<std::int64_t> p(8, 1), o(8);
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    const DataFrame df = test_types::frame({"p", "o", "v"}, plain(p), plain(o),
+                                           Series::flat_f64(v, 8));
+    dftu_window_spec specs[] = {
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", 0, 0),
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL, false, 0, 1.0)};
+    specs[1].out = "top";
+    const DataFrame out = eager_window(df, "o", specs);
+    const Series own = out.column("out").materialize();
+    const Series top = out.column("top").materialize();
+    const double want[] = {3.0,     -0.0, odd_nan, -0.0,
+                           odd_nan, -1.0, -0.0,    odd_nan};
+    for (std::int64_t i = 0; i < 8; ++i) {
+        CAPTURE(i);
+        CHECK(own.data<std::uint64_t>()[i] ==
+              std::bit_cast<std::uint64_t>(want[i]));
+        CHECK(top.data<std::uint64_t>()[i] ==
+              std::bit_cast<std::uint64_t>(odd_nan));
+    }
+}
+
+TEST_CASE("window - a partition goes to disk after one that came in chunks") {
+    // The chunks of partition 0 give the kernel a copy of `o`. Partition 1 is
+    // one tie group, so none of it leaves before it goes to disk.
+    dstd::Vector<std::int64_t> p, o;
+    for (std::int64_t i = 0; i < 6'000; ++i) {
+        p.push_back(0);
+        o.push_back(i);
+    }
+    p.resize(p.size() + 9'000, 1);
+    o.resize(p.size(), 1);
+    const DataFrame df = test_types::frame({"p", "o"}, plain(p), plain(o));
+    dftu_window_spec specs[] = {lazy_spec(DFTU_WINDOW_RUNNING_SUM, "o"),
+                                lazy_spec(DFTU_WINDOW_CUME_DIST, "")};
+    specs[1].out = "dist";
+    check_lazy(df, "o", specs, 256 << 10, 1);
+}
+
+TEST_CASE("window - the copies of two key columns do not share a name") {
+    const std::int64_t n = 6'000;
+    dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 1), x, y;
+    for (std::int64_t i = 0; i < n; ++i) {
+        x.push_back(i / 2);
+        y.push_back(i == 0 ? 100 : i % 2);
+    }
+    const DataFrame df =
+        test_types::frame({"p", "x", "x so far"}, plain(p), plain(x), plain(y));
+    dftu_window_spec specs[] = {lazy_spec(DFTU_WINDOW_RUNNING_SUM, "x"),
+                                lazy_spec(DFTU_WINDOW_RUNNING_MAX, "x so far")};
+    specs[1].out = "max";
+    check_lazy(df, "x,x so far", specs, 4096, 0);
+}
+
+TEST_CASE("window - a result can have the name of an input column") {
+    const DataFrame df = one_partition(6'000);
+    for (const dftu_window_func f :
+         {DFTU_WINDOW_ROW_NUMBER, DFTU_WINDOW_RUNNING_SUM,
+          DFTU_WINDOW_FIRST_VALUE, DFTU_WINDOW_NTILE}) {
+        CAPTURE(static_cast<int>(f));
+        dftu_window_spec spec = lazy_spec(f, "v", 7);
+        spec.out = "v";
+        check_lazy(df, "o", {&spec, 1}, 64 << 10, 0);
+    }
+}
+
+TEST_CASE("window - two results can have one name") {
+    const DataFrame df = one_partition(6'000);
+    dftu_window_spec pair[] = {lazy_spec(DFTU_WINDOW_ROW_NUMBER, ""),
+                               lazy_spec(DFTU_WINDOW_RUNNING_COUNT, "")};
+    for (dftu_window_spec& s : pair) s.out = "n";
+    check_lazy(df, "o", pair, 64 << 10, 0);
+    const dftu_window_spec three[] = {
+        pair[0], pair[1],
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL)};
+    check_lazy(df, "o", three, 64 << 10, 1);
+}
+
+TEST_CASE("window - ranks with no order key come from disk") {
+    const DataFrame df = one_partition(6'000);
+    dstd::Vector<dftu_window_spec> specs = {
+        lazy_spec(DFTU_WINDOW_ROW_NUMBER, ""), lazy_spec(DFTU_WINDOW_RANK, ""),
+        lazy_spec(DFTU_WINDOW_DENSE_RANK, ""),
+        lazy_spec(DFTU_WINDOW_RUNNING_COUNT, "")};
+    const char* const names[] = {"number", "rank", "dense", "count"};
+    for (std::size_t i = 0; i < specs.size(); ++i) specs[i].out = names[i];
+    specs.push_back(lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL));
+    specs.back().out = "last";
+    for (std::size_t i = 0; i < 4; ++i) {
+        const dftu_window_spec pair[] = {specs[i], specs.back()};
+        check_lazy(df, "", pair, 64 << 10, 1);
+    }
+    check_lazy(df, "", specs, 64 << 10, 1);
+    // No function of these reads a column.
+    specs.back() = lazy_spec(DFTU_WINDOW_CUME_DIST, "");
+    specs.back().out = "last";
+    check_lazy(df, "", specs, 64 << 10, 1);
+}
+
+TEST_CASE("window - hundreds of results on disk open a few files") {
+    // The results are too large to stay in memory.
+    const std::int64_t n = instrumentation::active() ? 6'000 : 12'000;
+    dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 1), o(p.size());
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    const DataFrame df =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(o));
+    const auto check = [&](const DataFrame& in, const ManyResults& many) {
+        const FewFiles few;
+        check_lazy(in, "o", many.specs, 64 << 10, 1);
+    };
+    const dftu_window_spec tiles = lazy_spec(DFTU_WINDOW_NTILE, "", 100);
+    check(df, ManyResults({&tiles, 1}, 300));
+    const dftu_window_spec ranks[] = {lazy_spec(DFTU_WINDOW_ROW_NUMBER, ""),
+                                      lazy_spec(DFTU_WINDOW_RANK, ""),
+                                      lazy_spec(DFTU_WINDOW_LAG, "v", 5),
+                                      lazy_spec(DFTU_WINDOW_NTILE, "", 9)};
+    check(df, ManyResults(ranks, 300));
+
+    // Each function reads a column of its own.
+    DataFrame wide;
+    dstd::Vector<dstd::String> values;
+    for (int i = 0; i < 300; ++i) values.push_back(dstd::fmt<"v{}">(i));
+    for (std::size_t c = 0; c < df.columns.size(); ++c) {
+        wide.names.push_back(df.names[c]);
+        wide.columns.push_back(df.columns[c].slice(0, 3'000).materialize());
+    }
+    dstd::Vector<dftu_window_spec> own;
+    for (const dstd::String& name : values) {
+        wide.names.push_back(dstd::SharedString{name});
+        wide.columns.push_back(wide.columns[1].share());
+        // The last of these reads its column backwards.
+        const dftu_window_spec reads[] = {
+            lazy_spec(DFTU_WINDOW_RUNNING_SUM, name),
+            lazy_spec(DFTU_WINDOW_LAST_VALUE, name),
+            lazy_frame(DFTU_WINDOW_FRAME_MAX, name, 5, ALL)};
+        own.push_back(reads[own.size() % 3]);
+    }
+    check(wide, ManyResults(own, own.size()));
+}
+
+TEST_CASE("window - hundreds of results share one allowance of memory") {
+    // Each result of the small input alone could stay in memory. Those of the
+    // large one are 28 MiB together.
+    const DataFrame small = one_partition(1'800);
+    const DataFrame large =
+        one_partition(instrumentation::active() ? 3'600 : 12'000);
+    const dftu_window_spec kinds[] = {lazy_spec(DFTU_WINDOW_NTILE, "", 100),
+                                      lazy_spec(DFTU_WINDOW_ROW_NUMBER, ""),
+                                      lazy_spec(DFTU_WINDOW_RUNNING_SUM, "v")};
+    for (const dftu_window_spec& kind : kinds) {
+        CAPTURE(static_cast<int>(kind.func));
+        const auto peak_with = [&](const DataFrame& df, std::size_t results) {
+            const ManyResults many({&kind, 1}, results);
+            const std::uint64_t before = window_spills();
+            std::int64_t rows = 0;
+            const std::size_t peak = peak_of([&] {
+                rows = dftu_utils_test::ok(
+                    default_runtime()
+                        .submit(read_rows(lazy_window(df, "o", many.specs)
+                                              .memory_budget(64 << 10),
+                                          -1))
+                        .get());
+            });
+            CHECK(rows == df.num_rows());
+            CHECK(window_spills() - before == 1);
+            return peak;
+        };
+        for (const DataFrame* df : {&small, &large}) {
+            const std::size_t few = peak_with(*df, 1);
+            const std::size_t many = peak_with(*df, 300);
+            MESSAGE("func " << static_cast<int>(kind.func) << " of "
+                            << df->num_rows() << " rows: peak " << (few >> 10)
+                            << " KiB with 1 result, " << (many >> 10)
+                            << " KiB with 300");
+            if (!instrumentation::active())
+                CHECK(many < few + (std::size_t{4} << 20));
+        }
+    }
+}
+
+TEST_CASE("window - a short collect counts the row it is at") {
+    const DataFrame df = one_partition(4'000);
+    dftu_window_spec spec =
+        lazy_frame(DFTU_WINDOW_FRAME_COLLECT, "v", 512, 511);
+    const auto spills = [&] {
+        const std::uint64_t before = window_spills();
+        test_types::run(
+            lazy_window(df, "o", {&spec, 1}).memory_budget(4096).collect(512));
+        return window_spills() - before;
+    };
+    CHECK(spills() == 1);
+    spec.param.frame.following = 512;
+    CHECK(spills() == 0);
 }

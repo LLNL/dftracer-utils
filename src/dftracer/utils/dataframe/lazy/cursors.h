@@ -93,6 +93,10 @@ CursorResult make_window(dstd::UniquePtr<Cursor> in,
                          dstd::SharedPtr<const OwnedFrameOpArgs> args,
                          std::uint64_t budget);
 
+/// How many window partitions went to disk since the process started, because
+/// their rows passed their share of the budget. For tests.
+std::uint64_t window_spills();
+
 // The streaming as-of join (`name` is ASOF_OP) or interval join (INTERVAL_OP)
 // of `in` with the plan `other`, which already carries the plan's budget. Both
 // sides are sorted by (by, time) with the spilling sort and merged, holding

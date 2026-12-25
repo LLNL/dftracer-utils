@@ -1018,6 +1018,33 @@ def test_window_frame_statistics_match_reference(mode, pre, post):
     assert _col(out, "col") == run(lambda i: vals(i))
 
 
+@pytest.mark.parametrize("mode", ["rows", "range"])
+@pytest.mark.parametrize("pre,post", [(None, None), (None, 0), (3, None)])
+def test_lazy_window_larger_than_its_budget_matches_eager(mode, pre, post):
+    n = 20_000
+    ks = [(i * 7919) % (n // 3) for i in range(n)]
+    df = _df(
+        {
+            "g": [i % 50 == 0 for i in range(n)],
+            "k": ks,
+            "x": [None if i % 11 == 0 else (i * 31) % 997 for i in range(n)],
+            "b": [(i * 17) % 1009 for i in range(n)],
+        }
+    )
+    specs = [
+        ("frame_quantile", "x", pre, post, "q", 0, mode, 0.3),
+        ("frame_count_distinct", "x", pre, post, "cd", 0, mode),
+        ("frame_arg_max", "x", pre, post, "amax", 0, mode, "b"),
+        ("frame_max", "x", pre, post, "max", 0, mode),
+        ("rank", "rk"),
+    ]
+    want = df.window(["g"], ["k"], specs)
+    got = df.lazy().memory_budget(1 << 15).window(["g"], ["k"], specs).collect()
+    assert got.columns == want.columns
+    for name in want.columns:
+        assert _col(got, name) == _col(want, name), name
+
+
 def test_window_frame_arg_tie_takes_earliest_row():
     df = _df({"g": [1, 1, 1], "k": [1, 2, 3], "x": [10, 20, 30], "b": [5, 5, 5]})
     out = df.window(

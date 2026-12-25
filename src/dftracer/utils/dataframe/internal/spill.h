@@ -295,6 +295,37 @@ class AggRunReader {
     bool valid_ = false;
 };
 
+/// Up to `max_files` run files that any number of spools write to in turn. The
+/// spools hold at most `memory` bytes among them before they go to disk. They
+/// share the handle and the buffers of each file, so only one task at a time
+/// may use them, and the first reader ends the writes to its file.
+class RunFiles {
+   public:
+    RunFiles(dstd::SharedPtr<Dir> dir, std::size_t max_files,
+             std::uint64_t memory);
+    ~RunFiles();
+    RunFiles(const RunFiles&) = delete;
+    RunFiles& operator=(const RunFiles&) = delete;
+
+   private:
+    friend class Spool;
+    struct File {
+        dstd::Path path;
+        dstd::UniquePtr<Writer> writer;
+        dstd::SharedPtr<Reader> reader;
+    };
+    // The file that the next spool writes to.
+    dstd::Result<std::size_t> take();
+    dstd::Result<dstd::SharedPtr<Reader>> reader(std::size_t file);
+
+    dstd::SharedPtr<Dir> dir_;
+    std::size_t max_files_;
+    std::uint64_t memory_;
+    std::uint64_t held_ = 0;
+    std::size_t taken_ = 0;
+    dstd::Vector<File> files_;
+};
+
 /// A replayable copy of a morsel stream: keeps morsels in memory up to `budget`
 /// bytes, spilling the overflow to a temp run. Lets a two-pass sink read its
 /// upstream once (feed via add) and re-scan it (reader) with bounded memory,
@@ -304,6 +335,8 @@ class Spool {
     /// With `dir`, the run file lives in that shared directory under its own
     /// run id, so many spools can share one directory.
     explicit Spool(std::uint64_t budget, dstd::SharedPtr<Dir> dir = nullptr);
+    /// The overflow goes to one of `files`.
+    Spool(std::uint64_t budget, dstd::SharedPtr<RunFiles> files);
     ~Spool();
     Spool(const Spool&) = delete;
     Spool& operator=(const Spool&) = delete;
@@ -319,8 +352,8 @@ class Spool {
     /// rows of one morsel stay in their order. The same rules as reader().
     dstd::Result<dstd::UniquePtr<Cursor>> reverse_reader();
     /// Move the morsels held in memory to disk, and every later one with them,
-    /// and return the bytes freed. Does nothing after a reader. The Io errors
-    /// of @ref add.
+    /// and return the bytes freed. Does nothing after a reader or on RunFiles.
+    /// The Io errors of @ref add.
     dstd::Result<std::uint64_t> spill();
     std::uint64_t memory_bytes() const noexcept { return bytes_; }
     /// Whether the overflow went to disk.
@@ -331,7 +364,7 @@ class Spool {
    private:
     dstd::Result<void> open_run();
     // Closes the run and opens a reader on it, or none when nothing spilled.
-    dstd::Result<dstd::UniquePtr<Reader>> open_disk();
+    dstd::Result<dstd::SharedPtr<Reader>> open_disk();
 
     std::uint64_t budget_;
     std::size_t bytes_ = 0;
@@ -344,6 +377,8 @@ class Spool {
     dstd::Path run_;
     dstd::UniquePtr<Writer> writer_;
     dstd::UniquePtr<Spool> prefix_;
+    dstd::SharedPtr<RunFiles> files_;
+    std::size_t file_ = 0;  // its place in `files_`
 };
 
 }  // namespace dftracer::utils::dataframe::spill
