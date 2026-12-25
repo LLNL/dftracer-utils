@@ -98,9 +98,11 @@ void JsonFeeder::feed_auto(AutoChunk& chunk,
             BV::observe_value(f.stats, intern_->resolve(id));
             if (!f.overflow) {
                 f.values.insert(id);
-                if (f.values.size() > config_->auto_max_distinct) {
+                if (f.values.size() + f.texts.size() >
+                    config_->auto_max_distinct) {
                     f.overflow = true;
                     f.values.clear();
+                    f.texts = {};
                 }
             }
         }

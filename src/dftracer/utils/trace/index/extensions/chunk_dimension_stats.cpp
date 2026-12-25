@@ -19,17 +19,25 @@ void ChunkDimensionStats::add_bound(dstd::StringView value) {
 
 void ChunkDimensionStats::observe(dstd::StringView value) {
     ++present;
-    if (counts.add_text(value)) add_bound(value);
+    const bool fresh = !counted || counts.add_text(value);
+    if (fresh && zoned) add_bound(value);
 }
 
 void ChunkDimensionStats::observe(dstd::StringView value, std::uint32_t& slot) {
     ++present;
-    if (counts.add_text(value, slot)) add_bound(value);
+    if (counted) {
+        if (counts.add_text(value, slot) && zoned) add_bound(value);
+        return;
+    }
+    // Without counts a set slot only marks a value the bounds hold.
+    if (slot != NO_SLOT) return;
+    if (zoned) add_bound(value);
+    slot = 0;
 }
 
 void ChunkDimensionStats::observe_range_only(std::uint64_t value) {
     ++present;
-    zone.bounds().add(value);
+    if (zoned) zone.bounds().add(value);
 }
 
 }  // namespace dftracer::utils::trace::index::extensions

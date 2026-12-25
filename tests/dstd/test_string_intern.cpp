@@ -38,6 +38,30 @@ TEST_SUITE("StringIntern") {
         CHECK(pool->live() == 0);
     }
 
+    TEST_CASE("StringIntern - counts what it allocates, long strings too") {
+        // A build charges the table's growth by this count. The pool counts
+        // whole spans, so it bounds the count from above.
+        memory::PoolHandle pool =
+            memory::detail::Manager::get().general().child("intern count");
+        {
+            dstd::StringIntern intern(pool.get());
+            // One long string in 16, where a sample of every 16th misses it.
+            const dstd::String tail(8192, 'x');
+            std::uint64_t text = 0;
+            for (int i = 0; i < 20000; ++i) {
+                const dstd::String s = i % 16 == 1 ? dstd::fmt<"{}{}">(tail, i)
+                                                   : dstd::fmt<"s{}">(i);
+                text += s.size();
+                intern.get_or_insert(s);
+            }
+            INFO("count ", intern.allocated_bytes(), " text ", text, " live ",
+                 pool->live());
+            CHECK(intern.allocated_bytes() >= text);
+            CHECK(intern.allocated_bytes() <= pool->live());
+        }
+        CHECK(pool->live() == 0);
+    }
+
     TEST_CASE("StringIntern - round trips every string it is given") {
         dstd::StringIntern intern;
         dstd::Vector<std::uint32_t> ids;
@@ -203,6 +227,62 @@ TEST_SUITE("StringIntern") {
             }
         }
     }
+
+    TEST_CASE("StringIntern - a single writer gives the ids of a locked one") {
+        dstd::StringIntern locked;
+        dstd::StringIntern single;
+        single.set_single_writer();
+        constexpr int N = 100000;
+        constexpr int READERS = 4;
+        auto name = [](int i) { return dstd::fmt<"v{}">(i % (N / 2)); };
+        std::atomic<bool> done{false};
+        std::atomic<int> wrong{0};
+        dstd::Vector<dstd::Thread> readers;
+        for (int t = 0; t < READERS; ++t) {
+            readers.emplace_back([&, t] {
+                for (int i = t; !done.load(std::memory_order_acquire);
+                     i = (i + 7919) % (N / 2)) {
+                    const auto id = single.find(name(i));
+                    if (id != dstd::StringIntern::NO_ID &&
+                        single.resolve(id) != name(i))
+                        wrong.fetch_add(1);
+                }
+            });
+        }
+        dstd::Thread writer([&] {
+            for (int i = 0; i < N; ++i) {
+                if (single.get_or_insert(name(i)) !=
+                    locked.get_or_insert(name(i)))
+                    wrong.fetch_add(1);
+            }
+            done.store(true, std::memory_order_release);
+        });
+        writer.join();
+        for (auto& th : readers) th.join();
+        CHECK(wrong.load() == 0);
+        CHECK(single.size() == locked.size());
+        REQUIRE(single.entry_count() == locked.entry_count());
+        for (std::size_t n = 0; n < single.entry_count(); ++n)
+            CHECK(single.entry_id(n) == locked.entry_id(n));
+    }
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("StringIntern - a single writer inserts with no lock") {
+        auto& locks = dstd::detail::g_intern_insert_locks;
+        constexpr std::uint64_t N = 1000;
+        dstd::StringIntern locked;
+        auto before = locks.load();
+        for (std::uint64_t i = 0; i < N; ++i)
+            locked.get_or_insert(dstd::fmt<"v{}">(i));
+        CHECK(locks.load() - before == N);
+        dstd::StringIntern single;
+        single.set_single_writer();
+        before = locks.load();
+        for (std::uint64_t i = 0; i < N; ++i)
+            single.get_or_insert(dstd::fmt<"v{}">(i));
+        CHECK(locks.load() - before == 0);
+    }
+#endif
 
     TEST_CASE("StringIntern - a chunk outlives the intern") {
         dstd::SharedPtr<dstd::StringIntern::Chunk> chunk;
@@ -379,5 +459,38 @@ TEST_SUITE("StringIntern") {
         reader.join();
         CHECK(bad.load() == 0);
         CHECK(intern.entry_count() == 20000u);
+    }
+
+    TEST_CASE("StringIntern - a value id resolves through its attached table") {
+        dstd::StringIntern keys;
+        dstd::StringIntern values;
+        const std::uint32_t key = keys.get_or_insert("fname");
+        const std::uint32_t local = values.get_or_insert("/data/a.h5");
+        constexpr std::size_t SLOT = 3;
+        const std::uint32_t id = dstd::StringIntern::value_id(SLOT, local);
+        CHECK(dstd::StringIntern::is_value_id(id));
+        CHECK_FALSE(dstd::StringIntern::is_value_id(key));
+        CHECK_FALSE(dstd::StringIntern::is_value_id(dstd::StringIntern::NO_ID));
+        CHECK(dstd::StringIntern::value_slot(id) == SLOT);
+        CHECK((id & dstd::StringIntern::VALUE_ID_MASK) == local);
+        keys.attach_values(SLOT, &values);
+        CHECK(keys.attached_values(SLOT) == &values);
+        CHECK(keys.resolve(id) == "/data/a.h5");
+        CHECK(keys.resolve(key) == "fname");
+        // A column reader finds the bytes and their chunk through the key
+        // table, a value id's in the attached table.
+        const std::uint32_t long_id =
+            values.get_or_insert("/data/a_long_path_past_the_inline_size.h5");
+        const auto loc =
+            keys.locate(dstd::StringIntern::value_id(SLOT, long_id));
+        REQUIRE(loc.data != nullptr);
+        CHECK(dstd::StringView(loc.data, loc.len) ==
+              "/data/a_long_path_past_the_inline_size.h5");
+        const auto chunk = keys.chunk(loc.chunk);
+        CHECK(chunk->data() + loc.offset == loc.data);
+        CHECK(chunk ==
+              values.chunk(loc.chunk & dstd::StringIntern::VALUE_ID_MASK));
+        keys.attach_values(SLOT, nullptr);
+        CHECK(keys.attached_values(SLOT) == nullptr);
     }
 }

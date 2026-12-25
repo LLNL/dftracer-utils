@@ -206,6 +206,9 @@ class ExtensionBuilders {
     void set_never_index(dstd::Span<const dstd::String> never);
     /// Whether any extension takes record lines.
     bool takes_lines() const;
+    /// Ends the open chunk now, as the step of a new granule would, while
+    /// the strings its ids name are still there.
+    void close_granule() { end_granule(); }
     /// Ends the last chunk and the file.
     void finish();
     /// Writes each extension's data into `build`, which replaces the file's

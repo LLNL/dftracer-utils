@@ -74,7 +74,14 @@ class ScalableBloomFilter {
     /// false-positive rate of the levels, since `add` skips values that
     /// already probe as present.
     std::size_t entry_count() const { return distinct_; }
-    std::size_t level_count() const { return levels_.size(); }
+    /// A chain no value reached counts its first level, which it opens on
+    /// the first add or merge and stores empty until then.
+    std::size_t level_count() const {
+        return levels_.empty() ? 1 : levels_.size();
+    }
+    /// True while no level is open: nothing was added or merged in, so the
+    /// chain holds no filter bytes.
+    bool empty() const noexcept { return levels_.empty(); }
     /// False when a level was saved with another hash version.
     bool has_known_hash_version() const;
     /// The hash version of the first level, as written in its header.

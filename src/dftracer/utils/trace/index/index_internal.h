@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_INDEX_INDEX_INTERNAL_H
 #define DFTRACER_UTILS_TRACE_INDEX_INDEX_INTERNAL_H
 
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/async_mutex.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/error.h>
@@ -13,6 +14,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/transaction.h>
+#include <dftracer/utils/trace/index/file_charge.h>
 #include <dftracer/utils/trace/index/index.h>
 
 #include <array>
@@ -107,6 +109,11 @@ struct FileBuild::Impl {
         /// Puts since the last stage, and puts the stages already committed.
         std::size_t puts = 0;
         std::size_t staged_puts = 0;
+        /// The batch's layout as put_to counts it: its entry vector's
+        /// capacity and its arena's open block.
+        std::size_t entry_capacity = 0;
+        std::size_t arena_block = 0;
+        std::size_t arena_used = 0;
         bool finished = false;
         bool failed = false;
     };
@@ -141,6 +148,22 @@ struct FileBuild::Impl {
     /// The first error of a put or a finish, reported by commit.
     dstd::Optional<dstd::Error> error;
     bool committed = false;
+    /// The file's meter. A put reads it now and then, and past the mark the
+    /// next claim stages first.
+    dstd::SharedPtr<trace::index::FileCharge> charge;
+    /// What the puts since the last stage hold, counted by put_to().
+    std::uint64_t pending_bytes = 0;
+    std::uint64_t checked_bytes = 0;
+    std::uint32_t pending_puts = 0;
+    /// Erasures the store queued since the last stage, in its own pool.
+    std::uint32_t pending_erases = 0;
+    bool stage_due = false;
+    /// The pool the batches grow in and stage from, or null for the caller's.
+    memory::Pool* pool = nullptr;
+#if DFTRACER_UTILS_TEST_PROBES
+    /// The bytes put since stage_due was set.
+    std::uint64_t due_bytes = 0;
+#endif
 
     Impl(dstd::Path index_root, dftracer::utils::store::Store s,
          dftracer::utils::store::ScopeKey key, const SourceStat& stat);
@@ -150,6 +173,14 @@ struct FileBuild::Impl {
     Copy* copy_of(const dftracer::utils::store::NamespaceSpec& spec);
     Copy* copy_of(store::IndexExtension ext);
     void put_to(Copy* copy, dstd::ByteView key, dstd::ByteView value);
+    /// Reads the meter after the put of `bytes` when a check is due.
+    void note_put(std::uint64_t bytes);
+    void clear_pending() noexcept {
+        pending_bytes = 0;
+        checked_bytes = 0;
+        pending_puts = 0;
+        stage_due = false;
+    }
 
     /// Writes the batches and appends the publish targets of the build.
     static coro::CoroTask<dstd::Expected<void, dstd::Error>> prepare(
@@ -225,6 +256,11 @@ struct IndexAccess {
     static coro::CoroTask<dstd::Expected<void, dstd::Error>> stage(
         FileBuild& build);
     static coro::AsyncMutex& write_mutex(FileBuild& build);
+    static void charge_to(FileBuild& build,
+                          dstd::SharedPtr<trace::index::FileCharge> charge);
+    static void stage_in(FileBuild& build, memory::Pool* pool);
+    static memory::Pool* pool_of(const FileBuild& build);
+    static bool stage_due(const FileBuild& build);
     static coro::CoroTask<dstd::Vector<dstd::Optional<dstd::Error>>>
     commit_group(dstd::Span<FileBuild* const> builds);
     /// Erases the keys in [begin, end) of a copy the build holds. A copy it

@@ -86,6 +86,17 @@ QuantileStore& QuantileStore::operator=(QuantileStore&& other) noexcept {
 
 QuantileStore::~QuantileStore() { destroy(); }
 
+void QuantileStore::clear(double relative_accuracy) noexcept {
+    accuracy_ = relative_accuracy;
+    if (!sketch_mode_) {
+        exact_.clear();
+        return;
+    }
+    destroy();
+    sketch_mode_ = false;
+    new (&exact_) ExactVec();
+}
+
 void QuantileStore::destroy() noexcept {
     if (sketch_mode_)
         sketch_.~SketchPtr();
@@ -111,6 +122,19 @@ void QuantileStore::to_sketch(const double* extra, std::size_t n) {
     exact_.~ExactVec();
     new (&sketch_) SketchPtr(std::move(fresh));
     sketch_mode_ = true;
+}
+
+std::size_t QuantileStore::heap_bytes() const {
+    return sketch_mode_
+               ? sizeof(dataframe::MergeSketch) + sketch_->memory_usage()
+               : exact_.capacity() * sizeof(double);
+}
+
+std::size_t QuantileStore::serialized_bound() const {
+    // The tag, the accuracy and the length.
+    constexpr std::size_t HEAD = 1 + sizeof(double) + sizeof(std::uint32_t);
+    return HEAD + (sketch_mode_ ? sketch_->serialized_size()
+                                : exact_.size() * sizeof(double));
 }
 
 void QuantileStore::add_to(dataframe::DDSketch& out) const {
@@ -268,6 +292,10 @@ dstd::Result<QuantileStore> QuantileStore::deserialize(const std::uint8_t* data,
                                       "bad quantile bytes");
         s.to_sketch(nullptr, 0);
         *s.sketch_ = dataframe::MergeSketch::deserialize(r.position(), n);
+        // A sketch whose bytes are bad reads back empty or shorter.
+        if (s.sketch_->count() == 0 || s.sketch_->serialized_size() != n)
+            return common::make_error(common::ErrorCode::Parse,
+                                      "bad quantile bytes");
         return s;
     }
     return common::make_error(common::ErrorCode::Parse, "bad quantile bytes");

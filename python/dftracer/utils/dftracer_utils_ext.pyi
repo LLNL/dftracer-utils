@@ -2540,6 +2540,23 @@ def _hash_value(x: bytes, /) -> int:
     """The canonical typed hash of a scalar, as the index hashes it."""
     ...
 
+class TierWorkDict(TypedDict):
+    """Counts of the bloom tier state index builds made in the process."""
+
+    bloom_levels: int
+    counts_maps: int
+    charge_peak: int
+    build_intern_bytes: int
+    agg_table_bytes: int
+
+def _tier_work() -> TierWorkDict:
+    """The bloom tier state index builds made so far in the process: bloom
+    filter levels opened and value count maps started. Then the most bytes
+    one file's build charged at once and the most its string table and its
+    aggregation table with its id caches grew by, over the builds that had a
+    memory budget."""
+    ...
+
 def _schema_register(text: str, source: str = ..., /) -> str:
     """Register a YAML or JSON record schema spec; returns its id."""
 

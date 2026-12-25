@@ -7,6 +7,7 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/quantile_store.h>
 #include <doctest/doctest.h>
+#include <task_result.h>
 
 #include <algorithm>
 #include <cmath>
@@ -183,6 +184,19 @@ TEST_CASE("serialize round trip") {
             const double b = r->quantile(q);
             CHECK((a == b || (std::isnan(a) && std::isnan(b))));
         }
+    }
+    // The sketch reader gives an empty sketch for bytes it cannot read.
+    {
+        auto v = lognormal(3000, 21);
+        dstd::Vector<std::uint8_t> buf;
+        build(v, 0, v.size()).serialize_into(buf);
+        // The tag, the accuracy and the size of the sketch.
+        constexpr std::size_t SKETCH_AT = 1 + 8 + 4;
+        std::fill(buf.begin() + SKETCH_AT, buf.end(), std::uint8_t{0});
+        dftu_utils_test::expect_error(
+            trace::index::schemas::dft::agg::QuantileStore::deserialize(
+                buf.data(), buf.size()),
+            common::ErrorCode::Parse);
     }
     const std::uint8_t bad[] = {9, 0, 0};
     CHECK_FALSE(trace::index::schemas::dft::agg::QuantileStore::deserialize(

@@ -12,6 +12,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/trace/index/build/index_fold_driver.h>
 #include <dftracer/utils/trace/index/build/parse_gate.h>
+#include <dftracer/utils/trace/index/file_charge.h>
 
 #include <algorithm>
 #include <atomic>
@@ -36,12 +37,14 @@ class FileAdmission {
         Ticket(Ticket&& o) noexcept
             : owner_(std::exchange(o.owner_, nullptr)),
               res_(std::move(o.res_)),
+              charge_(std::move(o.charge_)),
               elastic_(o.elastic_) {}
         Ticket& operator=(Ticket&& o) noexcept {
             if (this != &o) {
                 reset();
                 owner_ = std::exchange(o.owner_, nullptr);
                 res_ = std::move(o.res_);
+                charge_ = std::move(o.charge_);
                 elastic_ = o.elastic_;
             }
             return *this;
@@ -54,16 +57,25 @@ class FileAdmission {
         /// NO_SPILL_BUDGET when the build is unbounded.
         std::uint64_t elastic_bytes() const noexcept { return elastic_; }
 
+        /// The meter of the file's pool, against the bytes the ticket
+        /// holds. Null when the build is unbounded. Folds keep it past the
+        /// ticket.
+        const dstd::SharedPtr<FileCharge>& charge() const noexcept {
+            return charge_;
+        }
+
        private:
         friend class FileAdmission;
         void reset() noexcept {
             if (owner_ != nullptr) owner_->left();
             owner_ = nullptr;
             res_.release();
+            charge_.reset();
         }
 
         FileAdmission* owner_ = nullptr;
         memory::Reservation res_;
+        dstd::SharedPtr<FileCharge> charge_;
         std::uint64_t elastic_ = memory::NO_SPILL_BUDGET;
     };
 
@@ -155,9 +167,18 @@ class FileAdmission {
                 common::ErrorCode::MemoryBudgetExceeded);
         }
         ticket.res_ = std::move(*got);
+        ticket.charge_ =
+            dstd::make_shared<FileCharge>(ticket.res_.bytes(), build_charge_);
         const std::uint64_t base = est.total - est.elastic;
         ticket.elastic_ =
             est.total <= want ? est.elastic : want - std::min(base, want / 2);
+        // A spill run of the file lands its encode window after relief starts.
+        build_charge_->set_headroom(
+            piece_room_ +
+            std::max(
+                ticket.elastic_ /
+                    common::constants::file_admission::SPILL_WINDOW_DIVISOR,
+                common::constants::file_admission::MIN_SPILL_RUN_BYTES));
         ticket.owner_ = this;
         enter();
         co_return ticket;
@@ -197,6 +218,21 @@ class FileAdmission {
             std::min<std::uint64_t>(budget > kept ? budget - kept : budget,
                                     memory::detail::Manager::get().budget());
         pool_cap_ = pool_bytes;
+        // The meter reads every block of a file's state, so a budget below
+        // what a file of one piece needs, and as much again for its last
+        // write and the build's own pools, still runs that file, slowly.
+        build_charge_ = dstd::make_shared<FileCharge>(
+            std::max(pool_bytes,
+                     2 * estimate(IndexFoldDriver::PARSE_PIECE_BYTES).total),
+            nullptr, FileCharge::Level::Build);
+        // Relief starts below the cap by what lands before it frees anything:
+        // the pieces parsed ahead of the check, each a whole piece at most,
+        // and the encode window of a spill run, raised as files come in.
+        piece_room_ = (workers_ + 1) * ParseGate::piece_bytes(
+                                           IndexFoldDriver::PARSE_PIECE_BYTES);
+        build_charge_->set_headroom(
+            piece_room_ +
+            common::constants::file_admission::MIN_SPILL_RUN_BYTES);
         hold_cap_ = std::max<std::uint64_t>(
             pool_bytes -
                 pool_bytes /
@@ -225,10 +261,21 @@ class FileAdmission {
         in_flight_.fetch_sub(1, std::memory_order_relaxed);
     }
 
+   public:
+    /// The meter of the build's pool, which every file counts in. Null
+    /// when the build is unbounded.
+    FileCharge* build_charge() const noexcept { return build_charge_.get(); }
+
+   private:
     memory::PoolHandle handle_;
     memory::Pool* pool_ = nullptr;
     std::uint64_t pool_cap_ = 0;
     std::uint64_t hold_cap_ = 0;
+    // The growth of the pieces in flight, part of the build's headroom.
+    std::uint64_t piece_room_ = 0;
+    // The files count in it, and the aggregation table they share counts
+    // only here. Null when the build is unbounded.
+    dstd::SharedPtr<FileCharge> build_charge_;
     std::size_t workers_;
     std::size_t files_;
     ParseGate gate_;

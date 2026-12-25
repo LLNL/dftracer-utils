@@ -13,9 +13,11 @@
 #include <dftracer/utils/trace/index/schemas/dft/chunk_statistics.h>
 #include <dftracer/utils/trace/index/tables.h>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstring>
+#include <limits>
 
 using dftracer::utils::trace::index::extensions::ScalableBloomFilter;
 namespace dftracer::utils::trace::index::schemas::dft {
@@ -52,10 +54,25 @@ bool shadows_fixed(const BloomCore::ChunkIndexerConfig& config,
                FIXED_DIM_NAMES.end();
 }
 
-// The build a file's tier records go into.
+bool builds_fixed_bloom(const BloomCore::ChunkIndexerConfig& config,
+                        std::size_t b) {
+    return config.fixed_dimensions &&
+           config.extensions.has(IndexExtension::Bloom) &&
+           config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom);
+}
+bool builds_extra_bloom(const BloomCore::ChunkIndexerConfig& config,
+                        dstd::StringView dim) {
+    return config.extensions.has(IndexExtension::Bloom) &&
+           config.builds(dim, IndexExtension::Bloom) &&
+           !shadows_fixed(config, dim);
+}
+
+// Where a file's tier records go: its build, or a worker's PutLog for
+// chunk records.
+template <class Sink>
 class Tier {
    public:
-    explicit Tier(trace::index::FileBuild& build) : build_(build) {}
+    explicit Tier(Sink& build) : build_(build) {}
 
     void path(IndexExtension ext, dstd::StringView path) {
         trace::index::put_path(build_, ext, path);
@@ -90,16 +107,12 @@ class Tier {
     void pid_tid_counts(const dstd::StringViewMap<std::uint64_t>& counts) {
         trace::index::put_file_pid_tid_counts(build_, counts);
     }
-    void catalog_path(dstd::StringView path,
-                      const trace::index::store::PathStat& stat) {
-        trace::index::put_catalog_path(build_, path, stat);
-    }
     void finish(IndexExtension ext, std::uint64_t params_hash) {
         build_.finish(ext, params_hash);
     }
 
    private:
-    trace::index::FileBuild& build_;
+    Sink& build_;
 };
 
 using trace::index::extensions::BloomBuilder;
@@ -109,14 +122,16 @@ using trace::index::extensions::ZonemapBuilder;
 
 constexpr std::uint64_t NO_CAP = UINT64_MAX;
 
-void put_bloom(Tier& t, std::uint64_t checkpoint_idx, dstd::StringView path,
+template <class T>
+void put_bloom(T& t, std::uint64_t checkpoint_idx, dstd::StringView path,
                BloomBuilder& bloom) {
     ExtensionOut out{{}, NO_CAP, false};
     bloom.finish_granule(out);
     t.path_granule(IndexExtension::Bloom, path, checkpoint_idx, out.bytes);
 }
 
-void put_file_bloom(Tier& t, dstd::StringView path, BloomBuilder& bloom) {
+template <class T>
+void put_file_bloom(T& t, dstd::StringView path, BloomBuilder& bloom) {
     ExtensionOut out{{}, NO_CAP, false};
     bloom.finish_file(out);
     t.path_file(IndexExtension::Bloom, path, out.bytes);
@@ -134,7 +149,8 @@ PostingsBuilder name_postings(
 // One dimension's statistics as a zonemap and, when its value dictionary fit
 // the cap, counts. `observed` is the chunk's data events. An extra dimension
 // without a value gets an absence zone.
-void put_dimension(Tier& t, std::uint64_t checkpoint_idx,
+template <class T>
+void put_dimension(T& t, std::uint64_t checkpoint_idx,
                    BloomCore::ChunkDimensionStats& ds, std::uint64_t observed,
                    const BloomCore::ChunkIndexerConfig& config,
                    const BloomCore::ChunkStatistics& stats, bool extra) {
@@ -175,11 +191,13 @@ void put_dimension(Tier& t, std::uint64_t checkpoint_idx,
     }
 }
 
-void write_chunk_to(Tier& t, std::uint64_t checkpoint_idx,
-                    BloomCore::ChunkState& chunk,
-                    dstd::Span<const dstd::String> extra_dims,
-                    const BloomCore::ChunkIndexerConfig& config,
-                    BloomCore::FileAccumulator& acc) {
+// A chunk's own records. They read the chunk and no file record, so
+// workers encode chunks at once.
+template <class T>
+void encode_chunk_to(T& t, std::uint64_t checkpoint_idx,
+                     BloomCore::ChunkState& chunk,
+                     dstd::Span<const dstd::String> extra_dims,
+                     const BloomCore::ChunkIndexerConfig& config) {
     const auto& m = config.extensions;
     const bool blooms = m.has(IndexExtension::Bloom);
     const bool zones = m.has(IndexExtension::Zonemap);
@@ -187,46 +205,40 @@ void write_chunk_to(Tier& t, std::uint64_t checkpoint_idx,
     const auto observed = chunk.statistics.total_events;
 
     for (std::size_t b = 0; fixed && blooms && b < BloomCore::BfCount; ++b) {
-        if (!config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom))
+        if (!config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom) ||
+            chunk.fixed_bloom_skip[b])
             continue;
-        if (chunk.fixed_bloom_skip[b]) {
-            acc.fixed_bloom_skip[b] = true;
-            continue;
-        }
         put_bloom(t, checkpoint_idx, FIXED_BLOOM_NAMES[b],
                   chunk.fixed_blooms[b]);
-        acc.fixed_blooms[b].merge_from(chunk.fixed_blooms[b]);
     }
     for (std::size_t e = 0;
          blooms && e < extra_dims.size() && e < chunk.extra_dim_stats.size();
          ++e) {
-        if (!config.builds(extra_dims[e], IndexExtension::Bloom) ||
-            shadows_fixed(config, extra_dims[e]))
-            continue;
+        if (!builds_extra_bloom(config, extra_dims[e])) continue;
         if (chunk.extra_dim_stats[e].present == 0) continue;
-        auto& file_bloom = acc.extra(extra_dims[e]);
         if (chunk.extra_dim_stats[e].opaque ||
-            (e < chunk.extra_bloom_skip.size() && chunk.extra_bloom_skip[e])) {
-            file_bloom.skip = true;
+            (e < chunk.extra_bloom_skip.size() && chunk.extra_bloom_skip[e]))
             continue;
-        }
         if (e < chunk.extra_blooms.size()) {
             put_bloom(t, checkpoint_idx, extra_dims[e], chunk.extra_blooms[e]);
-            file_bloom.bloom.merge_from(chunk.extra_blooms[e]);
             continue;
         }
         const auto& values = chunk.extra_values[e];
+        if (chunk.extra_value_hashes.size() < extra_dims.size())
+            chunk.extra_value_hashes.resize(extra_dims.size());
+        auto& hashes = chunk.extra_value_hashes[e];
+        hashes.clear();
+        hashes.reserve(values.size());
+        for (dstd::StringView v : values)
+            hashes.push_back(dstd::hash::value_hash_string(v));
         // One more than the values, so the last add opens no second level.
         BloomBuilder bf(values.size() + 1, config.false_positive_rate);
-        bf.add_str(values);
-        file_bloom.bloom.add_str(values);
+        for (std::uint64_t h : hashes) bf.add_hashed(h);
         put_bloom(t, checkpoint_idx, extra_dims[e], bf);
     }
 
     t.chunk_statistics(checkpoint_idx, chunk.statistics);
     t.chunk_metadata(checkpoint_idx, chunk.metadata);
-    acc.statistics.merge_from(chunk.statistics);
-    ++acc.chunks;
 
     for (auto& ds : chunk.fixed_dim_stats)
         if (fixed)
@@ -254,13 +266,16 @@ void write_chunk_to(Tier& t, std::uint64_t checkpoint_idx,
 
     // Postings hash the value, so postings written by concurrent workers or
     // sinks agree.
-    if (m.has(IndexExtension::Postings))
-        for (std::uint64_t h :
-             name_postings(chunk.statistics.name_counts).hashes())
+    if (m.has(IndexExtension::Postings)) {
+        chunk.name_hashes =
+            name_postings(chunk.statistics.name_counts).hashes();
+        for (std::uint64_t h : chunk.name_hashes)
             t.posting_granule(DIM_NAME, h, checkpoint_idx);
+    }
 }
 
-void write_absent_extra_to(Tier& t, std::uint64_t checkpoint_idx,
+template <class T>
+void write_absent_extra_to(T& t, std::uint64_t checkpoint_idx,
                            dstd::StringView dim, std::uint64_t observed,
                            const BloomCore::ChunkIndexerConfig& config) {
     BloomCore::ChunkDimensionStats ds;
@@ -268,58 +283,140 @@ void write_absent_extra_to(Tier& t, std::uint64_t checkpoint_idx,
     put_dimension(t, checkpoint_idx, ds, observed, config, {}, true);
 }
 
-BloomCore::ChunkStatistics finish_file_to(
-    Tier& t, BloomCore::FileAccumulator& acc,
+// Whether the tier writes the file bloom of fixed bloom `b`, or of `dim`.
+// Writes the file bloom of fixed bloom `b`, when the tier builds it.
+template <class T>
+void finish_fixed_bloom_to(T& t, BloomCore::FileAccumulator& acc,
+                           const BloomCore::ChunkIndexerConfig& config,
+                           std::size_t b) {
+    if (!builds_fixed_bloom(config, b)) return;
+    if (!acc.fixed_bloom_skip[b]) {
+        put_file_bloom(t, FIXED_BLOOM_NAMES[b], acc.fixed_blooms[b]);
+        acc.fixed_blooms[b] = BloomBuilder();
+    }
+    t.path(IndexExtension::Bloom, FIXED_BLOOM_NAMES[b]);
+}
+
+template <class T>
+void finish_extra_bloom_to(T& t, BloomCore::FileAccumulator& acc,
+                           const BloomCore::ChunkIndexerConfig& config,
+                           dstd::StringView dim) {
+    if (!builds_extra_bloom(config, dim)) return;
+    auto& file_bloom = acc.extra(dim);
+    if (!file_bloom.skip) {
+        put_file_bloom(t, dim, file_bloom.bloom);
+        file_bloom.bloom = BloomBuilder();
+    }
+    t.path(IndexExtension::Bloom, dim);
+}
+
+// One of the path markers of the zones and counts: the time zone, then the
+// fixed and the extra dimensions per extension.
+struct PathMark {
+    IndexExtension ext;
+    dstd::StringView path;
+    bool written;
+};
+
+std::size_t path_marks(dstd::Span<const dstd::String> extra_dims) {
+    return 1 + 2 * (FIXED_DIM_NAMES.size() + extra_dims.size());
+}
+
+PathMark path_mark(const BloomCore::ChunkIndexerConfig& config,
+                   dstd::Span<const dstd::String> extra_dims, std::size_t at) {
+    const bool fixed = config.fixed_dimensions;
+    if (at == 0)
+        return {IndexExtension::Zonemap, DIM_TE,
+                fixed && config.extensions.has(IndexExtension::Zonemap)};
+    const std::size_t dims = FIXED_DIM_NAMES.size() + extra_dims.size();
+    const auto ext =
+        at <= dims ? IndexExtension::Zonemap : IndexExtension::Counts;
+    const std::size_t dim = (at - 1) % dims;
+    const bool extra = dim >= FIXED_DIM_NAMES.size();
+    const dstd::StringView path =
+        extra ? dstd::StringView(extra_dims[dim - FIXED_DIM_NAMES.size()])
+              : FIXED_DIM_NAMES[dim];
+    return {ext, path,
+            config.extensions.has(ext) && config.builds(path, ext) &&
+                (extra ? !shadows_fixed(config, path) : fixed)};
+}
+
+// The puts of the next step of a part that is a list of keys.
+trace::index::PutPortion next_portion(
     const BloomCore::ChunkIndexerConfig& config,
     dstd::Span<const dstd::String> extra_dims,
-    const BloomCore::Catalog* catalog) {
-    const auto& m = config.extensions;
-    const bool blooms = m.has(IndexExtension::Bloom);
-    const bool zones = m.has(IndexExtension::Zonemap);
-    const bool fixed = config.fixed_dimensions;
+    const BloomCore::FinishCursor& cur, std::uint64_t most) {
+    using Part = BloomCore::FinishCursor::Part;
+    if (cur.part == Part::Paths)
+        return trace::index::put_portion(
+            cur.at, path_marks(extra_dims), most, [&](std::size_t i) {
+                const PathMark mark = path_mark(config, extra_dims, i);
+                return mark.written ? mark.path.size() : 0;
+            });
+    return trace::index::put_portion(
+        cur.at, cur.postings.size(), most,
+        [](std::size_t) { return sizeof(std::uint64_t); });
+}
 
-    for (std::size_t b = 0; fixed && blooms && b < BloomCore::BfCount; ++b) {
-        if (!config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom))
-            continue;
-        if (!acc.fixed_bloom_skip[b])
-            put_file_bloom(t, FIXED_BLOOM_NAMES[b], acc.fixed_blooms[b]);
-        t.path(IndexExtension::Bloom, FIXED_BLOOM_NAMES[b]);
+template <class T>
+bool finish_step_to(T& t, BloomCore::FileAccumulator& acc,
+                    const BloomCore::ChunkIndexerConfig& config,
+                    dstd::Span<const dstd::String> extra_dims, bool cataloged,
+                    BloomCore::FinishCursor& cur, std::uint64_t most) {
+    using Part = BloomCore::FinishCursor::Part;
+    switch (cur.part) {
+        case Part::FixedBlooms:
+            finish_fixed_bloom_to(t, acc, config, cur.at);
+            if (++cur.at < BloomCore::BfCount) return false;
+            cur.part = extra_dims.empty() ? Part::Paths : Part::ExtraBlooms;
+            cur.at = 0;
+            return false;
+        case Part::ExtraBlooms:
+            finish_extra_bloom_to(t, acc, config, extra_dims[cur.at]);
+            if (++cur.at < extra_dims.size()) return false;
+            cur.part = Part::Paths;
+            cur.at = 0;
+            return false;
+        case Part::Paths: {
+            const std::size_t end =
+                next_portion(config, extra_dims, cur, most).end;
+            for (; cur.at < end; ++cur.at) {
+                const PathMark mark = path_mark(config, extra_dims, cur.at);
+                if (mark.written) t.path(mark.ext, mark.path);
+            }
+            if (cur.at == path_marks(extra_dims)) cur.part = Part::Stats;
+            return false;
+        }
+        case Part::Stats:
+            t.scalar_stats(acc.statistics, acc.chunks);
+            t.pid_tid_counts(acc.statistics.pid_tid_counts);
+            cur.part = Part::Postings;
+            cur.at = 0;
+            if (config.extensions.has(IndexExtension::Postings)) {
+                t.path(IndexExtension::Postings, DIM_NAME);
+                cur.postings = acc.names.hashes();
+            }
+            return false;
+        case Part::Postings: {
+            const std::size_t end =
+                next_portion(config, extra_dims, cur, most).end;
+            for (; cur.at < end; ++cur.at)
+                t.posting(DIM_NAME, cur.postings[cur.at]);
+            if (cur.at < cur.postings.size()) return false;
+            cur.postings = {};
+            cur.part = Part::Manifest;
+            return false;
+        }
+        case Part::Manifest:
+            for (auto ext : BloomCore::tier_extensions(config))
+                if (cataloged || ext != IndexExtension::Catalog)
+                    t.finish(ext, config.params_hash(ext));
+            cur.part = Part::Done;
+            return true;
+        case Part::Done:
+            return true;
     }
-    for (std::size_t e = 0; blooms && e < extra_dims.size(); ++e) {
-        if (!config.builds(extra_dims[e], IndexExtension::Bloom) ||
-            shadows_fixed(config, extra_dims[e]))
-            continue;
-        auto& file_bloom = acc.extra(extra_dims[e]);
-        if (!file_bloom.skip)
-            put_file_bloom(t, extra_dims[e], file_bloom.bloom);
-        t.path(IndexExtension::Bloom, extra_dims[e]);
-    }
-    if (fixed && zones) t.path(IndexExtension::Zonemap, DIM_TE);
-    for (auto ext : {IndexExtension::Zonemap, IndexExtension::Counts}) {
-        if (!m.has(ext)) continue;
-        for (auto dim : FIXED_DIM_NAMES)
-            if (fixed && config.builds(dim, ext)) t.path(ext, dim);
-        for (const auto& dim : extra_dims)
-            if (config.builds(dim, ext) && !shadows_fixed(config, dim))
-                t.path(ext, dim);
-    }
-
-    t.scalar_stats(acc.statistics, acc.chunks);
-    t.pid_tid_counts(acc.statistics.pid_tid_counts);
-
-    if (m.has(IndexExtension::Postings)) {
-        t.path(IndexExtension::Postings, DIM_NAME);
-        for (std::uint64_t h :
-             name_postings(acc.statistics.name_counts).hashes())
-            t.posting(DIM_NAME, h);
-    }
-
-    if (catalog != nullptr)
-        for (const auto& [path, stat] : *catalog) t.catalog_path(path, stat);
-    for (auto ext : BloomCore::tier_extensions(config))
-        if (catalog != nullptr || ext != IndexExtension::Catalog)
-            t.finish(ext, config.params_hash(ext));
-    return acc.statistics;
+    return true;
 }
 
 }  // namespace
@@ -360,13 +457,16 @@ dstd::Result<dstd::Vector<dstd::String>> BloomCore::seed_accumulator(
         }
         return bloom;
     };
+    // A path that builds no bloom now reads no old one, so a bad old bloom
+    // cannot stop a build that does not need it.
     for (std::size_t b = 0; config.fixed_dimensions && b < BfCount; ++b) {
+        if (!config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom))
+            continue;
         auto bloom = file_bloom(FIXED_BLOOM_NAMES[b]);
         if (failed) return *failed;
         if (bloom)
             acc.fixed_blooms[b].filter() = std::move(*bloom);
-        else if (acc.chunks > 0 &&
-                 config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom))
+        else if (acc.chunks > 0)
             acc.fixed_bloom_skip[b] = true;
     }
     dstd::Set<dstd::String> dims;
@@ -386,7 +486,9 @@ dstd::Result<dstd::Vector<dstd::String>> BloomCore::seed_accumulator(
                 FIXED_DIM_NAMES.end();
         if (is_fixed) continue;
         auto& extra = acc.extra(name);
-        auto bloom = file_bloom(name);
+        auto bloom = config.builds(name, IndexExtension::Bloom)
+                         ? file_bloom(name)
+                         : dstd::nullopt;
         if (failed) return *failed;
         if (bloom) {
             extra.bloom.filter() = std::move(*bloom);
@@ -428,24 +530,187 @@ void BloomCore::write_chunk(trace::index::FileBuild& build,
                             dstd::Span<const dstd::String> extra_dims,
                             const ChunkIndexerConfig& config,
                             FileAccumulator& acc) {
-    Tier tier(build);
-    write_chunk_to(tier, checkpoint_idx, chunk, extra_dims, config, acc);
+    Tier<trace::index::FileBuild> tier(build);
+    encode_chunk_to(tier, checkpoint_idx, chunk, extra_dims, config);
+    fold_chunk(acc, chunk, extra_dims, config);
+}
+
+void BloomCore::encode_chunk(trace::index::PutLog& log,
+                             std::uint64_t checkpoint_idx, ChunkState& chunk,
+                             dstd::Span<const dstd::String> extra_dims,
+                             const ChunkIndexerConfig& config) {
+    Tier<trace::index::PutLog> tier(log);
+    encode_chunk_to(tier, checkpoint_idx, chunk, extra_dims, config);
+}
+
+void BloomCore::drop_encoded(ChunkState& chunk) {
+    auto& s = chunk.statistics;
+    s.category_counts = {};
+    s.name_counts = {};
+    s.timestamp_histogram = {};
+    s.name_duration_sketches = {};
+    s.name_duration_histograms = {};
+    s.name_duration_sums = {};
+    s.name_duration_sum_sqs = {};
+    s.name_category = {};
+    s.cat_duration_sketches = {};
+    s.cat_duration_sums = {};
+    s.pid_duration_sketches = {};
+    s.pid_duration_sums = {};
+    for (auto& ds : chunk.fixed_dim_stats) ds = ChunkDimensionStats();
+    for (auto& ds : chunk.extra_dim_stats) {
+        ds.zone = ZonemapBuilder();
+        ds.counts = trace::index::extensions::CountsBuilder();
+    }
+    chunk.extra_values = {};
+    chunk.value_text = {};
+    chunk.metadata = {};
+}
+
+void BloomCore::fold_chunk(FileAccumulator& acc, const ChunkState& chunk,
+                           dstd::Span<const dstd::String> extra_dims,
+                           const ChunkIndexerConfig& config) {
+    const auto& m = config.extensions;
+    const bool blooms = m.has(IndexExtension::Bloom);
+    const bool fixed = config.fixed_dimensions;
+
+    for (std::size_t b = 0; fixed && blooms && b < BfCount; ++b) {
+        if (!config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom))
+            continue;
+        // The file writes no bloom once one chunk kept none.
+        if (chunk.fixed_bloom_skip[b]) {
+            acc.fixed_bloom_skip[b] = true;
+            acc.fixed_blooms[b] = BloomBuilder();
+        }
+        if (acc.fixed_bloom_skip[b]) continue;
+        acc.fixed_blooms[b].merge_from(chunk.fixed_blooms[b]);
+    }
+    for (std::size_t e = 0;
+         blooms && e < extra_dims.size() && e < chunk.extra_dim_stats.size();
+         ++e) {
+        if (!builds_extra_bloom(config, extra_dims[e])) continue;
+        if (chunk.extra_dim_stats[e].present == 0) continue;
+        auto& file_bloom = acc.extra(extra_dims[e]);
+        if (chunk.extra_dim_stats[e].opaque ||
+            (e < chunk.extra_bloom_skip.size() && chunk.extra_bloom_skip[e])) {
+            file_bloom.skip = true;
+            file_bloom.bloom = BloomBuilder();
+        }
+        if (file_bloom.skip) continue;
+        if (e < chunk.extra_blooms.size()) {
+            file_bloom.bloom.merge_from(chunk.extra_blooms[e]);
+        } else if (e < chunk.extra_value_hashes.size()) {
+            for (std::uint64_t h : chunk.extra_value_hashes[e])
+                file_bloom.bloom.add_hashed(h);
+        }
+    }
+    // The file records hold only these fields of the statistics, and the
+    // names only as postings.
+    acc.statistics.merge_file_fields_from(chunk.statistics);
+    if (m.has(IndexExtension::Postings) && chunk.statistics.total_events != 0)
+        for (std::uint64_t h : chunk.name_hashes) acc.names.add_hashed(h);
+    ++acc.chunks;
 }
 
 void BloomCore::write_absent_extra(trace::index::FileBuild& build,
                                    std::uint64_t checkpoint_idx,
                                    dstd::StringView dim, std::uint64_t observed,
                                    const ChunkIndexerConfig& config) {
-    Tier tier(build);
+    Tier<trace::index::FileBuild> tier(build);
     write_absent_extra_to(tier, checkpoint_idx, dim, observed, config);
 }
 
 BloomCore::ChunkStatistics BloomCore::finish_file(
     trace::index::FileBuild& build, FileAccumulator& acc,
     const ChunkIndexerConfig& config, dstd::Span<const dstd::String> extra_dims,
-    const Catalog* catalog) {
-    Tier tier(build);
-    return finish_file_to(tier, acc, config, extra_dims, catalog);
+    bool cataloged) {
+    Tier<trace::index::FileBuild> tier(build);
+    FinishCursor cursor;
+    while (!finish_step_to(tier, acc, config, extra_dims, cataloged, cursor,
+                           std::numeric_limits<std::uint64_t>::max())) {
+    }
+    return acc.statistics;
+}
+
+bool BloomCore::finish_step(trace::index::FileBuild& build,
+                            FileAccumulator& acc,
+                            const ChunkIndexerConfig& config,
+                            dstd::Span<const dstd::String> extra_dims,
+                            bool cataloged, FinishCursor& cursor,
+                            std::uint64_t most) {
+    Tier<trace::index::FileBuild> tier(build);
+    return finish_step_to(tier, acc, config, extra_dims, cataloged, cursor,
+                          most);
+}
+
+std::uint64_t BloomCore::finish_bytes(const FileAccumulator& acc,
+                                      const ChunkIndexerConfig& config,
+                                      dstd::Span<const dstd::String> extra_dims,
+                                      const FinishCursor& cursor,
+                                      std::uint64_t most) {
+    using Part = FinishCursor::Part;
+    // The filter's bytes, their payload, the record and one growth of it.
+    constexpr std::uint64_t BLOOM_COPIES = 4;
+    // A record's key and value past its text.
+    constexpr std::uint64_t RECORD_BYTES = 64;
+    auto bloom = [](const BloomBuilder& b) {
+        return b.filter().empty() ? RECORD_BYTES
+                                  : BLOOM_COPIES * b.filter().size_bytes();
+    };
+    // The dimension names the bloom record and its path marker, which a
+    // skipped bloom has too.
+    auto names = [](dstd::StringView dim) {
+        return 2 * (dim.size() + RECORD_BYTES);
+    };
+    switch (cursor.part) {
+        case Part::FixedBlooms:
+            if (!builds_fixed_bloom(config, cursor.at)) return 0;
+            return names(FIXED_BLOOM_NAMES[cursor.at]) +
+                   (acc.fixed_bloom_skip[cursor.at]
+                        ? 0
+                        : bloom(acc.fixed_blooms[cursor.at]));
+        case Part::ExtraBlooms: {
+            const dstd::String& dim = extra_dims[cursor.at];
+            if (!builds_extra_bloom(config, dim)) return 0;
+            const auto it = acc.extras.find(dim);
+            if (it == acc.extras.end()) return names(dim) + RECORD_BYTES;
+            return names(dim) + (it->second.skip ? 0 : bloom(it->second.bloom));
+        }
+        case Part::Stats: {
+            // The encoded map and its growth, then the sorted name hashes.
+            std::uint64_t n = 0;
+            for (const auto& [key, count] : acc.statistics.pid_tid_counts)
+                n += 2 * (key.size() + RECORD_BYTES);
+            return n + acc.names.size() * sizeof(std::uint64_t);
+        }
+        case Part::Paths:
+        case Part::Postings:
+            return next_portion(config, extra_dims, cursor, most).bytes;
+        case Part::Manifest:
+        case Part::Done:
+            return 0;
+    }
+    return 0;
+}
+
+std::uint64_t BloomCore::file_bloom_bytes(const FileAccumulator& acc,
+                                          const ChunkIndexerConfig& config) {
+    if (!config.extensions.has(IndexExtension::Bloom)) return 0;
+    auto held = [](const trace::index::extensions::BloomBuilder& b) {
+        return b.filter().empty() ? std::uint64_t{0} : b.filter().size_bytes();
+    };
+    std::uint64_t n = 0;
+    for (std::size_t b = 0;
+         config.fixed_dimensions && b < BfCount && b < acc.fixed_blooms.size();
+         ++b)
+        if (config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom) &&
+            !acc.fixed_bloom_skip[b])
+            n += held(acc.fixed_blooms[b]);
+    for (const auto& [dim, extra] : acc.extras)
+        if (!extra.skip && config.builds(dim, IndexExtension::Bloom) &&
+            !shadows_fixed(config, dim))
+            n += held(extra.bloom);
+    return n;
 }
 
 BloomCore::ChunkState::ChunkState() = default;
@@ -456,60 +721,71 @@ dstd::Span<const dstd::StringView> BloomCore::fixed_dimension_names() {
 
 void BloomCore::observe_value(ChunkDimensionStats& stats, std::int64_t value) {
     ++stats.present;
-    stats.zone.bounds().add(value);
+    if (stats.zoned) stats.zone.bounds().add(value);
 }
 
 void BloomCore::observe_value(ChunkDimensionStats& stats, std::uint64_t value) {
     ++stats.present;
-    stats.zone.bounds().add(value);
+    if (stats.zoned) stats.zone.bounds().add(value);
 }
 
 void BloomCore::observe_value(ChunkDimensionStats& stats, double value) {
     ++stats.present;
-    stats.zone.bounds().add(value);
+    if (stats.zoned) stats.zone.bounds().add(value);
 }
 
 void BloomCore::observe_value(ChunkDimensionStats& stats,
                               dstd::StringView value) {
     ++stats.present;
-    stats.zone.bounds().add(value);
+    if (stats.zoned) stats.zone.bounds().add(value);
 }
 
 void BloomCore::observe_extra(ChunkState& chunk, std::size_t e,
                               std::int64_t value) {
-    chunk.extra_blooms[e].add_hashed(dstd::hash::value_hash_int64(value));
+    if (chunk.extra_bloom_on[e])
+        chunk.extra_blooms[e].add_hashed(dstd::hash::value_hash_int64(value));
     observe_value(chunk.extra_dim_stats[e], value);
 }
 
 void BloomCore::observe_extra(ChunkState& chunk, std::size_t e,
                               std::uint64_t value) {
-    chunk.extra_blooms[e].add_hashed(dstd::hash::value_hash_uint64(value));
+    if (chunk.extra_bloom_on[e])
+        chunk.extra_blooms[e].add_hashed(dstd::hash::value_hash_uint64(value));
     observe_value(chunk.extra_dim_stats[e], value);
 }
 
 void BloomCore::observe_extra(ChunkState& chunk, std::size_t e, double value) {
-    chunk.extra_blooms[e].add_hashed(dstd::hash::value_hash_double(value));
+    if (chunk.extra_bloom_on[e])
+        chunk.extra_blooms[e].add_hashed(dstd::hash::value_hash_double(value));
     observe_value(chunk.extra_dim_stats[e], value);
 }
 
 void BloomCore::observe_extra(ChunkState& chunk, std::size_t e,
                               dstd::StringView value) {
-    chunk.extra_blooms[e].filter().add(value);
+    if (chunk.extra_bloom_on[e]) chunk.extra_blooms[e].filter().add(value);
     observe_value(chunk.extra_dim_stats[e], value);
 }
 
 void BloomCore::init_chunk_state(ChunkState& chunk,
                                  const ChunkIndexerConfig& config,
                                  dstd::Span<const dstd::String> extra_dims) {
+    static_assert(BfCount == 7, "ChunkState::fixed_bloom_on lists each bloom");
     for (std::size_t b = 0; b < BfCount; ++b) {
         chunk.fixed_blooms[b] = BloomBuilder(config.expected_entries_per_chunk,
                                              config.false_positive_rate);
+        chunk.fixed_bloom_on[b] =
+            config.fixed_dimensions &&
+            config.builds(FIXED_BLOOM_NAMES[b], IndexExtension::Bloom);
     }
     for (std::size_t d = 0; d < FdCount; ++d) {
         auto& ds = chunk.fixed_dim_stats[d];
         ds.dimension = dstd::String(FIXED_DIM_NAMES[d]);
         ds.numeric_text = d == FdPid || d == FdTid;
         ds.counts.set_cap(config.value_counts_cap);
+        ds.counted = config.fixed_dimensions &&
+                     config.builds(FIXED_DIM_NAMES[d], IndexExtension::Counts);
+        ds.zoned = config.fixed_dimensions &&
+                   config.builds(FIXED_DIM_NAMES[d], IndexExtension::Zonemap);
     }
     chunk.extra_blooms.clear();
     chunk.extra_dim_stats.clear();
@@ -520,9 +796,18 @@ void BloomCore::init_chunk_state(ChunkState& chunk,
                                         config.false_positive_rate);
         chunk.extra_dim_stats[e].dimension = extra_dims[e];
         chunk.extra_dim_stats[e].counts.set_cap(config.value_counts_cap);
+        chunk.extra_dim_stats[e].counted =
+            config.builds(extra_dims[e], IndexExtension::Counts);
+        chunk.extra_dim_stats[e].zoned =
+            config.builds(extra_dims[e], IndexExtension::Zonemap);
     }
     chunk.extra_values.assign(extra_dims.size(), {});
     chunk.extra_bloom_skip.assign(extra_dims.size(), 0);
+    chunk.extra_bloom_on.assign(extra_dims.size(), 0);
+    for (std::size_t e = 0; e < extra_dims.size(); ++e)
+        chunk.extra_bloom_on[e] =
+            config.builds(extra_dims[e], IndexExtension::Bloom) &&
+            !shadows_fixed(config, extra_dims[e]);
 }
 
 void BloomCore::observe_metadata_path(ChunkState& chunk,
@@ -591,7 +876,8 @@ void BloomCore::observe_data(ChunkState& chunk, EventCache& cache,
                                   std::uint32_t& dim_slot, auto&& value_hash) {
         if (val.empty()) return;
         if (bloom_idx >= 0 && !in_bloom) {
-            chunk.fixed_blooms[bloom_idx].add_hashed(value_hash());
+            if (chunk.fixed_bloom_on[bloom_idx])
+                chunk.fixed_blooms[bloom_idx].add_hashed(value_hash());
             in_bloom = true;
         }
         chunk.fixed_dim_stats[dim_idx].observe(val, dim_slot);
@@ -599,7 +885,8 @@ void BloomCore::observe_data(ChunkState& chunk, EventCache& cache,
     auto observe_fixed = [&chunk](int bloom_idx, std::size_t dim_idx,
                                   dstd::StringView val) {
         if (val.empty()) return;
-        if (bloom_idx >= 0) chunk.fixed_blooms[bloom_idx].filter().add(val);
+        if (bloom_idx >= 0 && chunk.fixed_bloom_on[bloom_idx])
+            chunk.fixed_blooms[bloom_idx].filter().add(val);
         chunk.fixed_dim_stats[dim_idx].observe(val);
     };
 

@@ -18,9 +18,12 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/committer.h>
 #include <dftracer/utils/store/open_count.h>
+#include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/store/writer.h>
 #include <dftracer/utils/trace/index/build/file_group.h>
@@ -1139,6 +1142,178 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
                               15) == Freshness::Failed);
         CHECK(zonemap_paths(after, *file).empty());
     }
+
+    SUBCASE("puts past the file's mark are staged at the next claim") {
+        constexpr std::uint64_t CAP = std::uint64_t{2} << 20;
+        constexpr std::uint64_t GRANULES = 512;
+        const dstd::String payload(std::size_t{64} << 10, 'z');
+        auto pool = memory::detail::current_pool().child(
+            "test store", memory::PoolKind::Results);
+        auto build = take(opened->build(path, stat));
+        auto charge = dstd::make_shared<trace::index::FileCharge>(CAP);
+        charge->measure(pool.get());
+        trace::index::charge_to(build, charge);
+        trace::index::stage_in(build, pool.get());
+        trace::index::put_path(
+            build, trace::index::store::IndexExtension::Zonemap, "ts");
+        auto store = take(dftracer::utils::store::Store::open(
+            trace::index::store_dir(fixture.root)));
+        std::uint64_t most = 0;
+        for (std::uint64_t g = 0; g < GRANULES; ++g) {
+            const bool staged = trace::index::stage_due(build);
+            auto held =
+                dftu_utils_test::ok(dftracer::utils::default_runtime()
+                                        .submit(trace::index::claim(build))
+                                        .get());
+            REQUIRE(held);
+            // The store writes what a stage gave it in the background, up to
+            // its own quota; wait, so only the puts count.
+            if (staged) REQUIRE(run(store.flush()).has_value());
+            trace::index::put_path_granule(
+                build, trace::index::store::IndexExtension::Zonemap, "ts", g,
+                payload);
+            most = std::max(most, charge->exact());
+        }
+        // The puts stage once they hold a run with the file past its mark,
+        // read each 4 MiB: far below the 32 MiB they put.
+        const std::uint64_t bound =
+            common::constants::file_admission::MIN_SPILL_RUN_BYTES +
+            (std::uint64_t{4} << 20) + 2 * payload.size() + charge->slack() +
+            (std::uint64_t{4} << 20);
+        INFO("most ", most, " bound ", bound);
+        CHECK(most <= bound);
+        CHECK(most < GRANULES * payload.size() / 2);
+        build.finish(trace::index::store::IndexExtension::Zonemap, 15);
+        REQUIRE(run(build.commit()).has_value());
+        charge->measure(nullptr);
+
+        const auto after = take(opened->snapshot());
+        const auto file = after.file(path);
+        REQUIRE(file.has_value());
+        CHECK(take(trace::index::granules(
+                       after, *file,
+                       trace::index::store::IndexExtension::Zonemap, "ts"))
+                  .size() == GRANULES);
+    }
+
+    // The store queues each erase on its own, with no bytes that would make
+    // it commit, so only the stage lets the erases go.
+    SUBCASE("a stage writes the erases queued before it") {
+        using dftracer::utils::store::engine::CommitterTestHook;
+        constexpr int ERASES = 20000;
+        const dstd::String path_text(256, 'p');
+        auto pool = memory::detail::current_pool().child(
+            "test store", memory::PoolKind::Results);
+        auto build = take(opened->build(path, stat));
+        auto charge =
+            dstd::make_shared<trace::index::FileCharge>(std::uint64_t{1} << 40);
+        charge->measure(pool.get());
+        trace::index::stage_in(build, pool.get());
+        put_zonemap(build, "ts", 3, 15);
+        stage(build);
+        const std::uint64_t before = charge->exact();
+        const std::uint64_t batches = CommitterTestHook::live_batches();
+        for (int i = 0; i < ERASES; ++i)
+            trace::index::erase_path(
+                build, trace::index::store::IndexExtension::Zonemap,
+                path_text + dstd::to_string(i));
+        const std::uint64_t queued = charge->exact();
+        stage(build);
+        const std::uint64_t staged = charge->exact();
+        INFO("before ", before, " queued ", queued, " staged ", staged);
+        REQUIRE(queued > before + (std::uint64_t{4} << 20));
+        CHECK(staged < queued);
+        CHECK(CommitterTestHook::live_batches() <= batches);
+        // An erase the store cannot write fails the stage.
+        trace::index::erase_path(
+            build, trace::index::store::IndexExtension::Zonemap, "ts");
+        CommitterTestHook::fail_next_record(true);
+        auto held = dftu_utils_test::ok(dftracer::utils::default_runtime()
+                                            .submit(trace::index::claim(build))
+                                            .get());
+        REQUIRE(held);
+        CHECK_FALSE(run(held->stage()).has_value());
+        held.reset();
+        CommitterTestHook::fail_next_record(false);
+        CHECK_FALSE(run(build.commit()).has_value());
+        charge->measure(nullptr);
+    }
+
+    SUBCASE("a log replay frees each block once its records are put") {
+        constexpr std::uint64_t RECORDS = 16;
+        const dstd::String payload(std::size_t{256} << 10, 'r');
+        auto pool = memory::detail::current_pool().child(
+            "test store", memory::PoolKind::Results);
+        auto build = take(opened->build(path, stat));
+        auto charge =
+            dstd::make_shared<trace::index::FileCharge>(std::uint64_t{1} << 40);
+        charge->measure(pool.get());
+        trace::index::stage_in(build, pool.get());
+        trace::index::put_path(
+            build, trace::index::store::IndexExtension::Zonemap, "ts");
+        dstd::Optional<trace::index::PutLog> log;
+        {
+            memory::detail::Scope in_pool(*pool);
+            log.emplace();
+            for (std::uint64_t g = 0; g < RECORDS; ++g)
+                trace::index::put_path_granule(
+                    *log, trace::index::store::IndexExtension::Zonemap, "ts", g,
+                    payload);
+        }
+        const std::uint64_t before = charge->exact();
+        REQUIRE(before >= log->held());
+        log->replay(build);
+        // The puts take the room the log gives back: what the pool holds
+        // passes the log by the store's own layout of the puts, not by the
+        // log again.
+        const std::uint64_t replayed = charge->exact();
+        INFO("replayed ", replayed, " before ", before);
+        CHECK(replayed < before + before / 2);
+        // Only the entry list stays.
+        CHECK(log->held() < payload.size());
+        log.reset();
+        build.finish(trace::index::store::IndexExtension::Zonemap, 15);
+        REQUIRE(run(build.commit()).has_value());
+        charge->measure(nullptr);
+        const auto after = take(opened->snapshot());
+        const auto file = after.file(path);
+        REQUIRE(file.has_value());
+        CHECK(take(trace::index::granules(
+                       after, *file,
+                       trace::index::store::IndexExtension::Zonemap, "ts"))
+                  .size() == RECORDS);
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    SUBCASE("a failed automatic stage fails the build's commit") {
+        // A big put asks the meter first, and a no stages at the next claim.
+        const dstd::String payload(std::size_t{2} << 20, 'z');
+        auto pool = memory::detail::current_pool().child(
+            "test store", memory::PoolKind::Results);
+        auto build = take(opened->build(path, stat));
+        auto charge =
+            dstd::make_shared<trace::index::FileCharge>(std::uint64_t{1} << 20);
+        charge->measure(pool.get());
+        trace::index::charge_to(build, charge);
+        trace::index::stage_in(build, pool.get());
+        trace::index::put_path(
+            build, trace::index::store::IndexExtension::Zonemap, "ts");
+        trace::index::put_path_granule(
+            build, trace::index::store::IndexExtension::Zonemap, "ts", 0,
+            payload);
+        REQUIRE(trace::index::stage_due(build));
+        trace::index::g_fail_stage = true;
+        auto held = dftu_utils_test::ok(dftracer::utils::default_runtime()
+                                            .submit(trace::index::claim(build))
+                                            .get());
+        trace::index::g_fail_stage = false;
+        REQUIRE(held);
+        held.reset();
+        build.finish(trace::index::store::IndexExtension::Zonemap, 15);
+        CHECK_FALSE(run(build.commit()).has_value());
+        charge->measure(nullptr);
+    }
+#endif
 
     SUBCASE("an abandoned staged build leaves the old copy") {
         {

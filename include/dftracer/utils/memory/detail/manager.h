@@ -512,6 +512,15 @@ void exempt_from_exit_check(Pool& pool) noexcept;
 void add_exit_hook(void (*hook)() noexcept) noexcept;
 
 /**
+ * @brief Run `hook` in each forked child, after the pools are usable there.
+ *
+ * For a library with counters that a thread of the parent may have left half
+ * updated. The hook must not allocate or take a lock. A few are kept and one
+ * more aborts. Safe from any thread, and before the manager exists.
+ */
+void add_fork_hook(void (*hook)() noexcept) noexcept;
+
+/**
  * @brief The descriptor that takes the text of an abort of this library.
  *
  * Standard error until set_fatal_fd() names another, such as a copy that a

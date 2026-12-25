@@ -17,6 +17,7 @@
 #include <dftracer/utils/python/frame/agg_config.h>
 #include <dftracer/utils/python/frame/dataframe.h>
 #include <dftracer/utils/python/index/index.h>
+#include <dftracer/utils/trace/index/event_cost.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
@@ -231,9 +232,41 @@ PyObject *hash_value_fn(PyObject *, PyObject *x) {
     return PyLong_FromUnsignedLongLong(h);
 }
 
+PyObject *tier_work_fn(PyObject *, PyObject *) {
+    using dftracer::utils::trace::index::event_cost::g_agg_table_bytes;
+    using dftracer::utils::trace::index::event_cost::g_bloom_levels;
+    using dftracer::utils::trace::index::event_cost::g_build_intern_bytes;
+    using dftracer::utils::trace::index::event_cost::g_charge_peak;
+    using dftracer::utils::trace::index::event_cost::g_counts_maps;
+    const struct {
+        const char *name;
+        const std::atomic<std::uint64_t> *count;
+    } counters[] = {{"bloom_levels", &g_bloom_levels},
+                    {"counts_maps", &g_counts_maps},
+                    {"charge_peak", &g_charge_peak},
+                    {"build_intern_bytes", &g_build_intern_bytes},
+                    {"agg_table_bytes", &g_agg_table_bytes}};
+    PyObject *out = PyDict_New();
+    if (!out) return nullptr;
+    for (const auto &c : counters) {
+        PyObject *n = PyLong_FromUnsignedLongLong(
+            c.count->load(std::memory_order_relaxed));
+        if (!n || PyDict_SetItemString(out, c.name, n) < 0) {
+            Py_XDECREF(n);
+            Py_DECREF(out);
+            return nullptr;
+        }
+        Py_DECREF(n);
+    }
+    return out;
+}
+
 PyMethodDef HASH_METHODS[] = {
     {"_hash_value", hash_value_fn, METH_O,
      "_hash_value(x)\n--\n\nThe canonical typed hash of a scalar."},
+    {"_tier_work", tier_work_fn, METH_NOARGS,
+     "_tier_work()\n--\n\nThe bloom tier state index builds made so far in "
+     "the process, and the most bytes one file's build held."},
     {nullptr, nullptr, 0, nullptr}};
 
 PyObject *Index_summaries(IndexObject *self, PyObject *args, PyObject *kwds) {

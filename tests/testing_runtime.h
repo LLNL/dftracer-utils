@@ -31,6 +31,22 @@ constexpr std::size_t pool_width(std::size_t n) {
 #endif
 }
 
+/// True in a sanitizer build and in Valgrind mode, where a step takes 5 to 50
+/// times as long. A test of much data takes less of it there, and a wait for
+/// another thread gets no short limit.
+#if defined(DFTRACER_UTILS_VALGRIND_MODE) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_ADDRESS__)
+inline constexpr bool SLOW_BUILD = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+inline constexpr bool SLOW_BUILD = true;
+#else
+inline constexpr bool SLOW_BUILD = false;
+#endif
+#else
+inline constexpr bool SLOW_BUILD = false;
+#endif
+
 /// Run `fn` as a coroutine on a private Runtime and block until it finishes.
 /// The runtime is shut down before returning, so anything the body spawned has
 /// completed by then. `tag` names the submission in the runtime's logs.

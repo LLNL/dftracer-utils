@@ -844,6 +844,56 @@ TEST_SUITE("AggPartial") {
         CHECK(n_large <= n_small + 16);
     }
 
+    TEST_CASE("a cleared partial takes the next events in the blocks it kept") {
+        // Debug mode counts allocations. ctest sets
+        // DFTRACER_UTILS_MEMORY_DEBUG=1.
+        const auto cfg = make_config(true);
+        auto events = [](std::size_t n, std::uint64_t seed) {
+            dstd::Vector<Ev> out;
+            std::uint64_t s = seed;
+            for (std::size_t i = 0; i < n; ++i) {
+                Ev e;
+                e.cat = "POSIX";
+                e.name = "read";
+                e.pid = 7 + next(s) % 3;
+                e.tid = 70 + next(s) % 4;
+                e.ts = 5000 + i;
+                e.dur = 1 + next(s) % 10000;
+                e.fhash = "1a2b3c4d";
+                e.args = {{"ret", 1 + next(s) % (1 << 20)},
+                          {"offset", next(s) % (1 << 20)}};
+                out.push_back(std::move(e));
+            }
+            return out;
+        };
+        auto bytes_of = [](const AggPartial& p) {
+            dstd::Vector<std::uint8_t> b;
+            p.serialize_into(b);
+            return b;
+        };
+        auto fill = [&](AggPartial& p, dstd::Span<const Ev> evs) {
+            const auto before = memory::detail::debug_allocation_count();
+            for (const Ev& e : evs) update_partial(p, Acc(e), cfg);
+            return memory::detail::debug_allocation_count() - before;
+        };
+        // 40 events stay exact, so the stores and id lists keep their
+        // buffers. 4000 turn each store into a sketch, which clear() drops.
+        for (const std::size_t n : {std::size_t{40}, std::size_t{4000}}) {
+            INFO("events: ", n);
+            const auto chunk = events(n, 11);
+            AggPartial fresh;
+            const auto fresh_blocks = fill(fresh, chunk);
+            REQUIRE(fresh_blocks > 0);
+            AggPartial reused;
+            (void)fill(reused, events(n, 5));
+            reused.clear();
+            const auto blocks = fill(reused, chunk);
+            CHECK(bytes_of(reused) == bytes_of(fresh));
+            check_same(reused, fresh, 0.0);
+            if (n == 40) CHECK(blocks == 0);
+        }
+    }
+
     TEST_CASE("sizes and a typical serialized partial") {
         const auto cfg = make_config(false);
         AggPartial p;

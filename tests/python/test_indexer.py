@@ -6,7 +6,6 @@ Test cases for DFTracer indexer Python bindings
 
 import glob
 import os
-import time
 
 import pytest
 
@@ -421,15 +420,17 @@ class TestDirectoryIndexer:
                 assert again.needs_work == []
                 assert {p: os.stat(p).st_mtime_ns for p in stores if os.path.exists(p)} == before
 
-                # Linux stamps files with a clock that ticks every 1 to 10 ms.
-                time.sleep(0.02)
+                # A rebuild inside one tick of the file system clock keeps the
+                # mtime, so the stores are marked old first.
+                for p in stores:
+                    os.utime(p, ns=(0, 0))
                 forced = indexer.build(force=True)
                 assert forced.ready == [gz_file]
                 after = {
                     p: os.stat(p).st_mtime_ns
                     for p in glob.glob(os.path.join(first.index_dir, "store", "*"))
                 }
-                assert after != before
+                assert any(mtime != 0 for mtime in after.values())
 
     def test_ensure_rebuilds_a_stale_file(self):
         with Environment() as env:

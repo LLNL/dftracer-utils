@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/memory_budget.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/clock.h>
@@ -27,6 +28,7 @@
 #include <dftracer/utils/trace/index/build/index_fold_driver.h>
 #include <dftracer/utils/trace/index/build/new_members.h>
 #include <dftracer/utils/trace/index/build/resolver.h>
+#include <dftracer/utils/trace/index/event_cost.h>
 #include <dftracer/utils/trace/index/extensions/bloom_fold.h>
 #include <dftracer/utils/trace/index/extensions/catalog_fold.h>
 #include <dftracer/utils/trace/index/extensions/rowset_fold.h>
@@ -54,11 +56,14 @@ namespace {
 
 // False when the inflate pass left a gap between the records, so a member after
 // the gap is not proven to follow the ones before it.
-bool covers_every_byte(
-    dstd::Span<const trace::index::gzip::GzipMemberRecord> members,
-    std::uint64_t from, std::uint64_t to) {
+bool covers_every_byte(const trace::index::gzip::GzipBuildArtifacts& arts,
+                       std::uint64_t from, std::uint64_t to) {
     std::uint64_t at = from;
-    for (const auto& member : members) {
+    if (const auto& written = arts.written; written.records != 0) {
+        if (written.has_gap || written.c_begin != from) return false;
+        at = written.c_end;
+    }
+    for (const auto& member : arts.members) {
         if (member.c_offset != at) return false;
         at += member.c_size;
     }
@@ -88,6 +93,18 @@ struct ParsedBloomJob : trace::index::build::FileFolds {
     dstd::Optional<std::uint64_t> agg_params;
     /// The publish met a change of another build of the file.
     bool has_conflict = false;
+};
+
+// Takes a file's pool out of its meter before the pool closes: the build of
+// the file outlives the pool in its group.
+struct FilePoolMeter {
+    dstd::SharedPtr<FileCharge> charge;
+    FilePoolMeter() = default;
+    FilePoolMeter(const FilePoolMeter&) = delete;
+    FilePoolMeter& operator=(const FilePoolMeter&) = delete;
+    ~FilePoolMeter() {
+        if (charge) charge->measure(nullptr);
+    }
 };
 
 PreparedFile prepare_file(std::size_t i, dstd::Path file_path,
@@ -128,6 +145,10 @@ struct Admission {
     std::atomic<std::size_t> spilled{0};
     std::atomic<std::size_t> max_spill_runs{0};
     FoldBufferPool buffers;
+    // The build's pool, which each file opens its own pool in, and the pool
+    // the files' store batches grow and stage in.
+    memory::Pool* build_pool = nullptr;
+    memory::Pool* store_pool = nullptr;
 };
 
 struct BatchWriteState {
@@ -270,11 +291,18 @@ static coro::CoroTask<void> parse_and_write_worker(
             result.index_path = pf.index_path;
             auto t0 = dstd::steady_now();
 
+            // The file's pool, inside the build's: its reader, folds, seal and
+            // final write run in it. First, so it closes last.
+            memory::PoolHandle state_pool;
+            // Below the file's pool: the reader's inflate and read buffers.
+            // Their bound is the reader's ways and pieces, not the file's
+            // state, so the file's meter does not read them.
+            memory::PoolHandle read_pool;
             ParsedBloomJob job;
+            FilePoolMeter measured;
             dstd::Optional<trace::index::FileBuild> build;
             bool parse_ok = false;
             bool is_appending = false;
-            NewMembers new_members;
             trace::index::gzip::GzipMemberSlice member_slice;
             dstd::Optional<trace::index::FileRef> appended_file;
             do {
@@ -308,10 +336,24 @@ static coro::CoroTask<void> parse_and_write_worker(
                     schema_found = *found;
                     return {};
                 };
-                job.intern =
-                    dstd::make_unique<dftracer::utils::dstd::StringIntern>();
-                if (agg_fold_factory_ptr && *agg_fold_factory_ptr)
-                    job.agg_fold = (*agg_fold_factory_ptr)(*job.intern);
+                state_pool =
+                    (admission->build_pool ? *admission->build_pool
+                                           : memory::detail::current_pool())
+                        .child("index file", memory::PoolKind::Results);
+                if (state_pool)
+                    read_pool = state_pool->child("index read",
+                                                  memory::PoolKind::Results);
+                measured.charge = ticket.charge();
+                if (measured.charge) measured.charge->measure(state_pool.get());
+                {
+                    dstd::Optional<memory::detail::Scope> file_scope;
+                    if (state_pool) file_scope.emplace(*state_pool);
+                    job.intern =
+                        dstd::make_unique<dftracer::utils::dstd::StringIntern>(
+                            trace::index::build::intern_pool());
+                    if (agg_fold_factory_ptr && *agg_fold_factory_ptr)
+                        job.agg_fold = (*agg_fold_factory_ptr)(*job.intern);
+                }
                 // A file that grew by whole members adds only those members.
                 const auto known = writer->snapshot->file(pf.logical_path);
                 dstd::Optional<trace::index::store::FileMetadataResult> stored;
@@ -367,26 +409,24 @@ static coro::CoroTask<void> parse_and_write_worker(
                 if (whole_only) {
                     const std::uint64_t from =
                         is_appending ? known->stat().size : 0;
-                    auto finding = find_new_members(fd, from, pf.file_size,
-                                                    admission->walk_members);
-                    auto found = co_await std::move(finding);
+                    auto finding = find_new_members_end(
+                        fd, from, pf.file_size, admission->walk_members);
+                    const auto found = co_await std::move(finding);
                     if (!found) {
                         result.error_message =
                             dstd::String(found.error().message());
                         break;
                     }
-                    new_members = std::move(*found);
-                    if (new_members.members.empty()) {
+                    if (*found == from) {
                         result.success = true;
                         result.was_skipped = true;
                         break;
                     }
-                    member_slice.members = &new_members.members;
-                    member_slice.member_end = new_members.members.size();
-                    member_slice.c_end = new_members.c_end;
+                    member_slice.c_begin = from;
+                    member_slice.c_end = *found;
                     member_slice.idx_base =
                         is_appending ? stored->next_member_idx : 0;
-                    pf.file_size = new_members.c_end;
+                    pf.file_size = member_slice.c_end;
                 }
                 pf.file_hash =
                     fileio::calculate_file_hash(*input_fd, pf.file_size);
@@ -408,6 +448,8 @@ static coro::CoroTask<void> parse_and_write_worker(
                         dstd::String(started.error().message());
                 } else {
                     build.emplace(std::move(*started));
+                    trace::index::charge_to(*build, ticket.charge());
+                    trace::index::stage_in(*build, admission->store_pool);
                     if (!is_appending)
                         build->refuse_shorter(
                             known ? known->stat() : trace::index::SourceStat{});
@@ -418,7 +460,15 @@ static coro::CoroTask<void> parse_and_write_worker(
 
                     dstd::Vector<trace::views::detail::Fold*> fold_ptrs;
                     dstd::Optional<trace::index::build::IndexFoldDriver> driver;
+                    // Kept from file to file, so outside the file's pool.
+                    const bool has_rowsets = !tier_only && !is_appending;
+                    if (has_rowsets && rowset_schema != &schema) {
+                        rowsets = trace::index::indexed_rowsets(schema);
+                        rowset_schema = &schema;
+                    }
                     {
+                        dstd::Optional<memory::detail::Scope> file_scope;
+                        if (state_pool) file_scope.emplace(*state_pool);
                         if (build_bloom) {
                             job.bloom_fold = dstd::make_unique<
                                 trace::index::extensions::BloomFold>(
@@ -433,6 +483,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                             if (admission->spill)
                                 job.bloom_fold->enable_spill(
                                     ticket.elastic_bytes(), *build);
+                            job.bloom_fold->charge_to(ticket.charge());
                             fold_ptrs.push_back(job.bloom_fold.get());
                         }
                         // The bloom tier writes the path catalog; without it
@@ -452,11 +503,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                             }
                             fold_ptrs.push_back(job.catalog_fold.get());
                         }
-                        if (!tier_only && !is_appending) {
-                            if (rowset_schema != &schema) {
-                                rowsets = trace::index::indexed_rowsets(schema);
-                                rowset_schema = &schema;
-                            }
+                        if (has_rowsets) {
                             job.rowset_fold = dstd::make_unique<
                                 trace::index::extensions::RowSetFold>(
                                 *job.intern, rowsets);
@@ -473,6 +520,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                                 }
                             }
                             job.agg_fold->write_through(*build);
+                            job.agg_fold->charge_to(ticket.charge());
                             fold_ptrs.push_back(job.agg_fold.get());
                         }
                         driver.emplace(*job.intern, fold_ptrs, pf.file_path,
@@ -480,6 +528,8 @@ static coro::CoroTask<void> parse_and_write_worker(
                         driver->set_record_schema(schema);
                         driver->share_buffers(admission->buffers);
                         driver->set_parse_gate(admission->files.gate());
+                        driver->charge_to(ticket.charge());
+                        driver->stage_to(*build);
                         if (build_bloom) {
                             auto exts = trace::index::extensions::
                                 registered_extensions();
@@ -495,14 +545,29 @@ static coro::CoroTask<void> parse_and_write_worker(
                         visitors.emplace_back(*driver);
                     }
 
-                    auto arts =
-                        co_await trace::index::gzip::build_gzip_index_artifacts(
+                    trace::index::gzip::MemberSink member_sink;
+                    member_sink.pool = state_pool.get();
+                    member_sink.charge = ticket.charge().get();
+                    // A tier build leaves the records the file has.
+                    if (!tier_only) member_sink.build = &*build;
+                    if (is_appending) {
+                        member_sink.uc_base = stored->max_bytes;
+                        member_sink.line_base = stored->line_count;
+                    }
+                    // The reader keeps its pool across its waits. The driver
+                    // parses and folds in the file's pool.
+                    auto building = [&] {
+                        dstd::Optional<memory::detail::Scope> reader_scope;
+                        if (read_pool) reader_scope.emplace(*read_pool);
+                        return trace::index::gzip::build_gzip_index_artifacts(
                             fd, pf.file_path,
                             is_appending ? stored->checkpoint_size
                                          : checkpoint_size,
                             visitors, scope,
                             whole_only ? &member_slice : nullptr,
-                            admission->files.inflate_ways());
+                            admission->files.inflate_ways(), member_sink);
+                    }();
+                    auto arts = co_await std::move(building);
                     // A false header or a hole in the new bytes is a
                     // Compression error or a truncated build. The walk finds
                     // the part that is whole.
@@ -510,10 +575,8 @@ static coro::CoroTask<void> parse_and_write_worker(
                         whole_only &&
                         (arts.has_value()
                              ? (arts->truncated ||
-                                !covers_every_byte(
-                                    arts->members,
-                                    new_members.members.front().c_offset,
-                                    new_members.c_end))
+                                !covers_every_byte(*arts, member_slice.c_begin,
+                                                   member_slice.c_end))
                              : arts.error().is_code(
                                    common::ErrorCode::Compression));
                     if (not_whole) {
@@ -532,16 +595,27 @@ static coro::CoroTask<void> parse_and_write_worker(
                             }
                             arts->total_lines += stored->line_count;
                             arts->total_uc_size += stored->max_bytes;
-                            arts->has_mid_line_chunk =
+                            arts->has_mid_line_chunk |=
                                 stored->has_mid_line_chunk;
                         }
                         job.artifacts = std::move(*arts);
                         result.total_lines =
                             static_cast<std::size_t>(job.artifacts.total_lines);
-                        result.chunks_processed = job.artifacts.members.size();
+                        result.chunks_processed =
+                            job.artifacts.written.records +
+                            job.artifacts.members.size();
                         // Publish the dictionary's pending entries now that
                         // every member is parsed. Bloom needs none.
                         if (driver) {
+                            dstd::Optional<memory::detail::Scope> seal_scope;
+                            if (state_pool) seal_scope.emplace(*state_pool);
+                            trace::index::event_cost::note_max(
+                                trace::index::event_cost::g_build_intern_bytes,
+                                driver->intern_charged());
+                            if (job.agg_fold)
+                                trace::index::event_cost::note_max(
+                                    trace::index::event_cost::g_agg_table_bytes,
+                                    job.agg_fold->table_charged());
                             driver->seal();
                             if (!is_appending)
                                 job.artifacts.table_rows_complete =
@@ -652,8 +726,69 @@ static coro::CoroTask<void> parse_and_write_worker(
 #if DFTRACER_UTILS_TEST_PROBES
                 if (auto* probe = g_before_write_probe.load()) probe();
 #endif
-                if (trace::index::build::fill_index_job(*build, write_job,
-                                                        ticket)) {
+                // The puts stage between bounded units. The member records
+                // go first, then the aggregation, for which the bloom fold
+                // still releases its chunks. A failed write drops the file.
+                // Each task of the final write is made in the file's pool
+                // and keeps it across its waits.
+                memory::Pool* file_pool = state_pool.get();
+                auto in_file = [file_pool](auto make) {
+                    dstd::Optional<memory::detail::Scope> pool_scope;
+                    if (file_pool) pool_scope.emplace(*file_pool);
+                    return make();
+                };
+                {
+                    auto held = co_await in_file(
+                        [&] { return trace::index::claim(*build); });
+                    trace::index::build::FoldRelief relief;
+                    relief.charge = ticket.charge().get();
+                    relief.build = &*build;
+                    relief.bloom = write_job.bloom_fold.get();
+                    relief.agg = write_job.agg_fold.get();
+                    if (relief.charge) relief.charge->relieve_with(&relief);
+                    // The first failed write ends the last writes of the file.
+                    auto failed = [&](const dstd::Result<void>& put) {
+                        if (!put)
+                            write_job.error_message =
+                                dstd::String(put.error().message());
+                        return !put;
+                    };
+                    bool goes_on = true;
+                    if (!tier_only) {
+                        const auto members_put = co_await in_file([&] {
+                            return trace::index::gzip::
+                                persist_gzip_index_artifacts(
+                                    *held, write_job.artifacts);
+                        });
+                        goes_on = !failed(members_put);
+                        write_job.members_written = true;
+                    }
+                    if (goes_on && write_job.agg_fold) {
+                        const auto agg_put = co_await in_file([&] {
+                            return write_job.agg_fold->write_on_claim(*held);
+                        });
+                        goes_on = !failed(agg_put);
+                    }
+                    // The bloom fold cannot spill chunks while it writes them.
+                    if (relief.charge) relief.charge->relieve_with(nullptr);
+                    if (goes_on && write_job.bloom_fold)
+                        co_await in_file([&] {
+                            return write_job.bloom_fold->write_on_pool(
+                                *build, held.get());
+                        });
+                    if (goes_on && write_job.catalog_fold) {
+                        const auto catalog_put = co_await in_file([&] {
+                            return write_job.catalog_fold->write_on_claim(
+                                *held, ticket.charge().get());
+                        });
+                        failed(catalog_put);
+                    }
+                }
+                const bool filled = in_file([&] {
+                    return trace::index::build::fill_index_job(
+                        *build, write_job, ticket.charge().get());
+                });
+                if (filled) {
                     write_job.error_message = co_await group.add(
                         std::move(*build), idx, pf.logical_path);
                     write_job.success = write_job.error_message.empty();
@@ -756,6 +891,16 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
         budget, parse_workers,
         g_max_sink_bytes.load(std::memory_order_relaxed));
     parse_workers = plan.workers;
+    // Every block of the build goes to one pool: a pool per file, and named
+    // pools for what outlives a file. The scope ends before the first wait:
+    // the tasks made under it keep the pool.
+    memory::PoolHandle build_pool = memory::detail::current_pool().child(
+        "index build", memory::PoolKind::Results);
+    memory::PoolHandle store_pool =
+        build_pool ? build_pool->child("index store", memory::PoolKind::Results)
+                   : memory::PoolHandle{};
+    dstd::Optional<memory::detail::Scope> build_scope;
+    if (build_pool) build_scope.emplace(*build_pool);
     auto admission = dstd::make_shared<Admission>(
         budget, parse_workers, plan.sink_bytes,
         std::min(state->file_count, parse_workers), state->file_count);
@@ -765,6 +910,31 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
     admission->look = state->look;
     admission->whole_members = state->whole_members;
     admission->walk_members = state->walk_members;
+    admission->build_pool = build_pool.get();
+    admission->store_pool = store_pool.get();
+    // What outlives a file counts once, in the build. A lease counts the
+    // parser it holds, and no build counts the idle ones. The store's pool is
+    // not metered: its limits bound the writer's buffers and the stage line
+    // bounds the batches.
+    if (FileCharge* charge = admission->files.build_charge()) {
+        charge->measure(build_pool.get());
+        charge->measure(admission->buffers.pool());
+        charge->trim_with(
+            [](void* buffers) {
+                return static_cast<FoldBufferPool*>(buffers)->idle_bytes() +
+                       idle_parser_bytes();
+            },
+            [](void* buffers) {
+                static_cast<FoldBufferPool*>(buffers)->trim();
+                trim_idle_parsers();
+            },
+            &admission->buffers);
+        // Each thread of the executor and the caller's may hold bytes it
+        // has not flushed.
+        const coro::Executor* executor = coro::Executor::current();
+        charge->set_threads(
+            (executor != nullptr ? executor->concurrency() : 0) + 1);
+    }
     auto* admission_ptr = admission.get();
     auto next_block = dstd::make_shared<std::atomic<std::size_t>>(0);
     auto files_done = dstd::make_shared<std::atomic<std::size_t>>(0);
@@ -819,7 +989,9 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
         }
         co_return;
     };
-    co_await coro::with_scope(std::move(pipeline_scope));
+    auto pipeline = coro::with_scope(std::move(pipeline_scope));
+    build_scope.reset();
+    co_await std::move(pipeline);
 
     state->metrics.parse_ns = parse_ns->load(std::memory_order_relaxed);
 

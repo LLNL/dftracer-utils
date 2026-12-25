@@ -144,6 +144,9 @@ std::atomic<bool> g_exit_ran{false};
 constexpr std::size_t EXIT_HOOK_SLOTS = 8;
 std::atomic<void (*)() noexcept> g_exit_hooks[EXIT_HOOK_SLOTS];
 std::atomic<std::size_t> g_exit_hook_count{0};
+constexpr std::size_t FORK_HOOK_SLOTS = 4;
+std::atomic<void (*)() noexcept> g_fork_hooks[FORK_HOOK_SLOTS];
+std::atomic<std::size_t> g_fork_hook_count{0};
 
 void write_report(std::string_view text) noexcept {
     const char* data = text.data();
@@ -734,6 +737,15 @@ void add_exit_hook(void (*hook)() noexcept) noexcept {
         abort_with("dftracer-utils memory: too many exit hooks\n");
     }
     g_exit_hooks[slot].store(hook, std::memory_order_release);
+}
+
+void add_fork_hook(void (*hook)() noexcept) noexcept {
+    const std::size_t slot =
+        g_fork_hook_count.fetch_add(1, std::memory_order_acq_rel);
+    if (slot >= FORK_HOOK_SLOTS) {
+        abort_with("dftracer-utils memory: too many fork hooks\n");
+    }
+    g_fork_hooks[slot].store(hook, std::memory_order_release);
 }
 
 namespace {
@@ -1575,6 +1587,17 @@ void PoolInternals::sub_reserved(Pool& p, std::size_t bytes) noexcept {
     ManagerAccess::wake(m, true);
 }
 
+// A thread counts a pool in its hot entry while the pool is its scope and in
+// one mapped entry, each below ATTRIB_FLUSH_BYTES.
+static_assert(PoolAccess::UNFLUSHED_PER_THREAD == 2 * ATTRIB_FLUSH_BYTES);
+
+std::ptrdiff_t PoolAccess::own_bytes(const Pool& p) noexcept {
+    std::ptrdiff_t bytes = 0;
+    std::ptrdiff_t blocks = 0;
+    PoolInternals::own_totals(Manager::get(), p.id_, bytes, blocks);
+    return bytes;
+}
+
 void PoolInternals::own_totals(Manager& m, std::uint16_t id,
                                std::ptrdiff_t& bytes,
                                std::ptrdiff_t& blocks) noexcept {
@@ -1661,6 +1684,10 @@ void PoolInternals::unlock_after_fork() noexcept {
             ~POOL_LOCK, std::memory_order_relaxed);
     }
     ManagerAccess::forget_waits(*m);
+    for (auto& slot : g_fork_hooks) {
+        void (*hook)() noexcept = slot.load(std::memory_order_acquire);
+        if (hook != nullptr) hook();
+    }
 }
 
 std::size_t PoolInternals::path(Manager& m, std::uint16_t id, char* out,

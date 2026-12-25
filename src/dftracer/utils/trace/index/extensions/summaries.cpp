@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
+#include <dftracer/utils/trace/index/event_cost.h>
 #include <dftracer/utils/trace/index/extensions/chunk_dimension_stats.h>
 #include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/extensions/summaries.h>
@@ -326,13 +327,16 @@ CountsBuilder::CountsBuilder(const CountsBuilder& other)
     : GranuleOnlyBuilder(other),
       counts_(other.counts_),
       observed_(other.observed_),
+      key_bytes_(other.key_bytes_),
       cap_(other.cap_) {}
 
 CountsBuilder::CountsBuilder(CountsBuilder&& other) noexcept
     : GranuleOnlyBuilder(other),
       counts_(std::move(other.counts_)),
       observed_(other.observed_),
+      key_bytes_(other.key_bytes_),
       cap_(other.cap_) {
+    other.key_bytes_ = 0;
     other.last_key_ = nullptr;
     other.last_counter_ = nullptr;
 }
@@ -341,6 +345,7 @@ CountsBuilder& CountsBuilder::operator=(const CountsBuilder& other) {
     if (this != &other) {
         counts_ = other.counts_;
         observed_ = other.observed_;
+        key_bytes_ = other.key_bytes_;
         cap_ = other.cap_;
         last_key_ = nullptr;
         last_counter_ = nullptr;
@@ -352,7 +357,9 @@ CountsBuilder& CountsBuilder::operator=(CountsBuilder&& other) noexcept {
     if (this != &other) {
         counts_ = std::move(other.counts_);
         observed_ = other.observed_;
+        key_bytes_ = other.key_bytes_;
         cap_ = other.cap_;
+        other.key_bytes_ = 0;
         last_key_ = nullptr;
         last_counter_ = nullptr;
         other.last_key_ = nullptr;
@@ -366,7 +373,11 @@ bool CountsBuilder::add_text(dstd::StringView value) {
         ++*last_counter_;
         return false;
     }
-    if (!counts_) counts_.emplace();
+    if (!counts_) {
+        counts_.emplace();
+        trace::index::event_cost::g_counts_maps.fetch_add(
+            1, std::memory_order_relaxed);
+    }
     auto it = counts_->find(value);
     if (it != counts_->end()) {
         ++it->second;
@@ -375,6 +386,7 @@ bool CountsBuilder::add_text(dstd::StringView value) {
         return false;
     }
     auto [added, inserted] = counts_->emplace(value, 1);
+    key_bytes_ += value.size();
     last_key_ = &added->first;
     last_counter_ = &added->second;
     return true;
@@ -409,8 +421,16 @@ void CountsBuilder::add_str(dstd::Span<const dstd::StringView> values) {
 void CountsBuilder::merge_from(const SummaryBuilder& other) {
     const auto& o = static_cast<const CountsBuilder&>(other);
     if (!o.counts_) return;
-    if (!counts_) counts_.emplace();
-    for (const auto& [k, v] : *o.counts_) (*counts_)[k] += v;
+    if (!counts_) {
+        counts_.emplace();
+        trace::index::event_cost::g_counts_maps.fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    for (const auto& [k, v] : *o.counts_) {
+        auto [it, added] = counts_->try_emplace(k, 0);
+        it->second += v;
+        if (added) key_bytes_ += k.size();
+    }
     last_key_ = nullptr;
     last_counter_ = nullptr;
 }

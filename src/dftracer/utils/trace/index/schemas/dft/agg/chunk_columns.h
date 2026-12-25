@@ -76,6 +76,8 @@ struct ChunkColumns {
 class ChunkColumnBuilder {
    public:
     void clear();
+    /// Frees the storage clear() keeps.
+    void release();
 
     void add_row(std::uint64_t ts, std::uint64_t dur, bool has_dur,
                  std::uint64_t pid, std::uint64_t tid, std::uint8_t phase,
@@ -88,6 +90,8 @@ class ChunkColumnBuilder {
     void add_double(std::uint32_t path, double v);
 
     bool empty() const { return block_.rows == 0; }
+    /// At least the bytes encode_into() appends for the block now.
+    std::uint64_t encode_bound() const noexcept;
 
     /// Returns false, appending nothing, when the block holds no row.
     bool encode_into(dstd::Vector<std::uint8_t>& out);
@@ -106,6 +110,8 @@ class ChunkColumnBuilder {
     dstd::HashMap<std::uint32_t, std::uint32_t> local_of_;
     dstd::HashMap<std::uint64_t, std::uint32_t> column_of_;
     std::uint32_t live_columns_ = 0;
+    /// The values of the block, summed over its columns.
+    std::uint64_t values_ = 0;
     dstd::Vector<std::size_t> path_row_;
     /// The ids of the row before, so a run of equal ids skips the hash lookup.
     std::uint32_t last_cat_ = NO_DICTIONARY_ID;

@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/result.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace dftracer::utils::coro {
 class Scope;

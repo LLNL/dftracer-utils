@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -9,7 +10,6 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 
-#include <algorithm>
 #include <exception>
 
 namespace dftracer::utils::trace::index::extensions {
@@ -73,6 +73,63 @@ void add_path_stat(
     pos->second.type = trace::index::store::join(pos->second.type, stat.type);
     pos->second.seen |= stat.seen;
     pos->second.count += stat.count;
+}
+
+dstd::Result<void> join_catalog_paths(
+    CatalogPaths& paths, const dftracer::utils::dstd::StringIntern& intern,
+    const trace::index::Snapshot& snapshot, const trace::index::FileRef& file) {
+    return trace::index::for_each_catalog_path(
+        snapshot, file,
+        [&](dstd::StringView path, const trace::index::store::PathStat& old) {
+            const auto known = paths.find(intern.find(path));
+            if (known == paths.end()) return;
+            auto& stat = known->second;
+            stat.count += old.count;
+            stat.seen |= old.seen;
+            stat.type = trace::index::store::join(stat.type, old.type);
+        });
+}
+
+void put_catalog_paths(trace::index::FileBuild& build,
+                       const CatalogPaths& paths,
+                       const dftracer::utils::dstd::StringIntern& intern) {
+    for (const auto& [id, stat] : paths)
+        trace::index::put_catalog_path(build, intern.resolve(id), stat);
+}
+
+coro::CoroTask<dstd::Result<void>> put_catalog_paths(
+    trace::index::FileBuild& build, const CatalogPaths& paths,
+    const dftracer::utils::dstd::StringIntern& intern,
+    trace::index::FileCharge* charge, trace::index::Claim* held) {
+    std::uint64_t most =
+        common::constants::file_admission::FINAL_WRITE_STEP_BYTES;
+    auto next = paths.begin();
+    for (std::size_t left = paths.size(); left > 0;) {
+        {
+            std::size_t count = 0;
+            auto measure = [&](std::uint64_t bytes) {
+                auto it = next;
+                const auto step =
+                    trace::index::put_portion(0, left, bytes, [&](std::size_t) {
+                        return intern.resolve((it++)->first).size();
+                    });
+                count = step.end;
+                return step.bytes;
+            };
+            auto room = co_await trace::index::step_room(
+                charge, most, measure, "the catalog of a file", held);
+            if (!room) co_return room.error();
+            left -= count;
+            for (; count > 0; --count, ++next)
+                trace::index::put_catalog_path(
+                    build, intern.resolve(next->first), next->second);
+        }
+        if (auto* due = trace::index::due_claim(held)) {
+            auto staged = co_await due->stage();
+            if (!staged) co_return staged;
+        }
+    }
+    co_return dstd::Result<void>{};
 }
 
 dstd::Result<void> CatalogFold::step(
@@ -160,52 +217,63 @@ CatalogFold::file_paths(dstd::StringView file) const {
 
 void CatalogFold::put_file(trace::index::FileBuild& build,
                            const FileState& fs) const {
-    for (const auto& [id, stat] : fs.paths)
-        trace::index::put_catalog_path(build, intern_->resolve(id), stat);
+    put_catalog_paths(build, fs.paths, *intern_);
     build.finish(trace::index::store::IndexExtension::Catalog, params_hash_);
 }
 
-dstd::Result<void> CatalogFold::write(trace::index::FileBuild& build) const {
-    using trace::index::store::IndexExtension;
-    if (continue_snapshot_ == nullptr) {
-        // A file with no data record has an empty catalog, current all the
-        // same.
-        if (files_.empty()) build.finish(IndexExtension::Catalog, params_hash_);
-        for (const auto& [file, fs] : files_) put_file(build, fs);
-        return {};
+bool CatalogFold::writes() const {
+    return continue_snapshot_ == nullptr ||
+           trace::index::extension_current(
+               *continue_snapshot_, *continue_file_,
+               trace::index::store::IndexExtension::Catalog);
+}
+
+dstd::Result<const CatalogPaths*> CatalogFold::written_paths() {
+    if (files_.empty()) return nullptr;
+    CatalogPaths& paths = files_.begin()->second.paths;
+    if (continue_snapshot_ != nullptr && !joined_) {
+        auto joined = join_catalog_paths(paths, *intern_, *continue_snapshot_,
+                                         *continue_file_);
+        if (!joined) return joined.error();
+        joined_ = true;
     }
-    if (!trace::index::extension_current(*continue_snapshot_, *continue_file_,
-                                         IndexExtension::Catalog)) {
+    return &paths;
+}
+
+dstd::Result<void> CatalogFold::write(trace::index::FileBuild& build) {
+    using trace::index::store::IndexExtension;
+    if (written_) return *written_;
+    if (!writes()) {
         // A scan may have written one for the old members since the snapshot.
         build.clear(IndexExtension::Catalog);
         return {};
     }
-    const auto stored =
-        trace::index::catalog(*continue_snapshot_, *continue_file_);
-    if (!stored) return stored.error();
-    // The build keeps the older copies, so a stored path the new members
-    // lack keeps its entry; a path they hold gets the sum of both.
-    for (const auto& [file, fs] : files_) {
-        for (const auto& [id, stat] : fs.paths) {
-            const dstd::StringView path = intern_->resolve(id);
-            trace::index::store::PathStat sum = stat;
-            const auto known = std::lower_bound(
-                stored->begin(), stored->end(), path,
-                [](const auto& entry, dstd::StringView wanted) {
-                    return dstd::StringView(entry.first) < wanted;
-                });
-            if (known != stored->end() &&
-                dstd::StringView(known->first) == path) {
-                sum.type =
-                    trace::index::store::join(sum.type, known->second.type);
-                sum.seen |= known->second.seen;
-                sum.count += known->second.count;
-            }
-            trace::index::put_catalog_path(build, path, sum);
-        }
-    }
+    const auto paths = written_paths();
+    if (!paths) return paths.error();
+    if (*paths != nullptr) put_catalog_paths(build, **paths, *intern_);
+    // A file with no data record has an empty catalog, current all the same.
     build.finish(IndexExtension::Catalog, params_hash_);
     return {};
+}
+
+coro::CoroTask<dstd::Result<void>> CatalogFold::write_on_claim(
+    trace::index::Claim& held, trace::index::FileCharge* charge) {
+    using trace::index::store::IndexExtension;
+    if (!writes()) {
+        held.build().clear(IndexExtension::Catalog);
+        written_.emplace();
+        co_return *written_;
+    }
+    const auto paths = written_paths();
+    if (!paths) co_return *(written_ = paths.error());
+    if (*paths != nullptr) {
+        auto put = co_await put_catalog_paths(held.build(), **paths, *intern_,
+                                              charge, &held);
+        if (!put) co_return *(written_ = put);
+    }
+    held.build().finish(IndexExtension::Catalog, params_hash_);
+    written_.emplace();
+    co_return *written_;
 }
 
 coro::CoroTask<dstd::Result<bool>> CatalogFold::finalize(

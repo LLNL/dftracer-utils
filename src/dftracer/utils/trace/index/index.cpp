@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -15,6 +16,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
+#include <dftracer/utils/trace/index/event_cost.h>
 #include <dftracer/utils/trace/index/index_internal.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
@@ -274,10 +276,95 @@ void IndexAccess::drop_unwritten(
 void FileBuild::Impl::put_to(Copy* copy, dstd::ByteView key,
                              dstd::ByteView value) {
     if (copy == nullptr) return;
-    if (!copy->batch)
+    dstd::Optional<memory::detail::Scope> in_pool;
+    if (pool) in_pool.emplace(*pool);
+    if (!copy->batch) {
         copy->batch.emplace(store.building_batch(copy->ns, scope, build_id));
+        copy->entry_capacity = 0;
+        copy->arena_block = 0;
+        copy->arena_used = 0;
+    }
+    // The put as the store lays it out: key and value in the arena (a 4 KiB
+    // first block, then 64 KiB or one large record), one entry of two views
+    // in a doubling vector, and at stage per entry a sort index, a key group,
+    // a segment record in a doubling vector and a planned entry.
+    constexpr std::uint64_t FIRST_ARENA_BLOCK = 4096;
+    constexpr std::uint64_t ARENA_BLOCK = std::uint64_t{64} << 10;
+    constexpr std::uint64_t ARENA_HEAD = 64;
+    constexpr std::uint64_t BATCH_ENTRY_BYTES = 32;
+    constexpr std::uint64_t COMMIT_ENTRY_BYTES = 8 + 32 + 2 * 40 + 80;
+    std::uint64_t bytes = COMMIT_ENTRY_BYTES;
+    for (const std::size_t len : {key.size(), value.size()}) {
+        if (len == 0) continue;
+        if (copy->arena_block == 0) {
+            copy->arena_block = FIRST_ARENA_BLOCK;
+            bytes += FIRST_ARENA_BLOCK + ARENA_HEAD;
+        }
+        if (copy->arena_used + len > copy->arena_block) {
+            copy->arena_block = std::max<std::uint64_t>(ARENA_BLOCK, len);
+            copy->arena_used = 0;
+            bytes += copy->arena_block + ARENA_HEAD;
+        }
+        copy->arena_used += len;
+    }
+    if (copy->puts == copy->entry_capacity) {
+        const std::size_t grown =
+            std::max<std::size_t>(1, 2 * copy->entry_capacity);
+        bytes += (grown - copy->entry_capacity) * BATCH_ENTRY_BYTES;
+        copy->entry_capacity = grown;
+    }
+    pending_bytes += bytes;
+    ++pending_puts;
+    if (charge && !stage_due) note_put(bytes);
+#if DFTRACER_UTILS_TEST_PROBES
+    if (stage_due) {
+        due_bytes += bytes;
+        event_cost::note_max(event_cost::g_due_put_peak, due_bytes);
+    }
+#endif
     copy->batch->put(key, value);
     ++copy->puts;
+}
+
+void FileBuild::Impl::note_put(std::uint64_t bytes) {
+    using common::constants::file_admission::MIN_SPILL_RUN_BYTES;
+    constexpr std::uint32_t CHECK_PUTS = 256;
+    constexpr std::uint64_t CHECK_BYTES = std::uint64_t{4} << 20;
+    constexpr std::uint64_t BIG_PUT_BYTES = std::uint64_t{1} << 20;
+    // A big value asks before its arena block is made, the rest now and then.
+    if (bytes >= BIG_PUT_BYTES) {
+        if (!charge->fits(bytes)) stage_due = true;
+        return;
+    }
+    std::uint64_t line = MIN_SPILL_RUN_BYTES;
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const std::uint64_t probe =
+            g_stage_line_bytes.load(std::memory_order_relaxed)) {
+        line = probe;
+        checked_bytes = pending_bytes - CHECK_BYTES;
+    }
+#endif
+    if (pending_puts % CHECK_PUTS != 0 &&
+        pending_bytes - checked_bytes < CHECK_BYTES)
+        return;
+    checked_bytes = pending_bytes;
+    // The batches wait in the store's pool, which no meter reads: their own
+    // bytes bound them, a share of the file's cap, or the line once the file
+    // is past its mark.
+    const std::uint64_t most = std::max(
+        line,
+        charge->cap() / common::constants::file_admission::PIECE_ROOM_DIVISOR);
+    if (pending_bytes >= most || (pending_bytes >= line && charge->due()))
+        stage_due = true;
+}
+
+void IndexAccess::charge_to(FileBuild& build,
+                            dstd::SharedPtr<trace::index::FileCharge> charge) {
+    build.impl_->charge = std::move(charge);
+}
+
+bool IndexAccess::stage_due(const FileBuild& build) {
+    return build.impl_->stage_due;
 }
 
 void IndexAccess::put(FileBuild& build,
@@ -302,9 +389,26 @@ void IndexAccess::erase(FileBuild& build,
     if (impl.error || impl.committed) return;
     for (FileBuild::Impl::Copy& copy : impl.copies) {
         if (copy.ns.spec.name != spec.name) continue;
+        dstd::Optional<memory::detail::Scope> in_pool;
+        if (impl.pool) in_pool.emplace(*impl.pool);
         auto erased =
             impl.store.erase(copy.ns, impl.scope, begin, end, impl.build_id);
         if (!erased) impl.error = erased.error();
+        // The store queues each erase as a batch of its own, so erasures
+        // count toward the stage line as puts do.
+        constexpr std::uint64_t ERASE_ENTRY_BYTES = 512;
+        const std::uint64_t bytes =
+            ERASE_ENTRY_BYTES + 2 * (begin.size() + end.size());
+        impl.pending_bytes += bytes;
+        ++impl.pending_puts;
+        ++impl.pending_erases;
+        if (impl.charge && !impl.stage_due) impl.note_put(bytes);
+#if DFTRACER_UTILS_TEST_PROBES
+        if (impl.stage_due) {
+            impl.due_bytes += bytes;
+            event_cost::note_max(event_cost::g_due_put_peak, impl.due_bytes);
+        }
+#endif
         return;
     }
 }
@@ -413,6 +517,11 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> IndexAccess::stage(
     FileBuild::Impl& impl = *build.impl_;
     if (impl.error) co_return dstd::Unexpected<dstd::Error>(*impl.error);
     if (impl.committed) co_return invalid("index: the build is committed");
+#if DFTRACER_UTILS_TEST_PROBES
+    if (g_fail_stage.load(std::memory_order_relaxed))
+        co_return common::make_error<"index: the stage of a build failed">(
+            common::ErrorCode::Io);
+#endif
     for (FileBuild::Impl::Copy& copy : impl.copies) {
         if (copy.puts == 0 || copy.failed) continue;
         auto written = co_await impl.store.commit(std::move(*copy.batch));
@@ -424,17 +533,104 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> IndexAccess::stage(
         copy.staged_puts += copy.puts;
         copy.puts = 0;
     }
+    // A queued erase holds its keys until a commit after it, or this.
+    if (impl.pending_erases != 0) {
+        auto erased = co_await impl.store.flush();
+        if (!erased) {
+            impl.error = erased.error();
+            co_return dstd::Unexpected<dstd::Error>(erased.error());
+        }
+        impl.pending_erases = 0;
+    }
+    impl.clear_pending();
+#if DFTRACER_UTILS_TEST_PROBES
+    impl.due_bytes = 0;
+#endif
     co_return dstd::Expected<void, dstd::Error>{};
 }
 
+void charge_to(FileBuild& build, dstd::SharedPtr<FileCharge> charge) {
+    IndexAccess::charge_to(build, std::move(charge));
+}
+
+void IndexAccess::stage_in(FileBuild& build, memory::Pool* pool) {
+    build.impl_->pool = pool;
+}
+
+memory::Pool* IndexAccess::pool_of(const FileBuild& build) {
+    return build.impl_->pool;
+}
+
+void stage_in(FileBuild& build, memory::Pool* pool) {
+    IndexAccess::stage_in(build, pool);
+}
+
+bool stage_due(const FileBuild& build) { return IndexAccess::stage_due(build); }
+
+Claim* due_claim(Claim* held) {
+    return held != nullptr && IndexAccess::stage_due(held->build()) ? held
+                                                                    : nullptr;
+}
+
+coro::CoroTask<dstd::Result<dstd::Optional<FileCharge::Allowance>>> spare_room(
+    FileCharge* charge, std::uint64_t bytes, Claim* held) {
+    using Room = dstd::Optional<FileCharge::Allowance>;
+    if (charge == nullptr) co_return Room(FileCharge::Allowance{});
+    Room room = charge->open(bytes);
+    if (!room) {
+        charge->trim_idle();
+        room = charge->open(bytes);
+    }
+    if (!room && held != nullptr) {
+        auto staged = co_await held->stage();
+        if (!staged) co_return dstd::Unexpected(staged.error());
+        room = charge->open(bytes);
+    }
+    co_return std::move(room);
+}
+
+coro::CoroTask<dstd::Result<FileCharge::Allowance>> unit_room(
+    FileCharge* charge, std::uint64_t bytes, dstd::StringView unit,
+    Claim* held) {
+    auto spare = co_await spare_room(charge, bytes, held);
+    if (!spare) co_return dstd::Unexpected(spare.error());
+    if (*spare) co_return std::move(**spare);
+    if (Relief* relief = charge->relief()) {
+        auto released = co_await relief->release_for(bytes, held);
+        if (!released) co_return dstd::Unexpected(released.error());
+        if (auto room = charge->open(bytes)) co_return std::move(*room);
+    }
+    co_await charge->token().acquire(1);
+    auto room = charge->open_oversized(bytes, unit);
+    if (!room) charge->token().release(1);
+    co_return room;
+}
+
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Claim::stage() {
-    return IndexAccess::stage(*build_);
+    // The store's buffers stage in the build's store pool, not in the file.
+    auto staging = [this] {
+        dstd::Optional<memory::detail::Scope> store;
+        if (memory::Pool* pool = IndexAccess::pool_of(*build_))
+            store.emplace(*pool);
+        return IndexAccess::stage(*build_);
+    }();
+    auto staged = co_await std::move(staging);
+    // The build keeps the error: later puts stop and its commit fails.
+    if (!staged) IndexAccess::record_error(*build_, staged.error());
+    co_return staged;
 }
 
 coro::CoroTask<dstd::UniquePtr<Claim>> claim(FileBuild& build) {
     coro::AsyncMutex& mutex = IndexAccess::write_mutex(build);
     co_await mutex.lock();
-    co_return dstd::make_unique<Claim>(build, coro::AsyncMutexGuard(mutex));
+    auto held = dstd::make_unique<Claim>(build, coro::AsyncMutexGuard(mutex));
+    // A failed stage leaves its error in the build, so its puts stop and its
+    // commit fails.
+    if (IndexAccess::stage_due(build)) {
+        auto staged = co_await held->stage();
+        if (!staged) co_return held;
+    }
+    co_return held;
 }
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::prepare(
@@ -464,6 +660,7 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::prepare(
         }
         if (empty || copy.puts != 0) {
             auto written = co_await build.store.commit(std::move(*copy.batch));
+            copy.batch.reset();
             if (!written)
                 co_return dstd::Unexpected<dstd::Error>(written.error());
         }
@@ -474,6 +671,7 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::prepare(
                  build.replaces_older},
              build.build_id});
     }
+    build.clear_pending();
     co_return dstd::Expected<void, dstd::Error>{};
 }
 

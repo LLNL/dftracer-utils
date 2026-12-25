@@ -502,10 +502,29 @@ void ChunkColumnBuilder::clear() {
     local_of_.clear();
     column_of_.clear();
     live_columns_ = 0;
+    values_ = 0;
     last_cat_ = NO_DICTIONARY_ID;
     last_name_ = NO_DICTIONARY_ID;
     last_host_ = NO_DICTIONARY_ID;
     last_file_ = NO_DICTIONARY_ID;
+}
+
+void ChunkColumnBuilder::release() {
+    clear();
+    block_ = ChunkColumns{};
+    local_of_ = {};
+    column_of_ = {};
+    dstd::Vector<std::size_t>().swap(path_row_);
+}
+
+std::uint64_t ChunkColumnBuilder::encode_bound() const noexcept {
+    // A varint takes at most 10 bytes: ten per row field, two per value and
+    // one per id, past a header with a count per column.
+    constexpr std::uint64_t VARINT = 10;
+    constexpr std::uint64_t ROW_FIELDS = 10;
+    constexpr std::uint64_t HEAD = 64;
+    return HEAD + VARINT * (ROW_FIELDS * block_.rows + 2 * values_ +
+                            block_.ids.size() + 3 * live_columns_);
 }
 
 void ChunkColumnBuilder::add_row(std::uint64_t ts, std::uint64_t dur,
@@ -529,6 +548,7 @@ void ChunkColumnBuilder::add_row(std::uint64_t ts, std::uint64_t dur,
 void ChunkColumnBuilder::add_int64(std::uint32_t path, std::int64_t v) {
     if (!first_in_row(path)) return;
     ChunkColumn& column = column_of(path, ColumnKind::Int64);
+    ++values_;
     column.rows.push_back(block_.rows - 1);
     column.bits.push_back(static_cast<std::uint64_t>(v));
 }
@@ -536,6 +556,7 @@ void ChunkColumnBuilder::add_int64(std::uint32_t path, std::int64_t v) {
 void ChunkColumnBuilder::add_uint64(std::uint32_t path, std::uint64_t v) {
     if (!first_in_row(path)) return;
     ChunkColumn& column = column_of(path, ColumnKind::Uint64);
+    ++values_;
     column.rows.push_back(block_.rows - 1);
     column.bits.push_back(v);
 }
@@ -543,6 +564,7 @@ void ChunkColumnBuilder::add_uint64(std::uint32_t path, std::uint64_t v) {
 void ChunkColumnBuilder::add_double(std::uint32_t path, double v) {
     if (!first_in_row(path)) return;
     ChunkColumn& column = column_of(path, ColumnKind::Double);
+    ++values_;
     column.rows.push_back(block_.rows - 1);
     column.bits.push_back(dstd::double_bits(v));
 }

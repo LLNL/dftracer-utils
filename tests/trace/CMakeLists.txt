@@ -11,6 +11,7 @@ set(TRACE_TEST_SOURCES
     test_trace_config.cpp
     test_chunk_extractor.cpp
     index/build/test_batch_builder.cpp
+    index/build/test_new_members.cpp
     test_metadata_collector.cpp
     test_time_metric.cpp
     test_index_root_stat.cpp

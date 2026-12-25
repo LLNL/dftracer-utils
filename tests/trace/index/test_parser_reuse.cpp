@@ -65,8 +65,7 @@ TEST_SUITE("IndexParserReuse") {
         dstd::Vector<dstd::Path> files;
         for (int i = 0; i < FILES; ++i)
             files.emplace_back(write_small_trace(env.dir(), i));
-        constexpr std::size_t RETAIN =
-            trace::index::build::IndexFoldDriver::PARSER_RETAIN_BYTES;
+        constexpr std::size_t RETAIN = trace::index::build::PARSER_RETAIN_BYTES;
         constexpr std::size_t LONG_LINE = 2 * RETAIN;
         files.emplace(files.begin() + FILES / 2,
                       write_long_line_trace(env.dir(), LONG_LINE));

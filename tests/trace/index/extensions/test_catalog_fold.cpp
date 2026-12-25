@@ -14,12 +14,14 @@
 #include <dftracer/utils/dstd/tuple.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/trace/index/build/chunk_indexer.h>
 #include <dftracer/utils/trace/index/build/file_group.h>
 #include <dftracer/utils/trace/index/extensions/bloom_fold.h>
 #include <dftracer/utils/trace/index/extensions/catalog_fold.h>
+#include <dftracer/utils/trace/index/file_charge.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/store/layout.h>
@@ -33,6 +35,7 @@
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/index/extension_rewrite.h>
 #include <trace/views/test_view_common.h>
@@ -843,6 +846,111 @@ TEST_SUITE("CatalogFold") {
         dftu_utils_test::commit_test_build(build);
         CHECK_FALSE(has_catalog(gz));
     }
+
+    // A list of every path takes more than the file has left, and a step of
+    // them does not.
+    TEST_CASE("a fresh catalog goes into the build with no list of its paths") {
+        constexpr std::uint64_t CAP = std::uint64_t{1} << 30;
+        constexpr std::size_t PATHS = 2'000'000;
+        // Room for the puts that wait for a stage. A path and its stat take
+        // twice a view.
+        constexpr std::uint64_t LEFT = PATHS * sizeof(dstd::StringView) * 3 / 2;
+        TestEnvironment env(10);
+        const dstd::Path gz = legacy_gz(env, "fresh", ab_lines(0, false));
+        const memory::PoolHandle pool = memory::detail::current_pool().child(
+            "test catalog", memory::PoolKind::Results);
+        const auto charge = dstd::make_shared<trace::index::FileCharge>(CAP);
+        charge->measure(pool.get());
+        {
+            const memory::detail::Scope in_pool(*pool);
+            dstd::StringIntern intern;
+            trace::index::extensions::CatalogFold fold(intern, 0);
+            dstd::Vector<trace::views::detail::FoldEvent> events(1);
+            for (std::size_t i = 0; i < PATHS; ++i)
+                events[0].schema_leaves.push_back(
+                    {intern.get_or_insert(dstd::fmt<"args.p{}">(i)), 1});
+            events[0].phase = trace::RecordPhase::Complete;
+            trace::views::detail::ScanUnit unit;
+            unit.file_path = gz;
+            dftu_utils_test::ok(
+                fold.step(trace::views::detail::FoldBatch{events, unit}));
+            auto build = dftu_utils_test::rebuild_test_file(
+                dftu_utils_test::open_test_index(determine_index_path(gz)), gz);
+            trace::index::charge_to(build, charge);
+            trace::index::stage_in(build, pool.get());
+            auto other = charge->open(CAP - charge->exact() - LEFT);
+            REQUIRE(other);
+            dftu_utils_test::ok(
+                run_here([&]() -> coro::CoroTask<dstd::Result<void>> {
+                    auto held = co_await trace::index::claim(build);
+                    co_return co_await fold.write_on_claim(*held, charge.get());
+                }()));
+            other->end();
+            dftu_utils_test::commit_test_build(build);
+        }
+        charge->measure(nullptr);
+        const auto snapshot =
+            dftu_utils_test::index_snapshot(determine_index_path(gz));
+        std::size_t stored = 0;
+        dftu_utils_test::ok(trace::index::for_each_catalog_path(
+            snapshot, dftu_utils_test::require_indexed_file(snapshot, gz),
+            [&](dstd::StringView path, const trace::index::store::PathStat&) {
+                stored += path.starts_with("args.p");
+            }));
+        CHECK(stored == PATHS);
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    // The paths of the file sum to four times its budget: a build with no
+    // bloom tier puts them a bounded part at a time.
+    TEST_CASE("a catalog of long paths stays inside the budget of its file") {
+        constexpr std::uint64_t CAP = std::uint64_t{64} << 20;
+        constexpr std::size_t PATH_BYTES = std::size_t{64} << 10;
+        constexpr std::size_t PATHS = 4096;
+        TestEnvironment env(10);
+        const dstd::Path gz = legacy_gz(env, "long", ab_lines(0, false));
+        dstd::StringIntern intern;
+        trace::index::extensions::CatalogFold fold(intern, 0);
+        {
+            dstd::Vector<trace::views::detail::FoldEvent> events(1);
+            for (std::size_t i = 0; i < PATHS; ++i) {
+                dstd::String path = dstd::fmt<"{:08}">(i);
+                path.resize(PATH_BYTES, 'p');
+                events[0].schema_leaves.push_back(
+                    {intern.get_or_insert(path), 1});
+            }
+            events[0].phase = trace::RecordPhase::Complete;
+            trace::views::detail::ScanUnit unit;
+            unit.file_path = gz;
+            dftu_utils_test::ok(
+                fold.step(trace::views::detail::FoldBatch{events, unit}));
+        }
+        const memory::PoolHandle pool = memory::detail::current_pool().child(
+            "test catalog", memory::PoolKind::Results);
+        const auto charge = dstd::make_shared<trace::index::FileCharge>(CAP);
+        charge->measure(pool.get());
+        {
+            auto build = dftu_utils_test::rebuild_test_file(
+                dftu_utils_test::open_test_index(determine_index_path(gz)), gz);
+            trace::index::charge_to(build, charge);
+            trace::index::stage_in(build, pool.get());
+            // Each room that ends reads what the pool then holds.
+            trace::index::audit::g_unit_reads.store(true);
+            dftu_utils_test::ok(
+                run_here([&]() -> coro::CoroTask<dstd::Result<void>> {
+                    auto held = co_await trace::index::claim(build);
+                    co_return co_await fold.write_on_claim(*held, charge.get());
+                }()));
+            trace::index::audit::g_unit_reads.store(false);
+            CHECK(charge->peak() > 0);
+            CHECK(charge->peak() <= CAP + charge->slack());
+            dftu_utils_test::commit_test_build(build);
+        }
+        charge->measure(nullptr);
+        MESSAGE("peak ", charge->peak());
+        CHECK(has_catalog(gz));
+    }
+#endif
 
     TEST_CASE("a scan of the old members writes no catalog after an append") {
         TestEnvironment env(10);
