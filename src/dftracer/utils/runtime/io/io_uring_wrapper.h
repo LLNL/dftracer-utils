@@ -406,123 +406,98 @@ class Ring {
 // src/include/liburing.h.
 // ============================================================================
 
+template <typename T>
+inline void put_sqe_field(struct io_uring_sqe* sqe, std::size_t at, T value) {
+    std::memcpy(reinterpret_cast<char*>(sqe) + at, &value, sizeof(value));
+}
+
+inline __u64 ptr_word(const void* ptr) { return reinterpret_cast<__u64>(ptr); }
+
+// Clears the entry and sets the fields that most ops use.
+inline void prep_op(struct io_uring_sqe* sqe, unsigned opcode, int fd,
+                    __u64 addr = 0, __u32 len = 0, __u64 off = 0) {
+    std::memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = static_cast<__u8>(opcode);
+    sqe->fd = fd;
+    sqe->addr = addr;
+    sqe->len = len;
+    sqe->off = off;
+}
+
 inline void prep_read(struct io_uring_sqe* sqe, int fd, void* buf, unsigned len,
                       off_t offset) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_READ;
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(buf);
-    sqe->len = len;
-    sqe->off = static_cast<__u64>(offset);
+    prep_op(sqe, IORING_OP_READ, fd, ptr_word(buf), len,
+            static_cast<__u64>(offset));
 }
 
 inline void prep_write(struct io_uring_sqe* sqe, int fd, const void* buf,
                        unsigned len, off_t offset) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_WRITE;
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(buf);
-    sqe->len = len;
-    sqe->off = static_cast<__u64>(offset);
+    prep_op(sqe, IORING_OP_WRITE, fd, ptr_word(buf), len,
+            static_cast<__u64>(offset));
 }
 
 inline void prep_openat(struct io_uring_sqe* sqe, int dfd, const char* path,
                         int flags, mode_t mode) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_OPENAT;
-    sqe->fd = dfd;
-    sqe->addr = reinterpret_cast<__u64>(path);
-    sqe->len = static_cast<__u32>(mode);
+    prep_op(sqe, IORING_OP_OPENAT, dfd, ptr_word(path),
+            static_cast<__u32>(mode));
     sqe->open_flags = static_cast<__u32>(flags);
 }
 
 inline void prep_nop(struct io_uring_sqe* sqe) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_NOP;
+    prep_op(sqe, IORING_OP_NOP, 0);
 }
 
 // Cancels the request whose user_data is `target`.
 inline void prep_cancel(struct io_uring_sqe* sqe, void* target) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_ASYNC_CANCEL;
-    sqe->fd = -1;
-    sqe->addr = reinterpret_cast<__u64>(target);
+    prep_op(sqe, IORING_OP_ASYNC_CANCEL, -1, ptr_word(target));
 }
 
 // Ends with -ETIME after `timeout`, which must live until the kernel takes the
 // request.
 inline void prep_timeout(struct io_uring_sqe* sqe,
                          const KernelTimespec* timeout) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_TIMEOUT;
-    sqe->fd = -1;
-    sqe->addr = reinterpret_cast<__u64>(timeout);
-    sqe->len = 1;
+    prep_op(sqe, IORING_OP_TIMEOUT, -1, ptr_word(timeout), 1);
 }
 
 inline void prep_close(struct io_uring_sqe* sqe, int fd) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_CLOSE;
-    sqe->fd = fd;
+    prep_op(sqe, IORING_OP_CLOSE, fd);
 }
 
 inline void prep_fsync(struct io_uring_sqe* sqe, int fd, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_FSYNC;
-    sqe->fd = fd;
+    prep_op(sqe, IORING_OP_FSYNC, fd);
     sqe->fsync_flags = flags;
 }
 
 inline void prep_accept(struct io_uring_sqe* sqe, int fd, struct sockaddr* addr,
                         socklen_t* addrlen, int flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_ACCEPT;
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(addr);
-    sqe->addr2 = reinterpret_cast<__u64>(addrlen);
+    prep_op(sqe, IORING_OP_ACCEPT, fd, ptr_word(addr), 0, ptr_word(addrlen));
     sqe->accept_flags = static_cast<__u32>(flags);
 }
 
 inline void prep_recv(struct io_uring_sqe* sqe, int fd, void* buf, unsigned len,
                       int flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_RECV;
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(buf);
-    sqe->len = len;
+    prep_op(sqe, IORING_OP_RECV, fd, ptr_word(buf), len);
     sqe->msg_flags = static_cast<__u32>(flags);
 }
 
 inline void prep_send(struct io_uring_sqe* sqe, int fd, const void* buf,
                       unsigned len, int flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_SEND;
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(buf);
-    sqe->len = len;
+    prep_op(sqe, IORING_OP_SEND, fd, ptr_word(buf), len);
     sqe->msg_flags = static_cast<__u32>(flags);
 }
 
 inline void prep_readv(struct io_uring_sqe* sqe, int fd,
                        const struct iovec* iov, unsigned nr_vecs,
                        off_t offset) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_READV;
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(iov);
-    sqe->len = nr_vecs;
-    sqe->off = static_cast<__u64>(offset);
+    prep_op(sqe, IORING_OP_READV, fd, ptr_word(iov), nr_vecs,
+            static_cast<__u64>(offset));
 }
 
 inline void prep_writev(struct io_uring_sqe* sqe, int fd,
                         const struct iovec* iov, unsigned nr_vecs,
                         off_t offset) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_WRITEV;
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(iov);
-    sqe->len = nr_vecs;
-    sqe->off = static_cast<__u64>(offset);
+    prep_op(sqe, IORING_OP_WRITEV, fd, ptr_word(iov), nr_vecs,
+            static_cast<__u64>(offset));
 }
 
 // Sets the 32 bit flags of an op whatever the kernel header names that field.
@@ -534,72 +509,43 @@ inline void set_op_flags(struct io_uring_sqe* sqe, unsigned flags) {
 // request ends.
 inline void prep_statx(struct io_uring_sqe* sqe, int dfd, const char* path,
                        int flags, unsigned mask, void* statx_buffer) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_STATX);
-    sqe->fd = dfd;
-    sqe->addr = reinterpret_cast<__u64>(path);
-    sqe->len = mask;
-    sqe->off = reinterpret_cast<__u64>(statx_buffer);
+    prep_op(sqe, OP_STATX, dfd, ptr_word(path), mask, ptr_word(statx_buffer));
     set_op_flags(sqe, static_cast<unsigned>(flags));
 }
 
 inline void prep_unlinkat(struct io_uring_sqe* sqe, int dfd, const char* path,
                           int flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_UNLINKAT);
-    sqe->fd = dfd;
-    sqe->addr = reinterpret_cast<__u64>(path);
+    prep_op(sqe, OP_UNLINKAT, dfd, ptr_word(path));
     set_op_flags(sqe, static_cast<unsigned>(flags));
 }
 
 inline void prep_renameat(struct io_uring_sqe* sqe, int olddfd,
                           const char* oldpath, int newdfd, const char* newpath,
                           unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_RENAMEAT);
-    sqe->fd = olddfd;
-    sqe->addr = reinterpret_cast<__u64>(oldpath);
-    sqe->len = static_cast<__u32>(newdfd);
-    sqe->off = reinterpret_cast<__u64>(newpath);
+    prep_op(sqe, OP_RENAMEAT, olddfd, ptr_word(oldpath),
+            static_cast<__u32>(newdfd), ptr_word(newpath));
     set_op_flags(sqe, flags);
 }
 
 inline void prep_mkdirat(struct io_uring_sqe* sqe, int dfd, const char* path,
                          mode_t mode) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_MKDIRAT);
-    sqe->fd = dfd;
-    sqe->addr = reinterpret_cast<__u64>(path);
-    sqe->len = static_cast<__u32>(mode);
+    prep_op(sqe, OP_MKDIRAT, dfd, ptr_word(path), static_cast<__u32>(mode));
 }
 
 inline void prep_fallocate(struct io_uring_sqe* sqe, int fd, int mode,
                            std::uint64_t offset, std::uint64_t len) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FALLOCATE);
-    sqe->fd = fd;
-    sqe->off = offset;
-    sqe->addr = len;
-    sqe->len = static_cast<__u32>(mode);
+    prep_op(sqe, OP_FALLOCATE, fd, len, static_cast<__u32>(mode), offset);
 }
 
 inline void prep_fadvise(struct io_uring_sqe* sqe, int fd, std::uint64_t offset,
                          std::uint32_t len, int advice) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FADVISE);
-    sqe->fd = fd;
-    sqe->off = offset;
-    sqe->len = len;
+    prep_op(sqe, OP_FADVISE, fd, 0, len, offset);
     set_op_flags(sqe, static_cast<unsigned>(advice));
 }
 
 inline void prep_sync_file_range(struct io_uring_sqe* sqe, int fd, unsigned len,
                                  std::uint64_t offset, int flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SYNC_FILE_RANGE);
-    sqe->fd = fd;
-    sqe->off = offset;
-    sqe->len = len;
+    prep_op(sqe, OP_SYNC_FILE_RANGE, fd, 0, len, offset);
     set_op_flags(sqe, static_cast<unsigned>(flags));
 }
 
@@ -607,199 +553,119 @@ inline void prep_sync_file_range(struct io_uring_sqe* sqe, int fd, unsigned len,
 inline void prep_splice(struct io_uring_sqe* sqe, int fd_in,
                         std::int64_t off_in, int fd_out, std::int64_t off_out,
                         unsigned nbytes, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SPLICE);
-    sqe->fd = fd_out;
-    sqe->off = static_cast<__u64>(off_out);
-    sqe->addr = static_cast<__u64>(off_in);
-    sqe->len = nbytes;
+    prep_op(sqe, OP_SPLICE, fd_out, static_cast<__u64>(off_in), nbytes,
+            static_cast<__u64>(off_out));
     set_op_flags(sqe, flags);
-    std::memcpy(reinterpret_cast<char*>(sqe) + SQE_SPLICE_FD_IN_OFFSET, &fd_in,
-                sizeof(fd_in));
+    put_sqe_field(sqe, SQE_SPLICE_FD_IN_OFFSET, fd_in);
 }
 
 inline void prep_ftruncate(struct io_uring_sqe* sqe, int fd, std::int64_t len) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FTRUNCATE);
-    sqe->fd = fd;
-    sqe->off = static_cast<__u64>(len);
-}
-
-inline void set_sqe_u32(struct io_uring_sqe* sqe, std::size_t at,
-                        std::uint32_t value) {
-    std::memcpy(reinterpret_cast<char*>(sqe) + at, &value, sizeof(value));
+    prep_op(sqe, OP_FTRUNCATE, fd, 0, 0, static_cast<__u64>(len));
 }
 
 inline void set_sqe_addr3(struct io_uring_sqe* sqe, std::uint64_t value) {
-    std::memcpy(reinterpret_cast<char*>(sqe) + SQE_ADDR3_OFFSET, &value,
-                sizeof(value));
+    put_sqe_field(sqe, SQE_ADDR3_OFFSET, value);
 }
 
 // `how` is a struct open_how of `how_size` bytes.
 inline void prep_openat2(struct io_uring_sqe* sqe, int dfd, const char* path,
                          const void* how, std::size_t how_size) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_OPENAT2);
-    sqe->fd = dfd;
-    sqe->addr = reinterpret_cast<__u64>(path);
-    sqe->len = static_cast<__u32>(how_size);
-    sqe->off = reinterpret_cast<__u64>(how);
+    prep_op(sqe, OP_OPENAT2, dfd, ptr_word(path), static_cast<__u32>(how_size),
+            ptr_word(how));
 }
 
 inline void prep_linkat(struct io_uring_sqe* sqe, int olddfd,
                         const char* oldpath, int newdfd, const char* newpath,
                         int flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_LINKAT);
-    sqe->fd = olddfd;
-    sqe->addr = reinterpret_cast<__u64>(oldpath);
-    sqe->len = static_cast<__u32>(newdfd);
-    sqe->off = reinterpret_cast<__u64>(newpath);
+    prep_op(sqe, OP_LINKAT, olddfd, ptr_word(oldpath),
+            static_cast<__u32>(newdfd), ptr_word(newpath));
     set_op_flags(sqe, static_cast<unsigned>(flags));
 }
 
 inline void prep_symlinkat(struct io_uring_sqe* sqe, const char* target,
                            int newdirfd, const char* linkpath) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SYMLINKAT);
-    sqe->fd = newdirfd;
-    sqe->addr = reinterpret_cast<__u64>(target);
-    sqe->off = reinterpret_cast<__u64>(linkpath);
+    prep_op(sqe, OP_SYMLINKAT, newdirfd, ptr_word(target), 0,
+            ptr_word(linkpath));
 }
 
 inline void prep_getxattr(struct io_uring_sqe* sqe, const char* name,
                           char* value, const char* path, unsigned len) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_GETXATTR);
-    sqe->fd = 0;
-    sqe->addr = reinterpret_cast<__u64>(name);
-    sqe->len = len;
-    sqe->off = reinterpret_cast<__u64>(value);
+    prep_op(sqe, OP_GETXATTR, 0, ptr_word(name), len, ptr_word(value));
     set_sqe_addr3(sqe, reinterpret_cast<__u64>(path));
 }
 
 inline void prep_setxattr(struct io_uring_sqe* sqe, const char* name,
                           const char* value, const char* path, int flags,
                           unsigned len) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SETXATTR);
-    sqe->fd = 0;
-    sqe->addr = reinterpret_cast<__u64>(name);
-    sqe->len = len;
-    sqe->off = reinterpret_cast<__u64>(value);
+    prep_op(sqe, OP_SETXATTR, 0, ptr_word(name), len, ptr_word(value));
     set_sqe_addr3(sqe, reinterpret_cast<__u64>(path));
     set_op_flags(sqe, static_cast<unsigned>(flags));
 }
 
 inline void prep_fgetxattr(struct io_uring_sqe* sqe, int fd, const char* name,
                            char* value, unsigned len) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FGETXATTR);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(name);
-    sqe->len = len;
-    sqe->off = reinterpret_cast<__u64>(value);
+    prep_op(sqe, OP_FGETXATTR, fd, ptr_word(name), len, ptr_word(value));
 }
 
 inline void prep_fsetxattr(struct io_uring_sqe* sqe, int fd, const char* name,
                            const char* value, int flags, unsigned len) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FSETXATTR);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(name);
-    sqe->len = len;
-    sqe->off = reinterpret_cast<__u64>(value);
+    prep_op(sqe, OP_FSETXATTR, fd, ptr_word(name), len, ptr_word(value));
     set_op_flags(sqe, static_cast<unsigned>(flags));
 }
 
 inline void prep_socket(struct io_uring_sqe* sqe, int domain, int type,
                         int protocol, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SOCKET);
-    sqe->fd = domain;
-    sqe->len = static_cast<__u32>(protocol);
-    sqe->off = static_cast<__u64>(type);
+    prep_op(sqe, OP_SOCKET, domain, 0, static_cast<__u32>(protocol),
+            static_cast<__u64>(type));
     set_op_flags(sqe, flags);
 }
 
 inline void prep_connect(struct io_uring_sqe* sqe, int fd,
                          const struct sockaddr* addr, socklen_t addrlen) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_CONNECT);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(addr);
-    sqe->off = static_cast<__u64>(addrlen);
+    prep_op(sqe, OP_CONNECT, fd, ptr_word(addr), 0,
+            static_cast<__u64>(addrlen));
 }
 
 inline void prep_bind(struct io_uring_sqe* sqe, int fd,
                       const struct sockaddr* addr, socklen_t addrlen) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_BIND);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(addr);
-    sqe->off = static_cast<__u64>(addrlen);
+    prep_op(sqe, OP_BIND, fd, ptr_word(addr), 0, static_cast<__u64>(addrlen));
 }
 
 inline void prep_listen(struct io_uring_sqe* sqe, int fd, int backlog) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_LISTEN);
-    sqe->fd = fd;
-    sqe->len = static_cast<__u32>(backlog);
+    prep_op(sqe, OP_LISTEN, fd, 0, static_cast<__u32>(backlog));
 }
 
 inline void prep_shutdown(struct io_uring_sqe* sqe, int fd, int how) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SHUTDOWN);
-    sqe->fd = fd;
-    sqe->len = static_cast<__u32>(how);
+    prep_op(sqe, OP_SHUTDOWN, fd, 0, static_cast<__u32>(how));
 }
 
 inline void prep_sendmsg(struct io_uring_sqe* sqe, int fd,
                          const struct msghdr* msg, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_SENDMSG);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(msg);
-    sqe->len = 1;
+    prep_op(sqe, OP_SENDMSG, fd, ptr_word(msg), 1);
     sqe->msg_flags = flags;
 }
 
 inline void prep_recvmsg(struct io_uring_sqe* sqe, int fd, struct msghdr* msg,
                          unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_RECVMSG);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(msg);
-    sqe->len = 1;
+    prep_op(sqe, OP_RECVMSG, fd, ptr_word(msg), 1);
     sqe->msg_flags = flags;
 }
 
 inline void prep_tee(struct io_uring_sqe* sqe, int fd_in, int fd_out,
                      unsigned nbytes, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_TEE);
-    sqe->fd = fd_out;
-    sqe->len = nbytes;
+    prep_op(sqe, OP_TEE, fd_out, 0, nbytes);
     set_op_flags(sqe, flags);
-    set_sqe_u32(sqe, SQE_SPLICE_FD_IN_OFFSET,
-                static_cast<std::uint32_t>(fd_in));
+    put_sqe_field(sqe, SQE_SPLICE_FD_IN_OFFSET, fd_in);
 }
 
 inline void prep_pipe(struct io_uring_sqe* sqe, int* fds, int pipe_flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_PIPE);
-    sqe->fd = 0;
-    sqe->addr = reinterpret_cast<__u64>(fds);
+    prep_op(sqe, OP_PIPE, 0, ptr_word(fds));
     set_op_flags(sqe, static_cast<unsigned>(pipe_flags));
 }
 
 inline void prep_madvise(struct io_uring_sqe* sqe, void* addr, unsigned length,
                          int advice) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_MADVISE);
-    sqe->fd = -1;
-    sqe->addr = reinterpret_cast<__u64>(addr);
-    sqe->len = length;
+    prep_op(sqe, OP_MADVISE, -1, ptr_word(addr), length);
     set_op_flags(sqe, static_cast<unsigned>(advice));
 }
 
@@ -807,40 +673,19 @@ inline void prep_madvise(struct io_uring_sqe* sqe, void* addr, unsigned length,
 // where file_index is, as the kernel reads them there.
 inline void prep_waitid(struct io_uring_sqe* sqe, int idtype, int id,
                         void* infop, int options, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_WAITID);
-    sqe->fd = id;
-    sqe->len = static_cast<__u32>(idtype);
-    sqe->addr2 = reinterpret_cast<__u64>(infop);
+    prep_op(sqe, OP_WAITID, id, 0, static_cast<__u32>(idtype), ptr_word(infop));
     set_op_flags(sqe, flags);
-    set_sqe_u32(sqe, SQE_FILE_INDEX_OFFSET,
-                static_cast<std::uint32_t>(options));
+    put_sqe_field(sqe, SQE_FILE_INDEX_OFFSET, options);
 }
 
 // `futex_flags` name the size and the sharing of the word, `flags` are the
 // SQE's own and stay 0 today.
-inline void prep_futex_wait(struct io_uring_sqe* sqe,
-                            const std::uint32_t* futex, std::uint64_t val,
-                            std::uint64_t mask, std::uint32_t futex_flags,
-                            unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FUTEX_WAIT);
-    sqe->fd = static_cast<__s32>(futex_flags);
-    sqe->addr = reinterpret_cast<__u64>(futex);
-    sqe->off = val;
-    set_op_flags(sqe, flags);
-    set_sqe_addr3(sqe, mask);
-}
-
-inline void prep_futex_wake(struct io_uring_sqe* sqe,
-                            const std::uint32_t* futex, std::uint64_t val,
-                            std::uint64_t mask, std::uint32_t futex_flags,
-                            unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FUTEX_WAKE);
-    sqe->fd = static_cast<__s32>(futex_flags);
-    sqe->addr = reinterpret_cast<__u64>(futex);
-    sqe->off = val;
+inline void prep_futex_op(struct io_uring_sqe* sqe, unsigned opcode,
+                          const std::uint32_t* futex, std::uint64_t val,
+                          std::uint64_t mask, std::uint32_t futex_flags,
+                          unsigned flags) {
+    prep_op(sqe, opcode, static_cast<__s32>(futex_flags), ptr_word(futex), 0,
+            val);
     set_op_flags(sqe, flags);
     set_sqe_addr3(sqe, mask);
 }
@@ -848,40 +693,27 @@ inline void prep_futex_wake(struct io_uring_sqe* sqe,
 // `futexv` is an array of `nr_futex` struct futex_waitv.
 inline void prep_futex_waitv(struct io_uring_sqe* sqe, const void* futexv,
                              unsigned nr_futex, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_FUTEX_WAITV);
-    sqe->fd = 0;
-    sqe->addr = reinterpret_cast<__u64>(futexv);
-    sqe->len = nr_futex;
+    prep_op(sqe, OP_FUTEX_WAITV, 0, ptr_word(futexv), nr_futex);
     set_op_flags(sqe, flags);
 }
 
 inline void prep_epoll_ctl(struct io_uring_sqe* sqe, int epfd, int fd, int op,
                            const void* ev) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_EPOLL_CTL);
-    sqe->fd = epfd;
-    sqe->addr = reinterpret_cast<__u64>(ev);
-    sqe->len = static_cast<__u32>(op);
-    sqe->off = static_cast<__u32>(fd);
+    prep_op(sqe, OP_EPOLL_CTL, epfd, ptr_word(ev), static_cast<__u32>(op),
+            static_cast<__u32>(fd));
 }
 
 // There is no timeout: the wait ends with an event or a cancel.
 inline void prep_epoll_wait(struct io_uring_sqe* sqe, int fd, void* events,
                             int maxevents, unsigned flags) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_EPOLL_WAIT);
-    sqe->fd = fd;
-    sqe->addr = reinterpret_cast<__u64>(events);
-    sqe->len = static_cast<__u32>(maxevents);
+    prep_op(sqe, OP_EPOLL_WAIT, fd, ptr_word(events),
+            static_cast<__u32>(maxevents));
     set_op_flags(sqe, flags);
 }
 
 inline void prep_poll_add(struct io_uring_sqe* sqe, int fd,
                           unsigned poll_mask) {
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = static_cast<__u8>(OP_POLL_ADD);
-    sqe->fd = fd;
+    prep_op(sqe, OP_POLL_ADD, fd);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     poll_mask = (poll_mask << 16) | (poll_mask >> 16);
 #endif

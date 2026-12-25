@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <string_view>
 
@@ -293,7 +294,8 @@ void encode_file_tail(dstd::Vector<std::uint8_t>& payload,
     append_byte_vector(payload, item.scope_filter);
 }
 
-dstd::Expected<FileTail, dstd::Error> decode_file_tail(dstd::ByteView bytes) {
+dstd::Expected<FileTailPtr, dstd::Error> decode_file_tail(
+    dstd::ByteView bytes) {
     FileTail item;
     ByteCursor cursor(bytes);
     if (!cursor.u32(item.format_version) || !cursor.u32(item.extent_size) ||
@@ -311,7 +313,7 @@ dstd::Expected<FileTail, dstd::Error> decode_file_tail(dstd::ByteView bytes) {
         item.directory_levels > 8) {
         return parse_error();
     }
-    return item;
+    return dstd::make_shared<FileTail>(std::move(item));
 }
 
 }  // namespace
@@ -350,6 +352,21 @@ bool item_is_valid(const RecordItem& item) {
     }
     return true;
 }
+
+template <auto Decode>
+bool decode_into(dstd::ByteView bytes, RecordItems& items) {
+    auto item = Decode(bytes);
+    if (item) items.push_back(std::move(*item));
+    return item.has_value();
+}
+
+// The tag of an item is its place here, from 1.
+constexpr bool (*DECODERS[])(dstd::ByteView, RecordItems&) = {
+    decode_into<decode_namespace>,  decode_into<decode_scope>,
+    decode_into<decode_copy>,       decode_into<decode_drop>,
+    decode_into<decode_extent_ref>, decode_into<decode_commit_ref>,
+    decode_into<decode_erase>,      decode_into<decode_file_tail>,
+};
 
 }  // namespace
 
@@ -399,58 +416,9 @@ dstd::Expected<RecordItems, dstd::Error> decode_items(dstd::ByteView body) {
         if (!item_size || *item_size > body.size() - at) return parse_error();
         const dstd::ByteView item_bytes = body.subspan(at, *item_size);
         at += static_cast<std::size_t>(*item_size);
-
-        switch (*tag) {
-            case 1: {
-                auto item = decode_namespace(item_bytes);
-                if (!item) return parse_error();
-                items.push_back(std::move(*item));
-                break;
-            }
-            case 2: {
-                auto item = decode_scope(item_bytes);
-                if (!item) return parse_error();
-                items.push_back(std::move(*item));
-                break;
-            }
-            case 3: {
-                auto item = decode_copy(item_bytes);
-                if (!item) return parse_error();
-                items.push_back(std::move(*item));
-                break;
-            }
-            case 4: {
-                auto item = decode_drop(item_bytes);
-                if (!item) return parse_error();
-                items.push_back(std::move(*item));
-                break;
-            }
-            case 5: {
-                auto item = decode_extent_ref(item_bytes);
-                if (!item) return parse_error();
-                items.push_back(std::move(*item));
-                break;
-            }
-            case 6: {
-                auto item = decode_commit_ref(item_bytes);
-                if (!item) return parse_error();
-                items.push_back(std::move(*item));
-                break;
-            }
-            case 7: {
-                auto item = decode_erase(item_bytes);
-                if (!item) return parse_error();
-                items.push_back(std::move(*item));
-                break;
-            }
-            case 8: {
-                auto item = decode_file_tail(item_bytes);
-                if (!item) return parse_error();
-                items.push_back(dstd::make_shared<FileTail>(std::move(*item)));
-                break;
-            }
-            default:
-                return parse_error();
+        if (*tag == 0 || *tag > std::size(DECODERS) ||
+            !DECODERS[*tag - 1](item_bytes, items)) {
+            return parse_error();
         }
     }
     return items;

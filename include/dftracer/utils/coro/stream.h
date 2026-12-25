@@ -65,6 +65,16 @@ struct StreamMessage {
     bool stopped{false};
 };
 
+/// Moves how a source ended early into @p message. False for an item or the
+/// normal end.
+template <typename S, typename T>
+bool take_early_end(Settled<S>& settled, StreamMessage<T>& message) {
+    if (!settled.stopped && !settled.error) return false;
+    message.stopped = settled.stopped;
+    message.error = std::move(settled.error);
+    return true;
+}
+
 // What the pumps share with the generator that reads them. The pumps own it,
 // because the generator can be dropped while they run.
 template <typename T>
@@ -127,16 +137,11 @@ Coro pump_stream(dstd::SharedPtr<Shared> shared,
     for (;;) {
         auto settled = co_await source.settled_next();
         StreamMessage<T> message;
-        if (settled.stopped) {
-            message.stopped = true;
-        } else if (settled.error) {
-            message.error = std::move(settled.error);
-        } else if (*settled.value) {
+        const bool last = take_early_end(settled, message);
+        if (!last) {
+            if (!*settled.value) break;
             message.value.emplace(std::move(**settled.value));
-        } else {
-            break;
         }
-        const bool last = message.error.has_value() || message.stopped;
         const bool sent = co_await shared->channel.send(std::move(message));
         if (last || !sent) break;
     }
@@ -191,14 +196,7 @@ Coro pump_outer(dstd::SharedPtr<MergeMapShared<U, F>> shared,
     StreamMessage<U> message;
     for (;;) {
         auto next = co_await source.settled_next();
-        if (next.stopped) {
-            message.stopped = true;
-            break;
-        }
-        if (next.error) {
-            message.error = std::move(next.error);
-            break;
-        }
+        if (take_early_end(next, message)) break;
         if (!*next.value) co_return;
         co_await shared->slots.acquire(1);
         if (shared->channel.is_closed()) {
@@ -207,10 +205,8 @@ Coro pump_outer(dstd::SharedPtr<MergeMapShared<U, F>> shared,
         }
         auto made = co_await settle(
             call_as_task<Inner>(shared->fn, std::move(**next.value)));
-        if (made.stopped || made.error) {
+        if (take_early_end(made, message)) {
             shared->slots.release(1);
-            message.stopped = made.stopped;
-            message.error = std::move(made.error);
             break;
         }
         start_stream_pump(
@@ -255,14 +251,7 @@ Coro pump_ordered(
     StreamMessage<Item> message;
     for (std::size_t index = 0;; ++index) {
         auto next = co_await source.settled_next();
-        if (next.stopped) {
-            message.stopped = true;
-            break;
-        }
-        if (next.error) {
-            message.error = std::move(next.error);
-            break;
-        }
+        if (take_early_end(next, message)) break;
         if (!*next.value) co_return;
         co_await shared->tokens.acquire(1);
         if (shared->channel.is_closed()) co_return;

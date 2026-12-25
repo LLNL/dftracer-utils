@@ -4,7 +4,9 @@
 
 #include <dftracer/utils/memory/detail/heap.h>
 
+#include <coroutine>
 #include <cstddef>
+#include <utility>
 
 namespace dftracer::utils::coro::detail {
 
@@ -21,6 +23,41 @@ struct FrameAllocation {
     static void operator delete(void* ptr, std::size_t size) noexcept {
         memory::detail::deallocate_retained(ptr, size);
     }
+};
+
+/// Owns a coroutine frame and destroys it. Move-only.
+template <typename Promise>
+class FrameOwner {
+   public:
+    explicit FrameOwner(std::coroutine_handle<Promise> handle) noexcept
+        : handle_(handle) {}
+    ~FrameOwner() { reset(); }
+
+    FrameOwner(FrameOwner&& other) noexcept : handle_(other.release()) {}
+    FrameOwner& operator=(FrameOwner&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = other.release();
+        }
+        return *this;
+    }
+
+    std::coroutine_handle<Promise> get() const noexcept { return handle_; }
+    const std::coroutine_handle<Promise>* operator->() const noexcept {
+        return &handle_;
+    }
+    explicit operator bool() const noexcept { return bool(handle_); }
+
+    std::coroutine_handle<Promise> release() noexcept {
+        return std::exchange(handle_, nullptr);
+    }
+
+   private:
+    void reset() noexcept {
+        if (handle_) release().destroy();
+    }
+
+    std::coroutine_handle<Promise> handle_;
 };
 
 }  // namespace dftracer::utils::coro::detail

@@ -174,6 +174,21 @@ TEST_CASE("an over-aligned value goes to the heap with its alignment") {
     CHECK(pool->blocks() == 0);
 }
 
+template <std::size_t Size>
+struct NoAddress {
+    unsigned char bytes[Size] = {};
+    void operator&() const = delete;
+};
+
+TEST_CASE("a type without an address operator works in both places") {
+    dstd::Any small{NoAddress<8>{{7}}};
+    dstd::Any large{NoAddress<64>{{9}}};
+    dstd::Any copy = large;
+    CHECK(dstd::any_cast<NoAddress<8>>(&small)->bytes[0] == 7);
+    CHECK(dstd::any_cast<NoAddress<64>>(&large)->bytes[0] == 9);
+    CHECK(dstd::any_cast<NoAddress<64>>(&copy)->bytes[0] == 9);
+}
+
 TEST_CASE("swap, self-assignment and a non-copyable cast") {
     {
         dstd::Any small = Small{'s'};

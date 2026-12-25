@@ -168,60 +168,30 @@ class Generator {
     };
 
    private:
-    std::coroutine_handle<promise_type> handle_;
+    detail::FrameOwner<promise_type> frame_;
 
    public:
     /**
      * Construct Generator from coroutine handle
      */
     explicit Generator(std::coroutine_handle<promise_type> handle)
-        : handle_(handle) {}
-
-    /**
-     * Destructor - clean up coroutine state
-     */
-    ~Generator() {
-        if (handle_) {
-            handle_.destroy();
-        }
-    }
-
-    /**
-     * Move-only semantics
-     */
-    Generator(const Generator&) = delete;
-    Generator& operator=(const Generator&) = delete;
-
-    Generator(Generator&& other) noexcept : handle_(other.handle_) {
-        other.handle_ = nullptr;
-    }
-
-    Generator& operator=(Generator&& other) noexcept {
-        if (this != &other) {
-            if (handle_) {
-                handle_.destroy();
-            }
-            handle_ = other.handle_;
-            other.handle_ = nullptr;
-        }
-        return *this;
-    }
+        : frame_(handle) {}
 
     /**
      * Begin iterator
      */
     iterator begin() {
-        if (!handle_) {
+        if (!frame_) {
             return iterator{nullptr};
         }
 
-        handle_.resume();
+        frame_->resume();
 
-        if (handle_.done()) {
+        if (frame_->done()) {
             return iterator{nullptr};
         }
 
-        return iterator{handle_};
+        return iterator{frame_.get()};
     }
 
     /**
@@ -232,20 +202,20 @@ class Generator {
     /// The next item, or nothing at the end, as @ref AsyncGenerator gives it.
     /// The item moves out, so a move-only type works.
     dstd::Optional<T> next() {
-        if (!handle_ || handle_.done()) {
+        if (!frame_ || frame_->done()) {
             return dstd::nullopt;
         }
-        handle_.resume();
-        if (handle_.done()) {
+        frame_->resume();
+        if (frame_->done()) {
             return dstd::nullopt;
         }
-        auto& current = handle_.promise().current_value;
+        auto& current = frame_->promise().current_value;
         dstd::Optional<T> out(std::move(*current));
         current.reset();
         return out;
     }
 
-    bool done() const { return !handle_ || handle_.done(); }
+    bool done() const { return !frame_ || frame_->done(); }
 };
 
 }  // namespace dftracer::utils::coro

@@ -2,12 +2,11 @@
 #ifndef DFTRACER_UTILS_DSTD_FUNCTION_H
 #define DFTRACER_UTILS_DSTD_FUNCTION_H
 
+#include <dftracer/utils/dstd/detail/erased_storage.h>
 #include <dftracer/utils/dstd/fatal.h>
-#include <dftracer/utils/memory/detail/heap.h>
 
 #include <cstddef>
 #include <functional>
-#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -27,7 +26,7 @@ class Function;
 template <class R, class... Args>
 class Function<R(Args...)> {
    public:
-    static constexpr std::size_t BUFFER_SIZE = 3 * sizeof(void*);
+    static constexpr std::size_t BUFFER_SIZE = detail::ERASED_SIZE;
 
     Function() noexcept = default;
     Function(std::nullptr_t) noexcept {}
@@ -42,15 +41,8 @@ class Function<R(Args...)> {
                       std::is_member_pointer_v<Given>) {
             if (f == nullptr) return;
         }
-        if constexpr (fits_inline<T>()) {
-            ::new (static_cast<void*>(buffer_)) T(std::forward<F>(f));
-            ops_ = &INLINE_OPS<T>;
-        } else {
-            void* raw = memory::detail::allocate(sizeof(T), alignof(T));
-            ::new (raw) T(std::forward<F>(f));
-            ::new (static_cast<void*>(buffer_)) void*(raw);
-            ops_ = &HEAP_OPS<T>;
-        }
+        detail::erased_emplace<T>(buffer_, std::forward<F>(f));
+        ops_ = &OPS<T>;
     }
 
     Function(Function&& other) noexcept { take(other); }
@@ -109,26 +101,6 @@ class Function<R(Args...)> {
     };
 
     template <class T>
-    static constexpr bool fits_inline() noexcept {
-        return sizeof(T) <= BUFFER_SIZE && alignof(T) <= alignof(void*) &&
-               std::is_nothrow_move_constructible_v<T>;
-    }
-
-    template <class T>
-    static T& inline_target(void* storage) noexcept {
-        return *std::launder(static_cast<T*>(storage));
-    }
-
-    static void*& heap_slot(void* storage) noexcept {
-        return *std::launder(static_cast<void**>(storage));
-    }
-
-    template <class T>
-    static T& heap_target(void* storage) noexcept {
-        return *static_cast<T*>(heap_slot(storage));
-    }
-
-    template <class T>
     static R call(T& target, Args&&... args) {
         if constexpr (std::is_void_v<R>) {
             std::invoke(target, std::forward<Args>(args)...);
@@ -145,31 +117,12 @@ class Function<R(Args...)> {
                                    [](void*) noexcept {}, true};
 
     template <class T>
-    static constexpr Ops INLINE_OPS{
-        [](void* s, Args&&... args) -> R {
-            return call(inline_target<T>(s), std::forward<Args>(args)...);
-        },
-        [](void* dst, void* src) noexcept {
-            T& from = inline_target<T>(src);
-            ::new (dst) T(std::move(from));
-            from.~T();
-        },
-        [](void* s) noexcept { inline_target<T>(s).~T(); }, false};
-
-    template <class T>
-    static constexpr Ops HEAP_OPS{
-        [](void* s, Args&&... args) -> R {
-            return call(heap_target<T>(s), std::forward<Args>(args)...);
-        },
-        [](void* dst, void* src) noexcept {
-            ::new (dst) void*(heap_slot(src));
-        },
-        [](void* s) noexcept {
-            T& target = heap_target<T>(s);
-            target.~T();
-            memory::detail::deallocate(&target, sizeof(T));
-        },
-        false};
+    static constexpr Ops OPS{[](void* s, Args&&... args) -> R {
+                                 return call(detail::erased_target<T>(s),
+                                             std::forward<Args>(args)...);
+                             },
+                             &detail::erased_relocate<T>,
+                             &detail::erased_destroy<T>, false};
 
     void take(Function& other) noexcept {
         ops_ = other.ops_;
