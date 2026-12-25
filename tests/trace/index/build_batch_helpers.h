@@ -4,6 +4,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -13,15 +14,13 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
-#include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
-#include <ctime>
+#include <cstdint>
 #include <thread>
 
 namespace build_batch_helpers {
@@ -49,16 +48,24 @@ inline dftracer::utils::dstd::Path write_synthetic_trace(
         out);
 }
 
+// Sets the mtime of `path` to a fixed second, `later` seconds on.
+inline void set_fixed_mtime(const dftracer::utils::dstd::Path& path,
+                            int later = 0) {
+    constexpr std::uint64_t FIXED_MTIME = 1700000000;
+    const std::uint64_t seconds =
+        FIXED_MTIME + static_cast<std::uint64_t>(later);
+    REQUIRE(
+        dftracer::utils::dstd::fs::set_mtime_ns(path, seconds * 1'000'000'000));
+}
+
 // A stored (uncompressed-member) gzip trace `<dir>/trace.pfw.gz` of `body`
 // whose mtime is fixed, so a run over it hashes the same each time.
 inline dftracer::utils::dstd::Path write_fixed_mtime_gz(
     dftracer::utils::dstd::PathView dir,
     dftracer::utils::dstd::StringView body) {
-    constexpr std::time_t FIXED_MTIME = 1700000000;
     const dftracer::utils::dstd::Path path =
         dftu_utils_test::write_stored_gz_trace(dir / "trace.pfw.gz", body);
-    const timespec fixed[2] = {{FIXED_MTIME, 0}, {FIXED_MTIME, 0}};
-    REQUIRE(::utimensat(AT_FDCWD, path.c_str(), fixed, 0) == 0);
+    set_fixed_mtime(path);
     return path;
 }
 

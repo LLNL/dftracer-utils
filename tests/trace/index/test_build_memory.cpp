@@ -33,9 +33,11 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
 #include <index_test_helpers.h>
 #include <runtime/cap_wait.h>
 #include <scoped_env.h>
+#include <sys/stat.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
@@ -227,6 +229,65 @@ struct PublishAtRun {
             dftu_utils_test::ok(default_runtime().submit(build.commit()).get());
         });
         publisher.join();
+    }
+};
+#endif
+
+#if DFTRACER_UTILS_TEST_PROBES
+// Files that another build grows and indexes while a build of them is parsed
+// and not yet written, once in each of its first `look_count` looks. It reads
+// its files in order, so call i of the probe is for file i % 3 in look i / 3.
+// Each time asks the pools for more memory than is free.
+struct GrowAtWrite {
+    static inline dstd::Vector<dstd::Path> files;
+    static inline dstd::String tail;
+    static inline dstd::Path index_dir;
+    static inline int look_count = 0;
+    // Whether each file grows once more after the last other build.
+    static inline bool should_grow_last = false;
+    static inline std::atomic<bool> is_busy{false};
+    static inline std::atomic<int> call_count{0};
+
+    ~GrowAtWrite() {
+        files = dstd::Vector<dstd::Path>();
+        tail = dstd::String();
+        index_dir = dstd::Path();
+    }
+
+    static void append(const dstd::Path& file, int append_count) {
+        REQUIRE(dstd::fs::append_file(file, tail).has_value());
+        // The mtime is in the index, so it follows the number of appends.
+        build_batch_helpers::set_fixed_mtime(file, append_count);
+    }
+
+    static void probe() {
+        // The other build calls it too.
+        if (is_busy.exchange(true)) return;
+        const int call = call_count.fetch_add(1);
+        const int look = call / 3;
+        if (look < look_count) {
+            dstd::Thread([call, look] {
+                const dstd::Path& file =
+                    files[static_cast<std::size_t>(call % 3)];
+                append(file, 2 * look + 1);
+                const auto other =
+                    run_build({file}, index_dir, memory::NO_SPILL_BUDGET);
+                CHECK(other.indexed == 1);
+                CHECK(ask_for_budget() != memory::Status::Ok);
+                if (look + 1 < look_count || should_grow_last)
+                    append(file, 2 * look + 2);
+            }).join();
+        }
+        is_busy = false;
+    }
+
+    static trace::index::build::IndexBuildBatchResult run(
+        std::uint64_t memory_budget) {
+        call_count = 0;
+        trace::index::build::g_before_write_probe.store(&probe);
+        auto result = run_build(files, index_dir, memory_budget, 0, 1);
+        trace::index::build::g_before_write_probe.store(nullptr);
+        return result;
     }
 };
 #endif
@@ -1392,6 +1453,109 @@ TEST_SUITE("IndexBuildMemory") {
         const auto b = contents(index_of(files[0], small_dir));
         CHECK(a.size() == b.size());
         CHECK(a == b);
+    }
+
+    TEST_CASE("a spilled build of files that grow meanwhile keeps every row") {
+        dftu_utils_test::TestEnvironment env(10);
+        const GrowAtWrite clears_at_end;
+        GrowAtWrite::files = {write_trace(env.dir(), "narrow", 3000, 12),
+                              write_trace(env.dir(), "wide", 3000, 300),
+                              write_trace(env.dir(), "late", 2000, 40, 2048)};
+        GrowAtWrite::tail = dftu_utils_test::ok(
+            dstd::fs::read_file(write_trace(env.dir(), "tail", 300, 90, 4096)));
+        dstd::Vector<dstd::String> first;
+        for (const auto& file : GrowAtWrite::files)
+            first.push_back(dftu_utils_test::ok(dstd::fs::read_file(file)));
+        using Records = dstd::Vector<dftu_utils_test::IndexRecord>;
+        const auto drop_row_sets = [](Records& records) {
+            return std::erase_if(records, [](const auto& record) {
+                return record.name == "dftu.idx.core.rowset";
+            });
+        };
+        struct Race {
+            // The files the build indexes itself.
+            std::size_t indexed_count;
+            // The first looks of the build that another build gets ahead of.
+            int look_count;
+            bool should_grow_last;
+            // The last write of a file adds to what another build wrote.
+            bool is_append;
+        };
+        for (const Race& race : {Race{3, 1, true, true}, Race{3, 2, true, true},
+                                 // The last look reads each file whole.
+                                 Race{3, 3, true, false},
+                                 // The other build has the last rows: it is
+                                 // ahead of the last look.
+                                 Race{0, 4, false, true}}) {
+            CAPTURE(race.look_count);
+            CAPTURE(race.should_grow_last);
+            GrowAtWrite::look_count = race.look_count;
+            GrowAtWrite::should_grow_last = race.should_grow_last;
+            // The records of the index of each file.
+            dstd::Vector<Records> want;
+            for (const std::uint64_t budget :
+                 {memory::NO_SPILL_BUDGET, std::uint64_t{64 << 10}, 1 * MIB}) {
+                CAPTURE(budget);
+                for (std::size_t i = 0; i < first.size(); ++i) {
+                    const dstd::Path& file = GrowAtWrite::files[i];
+                    REQUIRE(dstd::fs::write_file(file, first[i]).has_value());
+                    build_batch_helpers::set_fixed_mtime(file);
+                }
+                GrowAtWrite::index_dir =
+                    env.dir() /
+                    dstd::fmt<"index_{}_{}_{}">(
+                        race.look_count, race.should_grow_last ? 1 : 0, budget);
+                const Budget asked(64 * MIB);
+                memory::PoolHandle hold =
+                    memory::detail::Manager::get().root().child("hold");
+                const memory::Reservation held =
+                    memory::detail::PoolAccess::reserve(*hold, MIB);
+                REQUIRE(held);
+                const std::uint64_t freed_count =
+                    trace::index::build::g_fold_buffers_freed.load();
+                const auto built = GrowAtWrite::run(budget);
+                // The smallest budget keeps no buffer that a request could get.
+                if (budget == 1 * MIB)
+                    CHECK(trace::index::build::g_fold_buffers_freed.load() >
+                          freed_count);
+                CHECK(built.failed == 0);
+                CHECK(built.indexed == race.indexed_count);
+                CHECK(built.skipped == 3 - race.indexed_count);
+                CHECK(GrowAtWrite::call_count ==
+                      3 * (race.look_count + (race.should_grow_last ? 1 : 0)));
+                // A look spills 3 files at most, so a count above that of the
+                // looks before the last one means that the last one spilled.
+                if (budget != memory::NO_SPILL_BUDGET)
+                    CHECK(built.metrics.files_spilled >
+                          static_cast<std::uint64_t>(GrowAtWrite::call_count -
+                                                     3));
+                if (want.empty()) {
+                    const auto fresh_dir =
+                        env.dir() /
+                        dstd::fmt<"fresh_{}_{}">(race.look_count,
+                                                 race.should_grow_last ? 1 : 0);
+                    REQUIRE(run_build(GrowAtWrite::files, fresh_dir,
+                                      memory::NO_SPILL_BUDGET)
+                                .indexed == 3);
+                    for (const auto& file : GrowAtWrite::files) {
+                        Records records = contents(index_of(file, fresh_dir));
+                        const std::size_t record_count = records.size();
+                        // A build that appends to a file stores no row sets for
+                        // it.
+                        if (race.is_append) CHECK(drop_row_sets(records) > 0);
+                        CHECK(records.size() > record_count / 2);
+                        want.push_back(std::move(records));
+                    }
+                }
+                for (std::size_t i = 0; i < want.size(); ++i) {
+                    CAPTURE(i);
+                    const auto got = contents(index_of(GrowAtWrite::files[i],
+                                                       GrowAtWrite::index_dir));
+                    CHECK(got.size() == want[i].size());
+                    CHECK(got == want[i]);
+                }
+            }
+        }
     }
 #endif
 

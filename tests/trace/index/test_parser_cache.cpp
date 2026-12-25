@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/trace/index/build/parser_cache.h>
 #include <dftracer/utils/trace/index/file_charge.h>
 #include <doctest/doctest.h>
@@ -15,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <thread>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::index;
@@ -45,7 +48,8 @@ Leases take_parsers(std::size_t n, FileCharge* user = nullptr) {
 constexpr int FOUND = 7;
 
 bool child_found(void (*body)()) {
-    int status = memory_test::run_in_child(body);
+    constexpr unsigned SECONDS = 60;
+    int status = memory_test::run_in_child(body, SECONDS);
     return WIFEXITED(status) && WEXITSTATUS(status) == FOUND;
 }
 
@@ -223,6 +227,57 @@ TEST_SUITE("ParserCache") {
             if (idle_parser_bytes() == 3 * PARSER) ::_exit(FOUND);
         }));
         held.reset();
+    }
+
+    TEST_CASE("a fork and its own fork under a lease exit clean") {
+        static dstd::Optional<Leases> held;
+        // A lease that no child ends, as one of a thread that is not in the
+        // child. A static holds it, so the leak check at the exit finds it.
+        static dstd::NoDestructor<dstd::Optional<Leases>> other;
+        // What the parsers hold that no child frees.
+        static std::uint64_t inherited;
+        static bool should_shut_down;
+        // Leaves through exit(), which runs the shutdown hooks that did not
+        // run before it, and the leak checks.
+        static const auto end = [] {
+            memory::detail::set_exit_check(!*other);
+            {
+                const auto more = take_parsers(1);
+            }
+            held.reset();
+            if (idle_parser_bytes() != 3 * PARSER) return;
+            if (should_shut_down) {
+                dstd::shutdown();
+                if (idle_parser_bytes() != 0) return;
+                if (g_parser_live_capacity.load() != inherited) return;
+            }
+            std::exit(FOUND);
+        };
+        for (const bool is_shared : {false, true}) {
+            CAPTURE(is_shared);
+            trim_idle_parsers();
+            // The thread ends before a fork, or its own blocks count as leaks.
+            if (is_shared)
+                dstd::Thread([] { *other = take_parsers(1); }).join();
+            inherited = g_parser_live_capacity.load();
+            CHECK((inherited > 0) == is_shared);
+            held = take_parsers(2);
+            for (const bool is_explicit : {false, true}) {
+                // Beside the other lease only the explicit shutdown can tell
+                // what stays.
+                if (is_shared && !is_explicit) continue;
+                CAPTURE(is_explicit);
+                should_shut_down = is_explicit;
+                CHECK(child_found([] { end(); }));
+                CHECK(child_found([] {
+                    if (child_found([] { end(); })) end();
+                }));
+            }
+            other->reset();
+            held.reset();
+            trim_idle_parsers();
+            CHECK(idle_parser_bytes() == 0);
+        }
     }
 
     // Runs in a child, since a process shuts down once.

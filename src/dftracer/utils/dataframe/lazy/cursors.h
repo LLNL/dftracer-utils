@@ -23,6 +23,9 @@ namespace dftracer::utils::dataframe::lazy_internal {
 inline std::atomic<std::uint64_t> g_interval_pages_written{0};
 inline std::atomic<std::uint64_t> g_interval_pages_read{0};
 inline std::atomic<std::uint64_t> g_interval_compactions{0};
+/// The text columns of which a large window partition has rows on disk. For
+/// tests.
+inline std::atomic<std::uint64_t> g_window_disk_text_count{0};
 #endif
 
 /// The typed key arrays for a decoded run morsel.

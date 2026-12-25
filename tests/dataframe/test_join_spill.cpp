@@ -9,9 +9,11 @@
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/series_reprs.h>
+#include <dataframe/spill_slot.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
@@ -21,6 +23,7 @@
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
+#include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -47,6 +50,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -121,40 +125,57 @@ dstd::Vector<dstd::String> rows_of(const DataFrame& f) {
     return out;
 }
 
-// The nested-loop join of left(lk, lv) and right(rk, rv) on lk == rk.
-dstd::Vector<dstd::String> reference(const Table& l, const Table& r,
-                                     JoinHow how) {
+// The sorted rows of a join of the row texts `left` and `right`, by a loop over
+// each pair. `none` is the text of a side with no row.
+template <class Matches>
+dstd::Vector<dstd::String> nested_loop(dstd::Span<const dstd::String> left,
+                                       dstd::Span<const dstd::String> right,
+                                       dstd::StringView none, JoinHow how,
+                                       Matches&& matches) {
     dstd::Vector<dstd::String> out;
-    dstd::Vector<char> matched(r.key.size(), 0);
-    for (std::size_t i = 0; i < l.key.size(); ++i) {
-        bool any = false;
-        for (std::size_t j = 0; j < r.key.size(); ++j) {
-            if (!l.key[i] || !r.key[j] || *l.key[i] != *r.key[j]) continue;
-            any = true;
+    const auto add = [&](dstd::StringView l, dstd::StringView r) {
+        out.push_back(dstd::fmt<"{}{}">(l, r));
+    };
+    dstd::Vector<char> matched(right.size(), 0);
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        bool has_match = false;
+        for (std::size_t j = 0; j < right.size(); ++j) {
+            if (!matches(i, j)) continue;
+            has_match = true;
             matched[j] = 1;
-            if (how == JoinHow::Semi || how == JoinHow::Anti) break;
-            out.push_back(dstd::fmt<"{},{},{},{},">(
-                text(l.key[i]), l.value[i], text(r.key[j]), r.value[j]));
+            if (how != JoinHow::Semi && how != JoinHow::Anti)
+                add(left[i], right[j]);
         }
-        const dstd::String left =
-            dstd::fmt<"{},{},">(text(l.key[i]), l.value[i]);
-        if (how == JoinHow::Semi && any) out.push_back(left);
-        if (how == JoinHow::Anti && !any) out.push_back(left);
-        if (!any && (how == JoinHow::Left || how == JoinHow::Outer))
-            out.push_back(dstd::fmt<"{}n,n,">(left));
+        if (how == JoinHow::Semi ? has_match
+                                 : how == JoinHow::Anti && !has_match)
+            add(left[i], "");
+        if (!has_match && (how == JoinHow::Left || how == JoinHow::Outer))
+            add(left[i], none);
     }
     if (how == JoinHow::Right || how == JoinHow::Outer)
-        for (std::size_t j = 0; j < r.key.size(); ++j)
-            if (!matched[j])
-                out.push_back(
-                    dstd::fmt<"n,n,{},{},">(text(r.key[j]), r.value[j]));
+        for (std::size_t j = 0; j < right.size(); ++j)
+            if (!matched[j]) add(none, right[j]);
     std::sort(out.begin(), out.end());
     return out;
 }
 
-dstd::Result<DataFrame> join_result(const DataFrame& l, const DataFrame& r,
-                                    JoinHow how, std::uint64_t budget,
-                                    dstd::StringView suffix = "") {
+// The nested-loop join of left(lk, lv) and right(rk, rv) on lk == rk.
+dstd::Vector<dstd::String> reference(const Table& l, const Table& r,
+                                     JoinHow how) {
+    const auto rows = [](const Table& t) {
+        dstd::Vector<dstd::String> out;
+        for (std::size_t i = 0; i < t.key.size(); ++i)
+            out.push_back(dstd::fmt<"{},{},">(text(t.key[i]), t.value[i]));
+        return out;
+    };
+    return nested_loop(
+        rows(l), rows(r), "n,n,", how, [&](std::size_t i, std::size_t j) {
+            return l.key[i] && r.key[j] && *l.key[i] == *r.key[j];
+        });
+}
+
+LazyFrame make_join_plan(const DataFrame& l, const DataFrame& r, JoinHow how,
+                         std::uint64_t budget, dstd::StringView suffix) {
     const LazyFrame left =
         LazyFrame::scan(dstd::make_shared<InMemorySource>(
                             DataFrame{l.names,
@@ -171,10 +192,37 @@ dstd::Result<DataFrame> join_result(const DataFrame& l, const DataFrame& r,
                       for (const auto& s : r.columns) c.push_back(s.share());
                       return c;
                   }()}));
+    return left.join(right, {"lk"}, {"rk"}, how, dstd::String(suffix));
+}
+
+dstd::Result<DataFrame> join_result(const DataFrame& l, const DataFrame& r,
+                                    JoinHow how, std::uint64_t budget,
+                                    dstd::StringView suffix = "") {
     return dftracer::utils::default_runtime()
-        .submit(left.join(right, {"lk"}, {"rk"}, how, dstd::String(suffix))
-                    .collect(200))
+        .submit(make_join_plan(l, r, how, budget, suffix).collect(200))
         .get();
+}
+
+// Streams the join, since a collect would write its rows to disk again under
+// the budget of the join. The morsels are few rows each, because a partition
+// keeps its first ones in memory.
+DataFrame streamed_join(const DataFrame& l, const DataFrame& r, JoinHow how,
+                        std::uint64_t budget, dstd::StringView suffix = "") {
+    constexpr std::int64_t NUM_ROWS = 16;
+    const std::size_t before = test_types::spill_slot_bytes();
+    std::size_t most = before;
+    dstd::Vector<DataFrame> parts = test_types::morsels(
+        make_join_plan(l, r, how, budget, suffix), NUM_ROWS,
+        [&] { most = std::max(most, test_types::spill_slot_bytes()); });
+    CHECK((most > before) ==
+          (budget != memory::NO_SPILL_BUDGET && !parts.empty()));
+    if (!parts.empty())
+        return dftu_utils_test::ok(exec::join_parts_now(std::move(parts)));
+    // No part names no column, which a collect of no rows does.
+    DataFrame none =
+        dftu_utils_test::ok(join_result(l, r, how, budget, suffix));
+    CHECK(none.num_rows() == 0);
+    return none;
 }
 
 DataFrame join(const DataFrame& l, const DataFrame& r, JoinHow how,
@@ -258,6 +306,23 @@ dstd::Vector<dstd::String> texts_of(dstd::Span<const DataFrame> parts) {
         }
     }
     return out;
+}
+
+dstd::Vector<dstd::String> sorted_texts_of(const DataFrame& f) {
+    auto out = texts_of({&f, 1});
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// The nested-loop join of `l` and `r` on the text of their first columns, as
+// sorted_texts_of gives it.
+dstd::Vector<dstd::String> text_reference(const DataFrame& l,
+                                          const DataFrame& r, JoinHow how) {
+    const auto lk = cell_texts(l.columns[0]), rk = cell_texts(r.columns[0]);
+    return nested_loop(texts_of({&l, 1}), texts_of({&r, 1}), "<null>|<null>|",
+                       how, [&](std::size_t i, std::size_t j) {
+                           return lk[i] == rk[j] && lk[i] != "<null>";
+                       });
 }
 
 std::int64_t most_rows(dstd::Span<const DataFrame> parts) {
@@ -694,8 +759,49 @@ std::size_t asked_cap(std::size_t room) {
 
 constexpr std::size_t MIB = std::size_t{1} << 20;
 
+// Checks that `rows_at(budget)` gives `want` with no budget and, read from
+// disk, with `budget`, once more under a hard cap when `is_capped`.
+template <class RowsAt>
+void check_spilled(dstd::Span<const dstd::String> want, std::uint64_t budget,
+                   bool is_capped, RowsAt rows_at) {
+    const auto same = [&](std::uint64_t bytes) {
+        const dstd::Vector<dstd::String> got = rows_at(bytes);
+        CHECK(std::equal(got.begin(), got.end(), want.begin(), want.end()));
+    };
+    same(memory::NO_SPILL_BUDGET);
+    const auto spills = [&] {
+        const std::uint64_t block_count = grace_join_blocks();
+        same(budget);
+        CHECK(grace_join_blocks() > block_count);
+    };
+    spills();
+#if DFTRACER_UTILS_TEST_PROBES
+    if (!is_capped) return;
+    const CapGuard cap(asked_cap(512 * MIB));
+    spills();
+#else
+    (void)is_capped;
+#endif
+}
+
 const JoinHow HOWS[] = {JoinHow::Inner, JoinHow::Left, JoinHow::Right,
                         JoinHow::Outer, JoinHow::Semi, JoinHow::Anti};
+
+#if DFTRACER_UTILS_TEST_PROBES
+// A group-by sorts the values of its parts on disk and splits none.
+struct SortedParts {
+    SortedParts() {
+        ops::group_by_probe().max_depth = 0;
+        ops::group_by_probe().sort_bytes = 64 << 10;
+    }
+    ~SortedParts() {
+        ops::group_by_probe().max_depth = -1;
+        ops::group_by_probe().sort_bytes = 0;
+    }
+    SortedParts(const SortedParts&) = delete;
+    SortedParts& operator=(const SortedParts&) = delete;
+};
+#endif
 
 }  // namespace
 
@@ -715,6 +821,108 @@ TEST_SUITE("join spill") {
             CHECK(rows_of(join(lf, rf, how, 4096)) == want);
             CHECK(rows_of(join(lf, rf, how, 1)) == want);
         }
+    }
+
+    TEST_CASE("a spilled join reads text of each layout as plain rows") {
+        const auto texts = [](int num_rows, int value_count, int skew) {
+            test_types::Cells out;
+            for (int i = 0; i < num_rows; ++i) {
+                const int v = i % skew == 0 ? 6 : i * 7919 % value_count;
+                out.push_back(v == 3   ? test_types::S{}
+                              : v == 4 ? test_types::S{""}
+                              : v % 2  ? dstd::fmt<"k{}">(v)
+                                       : dstd::fmt<"a text past 12 {}">(v));
+            }
+            return test_types::make_string(out);
+        };
+        const DataFrame left = test_types::frame(
+            {"lk", "lv"}, texts(150, 40, 9), texts(150, 90, 200));
+        const DataFrame right = test_types::frame(
+            {"rk", "rv"}, texts(240, 55, 4), texts(240, 170, 300));
+        // The list of each left row, by a loop over the right rows.
+        dstd::Vector<dstd::String> lists;
+        {
+            const auto lk = cell_texts(left.columns[0]);
+            const auto rk = cell_texts(right.columns[0]);
+            const auto rv = cell_texts(right.columns[1]);
+            lists = texts_of({&left, 1});
+            for (std::size_t i = 0; i < lk.size(); ++i) {
+                for (std::size_t j = 0; j < rk.size(); ++j)
+                    if (lk[i] != "<null>" && lk[i] == rk[j])
+                        dstd::fmt_append<"[{};{};]">(lists[i], rk[j], rv[j]);
+                lists[i] += "|";
+            }
+            std::sort(lists.begin(), lists.end());
+        }
+        const dstd::StringView columns[] = {"lk", "lv", "rk", "rv"};
+        for (const test_types::TextLayout& layout : test_types::TEXT_LAYOUTS) {
+            INFO("layout ", dstd::String(layout.name));
+            const DataFrame l =
+                test_types::make_frame_with_texts(left, columns, layout.make);
+            const DataFrame r =
+                test_types::make_frame_with_texts(right, columns, layout.make);
+            for (const JoinHow how : HOWS) {
+                CAPTURE(static_cast<int>(how));
+                const auto want = text_reference(left, right, how);
+                check_spilled(want, 1024, how == JoinHow::Outer,
+                              [&](std::uint64_t budget) {
+                                  return sorted_texts_of(
+                                      streamed_join(l, r, how, budget));
+                              });
+            }
+            check_spilled(lists, 1024, false, [&](std::uint64_t budget) {
+                return sorted_texts_of(
+                    streamed_join(l, r, JoinHow::Nest, budget, "m"));
+            });
+        }
+    }
+
+    TEST_CASE("a spilled join matches integer keys at both ends of a type") {
+        // Each key of `T` that a key table or a hash could take for a mark.
+        const auto keys = []<class T>(TypeId type, T, int num_rows, int skew) {
+            using Limits = std::numeric_limits<T>;
+            const T edges[] = {Limits::min(),
+                               static_cast<T>(Limits::min() + 1),
+                               static_cast<T>(-1),
+                               0,
+                               1,
+                               static_cast<T>(Limits::max() - 1),
+                               Limits::max(),
+                               42};
+            dstd::Vector<T> out;
+            dstd::Vector<bool> valid;
+            for (int i = 0; i < num_rows; ++i) {
+                out.push_back(edges[i % skew == 0 ? 2 : i * 5 % 8]);
+                valid.push_back(i % 11 != 3);
+            }
+            const auto bits = test_types::bits_of(valid);
+            return test_types::make_fixed<T>(type, out, bits.data());
+        };
+        const auto check = [&](TypeId type, auto zero) {
+            const DataFrame l = test_types::frame(
+                {"lk", "lv"}, keys(type, zero, 60, 7), row_numbers(60, 0));
+            const DataFrame r = test_types::frame(
+                {"rk", "rv"}, keys(type, zero, 120, 3), row_numbers(120, 1000));
+            CAPTURE(static_cast<int>(type));
+            for (const JoinHow how :
+                 {JoinHow::Inner, JoinHow::Outer, JoinHow::Anti}) {
+                CAPTURE(static_cast<int>(how));
+                const auto want = text_reference(l, r, how);
+                check_spilled(want, 128, how == JoinHow::Outer,
+                              [&](std::uint64_t budget) {
+                                  return sorted_texts_of(
+                                      streamed_join(l, r, how, budget));
+                              });
+            }
+        };
+        check(TypeId::Int8, std::int8_t{});
+        check(TypeId::Uint8, std::uint8_t{});
+        check(TypeId::Int16, std::int16_t{});
+        check(TypeId::Uint16, std::uint16_t{});
+        check(TypeId::Int32, std::int32_t{});
+        check(TypeId::Uint32, std::uint32_t{});
+        check(TypeId::Int64, std::int64_t{});
+        check(TypeId::Uint64, std::uint64_t{});
     }
 
     TEST_CASE("one key that fills the right side splits to the depth limit") {
@@ -1869,6 +2077,94 @@ TEST_SUITE("join spill") {
                                          : grace_join_blocks() > blocks));
         }
     }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("groups of a spilled join that spill keep the source order") {
+        // Group 0 has most of the rows, and each value repeats, so a tie or a
+        // first row shows the order.
+        JoinSides sides;
+        sides.left = placed_rows(600, "g", "l", [](std::int64_t i) {
+            return i % 3 ? 3 : i * 7 % 41;
+        });
+        sides.right = placed_rows(200, "h", "r", [](std::int64_t i) {
+            return i % 4 ? i * 5 % 19 * 2 : 3;
+        });
+        dstd::Vector<std::int64_t> group, tie;
+        dstd::Vector<double> x;
+        test_types::Cells t;
+        for (std::int64_t i = 0; i < 600; ++i) {
+            t.push_back(i % 9 ? test_types::S{dstd::fmt<"a text of row {}">(i)}
+                              : test_types::S{});
+            group.push_back(i % 5 ? 0 : i % 7);
+            tie.push_back(i * 3 % 4);
+            x.push_back(static_cast<double>(i * 7919 % 601) / 4.0);
+        }
+        sides.left.columns[1] = Series::flat_i64(group.data(), 600);
+        for (auto& [name, column] :
+             {dstd::Pair<dstd::StringView, Series>{
+                  "tie", Series::flat_i64(tie.data(), 600)},
+              dstd::Pair<dstd::StringView, Series>{
+                  "x", Series::flat_f64(x.data(), 600)},
+              dstd::Pair<dstd::StringView, Series>{
+                  "t",
+                  test_types::make_joined_views<TypeId::LargeString>(t)}}) {
+            sides.left.names.emplace_back(name);
+            sides.left.columns.push_back(column.share());
+        }
+        const dstd::Vector<GroupAgg> aggs{
+            GroupAgg{Agg::First, "l", "first_l"},
+            GroupAgg{Agg::Last, "l", "last_l"},
+            GroupAgg{Agg::First, "r", "first_r"},
+            GroupAgg{Agg::Last, "r", "last_r"},
+            GroupAgg{Agg::ArgMin, "l", "low_l", 0, "tie"},
+            GroupAgg{Agg::ArgMax, "r", "high_r", 0, "tie"},
+            GroupAgg{Agg::First, "t", "first_t"},
+            GroupAgg{Agg::ArgMax, "t", "high_t", 0, "tie"},
+            GroupAgg{Agg::Quantile, "x", "median", 0.5},
+            GroupAgg{Agg::Quantile, "x", "high", 0.9}};
+        const auto plan = [&](LazyFrame l, LazyFrame r, JoinHow how) {
+            return l.join(std::move(r), {"k"}, how)
+                .group_by("g", aggs)
+                .sort_by("g");
+        };
+        auto& probe = ops::group_by_probe();
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
+            CAPTURE(static_cast<int>(how));
+            const DataFrame whole = collected(
+                plan(sides.left.lazy().memory_budget(memory::NO_SPILL_BUDGET),
+                     sides.right.lazy(), how));
+            const auto want = texts_of({&whole, 1});
+            const auto check = [&](std::uint64_t budget) {
+                CAPTURE(budget);
+                const std::uint64_t state_count = probe.states_written;
+                const std::uint64_t block_count = grace_join_blocks();
+                const std::uint64_t disk_part_count =
+                    g_grace_disk_part_count.load();
+                const DataFrame got = collected(
+                    plan(out_of_order(sides.left, 25).memory_budget(budget),
+                         out_of_order(sides.right, 16), how));
+                CHECK(texts_of({&got, 1}) == want);
+                CHECK(probe.states_written > state_count);
+                CHECK(grace_join_blocks() > block_count);
+                CHECK(g_grace_disk_part_count.load() > disk_part_count);
+            };
+            // The large group is cut in slices, whose values are sorted on
+            // disk where a part takes no split.
+            const std::uint64_t slice_count = probe.sliced_groups;
+            {
+                const CapGuard cap(asked_cap(512 * MIB));
+                check(2048);
+            }
+            CHECK(probe.sliced_groups > slice_count);
+            const std::uint64_t run_count = probe.sorted_runs;
+            {
+                const SortedParts sorted;
+                check(2048);
+            }
+            CHECK(probe.sorted_runs > run_count);
+        }
+    }
+#endif
 
     TEST_CASE("first and last alone ask a scan for its order after a join") {
         const auto asks = [](JoinHow how, Agg op) {

@@ -8,6 +8,7 @@
 #include <dataframe/cap_guard.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -30,6 +31,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -43,7 +45,6 @@
 #include <span_list.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -339,15 +340,13 @@ struct SpareGuard {
 // A spill directory of its own for the joins that run while it lives.
 struct SpillDirGuard {
     explicit SpillDirGuard(dstd::StringView name)
-        : dir(dstd::fs::temp_directory() /
-              dstd::fmt<"dftu_interval_{}_{}">(name, ::getpid())) {
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-    }
-    ~SpillDirGuard() { dstd::fs::remove_all(dir).discard(); }
+        : temp(dftu_utils_test::ok(
+              dstd::TempDir::create(dstd::fmt<"dftu_interval_{}">(name)))) {}
     SpillDirGuard(const SpillDirGuard&) = delete;
     SpillDirGuard& operator=(const SpillDirGuard&) = delete;
     bool empty() const { return dftu_utils_test::list_dir(dir).empty(); }
-    dstd::Path dir;
+    dstd::TempDir temp;
+    const dstd::Path& dir = temp.path();
     dftu_utils_test::ScopedEnv var{"DFTRACER_UTILS_SPILL_DIR", dir};
 };
 
@@ -726,6 +725,132 @@ TEST_CASE("intervals read back from disk match the eager op") {
     }
 }
 
+namespace {
+
+// Runs `plan` again and cuts its sort runs past one page after the first rows:
+// the run fails only when it wrote them and still reads them.
+void check_reads_sort_runs(const LazyFrame& plan) {
+    constexpr std::uint64_t PAGE_BYTES = 4096;
+    const SpillDirGuard spill("runs");
+    int cut_count = 0;
+    const auto got = stream_all_away(
+        plan, 64, -1, {.each = [&](const Streamed&) {
+            if (cut_count > 0) return;
+            for (const auto& e : dftu_utils_test::walk_dir(spill.dir))
+                if (e.kind == dstd::fs::FileKind::File && e.size > PAGE_BYTES)
+                    cut_count +=
+                        dstd::fs::resize_file(e.path, e.size - 1).has_value();
+        }});
+    CHECK(cut_count > 0);
+    dftu_utils_test::expect_error(got, dftracer::utils::common::ErrorCode::Io);
+}
+
+}  // namespace
+
+TEST_CASE("asof and interval joins read text of each layout as plain rows") {
+    std::mt19937 rng(91);
+    const auto pick = [&](std::int64_t n) {
+        return static_cast<std::int64_t>(rng() % static_cast<unsigned>(n));
+    };
+    const auto word = [&](std::int64_t value_count) {
+        const std::int64_t v = pick(value_count);
+        return v == 0   ? S{}
+               : v == 1 ? S{""}
+               : v % 2  ? S{dstd::fmt<"g{}">(v)}
+                        : S{dstd::fmt<"a text past 12 bytes {}">(v)};
+    };
+    dstd::Vector<S> lg, ltext, rg, rtext;
+    dstd::Vector<I> lp, rlo, rhi, id;
+    for (std::int64_t i = 0; i < 600; ++i) {
+        lg.push_back(word(5));
+        ltext.push_back(word(60));
+        lp.push_back(pick(25) == 0 ? I{} : I{pick(400)});
+    }
+    for (std::int64_t i = 0; i < 600; ++i) {
+        const std::int64_t lo = pick(400);
+        rg.push_back(word(5));
+        rtext.push_back(word(200));
+        rlo.push_back(pick(30) == 0 ? I{} : I{lo});
+        rhi.push_back(I{lo + pick(80)});
+        id.push_back(I{i});
+    }
+    const DataFrame left =
+        frame({"g", "at", "ltext"}, strs(lg), i64s(lp), strs(ltext));
+    const DataFrame right = frame({"g", "at", "hi", "id", "text"}, strs(rg),
+                                  i64s(rlo), i64s(rhi), i64s(id), strs(rtext));
+    dstd::Vector<S> few_g;
+    dstd::Vector<I> few_at;
+    for (std::int64_t i = 0; i < 200; ++i) {
+        few_g.push_back(S{"g3"});
+        few_at.push_back(I{2 * i});
+    }
+    const DataFrame few_left =
+        frame({"g", "at", "ltext"}, strs(few_g), i64s(few_at), strs(few_g));
+    const DataFrame few_right =
+        frame({"g", "at", "hi", "id", "text"}, strs(few_g), i64s(few_at),
+              i64s(few_at), i64s(few_at), strs(few_g));
+    const auto check = [](dstd::Span<const DataFrame> parts,
+                          const DataFrame& want) {
+        for (std::size_t c = 0; c < want.columns.size(); ++c) {
+            dstd::Vector<dstd::String> got;
+            for (const DataFrame& p : parts) {
+                REQUIRE(p.names == want.names);
+                for (dstd::String& cell : cell_texts(p.columns[c]))
+                    got.push_back(std::move(cell));
+            }
+            CAPTURE(want.names[c]);
+            CHECK(got == cell_texts(want.columns[c]));
+        }
+    };
+    const dstd::StringView columns[] = {"g", "ltext", "text"};
+    const dstd::Vector<dstd::String> by{"g"};
+    const auto joins = [&](const LazyFrame& l, const LazyFrame& r) {
+        return dstd::Pair<LazyFrame, LazyFrame>{
+            l.asof(r, "at", by, AsofDirection::Nearest, dstd::nullopt),
+            l.interval(r, "at", "at", "hi", by, true)};
+    };
+    const DataFrame nearest = dftu_utils_test::ok(dataframe::asof(
+        left, right, "at", by, AsofDirection::Nearest, dstd::nullopt));
+    const DataFrame within = dftu_utils_test::ok(
+        dataframe::interval(left, right, "at", "at", "hi", by, true));
+    for (const test_types::TextLayout& layout : test_types::TEXT_LAYOUTS) {
+        INFO("layout ", dstd::String(layout.name));
+        const DataFrame l =
+            test_types::make_frame_with_texts(left, columns, layout.make);
+        const DataFrame r =
+            test_types::make_frame_with_texts(right, columns, layout.make);
+        const DataFrame short_left =
+            test_types::make_frame_with_texts(few_left, columns, layout.make);
+        const DataFrame short_right =
+            test_types::make_frame_with_texts(few_right, columns, layout.make);
+        for (const std::uint64_t budget : {std::uint64_t{1}, SMALL_BUDGET})
+            for (const bool is_capped : {false, true}) {
+                CAPTURE(budget);
+                CAPTURE(is_capped);
+                dstd::Optional<CapGuard> cap;
+                if (is_capped)
+                    cap.emplace(
+                        cap_for(heap_base() + (std::size_t{512} << 20)));
+                const auto [asof, interval] =
+                    joins(budgeted(l, budget), budgeted(r, budget));
+                check(morsels(asof, 64), nearest);
+                const SpillWork work;
+                check(morsels(interval, 64), within);
+                if (budget != 1) continue;
+                work.expect(false);
+                // The run files of the short side are smaller than a page.
+                const auto long_left =
+                    joins(budgeted(l, budget), budgeted(short_right, budget));
+                const auto long_right =
+                    joins(budgeted(short_left, budget), budgeted(r, budget));
+                check_reads_sort_runs(long_left.first);
+                check_reads_sort_runs(long_left.second);
+                check_reads_sort_runs(long_right.first);
+                check_reads_sort_runs(long_right.second);
+            }
+    }
+}
+
 TEST_CASE("an interval join that fits its budget writes no active rows") {
     const DataFrame right = cover_right(2000, 20);
     const SpillWork work;
@@ -861,8 +986,8 @@ TEST_CASE("a join leaves no spill file while the caller keeps its stream") {
                  cut = true;
                  for (const auto& e : dftu_utils_test::walk_dir(spill.dir))
                      if (e.kind == dstd::fs::FileKind::File && e.size > 0)
-                         CHECK(::truncate(e.path.c_str(),
-                                          static_cast<off_t>(e.size - 1)) == 0);
+                         CHECK(dstd::fs::resize_file(e.path, e.size - 1)
+                                   .has_value());
              },
              [&] { empty = spill.empty(); }});
         CHECK(cut);

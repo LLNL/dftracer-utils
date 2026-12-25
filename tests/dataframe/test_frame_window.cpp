@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/quantile_reference.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
@@ -2830,6 +2833,68 @@ TEST_CASE("window - functions that stream go to disk with one that does not") {
         check("g", specs);
     }
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("window - text of each layout goes to disk as its plain rows do") {
+    // The partition and the value are text, some past the 12 bytes of a view.
+    DataFrame plain = large_partitions(3000);
+    test_types::Cells parts;
+    for (const std::int64_t p : test_types::ints(plain.columns[0]))
+        parts.push_back(p % 2 ? dstd::fmt<"p{}">(p)
+                              : dstd::fmt<"a partition past 12 bytes {}">(p));
+    plain.columns[0] = test_types::make_string(parts);
+    test_types::Cells values = test_types::texts(plain.column("s"));
+    // The columns of a partition share 512 KiB in memory before they go to
+    // disk.
+    const dstd::String more(1024, 'm');
+    for (std::size_t i = 0; i < values.size(); i += 3)
+        if (values[i]) *values[i] += more;
+    plain.columns[8] = test_types::make_string(values);
+    // The quantile makes the window hold its partitions.
+    dstd::Vector<dftu_window_spec> specs{
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL),
+        lazy_frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "s", ALL, 90),
+        lazy_frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "s", 70, ALL),
+        lazy_frame(DFTU_WINDOW_FRAME_ARG_MIN, "s", ALL, ALL, false, 0, 0.5,
+                   "v"),
+        lazy_frame(DFTU_WINDOW_FRAME_ARG_MAX, "s", 2000, 1500, false, 0, 0.5,
+                   "v"),
+        lazy_frame(DFTU_WINDOW_FRAME_COUNT, "s", ALL, 3),
+        lazy_spec(DFTU_WINDOW_LAG, "s", 1300),
+        lazy_spec(DFTU_WINDOW_LEAD, "s", 3),
+        lazy_spec(DFTU_WINDOW_NTH_VALUE, "s", 1300),
+        lazy_spec(DFTU_WINDOW_FIRST_VALUE, "s"),
+        lazy_spec(DFTU_WINDOW_LAST_VALUE, "s"),
+        lazy_spec(DFTU_WINDOW_FILL_FORWARD, "s")};
+    dstd::Vector<dstd::String> names;
+    for (std::size_t i = 0; i < specs.size(); ++i)
+        names.push_back(dstd::fmt<"x{}">(i));
+    for (std::size_t i = 0; i < specs.size(); ++i)
+        specs[i].out = names[i].c_str();
+    const DataFrame want = eager_window(plain, "o", specs);
+    const auto check = [&](const DataFrame& got) {
+        test_types::check_cell_texts(got, want);
+    };
+    const dstd::StringView columns[] = {"p", "s"};
+    for (const test_types::TextLayout& layout : test_types::TEXT_LAYOUTS) {
+        INFO("layout ", dstd::String(layout.name));
+        const DataFrame in =
+            test_types::make_frame_with_texts(plain, columns, layout.make);
+        check(eager_window(in, "o", specs));
+        const LazyFrame plan = lazy_window(in, "o", specs).memory_budget(4096);
+        const std::uint64_t spill_count = window_spills();
+        const std::uint64_t disk_text_count =
+            dataframe::lazy_internal::g_window_disk_text_count.load();
+        check(test_types::run(plan.collect(512)));
+        const CapGuard cap(cap_with(std::size_t{512} << 20));
+        check(test_types::run(plan.collect(512)));
+        CHECK(window_spills() - spill_count == 4);
+        CHECK(dataframe::lazy_internal::g_window_disk_text_count.load() -
+                  disk_text_count ==
+              4);
+    }
+}
+#endif
 
 TEST_CASE("window - a tie group larger than its share goes to disk") {
     // Every row has the same order value, so no chunk can end inside it.

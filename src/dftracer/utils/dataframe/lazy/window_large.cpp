@@ -1116,6 +1116,13 @@ class LargePartition : public SpilledPartition {
 
     // Answers every function, after the last add().
     coro::CoroTask<dstd::Result<void>> answer() override {
+#if DFTRACER_UTILS_TEST_PROBES
+        for (const std::size_t c : used_)
+            if (value_domain(head_[c].type()) == ValueDomain::Bytes &&
+                columns_[c]->total_bytes() > columns_[c]->memory_bytes())
+                g_window_disk_text_count.fetch_add(1,
+                                                   std::memory_order_relaxed);
+#endif
         // The kernel over one row gives the errors of a bad spec.
         DataFrame first;
         for (std::size_t c = 0; c < sch_.size(); ++c) {

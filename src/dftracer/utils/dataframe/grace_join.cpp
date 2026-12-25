@@ -28,6 +28,7 @@ namespace dftracer::utils::dataframe {
 
 #if DFTRACER_UTILS_TEST_PROBES
 std::atomic<std::uint64_t> g_grace_rows_read{0};
+std::atomic<std::uint64_t> g_grace_disk_part_count{0};
 #endif
 
 namespace {
@@ -417,6 +418,12 @@ dstd::Result<void> GraceJoin::add_left(const DataFrame& left) {
 
 void GraceJoin::start(dstd::Vector<Series> left_templates) {
     left_templates_ = std::move(left_templates);
+#if DFTRACER_UTILS_TEST_PROBES
+    for (const auto& p : top_)
+        if (p->left.total_bytes() > p->left.memory_bytes() ||
+            p->right.total_bytes() > p->right.memory_bytes())
+            g_grace_disk_part_count.fetch_add(1, std::memory_order_relaxed);
+#endif
     for (auto& p : top_) queue_.push_back(Work{std::move(p), 0});
     top_.clear();
 }

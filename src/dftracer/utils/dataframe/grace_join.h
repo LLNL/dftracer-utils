@@ -45,6 +45,8 @@ std::uint64_t grace_join_blocks();
 #if DFTRACER_UTILS_TEST_PROBES
 /// The spooled rows that a split or a nest has read back.
 extern std::atomic<std::uint64_t> g_grace_rows_read;
+/// The first partitions with a side on disk when their join starts.
+extern std::atomic<std::uint64_t> g_grace_disk_part_count;
 #endif
 
 /// A join whose right side does not fit the memory budget. Both sides are

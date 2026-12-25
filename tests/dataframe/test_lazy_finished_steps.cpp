@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/hooked_source.h>
+#include <dataframe/spill_slot.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -383,10 +384,7 @@ struct Gauges {
 
     static Gauges read() {
         const memory::Pool& root = memory::detail::Manager::get().root();
-        Gauges out{root.live(), root.reserved()};
-        for (const auto& e : memory::detail::external_stats())
-            if (e.name == "spill") out.spilled += e.bytes;
-        return out;
+        return {root.live(), root.reserved(), test_types::spill_slot_bytes()};
     }
     // What is held beyond `base`.
     Gauges past(const Gauges& base) const {

@@ -746,6 +746,7 @@ TEST_CASE("a hard cap leaves room for each case of its own") {
          {"hard cap: a time far past a full stage",
           "hard cap: the last row of a morsel of long texts",
           "hard cap: a cluster of windows far from the first",
+          "hard cap: a result that needs its order after the fold",
           "hard cap: windows at both ends of the Int64 range"}) {
         CAPTURE(name);
         CHECK(fresh_process::run(name).ok());
@@ -869,6 +870,84 @@ TEST_CASE("hard cap: a cluster of windows far from the first" *
     REQUIRE(got.has_value());
     check_same(*got, want);
     CHECK(dir.empty());
+}
+
+TEST_CASE("hard cap: a result that needs its order after the fold" *
+          doctest::skip()) {
+    fresh_process::announce();
+    if (memory::config().backend == memory::Backend::System) return;
+    const auto texts_from = [](std::int64_t first, std::int64_t num_rows) {
+        dstd::Vector<std::int64_t> ts;
+        dstd::Vector<dstd::String> text;
+        const dstd::String pad(100, 'x');
+        for (std::int64_t r = 0; r < num_rows; ++r) {
+            ts.push_back(first + r);
+            text.push_back(dstd::fmt<"{}{:020}">(pad, r));
+        }
+        return test_types::frame({"ts", "v"},
+                                 Series::flat_i64(ts.data(), num_rows),
+                                 Series::strings(text));
+    };
+    const dstd::Vector<GroupAgg> few{agg(Agg::First, "v", "a"),
+                                     agg(Agg::Last, "v", "b"),
+                                     agg(Agg::ListSorted, "v", "c", 5.0, "ts")};
+    dstd::Vector<GroupAgg> all = few;
+    all.push_back(agg(Agg::SetUnion, "v", "d"));
+    struct Input {
+        DataFrame frame;
+        const dstd::Vector<GroupAgg>& aggs;
+        std::int64_t every;
+        std::int64_t period;
+        // The first window would start below INT64_MIN, so it starts at the top
+        // of the range: the first one of the fold is the last of the result.
+        bool is_first_last;
+    };
+    const Input inputs[] = {{texts_from(0, 40'000), all, 1, 1, false},
+                            {texts_from(0, 40'000), all, 1, 2, false},
+                            {texts_from(INT64_MIN, 600), few, 5, 700, true}};
+    for (const Input& in : inputs) {
+        CAPTURE(in.period);
+        CAPTURE(in.is_first_last);
+        const DataFrame want =
+            ok(in.frame.group_by_dynamic("ts", in.every, in.period, in.aggs));
+        CHECK((want.columns[0].values<std::int64_t>().back() > INT64_MAX / 2) ==
+              in.is_first_last);
+        int eager_done_count = 0, spilled_count = 0, held_count = 0;
+        // The eager result takes the most room, up to the last one here.
+        for (std::size_t room = 8;
+             room <= 160 || (eager_done_count == 0 && room <= 1280);
+             room += room < 160 ? 8 : room)
+            for (const bool is_lazy : {false, true}) {
+                CAPTURE(room);
+                CAPTURE(is_lazy);
+                const std::uint64_t spill_count =
+                    lazy_internal::group_by_spills();
+                const auto got = [&]() -> dstd::Result<DataFrame> {
+                    const CapGuard cap(cap_with(room * MIB));
+                    if (!is_lazy)
+                        return in.frame.group_by_dynamic("ts", in.every,
+                                                         in.period, in.aggs);
+                    return collected(in.frame.lazy().group_by_dynamic(
+                        "ts", in.every, in.period, in.aggs));
+                }();
+                if (!got) {
+                    CHECK(got.error().condition() ==
+                          dstd::Condition::OutOfMemory);
+                    continue;
+                }
+                check_same(*got, want);
+                if (!is_lazy)
+                    ++eager_done_count;
+                else if (lazy_internal::group_by_spills() != spill_count)
+                    ++spilled_count;
+                else
+                    ++held_count;
+            }
+        CHECK(eager_done_count > 0);
+        CHECK(spilled_count + held_count > 0);
+        // Parts on disk are in order, so the sort is for a fold in memory.
+        if (in.is_first_last) CHECK(held_count > 0);
+    }
 }
 
 TEST_CASE("hard cap: windows at both ends of the Int64 range" *

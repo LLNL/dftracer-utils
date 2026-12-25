@@ -8,10 +8,14 @@
 // (the same one the Arrow import produces), so a test builds its input without
 // going through Arrow. Header-only so a doctest TU can use REQUIRE inside them.
 
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
@@ -26,6 +30,7 @@
 namespace dftracer::utils::dataframe::test_types {
 
 using Cells = dstd::Vector<dstd::Optional<dstd::String>>;
+using CellSpan = dstd::Span<const dstd::Optional<dstd::String>>;
 
 /// A FLAT column of `type` with `n` rows, every buffer still empty.
 inline dftu_series* new_column(TypeId type, std::int64_t n) {
@@ -48,7 +53,7 @@ inline void set_validity(dftu_series* col, const std::uint8_t* validity,
 }
 
 /// The validity bitmap of `values`: null where the cell is empty.
-inline dstd::Vector<std::uint8_t> cells_validity(const Cells& values) {
+inline dstd::Vector<std::uint8_t> cells_validity(CellSpan values) {
     for (const auto& v : values)
         if (!v) return bitmap_of(values);
     return {};
@@ -71,7 +76,7 @@ Series make_fixed(TypeId type, dstd::Span<const T> values,
 
 /// A FLAT variable-width column: int32 offsets for String/Binary, int64 for
 /// LargeString/LargeBinary.
-inline Series make_varwidth(TypeId type, const Cells& values) {
+inline Series make_varwidth(TypeId type, CellSpan values) {
     const std::int64_t n = static_cast<std::int64_t>(values.size());
     const bool wide =
         type == TypeId::LargeString || type == TypeId::LargeBinary;
@@ -119,6 +124,109 @@ inline Series make_binary(const Cells& values) {
 inline Series make_large_binary(const Cells& values) {
     return make_varwidth(TypeId::LargeBinary, values);
 }
+
+/// The two halves of `values` as columns of `type`, joined: a VIEW column.
+template <TypeId Type>
+Series make_joined_views(CellSpan values) {
+    const std::size_t half = values.size() / 2;
+    const Series a = make_varwidth(Type, values.first(half));
+    const Series b = make_varwidth(Type, values.subspan(half));
+    const Series* parts[] = {&a, &b};
+    auto out = concat_columns(parts);
+    REQUIRE(out.has_value());
+    REQUIRE(out->type() == Type);
+    REQUIRE(out->encoding() == Encoding::View);
+    return std::move(*out);
+}
+
+/// String views cast to LargeString: the same views under a wide type.
+inline Series make_retyped_views(CellSpan values) {
+    Series out =
+        make_joined_views<TypeId::String>(values).cast(TypeId::LargeString);
+    REQUIRE(out.type() == TypeId::LargeString);
+    REQUIRE(out.encoding() == Encoding::View);
+    return out;
+}
+
+/// The distinct cells of a column among entries that no row uses, the code of
+/// each row, and its validity: half of the null rows are valid codes of a null
+/// entry, and the others are null codes that point to an entry with text.
+struct FewUsed {
+    Series entries;
+    dstd::Vector<std::int64_t> codes;
+    dstd::Vector<std::uint8_t> valid;
+};
+
+inline FewUsed make_few_used(CellSpan values) {
+    constexpr std::size_t UNUSED_ENTRY_COUNT = 5000;
+    FewUsed out;
+    out.valid = bitmap_of(values);
+    Cells entries;
+    const auto unused = [&](std::size_t from, std::size_t to) {
+        for (std::size_t i = from; i < to; ++i)
+            entries.push_back(dstd::fmt<"an entry with no row {}">(i));
+    };
+    unused(0, UNUSED_ENTRY_COUNT / 2);
+    dstd::HashMap<dstd::String, std::int64_t> code_of;
+    dstd::Optional<std::int64_t> null_code;
+    bool is_code_null = false;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto next = static_cast<std::int64_t>(entries.size());
+        if (values[i]) {
+            const auto [at, is_new] = code_of.try_emplace(*values[i], next);
+            if (is_new) entries.push_back(values[i]);
+            out.codes.push_back(at->second);
+            continue;
+        }
+        is_code_null = !is_code_null;
+        if (is_code_null) {
+            out.codes.push_back(0);
+            continue;
+        }
+        if (!null_code) {
+            null_code = next;
+            entries.push_back(dstd::nullopt);
+        }
+        out.codes.push_back(*null_code);
+        out.valid[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
+    }
+    unused(UNUSED_ENTRY_COUNT / 2, UNUSED_ENTRY_COUNT);
+    out.entries = make_string(entries);
+    return out;
+}
+
+/// A dictionary, as the Arrow import makes it of codes of each width but Int64.
+inline Series make_few_used_entries(CellSpan values) {
+    FewUsed made = make_few_used(values);
+    const dstd::Vector<std::int32_t> codes(made.codes.begin(),
+                                           made.codes.end());
+    return dictionary_from_codes(codes, std::move(made.entries),
+                                 made.valid.data());
+}
+
+/// A selection, as the Arrow import makes it of a dictionary of Int64 codes.
+inline Series make_few_used_by_int64(CellSpan values) {
+    FewUsed made = make_few_used(values);
+    Series out = make_fixed<std::int64_t>(made.entries.type(), made.codes,
+                                          made.valid.data());
+    out.handle()->encoding = Encoding::Selection;
+    out.handle()->arrow_dictionary = true;
+    out.handle()->set_child(adopt_series(made.entries.release()));
+    return out;
+}
+
+/// A layout of text that a step must read as the plain String column.
+struct TextLayout {
+    dstd::StringView name;
+    Series (*make)(CellSpan values);
+};
+
+inline constexpr TextLayout TEXT_LAYOUTS[] = {
+    {"LargeString views", &make_joined_views<TypeId::LargeString>},
+    {"LargeBinary views", &make_joined_views<TypeId::LargeBinary>},
+    {"String views cast to LargeString", &make_retyped_views},
+    {"few used entries of a dictionary", &make_few_used_entries},
+    {"few used entries by Int64 codes", &make_few_used_by_int64}};
 
 /// Float16 from float inputs, rounded the same way an Arrow append does.
 inline Series make_float16(dstd::Span<const float> values) {
