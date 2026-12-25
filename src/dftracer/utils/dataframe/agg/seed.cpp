@@ -71,7 +71,7 @@ void agg_sort_groups(AggState& st) {
 // the stride they share and the members themselves. The permute path and the
 // copy path both spell their work from this list, so a member is added here
 // once.
-#define DFTRACER_UTILS_AGG_MEMBER_ROWS(R)                                   \
+#define DFTRACER_UTILS_AGG_FIXED_ROWS(R)                                    \
     R(has_fl, nf, &AggState::fl_first, &AggState::fl_last,                  \
       &AggState::fl_first_s, &AggState::fl_last_s, &AggState::fl_first_idx, \
       &AggState::fl_last_idx)                                               \
@@ -84,7 +84,6 @@ void agg_sort_groups(AggState& st) {
     R(has_sketch, n_sketch, &AggState::sketches)                            \
     R(has_bitor, n_bitor, &AggState::bitor_acc)                             \
     R(has_prod, n_prod, &AggState::prod_acc)                                \
-    R(has_qv, n_qv, &AggState::qv)                                          \
     R(has_msk, n_msk, &AggState::msk)                                       \
     R(has_kmv, n_kmv, &AggState::kmv)                                       \
     R(has_lst, n_lst, &AggState::lst)                                       \
@@ -93,6 +92,10 @@ void agg_sort_groups(AggState& st) {
     R(has_set, n_set, &AggState::sets)                                      \
     R(has_occ, n_occ, &AggState::occ_deltas, &AggState::occ_total,          \
       &AggState::occ_ts, &AggState::occ_te)
+// The same and the values the exact quantiles keep, which have no fixed size.
+#define DFTRACER_UTILS_AGG_MEMBER_ROWS(R) \
+    DFTRACER_UTILS_AGG_FIXED_ROWS(R)      \
+    R(has_qv, n_qv, &AggState::qv)
 
 // Moves the blocks of `stride` cells of every member to the order of `perm`.
 template <class... Vs>
@@ -177,9 +180,10 @@ void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
     st.next_in_bucket.swap(next);
 }
 
-AggStatePtr agg_extract_groups(const AggState& st_in,
-                               dstd::Span<const std::int64_t> groups) {
-    const AggState& st = settled(st_in);
+namespace {
+
+// A state with the specs, names and forms of `st` and no group.
+AggStatePtr empty_like(const AggState& st) {
     AggStatePtr out(new AggState());
     out->specs = st.specs;
     out->dyn_specs = st.dyn_specs;
@@ -191,45 +195,79 @@ AggStatePtr agg_extract_groups(const AggState& st_in,
     out->dyn_light_on = st.dyn_light_on;
     out->adopt_keys(st);
     out->adopt_forms(st);
-    out->reserve_slots(groups.size(), true);
-    for (std::size_t o = 0; o < groups.size(); ++o) {
-        const std::int64_t g = groups[o];
-        for (std::size_t k = 0; k < st.nkeys; ++k) {
-            if (st.key_is_bytes[k])
-                out->skey_cols[k].push_back(
-                    st.skey_cols[k][static_cast<std::size_t>(g)]);
-            else
-                out->ikey_cols[k].push_back(
-                    st.ikey_cols[k][static_cast<std::size_t>(g)]);
-            out->nkey_cols[k].push_back(
-                st.nkey_cols[k][static_cast<std::size_t>(g)]);
-        }
-        out->grow_group();
+    out->inited = true;
+    return out;
+}
 
-        const auto gi = static_cast<std::size_t>(g);
-        out->counts[o] = st.counts[gi];
-        copy_group(out->fstats, st.fstats, st.nf, o, gi);
+// Appends a group to `out` with the key of group `g` and empty cells.
+void add_group_like(AggState& out, const AggState& st, std::size_t g) {
+    for (std::size_t k = 0; k < st.nkeys; ++k) {
+        if (st.key_is_bytes[k])
+            out.skey_cols[k].push_back(st.skey_cols[k][g]);
+        else
+            out.ikey_cols[k].push_back(st.ikey_cols[k][g]);
+        out.nkey_cols[k].push_back(st.nkey_cols[k][g]);
+    }
+    out.grow_group();
+}
+
+// Copies the cells of group `g` to group `o`, but for the kept values of the
+// exact quantiles and the UDAF states.
+void copy_cells(AggState& out, const AggState& st, std::size_t o,
+                std::size_t g) {
+    out.counts[o] = st.counts[g];
+    copy_group(out.fstats, st.fstats, st.nf, o, g);
 #define DFTRACER_UTILS_COPY_ROW(flag, stride, ...) \
-    if (st.flag) copy_members(*out, st, st.stride, o, gi, __VA_ARGS__);
-        DFTRACER_UTILS_AGG_MEMBER_ROWS(DFTRACER_UTILS_COPY_ROW)
+    if (st.flag) copy_members(out, st, st.stride, o, g, __VA_ARGS__);
+    DFTRACER_UTILS_AGG_FIXED_ROWS(DFTRACER_UTILS_COPY_ROW)
 #undef DFTRACER_UTILS_COPY_ROW
 #undef DFTRACER_UTILS_AGG_MEMBER_ROWS
-        if (st.has_dyn) {
-            if (st.dyn_light_on)
-                out->dyn_light[o] = st.dyn_light[static_cast<std::size_t>(g)];
-            else
-                out->dyn_fs[o] = st.dyn_fs[static_cast<std::size_t>(g)];
-            if (st.dyn_has_sketch)
-                out->dyn_sketch[o] = st.dyn_sketch[static_cast<std::size_t>(g)];
-        }
+#undef DFTRACER_UTILS_AGG_FIXED_ROWS
+    if (st.has_dyn) {
+        if (st.dyn_light_on)
+            out.dyn_light[o] = st.dyn_light[g];
+        else
+            out.dyn_fs[o] = st.dyn_fs[g];
+        if (st.dyn_has_sketch) out.dyn_sketch[o] = st.dyn_sketch[g];
+    }
+}
+
+}  // namespace
+
+AggStatePtr agg_extract_groups(const AggState& st_in,
+                               dstd::Span<const std::int64_t> groups) {
+    const AggState& st = settled(st_in);
+    AggStatePtr out = empty_like(st);
+    out->reserve_slots(groups.size(), true);
+    for (std::size_t o = 0; o < groups.size(); ++o) {
+        const auto g = static_cast<std::size_t>(groups[o]);
+        add_group_like(*out, st, g);
+        copy_cells(*out, st, o, g);
+        if (st.has_qv) copy_group(out->qv, st.qv, st.n_qv, o, g);
     }
     if (st.has_udaf) out->udaf_combine(st, iota_to(groups.size()), groups);
-    out->inited = true;
     return out;
 }
 
 AggStatePtr agg_extract_group(const AggState& st, std::int64_t g) {
     return agg_extract_groups(st, dstd::Span<const std::int64_t>(&g, 1));
+}
+
+AggStatePtr agg_extract_slice(const AggState& st_in, std::int64_t g,
+                              std::size_t slot, std::size_t begin,
+                              std::size_t end, bool rest) {
+    const AggState& st = settled(st_in);
+    const auto gi = static_cast<std::size_t>(g);
+    AggStatePtr out = empty_like(st);
+    add_group_like(*out, st, gi);
+    const double* values = st.qv[gi * st.n_qv + slot].data();
+    out->qv[slot].assign(values + begin, values + end);
+    if (!rest) return out;
+    copy_cells(*out, st, 0, gi);
+    if (st.has_udaf)
+        out->udaf_combine(st, iota_to(1),
+                          dstd::Span<const std::int64_t>(&g, 1));
+    return out;
 }
 
 // The seed path rebuilds a group only from a FieldStat + optional DDSketch;

@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -1414,6 +1415,66 @@ DataFrame agg_finalize(const AggState& st,
 
 DataFrame agg_finalize_values(const AggState& st) {
     return finalize_impl(st, {}, false);
+}
+
+dstd::Result<void> agg_finalize_sorted(const AggState& st, std::size_t slot,
+                                       std::size_t count, SortedValues next,
+                                       dstd::Span<dstd::Optional<double>> row) {
+    struct Read {
+        std::size_t rank;
+        std::size_t spec;
+        bool upper;
+    };
+    struct Ends {
+        double lower = 0.0, upper = 0.0;
+    };
+    dstd::Vector<Read> reads;
+    dstd::Vector<Ends> ends(st.specs.size());
+    for (std::size_t s = 0; s < st.specs.size(); ++s) {
+        const AggSpec& sp = st.specs[s];
+        if (st.spec_qv[s] != static_cast<int>(slot)) continue;
+        row[s].reset();
+        if (count == 0) continue;
+        if (std::isnan(sp.param)) {
+            row[s] = std::nan("");
+            continue;
+        }
+        const QuantileSlot at =
+            quantile_slot(count, sp.param, sp.interp, sp.form);
+        reads.push_back({at.one.value_or(at.lo), s, false});
+        if (!at.one) reads.push_back({std::min(at.lo + 1, count - 1), s, true});
+    }
+    std::sort(reads.begin(), reads.end(),
+              [](const Read& x, const Read& y) { return x.rank < y.rank; });
+
+    std::size_t seen = 0;
+    auto read = reads.begin();
+    for (;;) {
+        const auto block = next();
+        if (!block) return dstd::Unexpected(block.error());
+        if (block->empty()) break;
+        for (; read != reads.end() && read->rank - seen < block->size();
+             ++read) {
+            const double v = (*block)[read->rank - seen];
+            // One NaN for all, as the in-memory ranks past the numbers give.
+            (read->upper ? ends[read->spec].upper : ends[read->spec].lower) =
+                std::isnan(v) ? std::nan("") : v;
+        }
+        seen += block->size();
+    }
+    if (seen != count)
+        return dstd::Unexpected(
+            dstd::Error::from_format<"group_by: read {} sorted values of a "
+                                     "group that has {}">(
+                dstd::Condition::Internal, seen, count));
+    for (const Read& r : reads) {
+        if (r.upper) continue;
+        const AggSpec& sp = st.specs[r.spec];
+        row[r.spec] = positive_zero(slot_value(
+            quantile_slot(count, sp.param, sp.interp, sp.form),
+            ends[r.spec].lower, ends[r.spec].upper, sp.interp, sp.form));
+    }
+    return {};
 }
 
 DataFrame agg_finalize(const AggState& st, dstd::StringView key_name) {

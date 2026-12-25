@@ -271,9 +271,14 @@ The mapped part costs memory only while the op reads it.
 An op that needs one contiguous column (a sort, a rank, a running op) copies that column back into memory.
 The op also makes its whole result in memory, so such an op holds one column and its whole result.
 
-One group larger than the budget stays whole.
-A group is never split.
-A ``group_by`` that is still too large after three rounds of splitting its spill parts keeps the part in memory.
+A ``group_by`` splits a spill part that is too large up to three times.
+A part that is still too large with an exact ``quantile`` or ``median`` has the values of these sorted on disk.
+So one group may keep more values than the budget.
+The sort buffer takes at least 1 MiB, so a budget alone never sends a part to the sort that takes less than that in memory.
+Under a hard limit, a part that has no room in memory goes to the sort at any size.
+It gives an out-of-memory error when the sort has no room either.
+A budget of a few MiB still gives an out-of-memory error for a group of hundreds of MiB, because the sort has no room to merge that many runs.
+With other aggregates only, such a part stays in memory, and a group is never split.
 ``list_sorted`` and ``set_union`` keep every value of a group.
 Their result for the group is as large as the group, so the budget cannot bound them.
 ``distinct`` and ``pct`` keep a sketch of fixed size.

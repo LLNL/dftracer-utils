@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/external_sort.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
+#include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -41,6 +43,51 @@ constexpr int GROUP_SPILL_MAX_DEPTH = 3;
 
 constexpr std::size_t GROUP_SPILL_PARTS = 64;
 
+// The least a sort of kept values holds. Its merge reads 1 KiB of each run, so
+// a share of a small budget would hold too few runs.
+constexpr std::uint64_t MIN_SORT_BYTES = std::uint64_t{1} << 20;
+
+// The fewest values of a slice, whatever the room.
+constexpr std::size_t MIN_SLICE = 1024;
+
+// The sorted values read at a time.
+constexpr std::size_t SORTED_BLOCK = 4096;
+
+// A value an exact quantile keeps. `key` is its sortable_key(), NaN last.
+struct KeptValue {
+    std::uint32_t group;
+    std::uint32_t slot;
+    std::uint64_t key;
+};
+struct KeptOrder {
+    bool operator()(const KeptValue& x, const KeptValue& y) const {
+        if (x.group != y.group) return x.group < y.group;
+        if (x.slot != y.slot) return x.slot < y.slot;
+        return x.key < y.key;
+    }
+};
+
+std::size_t kept_bytes(dstd::Span<const dstd::Vector<double>> lists) {
+    std::size_t bytes = 0;
+    for (const dstd::Vector<double>& values : lists)
+        bytes += values.size() * sizeof(double);
+    return bytes;
+}
+
+int max_depth() {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const int set = group_by_probe().max_depth; set >= 0) return set;
+#endif
+    return GROUP_SPILL_MAX_DEPTH;
+}
+
+std::uint64_t sort_bytes(std::uint64_t budget) {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const std::uint64_t set = group_by_probe().sort_bytes) return set;
+#endif
+    return std::max(budget / share::SMALL, MIN_SORT_BYTES);
+}
+
 // A part that cannot be opened stays closed, and its first write fails.
 dstd::File open_part(dstd::PathView path) {
     auto file = spill::open_run_file(path, dstd::Access::Write);
@@ -54,6 +101,28 @@ bool close_part(dstd::File& file) {
 dstd::Unexpected<dstd::Error> part_write_error() {
     return common::make_error<"group_by spill: cannot write a part file">(
         common::ErrorCode::Io);
+}
+
+// Appends a blob of `groups` groups: its length, its group count, its bytes.
+dstd::Result<void> append_blob(dstd::File& out, std::uint64_t& bytes,
+                               common::SpillCharge& charge,
+                               dstd::StringView blob, std::size_t groups) {
+    if (blob.size() > std::numeric_limits<std::uint32_t>::max())
+        return common::make_error<
+            "group_by spill: a part holds over 4 GiB of group states">(
+            common::ErrorCode::Io);
+    const auto len = static_cast<std::uint32_t>(blob.size());
+    const auto ng = static_cast<std::uint32_t>(groups);
+    const dstd::ByteView parts[] = {
+        {reinterpret_cast<const char*>(&len), sizeof len},
+        {reinterpret_cast<const char*>(&ng), sizeof ng},
+        dstd::ByteView(blob)};
+    coro::BlockingRegion blocking;
+    if (!out.is_open() || !out.write_all_vectored_at(bytes, parts))
+        return part_write_error();
+    bytes += sizeof len + sizeof ng + blob.size();
+    charge.add(sizeof len + sizeof ng + blob.size());
+    return {};
 }
 
 #if DFTRACER_UTILS_TEST_PROBES
@@ -117,11 +186,35 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
     // twice the state, or, with other states still held, for one piece
     // at a time.
     const bool capped = memory::explicit_hard_cap() != 0;
-    const std::size_t state_bytes = agg_approx_bytes(state);
     const std::size_t groups = agg_group_count(state);
     const std::size_t fixed = agg_group_bytes(state.specs);
-    const std::size_t heavy =
-        state_bytes - std::min(state_bytes, dstd::bits::mul_sat(fixed, groups));
+    // A group that keeps more than `limit` bytes of values goes out in slices,
+    // so no piece holds them.
+    dstd::Vector<std::int64_t> large;
+    std::size_t state_bytes = 0;
+    std::size_t heavy = 0;
+    auto lists_of = [&](std::size_t g) {
+        return dstd::Span<const dstd::Vector<double>>(state.qv).subspan(
+            g * state.n_qv, state.n_qv);
+    };
+    auto list_bytes = [&](std::size_t g) {
+        std::size_t total = 0;
+        for (const dstd::Vector<double>& list : lists_of(g))
+            total += list.capacity() * sizeof(double);
+        return total;
+    };
+    auto set_large = [&](std::size_t limit) {
+        large.clear();
+        state_bytes = agg_approx_bytes(state);
+        for (std::size_t g = 0; state.has_qv && g < groups; ++g) {
+            if (kept_bytes(lists_of(g)) <= limit) continue;
+            large.push_back(static_cast<std::int64_t>(g));
+            state_bytes -= list_bytes(g);
+        }
+        heavy = state_bytes -
+                std::min(state_bytes, dstd::bits::mul_sat(fixed, groups));
+    };
+    set_large(batch_bytes());
     memory::Reservation room;
     bool each = false;
     if (capped) {
@@ -139,9 +232,29 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
             room = memory::detail::current_pool().try_reserve(lists);
             if (!room) return merge_out_of_memory(lists);
             each = true;
+            // A slice can be cut to the room there is, and a piece cannot.
+            if (state.has_qv) set_large(MIN_SLICE * sizeof(double));
+            // A piece asks for its own keys, texts and lists.
+            heavy =
+                state_bytes -
+                std::min(state_bytes,
+                         dstd::bits::add_sat(
+                             agg_cell_bytes(state),
+                             dstd::bits::mul_sat(
+                                 agg_udaf_group_bytes(state.specs), groups)));
         }
     }
-    const auto split = agg_split_groups(state, out.size(), salt);
+    auto split = agg_split_groups(state, out.size(), salt);
+    dstd::Vector<dstd::Vector<std::int64_t>> sliced(
+        large.empty() ? 0 : split.size());
+    for (std::size_t p = 0; p < sliced.size(); ++p) {
+        const auto at = std::stable_partition(
+            split[p].begin(), split[p].end(), [&](std::int64_t g) {
+                return !std::binary_search(large.begin(), large.end(), g);
+            });
+        sliced[p].assign(at, split[p].end());
+        split[p].erase(at, split[p].end());
+    }
     dstd::Vector<dstd::String> blobs(split.size());
     dstd::Vector<dstd::Optional<dstd::Error>> failed(split.size());
 #if DFTRACER_UTILS_TEST_PROBES
@@ -157,25 +270,17 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
         if (dstd::Result<void> checked = agg_check(*piece); !checked)
             failed[p] = checked.error();
     };
-    // With `each`, a piece asks for its own keys, texts and lists, and for
-    // every other byte the state holds past its slots, such as one group's
-    // sketch.
+    // With `each`, what the texts and lists of each part hold.
     dstd::Vector<std::size_t> own(each ? split.size() : 0);
-    std::size_t others =
-        state_bytes -
-        std::min(state_bytes,
-                 dstd::bits::add_sat(
-                     agg_cell_bytes(state),
-                     dstd::bits::mul_sat(agg_udaf_group_bytes(state.specs),
-                                         groups)));
-    for (std::size_t p = 0; p < own.size(); ++p) {
-        own[p] = agg_text_bytes(state, split[p]);
-        for (const std::int64_t g : split[p])
-            for (std::size_t q = 0; q < state.n_qv; ++q)
-                own[p] += state.qv[static_cast<std::size_t>(g) * state.n_qv + q]
-                              .capacity() *
-                          sizeof(double);
-        others -= std::min(others, own[p]);
+    if (each) {
+        std::size_t owned = agg_text_bytes(state, large);
+        for (std::size_t p = 0; p < own.size(); ++p) {
+            own[p] = agg_text_bytes(state, split[p]);
+            for (const std::int64_t g : split[p])
+                own[p] += list_bytes(static_cast<std::size_t>(g));
+            owned += own[p];
+        }
+        heavy -= std::min(heavy, owned);
     }
     // Light cells and integer keys are of one size, so the bytes of a piece
     // follow from its groups, and several can be made at once. The threads that
@@ -205,7 +310,7 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
                 fixed + GROUP_KEY_BYTES + KEY_CELL_BYTES * state.nkeys;
             const std::size_t need = dstd::bits::mul_sat<std::size_t>(
                 2, dstd::bits::add_sat(
-                       dstd::bits::mul_sat(slots, held) + own[at], others));
+                       dstd::bits::mul_sat(slots, held) + own[at], heavy));
             piece_room = memory::detail::current_pool().try_reserve(need);
             if (!piece_room) return merge_out_of_memory(need);
         }
@@ -227,23 +332,68 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
             if (failed[p]) return *failed[p];
             if (split[p].empty()) continue;
             const dstd::String blob = std::move(blobs[p]);
-            if (blob.size() > std::numeric_limits<std::uint32_t>::max())
-                return common::make_error<
-                    "group_by spill: a part holds over 4 GiB of group "
-                    "states">(common::ErrorCode::Io);
-            // A blob is its length, its group count and its bytes.
-            const auto len = static_cast<std::uint32_t>(blob.size());
-            const auto ng = static_cast<std::uint32_t>(split[p].size());
-            const dstd::ByteView parts[] = {
-                {reinterpret_cast<const char*>(&len), sizeof len},
-                {reinterpret_cast<const char*>(&ng), sizeof ng},
-                dstd::ByteView(blob)};
-            coro::BlockingRegion blocking;
-            if (!out[p].is_open() ||
-                !out[p].write_all_vectored_at(bytes[p], parts))
-                return part_write_error();
-            bytes[p] += sizeof len + sizeof ng + blob.size();
-            dir_->charge().add(sizeof len + sizeof ng + blob.size());
+            auto wrote = append_blob(out[p], bytes[p], dir_->charge(), blob,
+                                     split[p].size());
+            if (!wrote) return wrote;
+        }
+    }
+    room.release();
+    for (std::size_t p = 0; p < sliced.size(); ++p)
+        for (const std::int64_t g : sliced[p]) {
+            const std::size_t others =
+                heavy + (each ? agg_text_bytes(state, {&g, 1}) : 0);
+            auto wrote = write_slices(state, g, others, out[p], bytes[p]);
+            if (!wrote) return wrote;
+        }
+    return {};
+}
+
+// Writes group `g` as blobs of at most batch_bytes() of its kept values. The
+// first one also has the rest of the group, so it merges one time. `others` is
+// what the state holds past its fixed cells and the values of large groups.
+dstd::Result<void> GroupByOp::write_slices(const AggState& state,
+                                           std::int64_t g, std::size_t others,
+                                           dstd::File& out,
+                                           std::uint64_t& bytes) const {
+    // Small under the hard cap, which may leave less room when it is read back.
+    const std::uint64_t longest = memory::explicit_hard_cap() != 0
+                                      ? std::min(batch_bytes(), MIN_SORT_BYTES)
+                                      : batch_bytes();
+    std::size_t most = longest / sizeof(double);
+    const std::size_t fixed = agg_group_bytes(state.specs);
+    bool rest = true;
+#if DFTRACER_UTILS_TEST_PROBES
+    group_by_probe().sliced_groups.fetch_add(1);
+#endif
+    for (std::size_t slot = 0; slot < state.n_qv; ++slot) {
+        const std::size_t count =
+            state.qv[static_cast<std::size_t>(g) * state.n_qv + slot].size();
+        std::size_t end = 0;
+        for (std::size_t at = 0; at < count; at = end) {
+            end = std::min(at + most, count);
+            memory::Reservation room;
+            while (memory::explicit_hard_cap() != 0) {
+                const std::size_t need = dstd::bits::mul_sat<std::size_t>(
+                    2, dstd::bits::add_sat(fixed + (end - at) * sizeof(double),
+                                           others));
+                room = memory::detail::current_pool().try_reserve(need);
+                if (room) break;
+                // With no room for the slice, it and the next ones are smaller.
+                if (end - at <= MIN_SLICE) return merge_out_of_memory(need);
+                most = (end - at) / 2;
+                end = at + most;
+            }
+            const AggStatePtr piece =
+                agg_extract_slice(state, g, slot, at, end, rest);
+            rest = false;
+            const dstd::String blob = agg_serialize(*piece, true);
+            if (dstd::Result<void> checked = agg_check(*piece); !checked)
+                return checked;
+            auto wrote = append_blob(out, bytes, dir_->charge(), blob, 1);
+            if (!wrote) return wrote;
+#if DFTRACER_UTILS_TEST_PROBES
+            group_by_probe().slices.fetch_add(1);
+#endif
         }
     }
     return {};
@@ -251,10 +401,12 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state,
 
 // Reads blobs in batches of about `limit` bytes, deserializes each batch
 // in parallel (in turn for a UDAF that is not parallel safe) and calls
-// `fn` on it until it returns false.
+// `fn` on it until it returns false. An empty batch asks `fn` to let go of
+// what it merged, as the hard cap has no room for the next blob.
 template <class F>
-dstd::Result<void> GroupByOp::read_batches(dstd::CStringView path,
+dstd::Result<void> GroupByOp::read_batches(const Part& part,
                                            std::uint64_t limit, F&& fn) const {
+    const dstd::CStringView path = part.path;
     dstd::File is;
     std::uint64_t file_size = 0;
     {
@@ -271,6 +423,10 @@ dstd::Result<void> GroupByOp::read_batches(dstd::CStringView path,
                 "group_by spill: cannot stat part file {}">(
                 common::ErrorCode::Io, path);
         file_size = *sized;
+        // A cut after a whole blob looks like the end of the part.
+        if (file_size < part.bytes)
+            return common::make_error<"group_by spill: truncated part file">(
+                common::ErrorCode::Io);
     }
     std::uint64_t consumed = 0;
     dstd::Vector<dstd::String> raw;
@@ -341,6 +497,16 @@ dstd::Result<void> GroupByOp::read_batches(dstd::CStringView path,
         room.release();
         return fn(states);
     };
+    // Room for one blob, or for its state.
+    auto admit_one = [&](std::size_t bytes) {
+        auto room = memory::detail::current_pool().try_reserve(bytes);
+        if (room) return room;
+        dstd::Vector<AggStatePtr> none;
+        if (!fn(none)) return room;
+        room = memory::detail::current_pool().try_reserve(bytes);
+        if (!room) failed = merge_out_of_memory(bytes).error();
+        return room;
+    };
     // Under the hard cap the states are admitted before they are made: as
     // many blobs as the room takes, down to one, are loaded at a time.
     auto flush = [&] {
@@ -365,10 +531,11 @@ dstd::Result<void> GroupByOp::read_batches(dstd::CStringView path,
                         dstd::bits::mul_sat(bytes, growth),
                         dstd::bits::mul_sat(groups, group_bytes)),
                     dstd::bits::mul_sat(states, state_bytes));
-                room = memory::detail::current_pool().try_reserve(need);
+                const bool last = end - at == 1;
+                room = last ? admit_one(need)
+                            : memory::detail::current_pool().try_reserve(need);
                 if (room) break;
-                if (end - at == 1) {
-                    failed = merge_out_of_memory(need).error();
+                if (last) {
                     raw.clear();
                     raw_groups.clear();
                     have = 0;
@@ -393,7 +560,7 @@ dstd::Result<void> GroupByOp::read_batches(dstd::CStringView path,
                 is, consumed,
                 {reinterpret_cast<std::uint8_t*>(head), sizeof head});
             if (!got) return dstd::Unexpected(got.error());
-            if (*got == 0) break;
+            if (*got == 0 && consumed == file_size) break;
             if (*got != sizeof head)
                 return common::make_error<
                     "group_by spill: truncated part file">(
@@ -409,8 +576,21 @@ dstd::Result<void> GroupByOp::read_batches(dstd::CStringView path,
             // asked first.
             memory::Reservation blob_room;
             if (capped) {
-                blob_room = memory::detail::current_pool().try_reserve(len);
-                if (!blob_room) return merge_out_of_memory(len);
+                // Blobs are read ahead while they can be loaded together.
+                if (!raw.empty() &&
+                    !memory::detail::current_pool().try_reserve(
+                        dstd::bits::add_sat<std::size_t>(
+                            len, dstd::bits::mul_sat<std::size_t>(have + len,
+                                                                  growth))) &&
+                    !flush()) {
+                    if (failed) return *failed;
+                    return {};
+                }
+                blob_room = admit_one(len);
+                if (!blob_room) {
+                    if (failed) return *failed;
+                    return {};
+                }
             }
             blob.assign(len, '\0');
             const auto read = spill::read_full(
@@ -423,6 +603,11 @@ dstd::Result<void> GroupByOp::read_batches(dstd::CStringView path,
                     common::ErrorCode::Io);
         }
         have += blob.size();
+#if DFTRACER_UTILS_TEST_PROBES
+        GroupByProbe& probe = group_by_probe();
+        probe.longest_blob =
+            std::max<std::uint64_t>(probe.longest_blob.load(), blob.size());
+#endif
         raw.push_back(std::move(blob));
         raw_groups.push_back(head[1]);
         if (have >= limit && !flush()) {
@@ -559,9 +744,24 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
         out.push_back(open_part(paths.back()));
     }
     AggStatePtr acc = agg_new(specs_, in_.dyn);
+    auto write_acc = [&]() -> dstd::Result<void> {
+        // As in spill(), the write needs the room the governor holds.
+        if (memory::explicit_hard_cap() != 0) gov_.spilled(0);
+        auto split = write_split(*acc, out, bytes, part.depth + 1);
+        if (!split) return split;
+        acc = agg_new(specs_, in_.dyn);
+        gov_.spilled(0);
+        return {};
+    };
     dstd::Optional<dstd::Error> write_failed;
     auto read = read_batches(
-        part.path, batch_bytes(), [&](dstd::Vector<AggStatePtr>& batch) {
+        part, batch_bytes(), [&](dstd::Vector<AggStatePtr>& batch) {
+            if (batch.empty()) {
+                if (agg_group_count(*acc) == 0) return true;
+                auto split = write_acc();
+                if (!split) write_failed = split.error();
+                return split.has_value();
+            }
             // With no room under the hard cap to merge the batch, the
             // state so far is written first; with none even then, each
             // state of the batch is split on its own, unmerged.
@@ -577,13 +777,10 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
                              dstd::bits::add_sat(agg_sketch_growth_bytes(*acc),
                                                  batch_growth))) {
                 if (agg_group_count(*acc) > 0) {
-                    auto split = write_split(*acc, out, bytes, part.depth + 1);
-                    if (!split) {
+                    if (auto split = write_acc(); !split) {
                         write_failed = split.error();
                         return false;
                     }
-                    acc = agg_new(specs_, in_.dyn);
-                    gov_.spilled(0);
                 }
                 if (!admit_merge(room, batch_held, batch_growth)) {
                     for (const AggStatePtr& st : batch) {
@@ -604,23 +801,18 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
             const std::uint64_t held = agg_approx_bytes(*acc);
             if (held > budget_ / share::SPILL_STATE ||
                 (has_cap(budget_) && gov_.check(held) != 0)) {
-                auto split = write_split(*acc, out, bytes, part.depth + 1);
-                if (!split) {
+                if (auto split = write_acc(); !split) {
                     write_failed = split.error();
                     return false;
                 }
-                acc = agg_new(specs_, in_.dyn);
-                gov_.spilled(0);
             }
             return true;
         });
     if (write_failed) return *write_failed;
     if (!read) return read;
     if (dstd::Result<void> checked = agg_check(*acc); !checked) return checked;
-    if (agg_group_count(*acc) > 0) {
-        auto split = write_split(*acc, out, bytes, part.depth + 1);
-        if (!split) return split;
-    }
+    if (agg_group_count(*acc) > 0)
+        if (auto split = write_acc(); !split) return split;
     coro::BlockingRegion blocking;
     for (std::size_t p = 0; p < out.size(); ++p) {
         if (!close_part(out[p])) return part_write_error();
@@ -630,22 +822,174 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
     return {};
 }
 
-// Merges one part of the spill at a time and emits its groups. With dyn
-// columns every part finalizes under the union of the names the flushed
-// states held, noted as they were written.
+// The groups of a merged part. With dyn columns every part finalizes under the
+// union of the names the flushed states held, noted as they were written.
+dstd::Result<DataFrame> GroupByOp::finalize_part(const AggState& merged) const {
+    DataFrame r = in_.dyn.empty() ? agg_finalize(merged, in_.keys)
+                                  : agg_finalize(merged, in_.keys, layout_);
+    if (dstd::Result<void> checked = agg_check(merged); !checked)
+        return checked.error();
+    flatten(r);
+    return r;
+}
+
+// Merges a part a blob at a time. The kept values go from the merged state to
+// a sort on disk, and each group's quantiles are read from the sorted values.
+dstd::Result<DataFrame> GroupByOp::merge_sorted(const Part& part) {
+    using Sorter = common::ExternalSorter<KeptValue, KeptOrder>;
+    const bool capped = memory::explicit_hard_cap() != 0;
+    std::uint64_t share = sort_bytes(budget_);
+    // The cap may leave less room than its share, so the sort takes less, down
+    // to what merges the runs of the part. A record is two values long.
+    while (capped && share / 2 >= MIN_SORT_BYTES &&
+           Sorter::merge_fits(2 * part.bytes, share / 2) &&
+           !memory::detail::current_pool().try_reserve(4 * share))
+        share /= 2;
+    Sorter sorter({}, share);
+    AggStatePtr merged = agg_new(specs_, in_.dyn);
+    const std::size_t slots = merged->n_qv;
+    // How many values each group has in each slot.
+    dstd::Vector<std::size_t> counts;
+    auto take = [&](const AggState& st) -> dstd::Result<void> {
+        memory::Reservation room;
+        if (capped) {
+            const std::size_t values = kept_bytes(st.qv);
+            const std::size_t others =
+                agg_approx_bytes(*merged) + agg_approx_bytes(st) - values;
+            // The sort's buffer doubles until its first run is out.
+            const std::size_t buffer = sorter.runs() == 0 ? 2 * share : 0;
+            const std::size_t need = dstd::bits::add_sat(
+                merge_room_bytes(others, dstd::bits::add_sat(
+                                             agg_sketch_growth_bytes(*merged),
+                                             agg_sketch_growth_bytes(st))),
+                values + buffer);
+            room = memory::detail::current_pool().try_reserve(need);
+            if (!room) return merge_out_of_memory(need);
+        }
+        agg_merge(*merged, st);
+        counts.resize(merged->qv.size());
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            dstd::Vector<double> values = std::move(merged->qv[i]);
+            for (const double v : values) {
+                auto added = sorter.add({static_cast<std::uint32_t>(i / slots),
+                                         static_cast<std::uint32_t>(i % slots),
+                                         sortable_key(v)});
+                if (!added) return added;
+            }
+            counts[i] += values.size();
+        }
+        if (!sorter.merge_fits())
+            return dstd::Unexpected(
+                dstd::Error::from_format<"group by: no memory to merge {} "
+                                         "sorted runs in {} bytes">(
+                    dstd::Condition::OutOfMemory, sorter.runs(), share));
+        if (has_cap(budget_) && !capped)
+            gov_.check(agg_approx_bytes(*merged) + share, 0);
+        return {};
+    };
+    dstd::Optional<dstd::Error> failed;
+    auto read = read_batches(part, 1, [&](dstd::Vector<AggStatePtr>& batch) {
+        for (AggStatePtr& st : batch) {
+            auto taken = take(*st);
+            st.reset();
+            if (taken) continue;
+            failed = taken.error();
+            return false;
+        }
+        return true;
+    });
+    if (failed) return *failed;
+    if (!read) return read.error();
+    dir_->remove_run(part.path);
+
+    memory::Reservation sort_room;
+    if (capped) {
+        sort_room = memory::detail::current_pool().try_reserve(share);
+        if (!sort_room) return merge_out_of_memory(share);
+    }
+    memory::Reservation out_room;
+    if (!admit_finalize(out_room, *merged))
+        return merge_out_of_memory(dstd::bits::mul_sat<std::size_t>(
+            FINALIZE_COPIES, agg_approx_bytes(*merged)));
+    auto out = finalize_part(*merged);
+    if (!out) return out;
+
+    dstd::Vector<KeptValue> records(SORTED_BLOCK);
+    dstd::Vector<double> values(SORTED_BLOCK);
+    std::size_t left = 0;
+    auto next = [&]() -> dstd::Result<dstd::Span<const double>> {
+        auto got = sorter.next(dstd::Span<KeptValue>(
+            records.data(), std::min(left, records.size())));
+        if (!got) return dstd::Unexpected(got.error());
+        left -= *got;
+        for (std::size_t i = 0; i < *got; ++i)
+            values[i] = key_value(records[i].key);
+        return dstd::Span<const double>(values.data(), *got);
+    };
+    const auto groups = static_cast<std::size_t>(agg_group_count(*merged));
+    dstd::Vector<dstd::Vector<double>> cells(specs_.size());
+    dstd::Vector<dstd::Vector<std::uint8_t>> valid(specs_.size());
+    for (std::size_t s = 0; s < specs_.size(); ++s) {
+        if (merged->spec_qv[s] < 0) continue;
+        cells[s].resize(groups);
+        valid[s].resize((groups + 7) / 8);
+    }
+    dstd::Vector<dstd::Optional<double>> row(specs_.size());
+    for (std::size_t g = 0; g < groups; ++g) {
+        std::fill(row.begin(), row.end(), dstd::nullopt);
+        for (std::size_t slot = 0; slot < slots; ++slot) {
+            left = counts[g * slots + slot];
+            if (left == 0) continue;
+            auto done = agg_finalize_sorted(*merged, slot, left, next, row);
+            if (!done) return done.error();
+        }
+        for (std::size_t s = 0; s < row.size(); ++s) {
+            if (!row[s]) continue;
+            cells[s][g] = *row[s];
+            valid[s][g >> 3] |= static_cast<std::uint8_t>(1U << (g & 7));
+        }
+    }
+    for (std::size_t s = 0; s < specs_.size(); ++s)
+        if (merged->spec_qv[s] >= 0)
+            out->columns[in_.keys.size() + s] = Series::flat_f64(
+                cells[s].data(), static_cast<std::int64_t>(groups),
+                valid[s].data());
+    gov_.spilled(0);
+#if DFTRACER_UTILS_TEST_PROBES
+    group_by_probe().sorted_parts.fetch_add(1);
+    group_by_probe().sorted_runs.fetch_add(sorter.runs());
+#endif
+    return out;
+}
+
+// Merges one part of the spill at a time and emits its groups.
 dstd::Result<dstd::Optional<DataFrame>> GroupByOp::merge_next() {
+    const auto sorted =
+        [&](const Part& part) -> dstd::Result<dstd::Optional<DataFrame>> {
+        auto out = merge_sorted(part);
+        if (!out) return out.error();
+        return dstd::Optional<DataFrame>(std::move(*out));
+    };
     while (true) {
         if (todo_.empty()) return dstd::Optional<DataFrame>{};
         const Part part = std::move(todo_.back());
         todo_.pop_back();
         AggStatePtr merged = agg_new(specs_, in_.dyn);
+        const bool splits = part.depth < max_depth();
+        const bool sorts = !splits && merged->has_qv;
+        // Values of fewer bytes than their sort holds merge in memory.
+        const std::uint64_t least = sorts ? sort_bytes(budget_) : 0;
         bool too_big = false;
         dstd::Optional<std::size_t> no_room;
         auto read = read_batches(
-            part.path, batch_bytes(), [&](dstd::Vector<AggStatePtr>& batch) {
+            part, batch_bytes(), [&](dstd::Vector<AggStatePtr>& batch) {
+                if (batch.empty()) {
+                    too_big = splits || sorts;
+                    return !too_big;
+                }
                 // With no room under the hard cap to merge the batch,
-                // the part splits again, as a merged state past the
-                // budget does.
+                // the part splits again or sorts its values, as a merged
+                // state past the budget does.
                 std::size_t merging = agg_approx_bytes(*merged);
                 std::size_t growth = agg_sketch_growth_bytes(*merged);
                 for (const AggStatePtr& st : batch) {
@@ -655,13 +999,13 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::merge_next() {
                 }
                 memory::Reservation room;
                 if (!admit_merge(room, merging, growth)) {
-                    too_big = part.depth < GROUP_SPILL_MAX_DEPTH;
+                    too_big = splits || sorts;
                     if (!too_big) no_room = merge_room_bytes(merging, growth);
                     return false;
                 }
                 merged = merge_batch(std::move(merged), batch);
                 const std::uint64_t held = agg_approx_bytes(*merged);
-                too_big = part.depth < GROUP_SPILL_MAX_DEPTH &&
+                too_big = (splits || (sorts && held > least)) &&
                           (held > budget_ ||
                            (has_cap(budget_) && gov_.check(held) != 0));
                 return !too_big;
@@ -671,6 +1015,7 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::merge_next() {
         if (too_big) {
             merged.reset();
             gov_.spilled(0);
+            if (sorts) return sorted(part);
             auto split = split_part(part);
             if (!split) return split.error();
             continue;
@@ -680,20 +1025,16 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::merge_next() {
         if (!admit_finalize(out_room, *merged)) {
             const std::size_t need = dstd::bits::mul_sat<std::size_t>(
                 FINALIZE_COPIES, agg_approx_bytes(*merged));
-            if (part.depth >= GROUP_SPILL_MAX_DEPTH)
-                return merge_out_of_memory(need);
+            if (!splits && !sorts) return merge_out_of_memory(need);
             merged.reset();
+            if (sorts) return sorted(part);
             auto split = split_part(part);
             if (!split) return split.error();
             continue;
         }
-        DataFrame r = in_.dyn.empty()
-                          ? agg_finalize(*merged, in_.keys)
-                          : agg_finalize(*merged, in_.keys, layout_);
-        if (dstd::Result<void> checked = agg_check(*merged); !checked)
-            return checked.error();
-        flatten(r);
-        return dstd::Optional<DataFrame>(std::move(r));
+        auto r = finalize_part(*merged);
+        if (!r) return r.error();
+        return dstd::Optional<DataFrame>(std::move(*r));
     }
 }
 

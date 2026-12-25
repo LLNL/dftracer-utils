@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cstddef>
 
+namespace dftu_utils_test {
+
 inline std::size_t live() {
     return dftracer::utils::memory::detail::Manager::get().root().live();
 }
@@ -40,5 +42,7 @@ class PeakSampler {
     std::atomic<std::size_t> peak_;
     dftracer::utils::dstd::Thread thread_;
 };
+
+}  // namespace dftu_utils_test
 
 #endif  // DFTRACER_UTILS_TESTS_DATAFRAME_PEAK_SAMPLER_H

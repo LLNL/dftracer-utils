@@ -5,10 +5,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/peak_sampler.h>
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/exec/run.h>
+#include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -42,6 +45,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #include <utility>
 
@@ -132,6 +136,8 @@ struct Forced {
         probe.refuse_at = SinkRunProbe::NONE;
         probe.refusals = 0;
         probe.spill_at = SinkRunProbe::NONE;
+        ops::group_by_probe().max_depth = -1;
+        ops::group_by_probe().sort_bytes = 0;
     }
     Forced(const Forced&) = delete;
     Forced& operator=(const Forced&) = delete;
@@ -141,6 +147,10 @@ struct Counts {
     std::uint64_t runs = ops::group_by_probe().runs;
     std::uint64_t partials = ops::group_by_probe().partials;
     std::uint64_t written = ops::group_by_probe().states_written;
+    std::uint64_t sliced = ops::group_by_probe().sliced_groups;
+    std::uint64_t slices = ops::group_by_probe().slices;
+    std::uint64_t sorted = ops::group_by_probe().sorted_parts;
+    std::uint64_t sort_runs = ops::group_by_probe().sorted_runs;
     std::uint64_t folds = exec::sink_run_probe().folds;
     std::uint64_t rows = exec::sink_run_probe().rows;
     std::uint64_t splits = exec::sink_run_probe().splits;
@@ -151,6 +161,10 @@ struct Counts {
         now.runs -= runs;
         now.partials -= partials;
         now.written -= written;
+        now.sliced -= sliced;
+        now.slices -= slices;
+        now.sorted -= sorted;
+        now.sort_runs -= sort_runs;
         now.folds -= folds;
         now.rows -= rows;
         now.splits -= splits;
@@ -343,12 +357,42 @@ void check_near(const DataFrame& got, const DataFrame& want) {
 
 // The spill directory of this guard's life.
 struct SpillDir {
-    dstd::TempDir dir = dftu_utils_test::make_temp_dir("dftu_group_op_");
-    SpillDir() { ::setenv("DFTRACER_UTILS_SPILL_DIR", dir.path().c_str(), 1); }
+    dstd::TempDir dir;
+    explicit SpillDir(dstd::PathView parent = dstd::fs::temp_directory())
+        : dir(dftu_utils_test::make_temp_dir("dftu_group_op_", parent)) {
+        ::setenv("DFTRACER_UTILS_SPILL_DIR", dir.path().c_str(), 1);
+    }
     ~SpillDir() { ::unsetenv("DFTRACER_UTILS_SPILL_DIR"); }
     SpillDir(const SpillDir&) = delete;
     SpillDir& operator=(const SpillDir&) = delete;
     bool empty() const { return dftu_utils_test::list_dir(dir.path()).empty(); }
+};
+
+// Cuts each file to `sixteenths` of its size.
+void truncate_files(const SpillDir& dir, std::size_t sixteenths) {
+    for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path()))
+        if (e.kind == dstd::fs::FileKind::File)
+            REQUIRE(::truncate(e.path.c_str(),
+                               static_cast<off_t>(e.size / 16 * sixteenths)) ==
+                    0);
+}
+
+// No file of this process grows past `bytes` until the guard ends.
+struct SmallFiles {
+    rlimit before{};
+    explicit SmallFiles(rlim_t bytes) {
+        ::signal(SIGXFSZ, SIG_IGN);
+        REQUIRE(::getrlimit(RLIMIT_FSIZE, &before) == 0);
+        rlimit small = before;
+        small.rlim_cur = bytes;
+        REQUIRE(::setrlimit(RLIMIT_FSIZE, &small) == 0);
+    }
+    ~SmallFiles() {
+        ::setrlimit(RLIMIT_FSIZE, &before);
+        ::signal(SIGXFSZ, SIG_DFL);
+    }
+    SmallFiles(const SmallFiles&) = delete;
+    SmallFiles& operator=(const SmallFiles&) = delete;
 };
 
 // A sum that two threads must not feed at once; `g_most` counts who did.
@@ -768,6 +812,7 @@ TEST_CASE("a budget of one byte spills at each fold and gives the answer") {
     CHECK(did.folds > 1);
     CHECK(did.spills == did.folds);
     CHECK(did.written >= did.folds);
+    CHECK(did.sorted == 0);
 }
 
 TEST_CASE("a small hard cap sends the groups to disk and gives the answer") {
@@ -876,21 +921,6 @@ TEST_CASE("an error of the source comes back and leaves nothing behind") {
 }
 
 TEST_CASE("a part file that cannot be written is an error") {
-    // No file of this process grows past a few bytes until the guard ends.
-    struct SmallFiles {
-        rlimit before{};
-        SmallFiles() {
-            ::signal(SIGXFSZ, SIG_IGN);
-            REQUIRE(::getrlimit(RLIMIT_FSIZE, &before) == 0);
-            rlimit small = before;
-            small.rlim_cur = 64;
-            REQUIRE(::setrlimit(RLIMIT_FSIZE, &small) == 0);
-        }
-        ~SmallFiles() {
-            ::setrlimit(RLIMIT_FSIZE, &before);
-            ::signal(SIGXFSZ, SIG_DFL);
-        }
-    };
     const DataFrame in = make_frame(20'000, 5000);
     const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s")};
     const LazyFrame plan = scan(in, {1000}).group_by(by_k(), aggs);
@@ -898,7 +928,7 @@ TEST_CASE("a part file that cannot be written is an error") {
     const dstd::Result<DataFrame> got = [&] {
         const Forced forced;
         exec::sink_run_probe().spill_at = 1;
-        const SmallFiles guard;
+        const SmallFiles guard(64);
         return collected(plan, 1000);
     }();
     dftu_utils_test::expect_error(got, common::ErrorCode::Io);
@@ -913,8 +943,9 @@ TEST_CASE("a part file cut short and a stream left half read end cleanly") {
     const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s")};
     const LazyFrame plan = scan(in, {1000}).group_by(by_k(), aggs);
     const SpillDir dir;
-    for (const bool cut : {false, true}) {
-        CAPTURE(cut);
+    // 16 is no cut. A file cut to 0 ends where a blob could start.
+    for (const std::size_t kept : {16, 8, 0}) {
+        CAPTURE(kept);
         const Forced forced;
         exec::sink_run_probe().spill_at = 0;
         {
@@ -924,15 +955,12 @@ TEST_CASE("a part file cut short and a stream left half read end cleanly") {
             REQUIRE(first.has_value());
             REQUIRE(first->has_value());
             CHECK(!dir.empty());
-            if (!cut) {
+            if (kept == 16) {
                 opened.reset();
                 CHECK(dir.empty());
                 continue;
             }
-            for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path()))
-                if (e.kind == dstd::fs::FileKind::File)
-                    REQUIRE(::truncate(e.path.c_str(),
-                                       static_cast<off_t>(e.size / 2)) == 0);
+            truncate_files(dir, kept);
             dstd::Optional<dstd::Error> failed;
             for (bool more = true; more;) {
                 MorselResult next =
@@ -1485,4 +1513,612 @@ TEST_CASE("many partials merged at once keep the bound and the arrays") {
     CHECK(agg_group_count(*all) == 1010);
     CHECK(all->counts.capacity() == room);
     CHECK(all->float_bound == bound);
+}
+
+namespace {
+
+// `large` rows for each of the keys 0 to `hot` - 1 and 5 rows for each of the
+// `small` keys after them. x has a null and a NaN now and then, and only nulls
+// in each seventh small key. Each sum of y is exact.
+DataFrame hot_frame(std::int64_t hot, std::int64_t large, std::int64_t small) {
+    const std::int64_t rows = hot * large + 5 * small;
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(rows)), i(k.size());
+    dstd::Vector<double> x(k.size()), y(k.size());
+    dstd::Vector<bool> valid(k.size());
+    for (std::int64_t r = 0; r < rows; ++r) {
+        // The rows of a small group lie apart.
+        const std::int64_t past = r - hot * large;
+        const auto at = static_cast<std::size_t>(r);
+        k[at] = past < 0 ? r % hot : hot + past % small;
+        i[at] = r % 13;
+        x[at] = r % 97 == 0 ? std::nan("")
+                            : static_cast<double>((r * 7919) % 1'000'003);
+        y[at] = static_cast<double>((r * 104'729) % 999'983) / 4.0;
+        valid[at] = r % 19 != 0 && (past < 0 || k[at] % 7 != 0);
+    }
+    return test_types::frame({"k", "i", "x", "y"},
+                             Series::flat_i64(k.data(), rows),
+                             Series::flat_i64(i.data(), rows),
+                             test_types::f64s(x, test_types::bits_of(valid)),
+                             Series::flat_f64(y.data(), rows));
+}
+
+dstd::Vector<GroupAgg> median_aggs() {
+    return {agg(Agg::Quantile, "y", "median", 0.5),
+            agg(Agg::Quantile, "y", "high", 0.99),
+            agg(Agg::Quantile, "y", "least", 0.0)};
+}
+
+// Each interpolation over two columns, with aggregates that a value counted
+// twice would change.
+dstd::Vector<GroupAgg> hot_aggs() {
+    dstd::Vector<GroupAgg> out{
+        agg(Agg::Count, "", "n"),          agg(Agg::Sum, "y", "sum"),
+        agg(Agg::CountValid, "x", "seen"), agg(Agg::First, "i", "first"),
+        agg(Agg::Last, "y", "last"),       agg(Agg::Max, "y", "max")};
+    for (const Interpolation interp :
+         {Interpolation::Linear, Interpolation::Nearest, Interpolation::Lower,
+          Interpolation::Higher, Interpolation::Midpoint})
+        for (const double q : {0.0, 0.3, 0.5, 0.999, 1.0})
+            for (const char* column : {"x", "y"}) {
+                out.push_back(agg(Agg::Quantile, column, "", q));
+                out.back().interp = interp;
+                out.back().out = dstd::fmt<"q{}">(out.size());
+            }
+    GroupAgg udaf = agg(Agg::Udaf, "i", "u");
+    udaf.fn = OneThreadSum::NAME;
+    out.push_back(udaf);
+    return out;
+}
+
+DataFrame collected_in(const DataFrame& in, dstd::Vector<GroupAgg> aggs,
+                       std::uint64_t budget) {
+    return by_key(ok(collected(scan(in, {4096})
+                                   .group_by(by_k(), std::move(aggs))
+                                   .memory_budget(budget),
+                               4096)));
+}
+
+// One key whose y counts 0 to `rows` - 1 in no order, made as it is read, so
+// that no input is held.
+class OneKey final : public Source {
+   public:
+    explicit OneKey(std::int64_t rows) : rows_(rows) {}
+    Schema schema() const override {
+        Schema out;
+        for (const char* name : {"k", "y"})
+            out.fields.push_back(Field{
+                name,
+                DataType(name[0] == 'k' ? TypeId::Int64 : TypeId::Float64),
+                true});
+        return out;
+    }
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ScanResult out;
+        out.filters.assign(req.filters.size(), Pushed::No);
+        out.cursor = dstd::make_unique<Rows>(rows_);
+        return out;
+    }
+
+   private:
+    class Rows final : public Cursor {
+       public:
+        explicit Rows(std::int64_t rows) : rows_(rows) {}
+        coro::CoroTask<MorselResult> next(std::int64_t) override {
+            if (at_ >= rows_) co_return MorselResult(dstd::nullopt);
+            Morsel out;
+            out.rows = std::min<std::int64_t>(8192, rows_ - at_);
+            const dstd::Vector<std::int64_t> k(
+                static_cast<std::size_t>(out.rows));
+            dstd::Vector<double> y(k.size());
+            for (double& v : y) v = static_cast<double>(at_++ * 7919 % rows_);
+            out.columns.push_back(Series::flat_i64(k.data(), out.rows));
+            out.columns.push_back(Series::flat_f64(y.data(), out.rows));
+            co_return MorselResult(std::move(out));
+        }
+
+       private:
+        std::int64_t rows_;
+        std::int64_t at_ = 0;
+    };
+    std::int64_t rows_;
+};
+
+void check_one_key(const DataFrame& got, std::int64_t rows) {
+    REQUIRE(got.num_rows() == 1);
+    const dstd::Vector<GroupAgg> aggs = median_aggs();
+    for (std::size_t c = 0; c < aggs.size(); ++c) {
+        const QuantileForm form = QuantileForm::PandasGroup;
+        const QuantileSlot at =
+            quantile_slot(static_cast<std::size_t>(rows), aggs[c].param,
+                          Interpolation::Linear, form);
+        const auto low = static_cast<double>(at.lo);
+        CHECK(got.columns[c + 1].data<double>()[0] ==
+              slot_value(at, low, std::min(low + 1, double(rows - 1)),
+                         Interpolation::Linear, form));
+    }
+}
+
+// Takes all of the hard cap but `room` bytes.
+dstd::Vector<memory::Reservation> leave_only(std::size_t room) {
+    memory::Pool& pool = memory::detail::current_pool();
+    auto left = pool.try_reserve(room);
+    REQUIRE(static_cast<bool>(left));
+    dstd::Vector<memory::Reservation> taken;
+    for (std::size_t bytes = 256 * MIB; bytes > MIB / 32;)
+        if (auto hold = pool.try_reserve(bytes))
+            taken.push_back(std::move(hold));
+        else
+            bytes /= 2;
+    return taken;
+}
+
+// Counts rows. Once a group has combined `g_at_rows` of them for the last of
+// `g_passes` times, and the merge
+// has let go of its room, only 64 KiB of the hard cap are left until that
+// group is destroyed.
+std::int64_t g_at_rows = -1;
+int g_passes = 0;
+bool g_take = false;
+dstd::Vector<memory::Reservation> g_taken;
+struct RoomTaker {
+    static constexpr const char* NAME = "group_op_room_taker";
+    struct State {
+        std::int64_t rows = 0;
+        bool holds = false;
+        ~State() {
+            if (g_take)
+                g_taken = leave_only(MIB / 16);
+            else if (holds)
+                g_taken.clear();
+            g_take = false;
+        }
+    };
+    static dstd::Result<dstd::UniquePtr<RoomTaker>> bind(UdfBind& bind) {
+        bind.result(TypeId::Int64);
+        return dstd::make_unique<RoomTaker>();
+    }
+    dstd::Result<void> update(UdafStateSet<State>& states,
+                              const UdfBatch&) const {
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            if (State* s = states[i]) ++s->rows;
+        return {};
+    }
+    dstd::Result<void> combine(State& into, const State& from) const {
+        into.rows += from.rows;
+        if (into.rows == g_at_rows && --g_passes == 0) {
+            g_take = into.holds = true;
+        }
+        return {};
+    }
+    dstd::Result<Column> finalize(UdafStateSet<State>& states) const {
+        dstd::Vector<std::int64_t> out;
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            out.push_back(states[i]->rows);
+        return Column::from_int64(std::move(out));
+    }
+    void serialize(const State& state, dstd::String& out) const {
+        out.append(reinterpret_cast<const char*>(&state.rows),
+                   sizeof state.rows);
+    }
+    dstd::Result<void> deserialize(State& state, dstd::StringView in) const {
+        std::memcpy(&state.rows, in.data(), sizeof state.rows);
+        return {};
+    }
+};
+
+dstd::UniquePtr<ops::GroupByOp> group_op(const DataFrame& in,
+                                         dstd::Vector<GroupAgg> aggs,
+                                         std::uint64_t budget) {
+    ops::GroupBySpec spec;
+    for (const dstd::SharedString& name : in.names)
+        spec.columns.emplace_back(name.view());
+    spec.keys = by_k();
+    spec.aggs = std::move(aggs);
+    return ok(ops::GroupByOp::bind(std::move(spec), budget, in.num_rows()));
+}
+
+void sink_rows(ops::GroupByOp& op, const DataFrame& in, std::int64_t at,
+               std::int64_t count) {
+    const Morsel morsel = lazy_internal::morsel_of(in.slice(at, count));
+    ok(op.sink({&morsel, 1}, {&at, 1}));
+}
+
+struct Merged {
+    dstd::Vector<DataFrame> parts;
+    dstd::Optional<dstd::Error> failed;
+    std::size_t held = 0;
+};
+
+// Row k of `want` is the answer of key k. The parts hold each row once.
+void check_parts(dstd::Span<const DataFrame> parts, const DataFrame& want) {
+    dstd::Vector<int> seen(static_cast<std::size_t>(want.num_rows()));
+    for (const DataFrame& part : parts) {
+        const Series keys = part.columns[0].materialize();
+        const dstd::Span<const std::int64_t> k(
+            keys.data<std::int64_t>(), static_cast<std::size_t>(keys.length()));
+        for (const std::int64_t key : k)
+            ++seen.at(static_cast<std::size_t>(key));
+        check_same(part, want.take(k));
+    }
+    CHECK(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }));
+}
+
+// Merges what `op` has on disk with `room` bytes of the hard cap left.
+Merged merge_with(ops::GroupByOp& op, std::size_t room) {
+    // Pages that the heap gives back later would add to the room.
+    memory::detail::trim(memory::detail::Mode::All);
+    const auto taken = leave_only(room);
+    Merged out;
+    const std::size_t start = dftu_utils_test::live();
+    dftu_utils_test::PeakSampler peak;
+    while (true) {
+        auto part = op.finish_next();
+        if (!part) out.failed = part.error();
+        if (!part || !*part) break;
+        out.parts.push_back(std::move(**part));
+    }
+    out.held = peak.stop() - start;
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("one group of 10 times the budget finishes within 3 budgets") {
+    constexpr std::size_t BUDGET = 4 * MIB;
+    constexpr std::int64_t ROWS = 10 * BUDGET / sizeof(double);
+    const SpillDir dir;
+    for (const std::size_t threads : {std::size_t{1}, thread_counts().back()}) {
+        CAPTURE(threads);
+        const Threads pool(threads);
+        const LazyFrame plan = LazyFrame::scan(dstd::make_shared<OneKey>(ROWS))
+                                   .group_by(by_k(), median_aggs())
+                                   .memory_budget(BUDGET);
+        ops::group_by_probe().longest_blob = 0;
+        const Counts before;
+        const std::size_t start = dftu_utils_test::live();
+        dftu_utils_test::PeakSampler peak;
+        const DataFrame got = ok(collected(plan, 8192));
+        const std::size_t held = peak.stop() - start;
+        const Counts did = before.since();
+        CAPTURE(held);
+        // A list that grows past the budget holds its old and new values.
+        CHECK(held < 3 * BUDGET);
+        CHECK(did.sorted == 1);
+        CHECK(did.sort_runs > 1);
+        CHECK(did.slices > did.sliced);
+        CHECK(ops::group_by_probe().longest_blob.load() < BUDGET / 8 + 4096);
+        check_one_key(got, ROWS);
+        CHECK(dir.empty());
+    }
+}
+
+TEST_CASE("one group of 10 times a hard cap finishes" * doctest::skip()) {
+    fresh_process::announce();
+    // The runtime sets the memory configuration when it starts.
+    default_runtime();
+    // Spill files on tmpfs count in the hard cap, and the system temp directory
+    // may be tmpfs.
+    const dstd::Path on_disk = ok(dstd::fs::current_path());
+    if (common::is_memory_filesystem(common::filesystem_kind(on_disk.str()))) {
+        MESSAGE("the working directory is tmpfs; test not run");
+        return;
+    }
+    constexpr std::size_t ROOM = 12 * MIB;
+    // Data that the process holds leaves a small part of the cap free.
+    for (const std::size_t held : {std::size_t{0}, 96 * MIB}) {
+        CAPTURE(held);
+        const dstd::Vector<char> data(held);
+        const std::size_t cap = cap_with(ROOM);
+        // The cap keeps back up to 64 MiB for the heaps of many processors, so
+        // 10 times the room is past it, and 10 times the cap takes minutes.
+        const auto rows = static_cast<std::int64_t>(10 * ROOM / sizeof(double));
+        if (held == 0) CHECK(10 * ROOM > cap);
+        const SpillDir dir(on_disk);
+        const Counts before;
+        {
+            const CapGuard guard(cap);
+            if (!cap_holds()) return;
+            check_one_key(
+                ok(collected(LazyFrame::scan(dstd::make_shared<OneKey>(rows))
+                                 .group_by(by_k(), median_aggs()),
+                             8192)),
+                rows);
+            CHECK(memory::detail::backed_total() <= cap);
+        }
+        CHECK(before.since().sorted == 1);
+        CHECK(dir.empty());
+    }
+}
+
+TEST_CASE("a group past a hard cap is sorted on disk in a new process") {
+    CHECK(
+        fresh_process::run("one group of 10 times a hard cap finishes", 300'000)
+            .ok());
+}
+
+TEST_CASE("a slice is cut to the room a hard cap leaves") {
+    constexpr std::int64_t ROWS = 2 * MIB / sizeof(double);
+    const DataFrame in = hot_frame(1, ROWS, 0);
+    const DataFrame want = eager(in, median_aggs());
+    const SpillDir dir;
+    const CapGuard guard(heap_base() + 128 * MIB);
+    if (!cap_holds()) return;
+    auto op = group_op(in, median_aggs(), 0);
+    sink_rows(*op, in, 0, ROWS);
+    const Counts before;
+    {
+        const auto taken = leave_only(MIB / 2);
+        CHECK(ok(op->spill()));
+    }
+    CHECK(before.since().sliced == 1);
+    // The room of 512 KiB takes twice a slice of 256 KiB, not of 512 KiB.
+    CHECK(before.since().slices >= 8);
+    check_same(*ok(op->finish_next()), want);
+    CHECK(!ok(op->finish_next()).has_value());
+}
+
+TEST_CASE("a write asks for the texts and lists of one piece at a time") {
+    constexpr std::int64_t ROWS = 200'000;
+    constexpr std::int64_t GROUPS = 40'000;
+    const DataFrame in = make_frame(ROWS, GROUPS);
+    const dstd::Vector<GroupAgg> aggs{agg(Agg::Quantile, "x", "q", 0.5),
+                                      agg(Agg::First, "t", "f")};
+    const DataFrame want = by_key(eager(in, aggs));
+    const SpillDir dir;
+    const CapGuard guard(heap_base() + 256 * MIB);
+    if (!cap_holds()) return;
+    auto op = group_op(in, aggs, 0);
+    sink_rows(*op, in, 0, ROWS);
+    {
+        // The lists alone hold 40 bytes a group, and a write takes them twice.
+        const auto taken = leave_only(2 * MIB);
+        CHECK(ok(op->spill()));
+    }
+    dstd::Vector<DataFrame> parts;
+    while (auto part = ok(op->finish_next())) parts.push_back(std::move(*part));
+    check_parts(parts, want);
+}
+
+TEST_CASE("the groups of many small parts leave in few pieces") {
+    const DataFrame in = make_frame(60'000, 30'000);
+    const SpillDir dir;
+    const auto spilled = [&] {
+        auto op = group_op(in, exact_aggs(), 16 << 10);
+        sink_rows(*op, in, 0, in.num_rows());
+        CHECK(ok(op->spill()));
+        return op;
+    };
+    // A pull of one group reads one part.
+    std::size_t singles = 0;
+    const auto one = spilled();
+    while (ok(one->finish_next(1))) ++singles;
+    const Merged got = merge_with(*spilled(), 64 * MIB);
+    REQUIRE(!got.failed);
+    dstd::Vector<const DataFrame*> parts;
+    for (const DataFrame& part : got.parts) parts.push_back(&part);
+    CHECK(4 * parts.size() < singles);
+    check_same(by_key(ok(concat(parts, ConcatHow::Vertical))),
+               by_key(eager(in, exact_aggs())));
+}
+
+TEST_CASE("a merge keeps to the room a hard cap leaves") {
+    struct Shape {
+        std::uint64_t budget, sort_bytes;
+        int depth;
+        std::size_t room;
+        bool fits;
+    };
+    for (const Shape& s : {
+             Shape{4 * MIB, MIB, 0, 5 * MIB / 2, false},
+             Shape{16 * MIB, MIB / 4, 0, 4 * MIB, true},
+             Shape{16 * MIB, MIB / 4, 3, 4 * MIB, true},
+         }) {
+        CAPTURE(s.budget);
+        CAPTURE(s.depth);
+        const Threads pool(1);
+        const Forced forced;
+        ops::group_by_probe().max_depth = s.depth;
+        ops::group_by_probe().sort_bytes = s.sort_bytes;
+        const DataFrame in = hot_frame(1, MIB, 0);
+        const DataFrame want = eager(in, median_aggs());
+        const SpillDir dir;
+        const CapGuard guard(heap_base() + 256 * MIB);
+        if (!cap_holds()) return;
+        auto op = group_op(in, median_aggs(), s.budget);
+        sink_rows(*op, in, 0, in.num_rows());
+        CHECK(ok(op->spill()));
+        const Counts before;
+        const Merged got = merge_with(*op, s.room);
+        CHECK(got.failed.has_value() == !s.fits);
+        // A split also uses what the cap keeps back.
+        if (s.depth == 0) CHECK(got.held <= s.room);
+        if (got.failed) {
+            CHECK(got.failed->is(dstd::Condition::OutOfMemory));
+            continue;
+        }
+        CHECK(before.since().sorted == 1);
+        REQUIRE(got.parts.size() == 1);
+        check_same(got.parts[0], want);
+    }
+}
+
+TEST_CASE("a merge whose room goes to others sorts the values on disk") {
+    auto reg = make_udaf<RoomTaker>();
+    REQUIRE(reg.has_value());
+    constexpr std::int64_t K = 1 << 10;
+    dstd::Vector<GroupAgg> aggs = median_aggs();
+    aggs.push_back(agg(Agg::Udaf, "i", "n"));
+    aggs.back().fn = RoomTaker::NAME;
+    struct Shape {
+        std::int64_t keys, each;
+        // The rows of the first of the two spills, and when the room goes.
+        std::int64_t first, at_rows;
+        int passes;
+        std::uint64_t sort_bytes;
+        std::size_t room;
+        bool fits;
+    };
+    for (const Shape& s : {
+             // The next blob cannot be read.
+             Shape{1, 80 * K, 32 * K, 32 * K, 1, 9 * MIB / 32, 2 * MIB, true},
+             // The same in the split of a part. One key has a row more in the
+             // first spill.
+             Shape{4 * K, 768, 896 * K + 1, 225, 2, MIB, 64 * MIB, true},
+             // The merged group cannot be made into the output.
+             Shape{1, 64 * K, 40 * K, 64 * K, 1, MIB, 8 * MIB, true},
+             // The sorted runs cannot be merged.
+             Shape{1, 96 * K, 64 * K, 96 * K, 1, MIB / 2, 11 * MIB / 4, false},
+         }) {
+        CAPTURE(s.first);
+        const bool split = s.keys > 1;
+        const Threads pool(1);
+        const Forced forced;
+        ops::group_by_probe().max_depth = split ? 1 : 0;
+        ops::group_by_probe().sort_bytes = s.sort_bytes;
+        const DataFrame in = hot_frame(s.keys, s.each, 0);
+        const DataFrame want = by_key(eager(in, aggs));
+        const SpillDir dir;
+        const CapGuard guard(heap_base() + 256 * MIB);
+        if (!cap_holds()) return;
+        auto op = group_op(in, aggs, split ? MIB / 4 : 4 * MIB);
+        sink_rows(*op, in, 0, s.first);
+        CHECK(ok(op->spill()));
+        sink_rows(*op, in, s.first, in.num_rows() - s.first);
+        CHECK(ok(op->spill()));
+        g_at_rows = s.at_rows;
+        g_passes = s.passes;
+        const Counts before;
+        const Merged got = merge_with(*op, s.room);
+        g_taken.clear();
+        CHECK(g_passes <= 0);
+        CHECK(got.failed.has_value() == !s.fits);
+        if (got.failed) {
+            CHECK(got.failed->is(dstd::Condition::OutOfMemory));
+            continue;
+        }
+        CHECK(before.since().sorted == (split ? 0 : 1));
+        check_parts(got.parts, want);
+    }
+}
+
+TEST_CASE("large and small groups of one part give the answers in memory") {
+    auto reg = make_udaf<OneThreadSum>();
+    REQUIRE(reg.has_value());
+    const DataFrame in = hot_frame(2, 200'000, 2000);
+    const DataFrame want = by_key(eager(in, hot_aggs()));
+    const SpillDir dir;
+    for (const std::size_t threads : {std::size_t{1}, thread_counts().back()})
+        for (const int depth : {0, 1, 3}) {
+            CAPTURE(threads);
+            CAPTURE(depth);
+            const Threads pool(threads);
+            const Forced forced;
+            ops::group_by_probe().max_depth = depth;
+            ops::group_by_probe().sort_bytes = 256 << 10;
+            const Counts before;
+            check_same(collected_in(in, hot_aggs(), MIB), want);
+            const Counts did = before.since();
+            CHECK(did.sliced > 2);
+            CHECK(did.sorted == 2);
+            CHECK(did.sort_runs > 2);
+            CHECK(dir.empty());
+        }
+}
+
+TEST_CASE("groups that fit and groups with no exact quantile are not sorted") {
+    const DataFrame small = make_frame(60'000, 300);
+    const DataFrame large = hot_frame(1, 300'000, 100);
+    const dstd::Vector<GroupAgg> medians{agg(Agg::Quantile, "x", "q", 0.5)};
+    const dstd::Vector<GroupAgg> sums{agg(Agg::Sum, "y", "s"),
+                                      agg(Agg::Pct, "y", "q", 0.5)};
+    for (const bool fits : {true, false}) {
+        CAPTURE(fits);
+        const DataFrame& in = fits ? small : large;
+        const dstd::Vector<GroupAgg>& aggs = fits ? medians : sums;
+        const Forced forced;
+        exec::sink_run_probe().spill_at = SinkRunProbe::EVERY;
+        const Counts before;
+        check_same(collected_in(in, aggs, 2 * MIB), by_key(eager(in, aggs)));
+        const Counts did = before.since();
+        CHECK(did.written > 0);
+        CHECK(did.sliced == 0);
+        CHECK(did.sorted == 0);
+    }
+}
+
+TEST_CASE("too many sorted runs are an out-of-memory error") {
+    const DataFrame in = hot_frame(1, 200'000, 10);
+    const SpillDir dir;
+    const Forced forced;
+    ops::group_by_probe().max_depth = 0;
+    ops::group_by_probe().sort_bytes = 4096;
+    const auto got = collected(
+        scan(in, {4096}).group_by(by_k(), median_aggs()).memory_budget(MIB),
+        4096);
+    dftu_utils_test::expect_condition(got, dstd::Condition::OutOfMemory);
+    CHECK(dstd::StringView(got.error().c_str()).find("sorted runs") !=
+          dstd::StringView::npos);
+    CHECK(dir.empty());
+}
+
+TEST_CASE("a large group whose disk fails is an error and leaves no file") {
+    constexpr std::int64_t ROWS = 200'000;
+    const DataFrame in = hot_frame(2, ROWS, 0);
+    const LazyFrame plan =
+        scan(in, {4096}).group_by(by_k(), median_aggs()).memory_budget(MIB);
+    const DataFrame want = by_key(eager(in, median_aggs()));
+    const SpillDir dir;
+    const Forced forced;
+    ops::group_by_probe().max_depth = 0;
+    ops::group_by_probe().sort_bytes = 64 << 10;
+    // A slice does not fit the first limit. The part file fits the second, and
+    // the sorted runs, of 16 bytes for each value, do not.
+    for (const std::int64_t bytes : {std::int64_t{4096}, 12 * ROWS}) {
+        CAPTURE(bytes);
+        const Counts before;
+        const dstd::Result<DataFrame> got = [&] {
+            const SmallFiles guard(static_cast<rlim_t>(bytes));
+            return collected(plan, 4096);
+        }();
+        // The first write that fails ends the run.
+        if (bytes == 4096) CHECK(before.since().sliced == 1);
+        dftu_utils_test::expect_error(got, common::ErrorCode::Io);
+        CHECK(dstd::StringView(got.error().c_str())
+                  .find(bytes == 4096 ? "cannot write" : "write failed") !=
+              dstd::StringView::npos);
+        CHECK(dir.empty());
+    }
+    // The small groups fill pieces, so the first one leaves large groups on
+    // disk.
+    const DataFrame many = hot_frame(2, ROWS, 40'000);
+    const LazyFrame pieces =
+        scan(many, {4096}).group_by(by_k(), median_aggs()).memory_budget(MIB);
+    for (const bool cut : {false, true}) {
+        CAPTURE(cut);
+        const Counts before;
+        auto opened = ok(pieces.open_cursor());
+        const MorselResult first =
+            default_runtime().submit(opened->next(4096)).get();
+        REQUIRE(first.has_value());
+        REQUIRE(first->has_value());
+        CHECK(!dir.empty());
+        CHECK(before.since().sorted == 0);
+        if (cut) {
+            // The end is missed after the values pass the budget.
+            truncate_files(dir, 15);
+            dstd::Optional<dstd::Error> failed;
+            for (bool more = true; more;) {
+                MorselResult next =
+                    default_runtime().submit(opened->next(4096)).get();
+                if (!next) failed = next.error();
+                more = next.has_value() && next->has_value();
+            }
+            REQUIRE(failed.has_value());
+            CHECK(common::errorcode_of(*failed) == common::ErrorCode::Io);
+        }
+        opened.reset();
+        CHECK(dir.empty());
+    }
+    check_same(by_key(ok(collected(plan, 4096))), want);
 }
