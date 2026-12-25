@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
@@ -219,6 +220,14 @@ TEST_SUITE("GenericView") {
         mixed(v.collect_index_records().get());
         mixed(v.materialize().get());
         mixed(counted.sink_counters(sink).get());
+        // A view of the same files with a schema of its own shares no scan.
+        const View chosen = v.record_schema("dftracer")
+                                .group_by({GroupKey::field("name")})
+                                .agg({{AggOp::Count, "", "n"}});
+        dftu_utils_test::ok(chosen.collect().get());
+        const dstd::Vector<dataframe::LazyFrame> plans{chosen.lazy(),
+                                                       counted.lazy()};
+        mixed(default_runtime().submit(dataframe::collect_all(plans)).get());
     }
 
     TEST_CASE("from_directory finds JSON lines files") {

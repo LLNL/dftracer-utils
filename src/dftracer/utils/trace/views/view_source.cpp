@@ -903,6 +903,8 @@ dstd::Optional<dstd::String> ViewSource::batch_key() const {
         p.materialize || p.auto_numeric_metrics || !p.sort_col.empty() ||
         !p.topk_col.empty() || p.limit || p.offset)
         return dstd::nullopt;
+    // Files with no one record schema: scan() returns the error.
+    if (!detail::resolve_record_schema(p)) return dstd::nullopt;
     // A shared scan hands rows out unordered, so a plan that promises scan
     // order reads on its own.
     if (p.ordered && output_ == TraceOutput::Events && detail::is_row_query(p))
@@ -925,14 +927,17 @@ dstd::Optional<dstd::String> ViewSource::batch_key() const {
         key += '\0';
     }
     if (p.time_range)
-        key += dstd::to_string(p.time_range->first) + ',' +
-               dstd::to_string(p.time_range->second);
+        dstd::fmt_append<"{},{}">(key, p.time_range->first,
+                                  p.time_range->second);
     key += '\0';
     key += dstd::to_string(p.time_scale) + '\0' +
            dstd::to_string(static_cast<int>(p.all_records)) + '\0';
     key += p.rollup_root.str();
     key += '\0';
     key += p.views_root.str();
+    key += '\0';
+    // The shared scan decodes and filters by one schema.
+    key += detail::plan_record_schema(p).id;
     key += '\0';
     key += dstd::to_string(view_budget_);
     return dstd::String(key);
@@ -969,6 +974,9 @@ ViewSession ViewSource::base_session(
     }
     base->time_range = p.time_range;
     base->scan_counter = p.scan_counter;
+    base->record_schema = p.record_schema;
+    base->names_schema = p.names_schema;
+    base->record_schema_error = p.record_schema_error;
     return ViewSession(std::move(base));
 }
 
@@ -1075,16 +1083,10 @@ ViewSource::add_branches(ViewSession& session,
                 break;
             }
             case TraceOutput::ExportJson: {
-                auto q = detail::effective_query(*m.plan_);
-                if (!q) {
-                    detail::keep_session_error(*session.state_, q.error());
-                    break;
-                }
                 Deferred<ExportStats> h =
-                    *q ? session.export_json(std::move(**q), *m.sink_)
-                       : session.export_json(*m.sink_);
+                    session.export_records(m.plan_, *m.sink_);
                 out[i] = [h, sink = m.sink_](const ExportStats&) {
-                    sink->flush();
+                    detail::SinkAccess::flush(*sink);
                     return detail::stats_frame(h.get());
                 };
                 break;
@@ -1560,7 +1562,7 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> ViewSource::run_alone()
         case TraceOutput::ExportJson: {
             auto stats = co_await detail::scan::export_json(plan_, *sink_);
             if (!stats) co_return stats.error();
-            sink_->flush();
+            detail::SinkAccess::flush(*sink_);
             co_return detail::stats_frame(*stats);
         }
         case TraceOutput::Branch: {

@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/view_definition.h>
@@ -22,6 +23,11 @@
 #include <cstdint>
 
 namespace dftracer::utils::trace::views {
+
+/// Whether @p query keeps @p event, as the scan decides it. With
+/// @p args_fallback, a bare name that the record lacks is read under args.
+bool query_matches(json::Value& event, const duql::Query& query,
+                   bool args_fallback);
 
 struct ViewScannerInput {
     dstd::Path file_path;

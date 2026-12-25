@@ -23,9 +23,12 @@
  * DFTU_E_INVALID.
  *
  * Which store: the index root's store of the trace folder the scan reads
- * (trace::index::store_of), the one writer per process of that directory. A
- * scan covers one index root: a unit of a second root makes every call of this
- * group fail with DFTU_E_INVALID and a message naming both roots.
+ * (trace::index::store_of), the one writer per process of that directory. The
+ * data events of a scan are of one index root: events of a second root make
+ * every call of this group fail with DFTU_E_INVALID and a message naming both
+ * roots. A part of a trace that is read and gives no data event does not
+ * count, unless the scan gives none at all. The store of a saved row view is
+ * part of that cache and is removed with the view.
  *
  * Which handles: a namespace, batch or snapshot handle belongs to the store
  * directory the host lent, compared by that directory rather than by the

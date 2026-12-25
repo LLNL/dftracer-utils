@@ -369,8 +369,45 @@ source: |
                            "k") == dstd::Vector<dstd::String>{"1"});
         CHECK(flat_frame(g.duql("where k > 0 | derive z = y | where z == 2"))
                   .num_rows() == 0);
+        // A scan that two exports share reads the names as each one alone.
+        const auto lines_of = [](const View& bare, const View& path) {
+            test_view_common::StringSink a;
+            test_view_common::StringSink b;
+            (void)test_view_common::run(dataframe::collect_all(
+                bare.sink_json(a, LAZY), path.sink_json(b, LAZY)));
+            return dstd::Pair{a.lines().size(), b.lines().size()};
+        };
+        CHECK(lines_of(g.duql("where y == 2"), g.duql("where args.y == 2")) ==
+              dstd::Pair<std::size_t, std::size_t>{0, 1});
+        const View chosen = g.record_schema("dftracer");
+        CHECK(lines_of(chosen.duql("where y == 2"),
+                       chosen.duql("where args.y == 2")) ==
+              dstd::Pair<std::size_t, std::size_t>{1, 1});
+        CHECK(lines_of(g.duql("where y == 2"), chosen.duql("where y == 2")) ==
+              dstd::Pair<std::size_t, std::size_t>{0, 1});
+        // A predicate that the caller gives to the session itself reads both.
+        const duql::Query own =
+            dftu_utils_test::ok(duql::Query::from_string("y == 2"));
+        test_view_common::StringSink exported;
+        Deferred<std::size_t> folded;
+        (void)test_view_common::run(
+            g.branch([&](ViewSession& session) {
+                 (void)session.export_json(own, exported);
+                 folded = session.fold<std::size_t>(
+                     own,
+                     [](std::size_t& n, json::Value&, dstd::StringView) {
+                         ++n;
+                     },
+                     [](std::size_t&& x, std::size_t&& y) { return x + y; });
+                 return dstd::Function<void(const ExportStats&)>(
+                     [](const ExportStats&) {});
+             }).collect());
+        CHECK(exported.lines().size() == 1);
+        CHECK(folded.get() == 1);
         const View a = view_of(write_records(
             env, "a", {event(10, R"("y":2)"), event(20, R"("y":3)")}));
+        CHECK(lines_of(a.duql("where y == 2"), a.duql("where args.y == 3")) ==
+              dstd::Pair<std::size_t, std::size_t>{1, 1});
         CHECK(column_texts(flat_frame(a.duql("where y == 2 | select ts")),
                            "ts") == dstd::Vector<dstd::String>{"10"});
         CHECK(column_texts(

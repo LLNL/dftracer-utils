@@ -52,12 +52,17 @@ void ViewSession::attach_fold(
     dstd::Function<dstd::Function<void(json::Value&, dstd::StringView)>()>
         make_consumer,
     dstd::Function<dstd::Result<void>()> finalize) {
-    if (predicate)
-        detail::add_fold_branch(*state_, std::move(*predicate),
-                                std::move(make_consumer), std::move(finalize));
-    else
+    if (!predicate) {
         detail::add_selection_fold_branch(*state_, std::move(make_consumer),
                                           std::move(finalize));
+        return;
+    }
+    detail::BranchHooks h;
+    h.predicate = std::move(predicate);
+    h.matches_alone = true;
+    h.make_consumer = std::move(make_consumer);
+    h.finalize = std::move(finalize);
+    detail::add_branch(*state_, std::move(h));
 }
 
 void ViewSession::attach_fold_factory(
@@ -240,6 +245,7 @@ Deferred<ExportStats> ViewSession::export_json(Query predicate,
     auto out = dstd::make_shared<ExportStats>();
     detail::BranchHooks h = detail::make_export_branch(sink, out);
     h.predicate = std::move(predicate);
+    h.matches_alone = true;
     detail::add_branch(*state_, std::move(h));
     return {out, executed_};
 }
@@ -247,6 +253,21 @@ Deferred<ExportStats> ViewSession::export_json(Query predicate,
 Deferred<ExportStats> ViewSession::export_json(ExportSink& sink) {
     auto out = dstd::make_shared<ExportStats>();
     detail::BranchHooks h = detail::make_export_branch(sink, out);
+    detail::add_branch(*state_, std::move(h));
+    return {out, executed_};
+}
+
+Deferred<ExportStats> ViewSession::export_records(
+    const dstd::SharedPtr<const detail::ViewPlan>& branch, ExportSink& sink) {
+    auto eq = detail::effective_query(*branch);
+    if (!eq) {
+        detail::keep_session_error(*state_, eq.error());
+        return {};
+    }
+    auto out = dstd::make_shared<ExportStats>();
+    detail::BranchHooks h = detail::make_export_branch(sink, out);
+    h.predicate = std::move(*eq);
+    h.wants_metadata = detail::metadata_rows(*branch);
     detail::add_branch(*state_, std::move(h));
     return {out, executed_};
 }
@@ -1147,10 +1168,22 @@ dstd::Result<dstd::Vector<dstd::Path>> View::mv_source() const {
     return detail::scan::mv_source(*v);
 }
 
+View View::saved_records() const {
+    return reshape("saved_records", [](const detail::scan::ScanPlan& v) {
+        return detail::scan::saved_records(v);
+    });
+}
+
 dstd::Result<dstd::Path> View::materialize_dir() const {
     auto v = absorbed("materialize_dir", Need::Any);
     if (!v) return v.error();
     return detail::scan::materialize_dir(*v);
+}
+
+dstd::Result<detail::SavedView> detail::saved_view_of(const View& v) {
+    auto plan = v.absorbed("materialize", View::Need::Any);
+    if (!plan) return plan.error();
+    return detail::scan::saved_view(*plan);
 }
 
 dstd::Result<void> View::register_materialized(dstd::PathView dir) const {

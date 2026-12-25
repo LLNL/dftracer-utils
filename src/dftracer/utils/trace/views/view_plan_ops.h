@@ -167,7 +167,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_folds(
     coro::AsyncSemaphore* gate = nullptr);
 coro::CoroTask<dstd::Result<ExportStats>> run(
     ScanPlan plan, const ProgressFn* progress = nullptr);
+ScanPlan saved_records(const ScanPlan& plan);
 dstd::Result<dstd::Path> materialize_dir(const ScanPlan& plan);
+dstd::Result<SavedView> saved_view(const ScanPlan& plan);
 dstd::Result<void> register_materialized(const ScanPlan& plan,
                                          dstd::PathView dir);
 dstd::Result<dstd::Vector<dstd::Path>> mv_source(const ScanPlan& plan);

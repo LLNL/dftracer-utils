@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 #include <utility>
 
@@ -297,16 +298,29 @@ struct TraceWriteOptions {
     std::size_t part_size = 0;
 };
 
-/// Streaming output target. The executor serializes each `write` call, so an
-/// implementation only needs to handle one call at a time.
+namespace detail {
+struct SinkAccess;
+}  // namespace detail
+
+/// Streaming output target. Every export into it, of any view, makes its calls
+/// one at a time, so an implementation only needs to handle one call at a time.
+/// No call may wait for another export into the same sink.
 class ExportSink {
    public:
+    ExportSink() = default;
+    /// A copy is a sink of its own.
+    ExportSink(const ExportSink&) noexcept {}
+    ExportSink& operator=(const ExportSink&) noexcept { return *this; }
     virtual ~ExportSink() = default;
     virtual void write(dstd::StringView data) = 0;
     /// Called once an export into this sink has written everything, so a
     /// buffering sink can make the output visible. A sink may be written by
     /// several exports, so this is not an end of stream.
     virtual void flush() {}
+
+   private:
+    friend struct detail::SinkAccess;
+    std::mutex mutex_;
 };
 
 /// The three record families read in a single pass. Index rollups combine
@@ -428,6 +442,8 @@ class ViewSession {
     Deferred<ExportStats> export_json(Query predicate, ExportSink& sink);
 
     /// Stream every scanned event to `sink`, sharing the session's scan.
+    /// Metadata records are among them only when the base view selects them,
+    /// whatever the other branches read.
     Deferred<ExportStats> export_json(ExportSink& sink);
 
     /// Equi-join two collect branches on their shared leading group keys, after
@@ -488,7 +504,8 @@ class ViewSession {
     /// with the scan's @ref dstd::StringIntern so ids agree and per-worker
     /// slices merge; `finalize` runs after the scan while the fold is still
     /// alive; its error result ends execute(). Forces a scan (a plugin cannot
-    /// be served from a rollup).
+    /// be served from a rollup). The fold sees the metadata records that
+    /// another branch reads, and skips them itself.
     void attach_fold_factory(dstd::Function<dstd::UniquePtr<detail::Fold>(
                                  dftracer::utils::dstd::StringIntern&)>
                                  make,
@@ -534,6 +551,10 @@ class ViewSession {
     /// The whole matching set is held in memory, so filter to bound it.
     Deferred<dftracer::utils::dataframe::DataFrame> collect_events(
         const detail::ScanPlan& branch);
+
+    /// Stream the records that `branch` selects to `sink`, whole.
+    Deferred<ExportStats> export_records(const detail::ScanPlan& branch,
+                                         ExportSink& sink);
 
     /// Containment over the shared scan: the branch's events buffer into a lean
     /// per-event tuple, and the parallel per-lane nesting pass runs on execute.
@@ -708,6 +729,10 @@ dstd::Result<dstd::Vector<SchemaLeaf>> catalog_leaves(const View& v);
 /// The scan plan `v` was built over, without the ops above the scan. For a
 /// host that needs the files the view reads.
 ScanPlan scan_plan_of(const View& v);
+/// What a save left in the folder of @ref View::materialize for `v`: no
+/// complete view, one that a read of `v` does not take, or one that it takes.
+enum class SavedView { None, Other, Match };
+dstd::Result<SavedView> saved_view_of(const View& v);
 }  // namespace detail
 
 /// Plans registered here run together on execute(), as collect_all() runs
@@ -1073,7 +1098,12 @@ class View : public dataframe::LazyOps<View> {
     /// Materialized-view bookkeeping over this viewer's events. Each returns
     /// the error of a view that is not a plain aggregation or events scan.
     dstd::Result<dstd::Vector<dstd::Path>> mv_source() const;
+    /// This view over the records that @ref materialize saves for it: whole
+    /// ones, with the metadata records unless the record schema leaves out
+    /// others too. The parts of a view that several ranks save hold these.
+    View saved_records() const;
     dstd::Result<dstd::Path> materialize_dir() const;
+    /// An error too when a trace changed after @ref materialize_dir gave `dir`.
     dstd::Result<void> register_materialized(dstd::PathView dir) const;
 
     /// Whether the files are dftu.table files: the plan then reads them as a
@@ -1123,6 +1153,7 @@ class View : public dataframe::LazyOps<View> {
     friend dstd::Result<dstd::Vector<SchemaLeaf>> detail::catalog_leaves(
         const View& v);
     friend detail::ScanPlan detail::scan_plan_of(const View& v);
+    friend dstd::Result<detail::SavedView> detail::saved_view_of(const View& v);
     dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> duql_plan(
         dstd::StringView text, const duql::Params& params,
         duql::ExplainMode* mode = nullptr) const;

@@ -20,6 +20,7 @@
 #include <dftracer/utils/trace/writer/output_writer.h>
 
 #include <atomic>
+#include <mutex>
 
 namespace dftracer::utils::dstd {
 class StringIntern;
@@ -248,6 +249,9 @@ using BranchUnitConsumer =
 
 struct BranchHooks {
     dstd::Optional<duql::Query> predicate;  // nullopt = match all
+    /// The predicate comes from the caller and not from a view's plan, so it
+    /// reads names as Query::matches() does, whatever the schema says.
+    bool matches_alone = false;
     /// Set one of make_consumer and make_unit_consumer.
     dstd::Function<BranchConsumer()> make_consumer;
     dstd::Function<BranchUnitConsumer()> make_unit_consumer;
@@ -323,6 +327,15 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
 // Built-in branch terminals; the caller sets `predicate` on the returned hooks.
 BranchHooks make_export_branch(ExportSink& sink,
                                dstd::SharedPtr<ExportStats> out);
+
+/// The lock to hold over each call of a sink.
+struct SinkAccess {
+    static std::mutex& mutex(ExportSink& sink) { return sink.mutex_; }
+    static void flush(ExportSink& sink) {
+        std::lock_guard<std::mutex> lk(sink.mutex_);
+        sink.flush();
+    }
+};
 
 }  // namespace dftracer::utils::trace::views::detail
 

@@ -1068,6 +1068,10 @@ PyObject* tv_mv_source(PyObject* self, PyObject*) {
     return str_list_from(out);
 }
 
+PyObject* tv_saved_records(PyObject* self, PyObject*) {
+    return build(self, [](const View& t) { return t.saved_records(); });
+}
+
 PyObject* tv_materialize_dir(PyObject* self, PyObject*) {
     dftracer::utils::dstd::Path out;
     if (!run_blocking([&] {
@@ -1078,6 +1082,34 @@ PyObject* tv_materialize_dir(PyObject* self, PyObject*) {
     const dftracer::utils::dstd::StringView text = out.str();
     return PyUnicode_FromStringAndSize(text.data(),
                                        static_cast<Py_ssize_t>(text.size()));
+}
+
+PyObject* tv_saved_view(PyObject* self, PyObject*) {
+    using trace::views::detail::SavedView;
+    SavedView found = SavedView::None;
+    if (!run_blocking([&] {
+            found = dftracer::utils::python::core::py_unwrap(
+                trace::views::detail::saved_view_of(tv_of(self)));
+        }))
+        return nullptr;
+    switch (found) {
+        case SavedView::None:
+            return PyUnicode_FromString("none");
+        case SavedView::Other:
+            return PyUnicode_FromString("other");
+        case SavedView::Match:
+            break;
+    }
+    return PyUnicode_FromString("match");
+}
+
+PyObject* tv_trace_files(PyObject* self, PyObject*) {
+    const auto plan = trace::views::detail::scan_plan_of(tv_of(self));
+    return list_from(plan->files, [](const trace::views::ViewFile& f) {
+        const dftracer::utils::dstd::StringView text = f.file_path.str();
+        return PyUnicode_DecodeFSDefaultAndSize(
+            text.data(), static_cast<Py_ssize_t>(text.size()));
+    });
 }
 
 PyObject* tv_register_materialized(PyObject* self, PyObject* arg) {
@@ -1240,8 +1272,15 @@ PyMethodDef tv_methods[] = {
      "The rollup as a DataFrame, or None on a miss."},
     {"mv_source", tv_mv_source, METH_NOARGS,
      "Materialized-view files that would serve this query."},
+    {"saved_records", tv_saved_records, METH_NOARGS,
+     "This viewer over the records that materialize() saves for it."},
     {"materialize_dir", tv_materialize_dir, METH_NOARGS,
      "Create and return the shared materialized-view directory."},
+    {"_saved_view", tv_saved_view, METH_NOARGS,
+     "What a save left in the directory of materialize(): 'none', 'other' or "
+     "'match'."},
+    {"_trace_files", tv_trace_files, METH_NOARGS,
+     "The paths of the files that this viewer reads."},
     {"register_materialized",
      DFTRACER_UTILS_PYCFUNCTION(
          (dftracer::utils::python::core::kw_one<"register_materialized", "dir",

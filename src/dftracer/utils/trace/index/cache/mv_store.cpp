@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/clock.h>
@@ -7,10 +8,13 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
+#include <dftracer/utils/dstd/hex.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/duql/subsumption.h>
@@ -19,6 +23,7 @@
 #include <dftracer/utils/trace/index/cache/rollup_store.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/index/source.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view_plan.h>
@@ -42,21 +47,23 @@ constexpr std::size_t SLUG_MAX = 80;
 struct BaseId {
     dstd::String path;
     std::uint64_t size = 0;
-    std::int64_t mtime = 0;
+    /// -1 in a manifest whose view is never served.
+    std::int64_t mtime_ns = 0;
+    /// What a manifest of an older version has in place of mtime_ns.
+    dstd::Optional<std::int64_t> mtime_seconds = {};
 };
 
-dstd::Optional<BaseId> stat_base(dstd::PathView path) {
-    dftracer::utils::common::InputFileStat st;
-    if (!dftracer::utils::common::stat_input(path, st)) return dstd::nullopt;
-    return BaseId{dstd::String(path.str()), st.size, st.mtime};
-}
-
-// Base-file identities of the plan, sorted by path so the identity hash and
-// the freshness comparison are order-independent.
+// Base-file identities of the plan, sorted by path so the freshness comparison
+// is order-independent. A path stays as it was given: a relative one follows
+// its folder when that moves.
 dstd::Vector<BaseId> plan_bases(const trace::views::detail::ViewPlan& plan) {
     dstd::Vector<BaseId> out;
-    for (const auto& f : plan.files)
-        if (auto b = stat_base(f.file_path)) out.push_back(*b);
+    for (const auto& f : plan.files) {
+        dftracer::utils::common::InputFileStat st;
+        if (dftracer::utils::common::stat_input(f.file_path, st))
+            out.push_back(
+                {dstd::String(f.file_path.str()), st.size, st.mtime_ns});
+    }
     std::sort(out.begin(), out.end(),
               [](const BaseId& a, const BaseId& b) { return a.path < b.path; });
     return out;
@@ -114,8 +121,8 @@ dstd::String sanitize_predicate(dstd::StringView canonical) {
 
 dstd::String window_tag(const trace::views::detail::ViewPlan& plan) {
     if (!plan.time_range) return {};
-    return "__ts-" + dstd::to_string(plan.time_range->first) + "-" +
-           dstd::to_string(plan.time_range->second);
+    return dstd::fmt<"__ts-{}-{}">(plan.time_range->first,
+                                   plan.time_range->second);
 }
 
 dstd::String phase_tag(const trace::views::detail::ViewPlan& plan) {
@@ -134,18 +141,64 @@ dstd::String phase_tag(const trace::views::detail::ViewPlan& plan) {
     return {};
 }
 
-// Stable identity of an MV: base files (path+size+mtime), predicate, phase, and
-// window. Two materializations collide only if genuinely identical.
-std::uint64_t identity_hash(const trace::views::detail::ViewPlan& plan) {
+dstd::String hex8(std::uint64_t h) {
+    return dstd::fmt<"{:08x}">(static_cast<std::uint32_t>(h & 0xFFFFFFFFu));
+}
+
+constexpr dstd::StringView STATE_MARK = "-s";
+constexpr std::size_t HEX_SIZE = 8;
+
+// STATE_MARK, the hex8() of the size and mtime_ns of the base files, whatever
+// paths name them, and the hex8() of that text, which tells the tag from the
+// end of a name that a user chose.
+dstd::String state_tag(dstd::Span<const BaseId> bases) {
+    dstd::Vector<dstd::Pair<std::uint64_t, std::int64_t>> states;
+    states.reserve(bases.size());
+    for (const auto& b : bases) states.emplace_back(b.size, b.mtime_ns);
+    std::sort(states.begin(), states.end());
     dstd::String k;
-    for (const auto& b : plan_bases(plan)) {
+    for (const auto& [size, mtime_ns] : states)
+        dstd::fmt_append<"{}|{}\n">(k, size, mtime_ns);
+    const dstd::String state = hex8(dstd::hash::xxh3_64(k));
+    return dstd::fmt<"{}{}{}">(STATE_MARK, state,
+                               hex8(dstd::hash::xxh3_64(state)));
+}
+
+bool has_state_tag(dstd::StringView name) {
+    constexpr std::size_t SIZE = STATE_MARK.size() + 2 * HEX_SIZE;
+    if (name.size() < SIZE) return false;
+    name.remove_prefix(name.size() - SIZE);
+    const dstd::StringView state = name.substr(STATE_MARK.size(), HEX_SIZE);
+    return name.starts_with(STATE_MARK) &&
+           name.ends_with(hex8(dstd::hash::xxh3_64(state)));
+}
+
+// Stable identity of an MV: base files (path+size+mtime_ns), predicate, phase
+// and window, and whether it also holds the rows that a schema's own filter
+// leaves out. Two materializations collide only if genuinely identical. The
+// word `whole` keeps a view apart from the cut ones that older versions wrote.
+std::uint64_t identity_hash(const trace::views::detail::ViewPlan& plan,
+                            dstd::Span<const BaseId> bases) {
+    dstd::String k;
+    for (const auto& b : bases) {
         k += b.path;
         k.push_back('|');
         k += dstd::to_string(b.size);
         k.push_back('|');
-        k += dstd::to_string(b.mtime);
+        k += dstd::to_string(b.mtime_ns);
         k.push_back('\n');
     }
+    // A file that is gone has no base, and its view is not that of the others.
+    if (bases.size() != plan.files.size())
+        for (const auto& f : plan.files) {
+            k += f.file_path.str();
+            k += "|listed\n";
+        }
+    k += "whole";
+    if (plan.all_records && plan.record_schema &&
+        !plan.record_schema->data.empty() &&
+        plan.record_schema->data != trace::index::NO_METADATA)
+        k += "=all";
     k += "s=";
     k += dstd::to_string(plan.record_schema ? plan.record_schema->params_hash()
                                             : 0);
@@ -153,11 +206,7 @@ std::uint64_t identity_hash(const trace::views::detail::ViewPlan& plan) {
     k += plan.query ? plan.query->source() : "";
     k += phase_tag(plan);
     k += window_tag(plan);
-    return dftracer::utils::dstd::hash::xxh3_64(k);
-}
-
-dstd::String hex8(std::uint64_t h) {
-    return dstd::fmt<"{:08x}">(static_cast<std::uint32_t>(h & 0xFFFFFFFFu));
+    return dstd::hash::xxh3_64(k);
 }
 
 dstd::Path manifest_path(dstd::PathView dir) { return dir / MANIFEST_NAME; }
@@ -196,6 +245,14 @@ struct Manifest {
     /// written before it was recorded have none and never match.
     dstd::Optional<std::uint64_t> schema;
     std::uint64_t bytes = 0;
+    /// The parts hold whole records. Older versions could write cut ones and
+    /// did not say so.
+    bool whole = false;
+    /// The parts hold the metadata records that match too.
+    bool all = false;
+    /// How many part files were saved, and their sizes added up.
+    std::uint64_t parts = 0;
+    std::uint64_t part_bytes = 0;
     dstd::String query;
     int phase = static_cast<int>(trace::views::Phase::Any);
     bool has_window = false;
@@ -216,6 +273,43 @@ dstd::Optional<std::uint64_t> parse_hex(dstd::StringView text) {
         else
             return dstd::nullopt;
         out = (out << 4) | digit;
+    }
+    return out;
+}
+
+// JSON holds UTF-8 only and the name of a file is any bytes, so a manifest has
+// U+0000 and two hex digits for a byte that is not part of a character.
+void append_bytes(dstd::String& out, dstd::StringView text) {
+    std::size_t done = 0;
+    const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+    for (std::size_t i = 0; i < text.size();) {
+        const std::size_t size =
+            p[i] != 0 && p[i] < 0x80
+                ? 1
+                : dstd::utf8_sequence_size(p + i, text.size() - i);
+        if (size == 0) {
+            json::append_json_escaped(out, text.substr(done, i - done));
+            const char byte[] = {'\0', dstd::HEX_LOWER[p[i] >> 4],
+                                 dstd::HEX_LOWER[p[i] & 15]};
+            json::append_json_escaped(out,
+                                      dstd::StringView(byte, sizeof(byte)));
+            done = i + 1;
+        }
+        i += size == 0 ? 1 : size;
+    }
+    json::append_json_escaped(out, text.substr(done));
+}
+
+// A NUL with no two digits behind it is of an older version, which wrote it so.
+dstd::String restore_bytes(dstd::StringView text) {
+    dstd::String out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto byte = text[i] == '\0' && text.size() - i > 2
+                              ? parse_hex(text.substr(i + 1, 2))
+                              : dstd::nullopt;
+        out.push_back(byte ? static_cast<char>(*byte) : text[i]);
+        if (byte) i += 2;
     }
     return out;
 }
@@ -241,6 +335,12 @@ dstd::Optional<Manifest> read_manifest(dstd::PathView dir) {
     }
     std::uint64_t bytes = 0;
     if (root["bytes"].get(bytes) == simdjson::SUCCESS) m.bytes = bytes;
+    if (root["parts"].get(bytes) == simdjson::SUCCESS) m.parts = bytes;
+    if (root["part_bytes"].get(bytes) == simdjson::SUCCESS)
+        m.part_bytes = bytes;
+    bool flag = false;
+    if (root["whole"].get(flag) == simdjson::SUCCESS) m.whole = flag;
+    if (root["all"].get(flag) == simdjson::SUCCESS) m.all = flag;
     dstd::StringView query;
     std::int64_t phase = 0;
     simdjson::dom::element w;
@@ -248,7 +348,7 @@ dstd::Optional<Manifest> read_manifest(dstd::PathView dir) {
         root["phase"].get(phase) != simdjson::SUCCESS ||
         root["window"].get(w) != simdjson::SUCCESS)
         return dstd::nullopt;
-    m.query = dstd::String(query);
+    m.query = restore_bytes(query);
     m.phase = static_cast<int>(phase);
     if (!w.is_null()) {
         m.has_window = true;
@@ -265,9 +365,14 @@ dstd::Optional<Manifest> read_manifest(dstd::PathView dir) {
             b["size"].get(size) != simdjson::SUCCESS)
             return dstd::nullopt;
         BaseId id;
-        id.path = dstd::String(base_path);
+        id.path = restore_bytes(base_path);
         id.size = static_cast<std::uint64_t>(size);
-        if (b["mtime"].get(id.mtime) != simdjson::SUCCESS) return dstd::nullopt;
+        std::int64_t seconds = 0;
+        if (b["mtime_ns"].get(id.mtime_ns) != simdjson::SUCCESS) {
+            id.mtime_ns = -1;
+            if (b["mtime"].get(seconds) == simdjson::SUCCESS)
+                id.mtime_seconds = seconds;
+        }
         m.bases.push_back(std::move(id));
     }
     std::sort(m.bases.begin(), m.bases.end(),
@@ -352,8 +457,8 @@ dstd::Expected<void, dstd::Error> remove_view(dstd::PathView dir) {
 }
 
 // Removes the least recently used views under `root` until they hold at most
-// cache_max_bytes(); `keep` goes only when it alone is over the budget. Another
-// view whose lock is held (it is being built) stays.
+// cache_max_bytes(); `keep` goes first when it alone is over the budget, and
+// last otherwise. Another view whose lock is held (it is being built) stays.
 void evict_views(dstd::PathView root, dstd::PathView keep) {
     struct Entry {
         dstd::Path dir;
@@ -386,13 +491,17 @@ void evict_views(dstd::PathView root, dstd::PathView keep) {
         unlock_view_dir(lock);
         if (removed) total -= e.bytes;
     };
+    const auto kept =
+        std::find_if(entries.begin(), entries.end(),
+                     [&](const Entry& e) { return e.dir.str() == keep.str(); });
+    const bool has_kept = kept != entries.end();
+    const bool is_too_large = has_kept && kept->bytes > budget;
+    if (is_too_large) drop(*kept);
     for (const auto& e : entries) {
         if (total <= budget) break;
         if (e.dir.str() != keep.str()) drop(e);
     }
-    if (total > budget)
-        for (const auto& e : entries)
-            if (e.dir.str() == keep.str()) drop(e);
+    if (total > budget && has_kept && !is_too_large) drop(*kept);
 }
 
 // Trace files inside an MV directory (its own index is a subdir, skipped).
@@ -443,24 +552,39 @@ std::uint64_t total_size(dstd::Span<const trace::views::ViewFile> files) {
     return sum;
 }
 
-// A stored MV can answer `plan` only if its base set is byte-identical and
-// unchanged, its phase covers the query's, its window covers the query's, and
-// its predicate subsumes the query's.
+// Whether `parts` files of `bytes` in all are what was saved. One can be gone
+// or cut, such as by a purge of old files or a full disk.
+bool parts_complete(const Manifest& m, std::size_t parts, std::uint64_t bytes) {
+    return parts != 0 && parts == m.parts && bytes == m.part_bytes;
+}
+
+// A stored MV can answer `plan` only if it holds whole records, its base set is
+// byte-identical and unchanged, its phase covers the query's, its window covers
+// the query's, and its predicate subsumes the query's.
 bool manifest_matches(const Manifest& m,
                       const trace::views::detail::ViewPlan& plan,
                       dstd::Span<const BaseId> q_bases) {
+    if (!m.whole) return false;
     if (!m.schema || *m.schema != plan.record_schema->params_hash())
         return false;
     if (m.bases.size() != q_bases.size()) return false;
     for (std::size_t i = 0; i < m.bases.size(); ++i)
         if (m.bases[i].path != q_bases[i].path ||
             m.bases[i].size != q_bases[i].size ||
-            m.bases[i].mtime != q_bases[i].mtime)
+            m.bases[i].mtime_ns != q_bases[i].mtime_ns)
             return false;
 
     if (m.phase != static_cast<int>(trace::views::Phase::Any) &&
         m.phase != static_cast<int>(plan.phase))
         return false;
+    // The rows that the schema's own filter leaves out of a view.
+    const dstd::StringView data = plan.record_schema->data;
+    const bool adds_rows = plan.all_records
+                               ? !data.empty()
+                               : plan.phase == trace::views::Phase::Metadata &&
+                                     m.phase != static_cast<int>(plan.phase) &&
+                                     data == trace::index::NO_METADATA;
+    if (adds_rows && !m.all) return false;
 
     if (m.has_window) {
         if (!plan.time_range) return false;
@@ -478,11 +602,17 @@ bool manifest_matches(const Manifest& m,
 }
 
 // True if any base file the manifest was built from is now gone or changed, so
-// the MV can never be served again and is safe to delete.
+// the MV can never be served again and is safe to delete. The view of an older
+// version stays while its files do: a plugin can keep a store of its own in it.
 bool manifest_is_stale(const Manifest& m) {
     for (const auto& b : m.bases) {
-        auto cur = stat_base(b.path);
-        if (!cur || cur->size != b.size || cur->mtime != b.mtime) return true;
+        dftracer::utils::common::InputFileStat now;
+        if (!dftracer::utils::common::stat_input(b.path, now) ||
+            now.size != b.size)
+            return true;
+        if (b.mtime_seconds ? now.mtime != *b.mtime_seconds
+                            : now.mtime_ns != b.mtime_ns)
+            return true;
     }
     return false;
 }
@@ -491,7 +621,10 @@ bool manifest_is_stale(const Manifest& m) {
 
 dstd::Path views_root(const trace::views::detail::ViewPlan& plan) {
     // A view's identity needs the record schema; without it there is no cache.
-    if (!plan.record_schema || plan.build_step) return {};
+    // A pin leaves out rows of its files, which that identity cannot say.
+    if (!plan.record_schema || plan.build_step ||
+        trace::views::detail::has_pin(plan))
+        return {};
     if (!plan.views_root.empty()) return plan.views_root;
     const dstd::Path dir = cache_dir(plan);
     if (dir.empty()) return {};
@@ -503,22 +636,40 @@ dstd::String view_slug(const trace::views::detail::ViewPlan& plan) {
         plan.query ? duql::detail::to_string(
                          duql::detail::QueryAccess::root(*plan.query))
                    : "all";
+    const auto bases = plan_bases(plan);
     return sanitize_predicate(canonical) + phase_tag(plan) + window_tag(plan) +
-           "-" + hex8(identity_hash(plan));
+           "-" + hex8(identity_hash(plan, bases)) + state_tag(bases);
 }
 
 bool view_is_fresh(const trace::views::detail::ViewPlan& plan) {
-    const dstd::Path root = views_root(plan);
-    if (root.empty()) return false;
-    const dstd::Path dir = root / view_slug(plan);
-    const auto present = dstd::fs::exists(manifest_path(dir));
-    return present.has_value() && *present && !gather_view_files(dir).empty();
+    return saved_view(plan, plan) != trace::views::detail::SavedView::None;
+}
+
+trace::views::detail::SavedView saved_view(
+    const trace::views::detail::ViewPlan& stored,
+    const trace::views::detail::ViewPlan& reader) {
+    using trace::views::detail::SavedView;
+    const dstd::Path root = views_root(stored);
+    if (root.empty()) return SavedView::None;
+    const dstd::Path dir = root / view_slug(stored);
+    const auto m = read_manifest(dir);
+    if (!m || !m->whole) return SavedView::None;
+    const auto files = gather_view_files(dir);
+    if (!parts_complete(*m, files.size(), total_size(files)))
+        return SavedView::None;
+    const auto bases = plan_bases(reader);
+    if (bases.size() != reader.files.size() ||
+        !manifest_matches(*m, reader, bases))
+        return SavedView::Other;
+    touch_last_used(dir);
+    return SavedView::Match;
 }
 
 dstd::File lock_view_dir(dstd::PathView dir) {
     const dstd::Path path = dir / ".lock";
     auto file = dstd::File::open(path, {.access = dstd::Access::ReadWrite,
-                                        .creation = dstd::Creation::IfNeeded});
+                                        .creation = dstd::Creation::IfNeeded,
+                                        .mode = 0666});
     if (!file) return {};
     const auto locked = file->try_lock();
     if (!locked.has_value() || !*locked) return {};  // another builder holds it
@@ -542,45 +693,84 @@ dstd::Path materialize_view_dir(const trace::views::detail::ViewPlan& plan) {
     return dir;
 }
 
-void register_view(dstd::PathView dir,
-                   const trace::views::detail::ViewPlan& plan) {
+dstd::Result<void> register_view(dstd::PathView dir,
+                                 const trace::views::detail::ViewPlan& plan) {
     const dstd::String schema = dstd::fmt<"{:016x}">(static_cast<std::uint64_t>(
         plan.record_schema ? plan.record_schema->params_hash() : 0));
     dstd::String j = "{\n";
     j += "  \"version\": " + dstd::int_text(MANIFEST_VERSION) + ",\n";
     j += "  \"schema\": \"" + schema + "\",\n";
     j += "  \"bytes\": " + dstd::int_text(dir_size(dir)) + ",\n";
+    // The name of the folder holds the traces as the save found them. They are
+    // read before the check, so a change after it is not in the manifest.
+    auto bases = plan_bases(plan);
+    const dstd::Path root = views_root(plan);
+    const auto real = dstd::fs::canonical(dir);
+    if (!real) return real.error();
+    // Either end of a link can be the folder that view_slug() named. One of
+    // another name says nothing about the traces.
+    dstd::Path given = dstd::normalize(dir);
+    // A ".." after a link leads to another folder than the text says.
+    const auto led = dstd::fs::canonical(given);
+    if (!led || *led != *real) given = *real;
+    dstd::StringView name = given.view().filename();
+    if (!has_state_tag(name)) name = real->view().filename();
+    const bool is_current =
+        !has_state_tag(name) || name.ends_with(state_tag(bases));
+    j += dstd::fmt<"  \"whole\": {},\n">(is_current);
+    const auto files = gather_view_files(dir);
+    j += dstd::fmt<"  \"parts\": {},\n  \"part_bytes\": {},\n">(
+        files.size(), total_size(files));
+    j += dstd::fmt<"  \"all\": {},\n">(plan.all_records);
     j += "  \"query\": \"";
-    json::append_json_escaped(j, plan.query ? plan.query->source() : "");
+    append_bytes(j, plan.query ? plan.query->source() : "");
     j += "\",\n";
     j += "  \"phase\": " + dstd::int_text(static_cast<int>(plan.phase)) + ",\n";
     if (plan.time_range) {
-        j += "  \"window\": {\"begin\": " +
-             dstd::fixed_text(plan.time_range->first) +
-             ", \"end\": " + dstd::fixed_text(plan.time_range->second) + "},\n";
+        j += dstd::fmt<"  \"window\": {\"begin\": {}, \"end\": {}},\n">(
+            plan.time_range->first, plan.time_range->second);
     } else {
         j += "  \"window\": null,\n";
     }
     j += "  \"bases\": [";
-    const auto bases = plan_bases(plan);
     for (std::size_t i = 0; i < bases.size(); ++i) {
+        // Matches no file, so the next read removes the view.
+        if (!is_current) bases[i].mtime_ns = -1;
         j += i ? ",\n    {" : "\n    {";
         j += "\"path\": \"";
-        json::append_json_escaped(j, bases[i].path);
+        append_bytes(j, bases[i].path);
         j += "\", \"size\": " + dstd::int_text(bases[i].size) +
-             ", \"mtime\": " + dstd::int_text(bases[i].mtime) + "}";
+             ", \"mtime_ns\": " + dstd::int_text(bases[i].mtime_ns) + "}";
     }
     j += bases.empty() ? "]\n}\n" : "\n  ]\n}\n";
 
-    dstd::fs::write_file(manifest_path(dir), j).discard();
-    if (!plan.record_schema) return;
-    const dstd::Path root = views_root(plan);
-    if (!root.empty()) evict_views(root, dir);
+    // A manifest says that the view is complete, so it appears in one step.
+    // The folder is new, so no other process writes there, on any host.
+    auto stage = dstd::TempDir::create("manifest.tmp.", dir);
+    if (!stage) return stage.error();
+    const dstd::Path staged = stage->path() / MANIFEST_NAME;
+    auto written = dstd::fs::write_file(staged, j);
+    if (written) written = dstd::fs::rename(staged, manifest_path(dir));
+    if (!written) return written.error();
+    if (!is_current)
+        return common::make_error<
+            "the view at {} was not saved: a trace changed while "
+            "it was read">(common::ErrorCode::Io, dir.str());
+    if (root.empty()) return {};
+    // The entry of the root that leads to `dir`, however that was written.
+    dstd::Path kept(dir.str());
+    const dstd::StringView entries[] = {real->view().filename(),
+                                        given.view().filename()};
+    for (const dstd::StringView entry : entries) {
+        const auto found = dstd::fs::canonical(root / entry);
+        if (found && *found == *real) kept = root / entry;
+    }
+    evict_views(root, kept);
+    return {};
 }
 
 dstd::Optional<dstd::Vector<trace::views::ViewFile>> find_subsuming_view(
     const trace::views::detail::ViewPlan& plan) {
-    if (trace::views::detail::has_pin(plan)) return dstd::nullopt;
     const dstd::Path root = views_root(plan);
     if (root.empty()) return dstd::nullopt;
     const auto root_is_dir = dstd::fs::is_directory(root);
@@ -616,8 +806,8 @@ dstd::Optional<dstd::Vector<trace::views::ViewFile>> find_subsuming_view(
         if (!manifest_matches(*m, plan, q_bases)) continue;
 
         auto files = gather_view_files(dir);
-        if (files.empty()) continue;
         const std::uint64_t bytes = total_size(files);
+        if (!parts_complete(*m, files.size(), bytes)) continue;
         if (bytes >= best_bytes)
             continue;  // not smaller than base or a better MV
 

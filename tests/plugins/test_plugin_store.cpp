@@ -25,6 +25,7 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/views/coverage.h>
 #include <dftracer/utils/trace/views/fold.h>
+#include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <plugins/abi_c_consumers.h>
@@ -32,12 +33,14 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
+#include <trace/views/indexed_files_helpers.h>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 using namespace dftracer::utils;
 
@@ -378,6 +381,168 @@ TEST_CASE("store: a scan over two index roots is refused") {
     const dstd::StringView message(report.message);
     CHECK_MESSAGE(message.find(root_a) != dstd::StringView::npos, message);
     CHECK_MESSAGE(message.find(root_b) != dstd::StringView::npos, message);
+}
+
+// The second file has a metadata record in the window of the scan and no event
+// there, so only the branch that reads metadata needs it.
+TEST_CASE("store: a trace read for its metadata alone is no second root") {
+    using namespace dftracer::utils::trace::views;
+    dftu_utils_test::TestEnvironment env(10);
+    dstd::Vector<ViewFile> files;
+    const auto add_file = [&](int at, int ts, bool metadata, int others = 0,
+                              dstd::StringView fraction = {}) {
+        const dstd::Path gz = indexed_files_helpers::write_gz_file(
+            env, at, 1024, [&](dftu_utils_test::FileOut& o) {
+                if (metadata)
+                    o << R"({"ph":4,"name":"process_name","cat":"dftracer",)"
+                      << R"("pid":1,"tid":1,"args":{"name":"n"}})" << "\n";
+                for (int i = 0; i < others; ++i)
+                    o << R"({"ph":1,"name":"write","cat":"POSIX","pid":1,)"
+                      << R"("tid":1,"ts":)" << i << R"(,"dur":5})" << "\n";
+                if (ts < 0) return;
+                for (const int start : {ts, 5000, 6000, 7000, 8000})
+                    o << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
+                      << R"("tid":1,"ts":)" << start << fraction
+                      << R"(,"dur":5,"args":{"ret":1}})" << "\n";
+            });
+        trace::index::IndexerOptions build;
+        build.index_dir = dstd::PathView(gz).parent() / "idx";
+        files.push_back({gz, indexed_files_helpers::index_files(
+                                 dstd::Span<const dstd::Path>(&gz, 1), build)});
+    };
+    add_file(0, 10, false);
+    add_file(1, 1000, true);
+    add_file(2, 10, false);
+    // The status of the store call of a plugin that reads `own`, beside a read
+    // of the metadata records there or `alone`, and what the scans read.
+    std::uint64_t events_read = 0;
+    const auto store_status = [&events_read](const View& own,
+                                             bool alone = false,
+                                             bool early = false) {
+        dftu_plugin* plugin = plugins::make_plugin<NoopSlice>(nullptr);
+        if (early) plugin->plan_duql = [](void*) { return "ts < 20"; };
+        plugins::host::PluginFold* attached = nullptr;
+        dftu_status status = DFTU_E_INVALID;
+        test_plugin_common::Ctx ctx;
+        const dataframe::LazyFrame plugged = own.branch([&](ViewSession& run) {
+            run.attach_fold_factory(
+                [&](dstd::StringIntern& intern)
+                    -> dstd::UniquePtr<trace::views::detail::Fold> {
+                    auto fold = dstd::make_unique<plugins::host::PluginFold>(
+                        plugin, intern, nullptr, nullptr,
+                        dstd::String("toy_meta"));
+                    attached = fold.get();
+                    return fold;
+                },
+                [&] {
+                    dftu_store_t* store = nullptr;
+                    status = attached->store_for(ctx.get(), &store);
+                    return dstd::Result<void>{};
+                });
+            return dstd::Function<void(const ExportStats&)>(
+                [&](const ExportStats& st) {
+                    events_read = st.events_scanned;
+                });
+        });
+        dstd::Vector<dataframe::LazyFrame> plans{plugged};
+        if (!alone)
+            plans.push_back(own.phase(Phase::Metadata)
+                                .group_by({GroupKey::name()})
+                                .agg({{AggOp::Count, "", "n"}})
+                                .lazy());
+        const auto got = dftu_utils_test::ok(
+            default_runtime().block_on(dataframe::collect_all(plans)));
+        if (!alone) CHECK(got.back().num_rows() == 1);
+        INFO(ctx.message());
+        if (plugin->destroy) plugin->destroy(plugin->self);
+        return status;
+    };
+    CHECK(store_status(
+              View::from_files({files[0], files[1]}).time_range(1, 20)) ==
+          DFTU_OK);
+    // The plugin's own filter does not choose between two roots of events.
+    CHECK(store_status(View::from_files({files[0], files[1]}), true, true) ==
+          DFTU_E_INVALID);
+    const View odd = View::from_files({files[1]}).time_range(1, 20);
+    CHECK(store_status(odd) == DFTU_OK);
+    // A plugin that reads the metadata records has the root of their trace.
+    CHECK(store_status(odd.phase(Phase::Any)) == DFTU_OK);
+
+    // This saved view holds no metadata record, so the plugin reads the view
+    // and the group-by the traces.
+    const View events = View::from_files(files).time_range(1, 20).views_root(
+        dstd::PathView(files[0].file_path).parent() / "views");
+    CHECK(store_status(events) == DFTU_E_INVALID);
+    const std::uint64_t one_scan = events_read;
+    TraceWriteOptions write;
+    const dstd::Path saved = dftu_utils_test::ok(events.materialize_dir());
+    write.output_path = trace::index::view_parts_dir(saved);
+    write.index_dir = saved;
+    write.build_index = true;
+    write.part_size = 1024 * 1024;
+    dftu_utils_test::ok(events.sink_trace(write).get());
+    dftu_utils_test::ok(events.register_materialized(saved));
+    CHECK(store_status(events) == DFTU_OK);
+    // The saved view has the two events of the window.
+    CHECK(events_read == one_scan + 2);
+
+    // A wider view that two ranks saved holds the metadata. The group-by reads
+    // it, and the plugin still reads its own view.
+    const auto wide = [&](dstd::Vector<ViewFile> of) {
+        return View::from_files(std::move(of))
+            .phase(Phase::Any)
+            .time_range(1, 2000)
+            .views_root(dstd::PathView(files[0].file_path).parent() / "views");
+    };
+    const dstd::Path ranks = dftu_utils_test::ok(wide(files).materialize_dir());
+    for (const int rank : {0, 1}) {
+        write.index_dir =
+            trace::index::view_parts_dir(ranks) / dstd::fmt<"rank-{}">(rank);
+        write.output_path = write.index_dir / "part.pfw.gz";
+        write.part_size = 0;
+        REQUIRE(dstd::fs::create_directories(write.index_dir).has_value());
+        const auto part =
+            rank == 0 ? wide({files[0], files[1]}) : wide({files[2]});
+        dftu_utils_test::ok(part.sink_trace(write).get());
+    }
+    dftu_utils_test::ok(wide(files).register_materialized(ranks));
+    const auto read = events.phase(Phase::Any).mv_source();
+    REQUIRE(dftu_utils_test::ok(read).size() == 2);
+    CHECK(store_status(events.phase(Phase::Any)) == DFTU_E_INVALID);
+    CHECK(store_status(events) == DFTU_OK);
+
+    // One rank of a saved view holds metadata records alone.
+    add_file(3, 10, false, 2000);
+    add_file(4, -1, true);
+    const auto reads = [&](dstd::Vector<ViewFile> of) {
+        return View::from_files(std::move(of))
+            .views_root(dstd::PathView(files[0].file_path).parent() / "views")
+            .duql("name != \"write\"");
+    };
+    const auto saved_apart = [&](const ViewFile& first,
+                                 const ViewFile& second) {
+        const View both = reads({first, second});
+        const dstd::Path apart =
+            dftu_utils_test::ok(both.saved_records().materialize_dir());
+        int rank = 0;
+        for (const ViewFile& file : {first, second}) {
+            write.index_dir = trace::index::view_parts_dir(apart) /
+                              dstd::fmt<"rank-{}">(rank++);
+            write.output_path = write.index_dir / "part.pfw.gz";
+            REQUIRE(dstd::fs::create_directories(write.index_dir).has_value());
+            dftu_utils_test::ok(
+                reads({file}).saved_records().sink_trace(write).get());
+        }
+        dftu_utils_test::ok(both.saved_records().register_materialized(apart));
+        REQUIRE(dftu_utils_test::ok(both.mv_source()).size() == 2);
+        return both;
+    };
+    CHECK(store_status(saved_apart(files[3], files[4]), true) == DFTU_OK);
+
+    // The index bounds no fractional time, and the plugin gets these events.
+    add_file(5, 10, true, 0, ".5");
+    CHECK(store_status(saved_apart(files[3], files[5]), true) ==
+          DFTU_E_INVALID);
 }
 
 namespace {

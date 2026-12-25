@@ -223,6 +223,8 @@ bool in_window(json::Value& root, const ViewDefinition& view, bool plain) {
     return in_window(has_ts, ts, dur, view);
 }
 
+}  // namespace
+
 bool query_matches(json::Value& event, const duql::Query& query,
                    bool args_fallback) {
     json::detail::EventView view;
@@ -233,6 +235,8 @@ bool query_matches(json::Value& event, const duql::Query& query,
     if (line.broken) json::detail::ValueAccess::mark_broken(event);
     return kept;
 }
+
+namespace {
 
 // A lookup that failed on a record left its error in its slot, since the
 // evaluator returns one value per record; the scan raises it between chunks.

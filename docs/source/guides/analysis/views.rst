@@ -335,6 +335,10 @@ Materialized views
 ``.materialize(checkpoint_size, part_size)`` saves the result of a query.
 A row query saves a filtered trace, and an aggregation saves a rollup.
 A later query that matches reads the saved result and does not scan the trace again.
+A saved row view holds whole records, also after a ``.select``, so it serves each later query on the same or fewer rows.
+Unless ``.phase`` names one phase, it holds the metadata records too and serves reads with and without them.
+A view of a part of the rows, after ``.head`` or a skip, is refused with an error.
+A Dask save waits for another save of the same view, but on a file system with no file locks it cannot, so save a view from one process at a time there.
 ``.materialize`` returns a ``coro::CoroTask<ExportStats>``.
 ``co_await`` it, or call ``.get()`` outside a coroutine.
 
@@ -352,7 +356,8 @@ coordinator publishing the result:
 1. The coordinator (a ``View`` over the **full** file set, with the query's
    filters/plan applied) calls ``materialize_dir()`` to create and return the
    shared view root (empty if the view has no views anchor; see
-   ``.views_root()``).
+   ``.views_root()``). A ``select`` is refused with an error, because a view
+   holds whole records.
 2. Each rank exports its own slice of files' filtered events into a rank
    subdir of that view's parts dir, e.g. via ``sink_trace`` with
    ``build_index`` set, at
@@ -361,16 +366,24 @@ coordinator publishing the result:
 3. Once every rank has finished, the coordinator calls
    ``register_materialized(dir)`` to write the manifest describing the full
    base file set. A later matching read gathers the parts across all subdirs.
+   When a trace changed since step 1 this is an error, and the view serves no
+   read.
+
+The ranks and the coordinator need the same filters and phase.
+With ``.saved_records()`` on each of them the view holds what ``materialize()`` saves, so it also serves reads that ask for metadata records; without it such a read scans the trace.
+Either way it is the folder that ``materialize()`` fills, and ``materialize()`` keeps a view that is saved there.
 
 .. code-block:: cpp
 
    // Coordinator: full file set, same query plan every rank will export.
-   View coordinator = View::from_files(all_files).filter(q);
+   View coordinator =
+       View::from_files(all_files).filter(q).saved_records();
    std::string mv_dir = coordinator.materialize_dir();   // shared directory
 
    // Each rank (files_for_rank is that rank's slice of all_files):
    View::from_files(files_for_rank)
        .filter(q)
+       .saved_records()
        .sink_trace(TraceWriteOptions{
            .output_path = mv_dir + "/parts/shard-" + std::to_string(rank) +
                           "/part.pfw.gz",

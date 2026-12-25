@@ -3,13 +3,20 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
+import hashlib
 import os
+import sys
+import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from importlib.util import find_spec
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Generator,
     Iterator,
     List,
     Literal,
@@ -50,6 +57,8 @@ class _Future(Protocol[_T_co]):
 
 
 _Futures = List[_Future[_T]]
+
+_PART_NAME = "part.pfw.gz"  # the part of one shard in a saved view
 
 
 class QueryPage(NamedTuple):
@@ -184,22 +193,30 @@ def _dv_write_task(
     return {"path": output_path}
 
 
+_CHANGED = "the view was not saved: a trace came or went while it was read"
+
+
 def _dv_materialize_shard_task(
     files: list[str],
     index_dir: str,
     plan: _Plan,
     subdir: str,
     checkpoint_size: int,
-) -> str:
+    traces: list[str] | None,
+) -> None:
     """Worker: materialize this shard's filtered events into a rank subdir of
-    the view's parts dir, indexed in the view root that holds them all."""
+    the view's parts dir as one part, indexed in the view root that holds them
+    all. ``traces`` are those that a folder or a glob of the shard gave when the
+    save began."""
+    viewer = _make_viewer(files, index_dir, plan).saved_records()
+    if traces is not None and viewer._trace_files() != traces:
+        raise RuntimeError(_CHANGED)
     os.makedirs(subdir, exist_ok=True)
-    _make_viewer(files, index_dir, plan).sink_trace(
-        os.path.join(subdir, "part.pfw.gz"),
+    viewer.sink_trace(
+        os.path.join(subdir, _PART_NAME),
         options=TraceWriteOptions(build_index=True, member_size=checkpoint_size),
         mode="overwrite",
     )
-    return subdir
 
 
 def _dv_collect_index_records_task(
@@ -244,6 +261,80 @@ def _slice_rows(df: DataFrame, plan: _Plan) -> DataFrame:
     if plan.limit is not None:
         df = df.head(plan.limit)
     return df
+
+
+def _parts(folder: str, levels: int) -> Generator[os.DirEntry[str], None, None]:
+    """The trace files in the folder and in the folders ``levels`` - 1 below it."""
+    with suppress(OSError), os.scandir(folder) as entries:
+        for entry in entries:
+            with suppress(OSError):
+                if entry.is_file():
+                    if entry.name.endswith((".pfw", ".pfw.gz")):
+                        yield entry
+                elif levels > 1 and entry.is_dir():
+                    yield from _parts(entry.path, levels - 1)
+
+
+def _shard_folder(parts: str, n: int, files: list[str]) -> str:
+    """Named by its traces too, so no save writes other rows over a part."""
+    traces = hashlib.sha256("\0".join(files).encode()).hexdigest()
+    return os.path.join(parts, f"shard-{n}-{traces[:16]}")
+
+
+def _is_saved(reader: TraceViewer) -> bool:
+    """Whether a save of the view finished, and a read of ``reader`` takes it."""
+    return reader._saved_view() == "match"
+
+
+@contextmanager
+def _view_lock(mv_dir: str) -> Generator[bool, None, None]:
+    """Hold the lock a native save of the view takes; False when another process
+    has it, or when the folder was removed to make room for other views."""
+    path = os.path.join(mv_dir, ".lock")
+    try:
+        try:
+            f = open(path, "a")
+        except PermissionError:
+            if not os.path.exists(path) and os.path.exists(mv_dir):
+                raise  # the folder of another user, which no wait changes
+            f = open(path)  # the file of another user, which a lock only reads
+    except FileNotFoundError:
+        yield False
+        return
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            is_there = os.path.samestat(os.fstat(f.fileno()), os.stat(path))
+        except (BlockingIOError, FileNotFoundError):
+            is_there = False
+        except OSError as error:
+            if error.errno == errno.EBADF:  # NFS, for a file that is open to read
+                raise PermissionError(
+                    errno.EACCES, "the lock of the saved view needs write access", path
+                ) from error
+            if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+            is_there = True  # a file system with no locks
+        yield is_there
+
+
+@contextmanager
+def _saving_view(
+    coord: TraceViewer, reader: TraceViewer
+) -> Generator[tuple[str, bool], None, None]:
+    """Hold the lock of the folder that a save of ``coord`` fills, after the
+    save of another process ended, and say whether that save is complete. The
+    folder is that of the traces as they are now."""
+    while True:
+        mv_dir = coord.materialize_dir()
+        if not mv_dir:
+            raise RuntimeError("no materialized-view anchor; set views_root(...)")
+        with _view_lock(mv_dir) as held:
+            is_saved = held and _is_saved(reader)
+            if held and coord.materialize_dir() == mv_dir:
+                yield mv_dir, is_saved
+                return
+        time.sleep(0.05)
 
 
 class DaskTraceViewer:
@@ -610,30 +701,98 @@ class DaskTraceViewer:
         into its own subdir of the shared MV directory (a self-contained part +
         index), then the coordinator writes one manifest over the full base set.
         A later matching read reuses it. Needs a views anchor - a shared index
-        location or views_root(). checkpoint_size accepts a unit string
-        (e.g. "4MB"); part_size must stay 0."""
+        location or views_root(). A view that is saved already stays as it is,
+        with its checkpoint size. A save of the same view in another process is
+        waited for; on a file system with no file locks, save a view from one
+        process at a time. checkpoint_size accepts a unit string (e.g. "4MB");
+        part_size must stay 0."""
         checkpoint_size = coerce_bytes(checkpoint_size, "checkpoint_size")
+        if not 0 <= checkpoint_size <= sys.maxsize:
+            raise ValueError(f"checkpoint_size must be from 0 to {sys.maxsize}")
         if coerce_bytes(part_size, "part_size"):
             raise ValueError("part_size is not supported: each shard writes one part")
+        from dask.distributed import wait
+
         client = self._resolve_client()
-        coord = _make_viewer(self._files, self._index_dir, self._plan)
-        mv_dir = coord.materialize_dir()
-        if not mv_dir:
-            raise RuntimeError("no materialized-view anchor; set views_root(...)")
-        futures = [
-            client.submit(
-                _dv_materialize_shard_task,
-                s,
-                self._index_dir,
-                self._plan,
-                os.path.join(mv_dir, "parts", f"shard-{n}"),
-                checkpoint_size,
-                pure=False,
-            )
-            for n, s in enumerate(self._shards())
-        ]
-        client.gather(futures)
-        coord.register_materialized(mv_dir)
+        # The view holds whole records.
+        plan = replace(self._plan, select=())
+        reader = _make_viewer(self._files, self._index_dir, plan)
+        coord = reader.saved_records()
+        # Before the lock file is opened, which another user can own.
+        saved = coord.materialize_dir()
+        # The second name shows that the traces are still those of the view.
+        if saved and _is_saved(reader) and coord.materialize_dir() == saved:
+            return self
+        with _saving_view(coord, reader) as (mv_dir, is_saved):
+            if is_saved:
+                return self
+            manifest = os.path.join(mv_dir, "manifest")
+            if reader._saved_view() == "none":
+                # Now, so it never speaks for the parts of a save that dies.
+                with suppress(FileNotFoundError):
+                    os.remove(manifest)
+            parts = os.path.join(mv_dir, "parts")
+            shards = {_shard_folder(parts, n, s): s for n, s in enumerate(self._shards())}
+            own = {os.path.join(folder, _PART_NAME) for folder in shards}
+            # The files behind a link are not of this view, so the link goes.
+            for path in (parts, *shards, *own):
+                if os.path.islink(path):
+                    os.remove(path)
+
+            def traces_of(files: list[str]) -> list[str]:
+                return _make_viewer(files, self._index_dir, plan)._trace_files()
+
+            # The folders and globs are read here and by the workers, and all
+            # must find what the manifest names.
+            given = reader._trace_files()
+            known = set(given)
+            open_shards = {f: s for f, s in shards.items() if not known.issuperset(s)}
+            if list(open_shards.values()) == [self._files]:
+                traces = dict.fromkeys(open_shards, given)
+            else:
+                traces = {folder: traces_of(s) for folder, s in open_shards.items()}
+                if traces and traces_of(self._files) != given:
+                    raise RuntimeError(_CHANGED)
+            futures = [
+                client.submit(
+                    _dv_materialize_shard_task,
+                    s,
+                    self._index_dir,
+                    plan,
+                    folder,
+                    checkpoint_size,
+                    traces.get(folder),
+                    pure=False,
+                )
+                for folder, s in shards.items()
+            ]
+            with client.as_current():
+                wait(futures)  # after a failed shard too, none may write unlocked
+            client.gather(futures)
+            with suppress(FileNotFoundError):
+                os.remove(manifest)
+            # A part that stays would add its rows to this save. The rest of its
+            # folder stays, since plugins keep their stores there.
+            for part in list(_parts(parts, 2)):
+                if part.path in own:
+                    continue
+                folder = os.path.dirname(part.path)
+                with suppress(FileNotFoundError):
+                    os.remove(folder if os.path.islink(folder) else part.path)
+
+            # A file system with no locks lets another save add or remove parts.
+            def is_mixed() -> bool:
+                return {part.path for part in _parts(parts, 2)} != own
+
+            mixed = is_mixed()
+            if not mixed:
+                coord.register_materialized(mv_dir)
+                # With no manifest the view went to make room in the cache.
+                mixed = os.path.exists(manifest) and is_mixed()
+            if mixed:
+                with suppress(FileNotFoundError):
+                    os.remove(manifest)
+                raise RuntimeError(f"another save changed the view at {mv_dir}")
         return self
 
 

@@ -215,6 +215,16 @@ bool reads_metadata(const ViewPlan& plan) {
 
 }  // namespace
 
+void widen_to_saved(ViewPlan& plan) {
+    plan.select.clear();
+    // A bucketed read leaves out the records with no time by itself.
+    if (!plan.time_range) plan.timed = false;
+    const dstd::String& data = plan_record_schema(plan).data;
+    if (plan.phase == Phase::Any &&
+        (data.empty() || data == dftracer::utils::trace::index::NO_METADATA))
+        plan.all_records = true;
+}
+
 bool metadata_rows(const ViewPlan& plan) {
     return plan.phase == Phase::Metadata ||
            (!plan_by_path(plan) && reads_metadata(plan));
