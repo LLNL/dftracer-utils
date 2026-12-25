@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -4076,6 +4077,730 @@ TEST_CASE("a cap drop refuses a parked head past it and grants the next") {
         CHECK(taken);
     }
     fill.release();
+}
+
+// A way that backed bytes go back to the system: hold() leaves them backed,
+// and give() gives them back.
+struct GiveBackWay {
+    const char* name;
+    void (*hold)();
+    void (*give)();
+};
+
+// Large runs, a huge block and a run of pages, of sizes no other case uses.
+constexpr std::size_t GIVEN_RUN = 14 * MIB + 5;
+constexpr std::size_t GIVEN_HUGE = LARGE_MAX + 3 * MIB;
+constexpr std::size_t GIVEN_PAGES = 15 * HEAP_PAGE_SIZE;
+void* g_given = nullptr;
+
+void hold_block(std::size_t bytes) { g_given = allocate(bytes, 16); }
+void hold_idle_run() {
+    hold_block(GIVEN_RUN);
+    deallocate(g_given);
+}
+
+const GiveBackWay GIVE_BY_DECAY = {
+    "decay",
+    [] {
+        hold_idle_run();
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(decay_ms() + 100));
+    },
+    [] { page_trim(Mode::Decayed); }};
+const GiveBackWay GIVE_BY_TRIM = {"trim", hold_idle_run,
+                                  [] { page_trim(Mode::All); }};
+const GiveBackWay GIVERS[] = {
+    GIVE_BY_DECAY,
+    GIVE_BY_TRIM,
+    {"lower idle cap", hold_idle_run, [] { page_set_idle_cap(0); }},
+    {"another request", hold_idle_run,
+     [] { deallocate(try_allocate(GIVEN_RUN / 2, 16)); }},
+    {"free past the idle cap",
+     [] {
+         hold_block(GIVEN_RUN);
+         page_set_idle_cap(0);
+     },
+     [] { deallocate(g_given); }},
+    {"free of a huge block", [] { hold_block(GIVEN_HUGE); },
+     [] { deallocate(g_given); }},
+    {"trim of its own pages",
+     [] {
+         hold_block(GIVEN_PAGES);
+         deallocate(g_given);
+     },
+     [] { page_trim_thread(); }},
+    {"trim of an exited thread's heap",
+     [] {
+         // This thread's own heap first, or its free adopts the other one.
+         deallocate(allocate(64, 16));
+         std::thread([] { hold_block(GIVEN_PAGES); }).join();
+         deallocate(g_given);
+         page_trim_thread();
+     },
+     [] { page_trim(Mode::All); }},
+};
+
+// A thread stopped while it gives bytes back, at a cap those bytes fill up to
+// @p slack. Runs in a forked child: a refused infallible request ends it.
+struct GivingAtFullCap {
+    std::size_t cap = 0;
+    dstd::Optional<CapSettings> settings;
+    Actor giver;
+
+    explicit GivingAtFullCap(const GiveBackWay& g,
+                             CapProbe at = CapProbe::GiveBack,
+                             std::size_t slack = 0) {
+        ::alarm(60);
+        trim(Mode::All);
+        giver.start(at, 1, [this, &g, slack] {
+            Actor* self = t_actor;
+            t_actor = nullptr;
+            g.hold();
+            cap = backed_total() + slack;
+            settings.emplace(cap);
+            t_actor = self;
+            g.give();
+        });
+        if (!giver.is(Actor::PAUSED)) ::_exit(2);
+        if (backed_total() + slack != cap) ::_exit(8);
+    }
+};
+
+const GiveBackWay* g_giver = nullptr;
+std::atomic<bool> g_leave{false};
+
+// The child's exit code: 0 when the asker stopped at @p stop, beside the giver
+// stopped at @p at, and got its block once the giver was done.
+void ask_beside_giver(CapProbe at, CapProbe stop) {
+    std::atomic<bool> done{false};
+    std::vector<std::thread> holders = hold_free_heaps(done);
+    set_cap_probe(actor_probe);
+    GivingAtFullCap full(*g_giver, at);
+    void* got = nullptr;
+    Actor asker;
+    // A cold thread's first heap page.
+    asker.start(stop, 1, [&] { got = allocate(64, 16); });
+    if (!asker.is(Actor::PAUSED)) ::_exit(3);
+    full.giver.resume();
+    asker.finish();
+    g_leave.store(true);
+    full.giver.finish();
+    if (got == nullptr) ::_exit(4);
+    if (backed_total() > full.cap) ::_exit(5);
+    if (backed_total() != page_reserved()) ::_exit(6);
+    ::_exit(0);
+}
+
+int exit_code(int status) {
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+bool aborted(int status) {
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+}
+
+TEST_CASE("a cold thread at a full cap waits for bytes on their way out") {
+    for (const GiveBackWay& g : GIVERS) {
+        CAPTURE(doctest::String(g.name));
+        g_giver = &g;
+        const int status = memory_test::run_in_child(
+            [] { ask_beside_giver(CapProbe::GiveBack, CapProbe::RoomWait); });
+        CHECK(exit_code(status) == 0);
+    }
+}
+
+TEST_CASE("a request finds the young entries a decay pass moves to old") {
+    // The free ages its class. The run is not old enough to purge, so the pass
+    // itself gives no byte back.
+    static const GiveBackWay age = {"free", [] { hold_block(GIVEN_RUN); },
+                                    [] {
+                                        deallocate(g_given);
+                                        // Keeps its heap, or the request would
+                                        // take it and look again.
+                                        t_actor->state.store(Actor::BLOCKED);
+                                        static_cast<void>(wait_for(g_leave));
+                                    }};
+    g_giver = &age;
+    const int status = memory_test::run_in_child(
+        [] { ask_beside_giver(CapProbe::AgeMove, CapProbe::RoomWait); });
+    CHECK(exit_code(status) == 0);
+}
+
+// The pages of room for the asker once the trim is done; less than 0 is past
+// the cap.
+int g_heap_room = 0;
+
+TEST_CASE("a cold thread takes the free heap that a trim held") {
+    const auto take_held_heap = [] {
+        std::atomic<bool> done{false};
+        std::vector<std::thread> holders = hold_free_heaps(done);
+        set_cap_probe(actor_probe);
+        // Each heap that comes free keeps a page with free small blocks.
+        static const GiveBackWay heap = {
+            "heap",
+            [] {
+                static_cast<void>(allocate(64, 16));
+                std::thread([] {
+                    static_cast<void>(allocate(64, 16));
+                    hold_block(GIVEN_PAGES);
+                }).join();
+                deallocate(g_given);
+                // Its own pages go first, so the trim stops at that heap.
+                page_trim_thread();
+            },
+            [] { page_trim(Mode::All); }};
+        GivingAtFullCap full(heap);
+        Config c;
+        c.hard_cap = full.cap - GIVEN_PAGES +
+                     static_cast<std::size_t>(g_heap_room) * HEAP_PAGE_SIZE;
+        configure(c);
+        const std::size_t heaps = page_heap_count();
+        void* got = nullptr;
+        Actor asker;
+        asker.start(CapProbe::RoomWait, 1, [&] { got = allocate(64, 16); });
+        if (!asker.is(Actor::PAUSED)) ::_exit(3);
+        full.giver.finish();
+        asker.finish();
+        if (backed_total() != page_reserved()) ::_exit(6);
+        ::_exit(got != nullptr && page_heap_count() == heaps ? 0 : 4);
+    };
+    // No room for a new heap page, and room for that page but not for a block
+    // beside it.
+    for (int room : {-1, 1}) {
+        CAPTURE(room);
+        g_heap_room = room;
+        CHECK(exit_code(memory_test::run_in_child(take_held_heap)) == 0);
+    }
+}
+
+// The bytes free beside the run that the asker waits for.
+std::size_t g_run_slack = 0;
+
+TEST_CASE("a request takes the cached run that a purge held") {
+    const auto take_held_run = [] {
+        std::atomic<bool> done{false};
+        std::vector<std::thread> holders = hold_free_heaps(done);
+        set_cap_probe(actor_probe);
+        // One page more, for the asker's heap.
+        GivingAtFullCap full(GIVE_BY_TRIM, CapProbe::GiveBack,
+                             HEAP_PAGE_SIZE + g_run_slack);
+        void* got = nullptr;
+        Actor asker;
+        asker.start(CapProbe::RoomWait, 1,
+                    [&] { got = allocate(GIVEN_RUN, 16); });
+        if (!asker.is(Actor::PAUSED)) ::_exit(3);
+        full.giver.finish();
+        asker.finish();
+        if (got != g_given) ::_exit(4);
+        if (backed_total() != full.cap - g_run_slack) ::_exit(5);
+        ::_exit(backed_total() == page_reserved() ? 0 : 6);
+    };
+    // Room for the run alone, and for a new map of it with its header.
+    for (std::size_t slack : {std::size_t{0}, HEAP_PAGE_SIZE}) {
+        CAPTURE(slack);
+        g_run_slack = slack;
+        CHECK(exit_code(memory_test::run_in_child(take_held_run)) == 0);
+    }
+}
+
+// Leaves one purged run of GIVEN_RUN bytes in the cache. Returns the bytes that
+// are backed while that run is in use.
+std::size_t hold_purged_run() {
+    ::alarm(60);
+    // An exited thread's heap, for the actor.
+    std::thread([] { deallocate(allocate(64, 16)); }).join();
+    trim(Mode::All);
+    hold_block(GIVEN_RUN);
+    const std::size_t in_use = backed_total();
+    deallocate(g_given);
+    page_trim(Mode::All);
+    set_cap_probe(actor_probe);
+    return in_use;
+}
+
+TEST_CASE("a refused request never hides the cached run from another") {
+    const int status = memory_test::run_in_child([] {
+        // Room for the run and not for a new map of it. The fallible cap is
+        // below that.
+        Config c;
+        c.hard_cap = hold_purged_run();
+        set_fallible_reserve_max(HEAP_PAGE_SIZE);
+        configure(c);
+        bool refused = false;
+        Actor fallible;
+        fallible.start(CapProbe::RoomScan, 1, [&] {
+            refused = try_allocate(GIVEN_RUN, 16) == nullptr;
+        });
+        if (!fallible.is(Actor::PAUSED)) ::_exit(3);
+        void* got = allocate(GIVEN_RUN, 16);
+        fallible.finish();
+        if (got != g_given) ::_exit(4);
+        if (!refused) ::_exit(5);
+        ::_exit(backed_total() == page_reserved() ? 0 : 6);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+TEST_CASE("a charge for a cached run that another took is given back") {
+    const int status = memory_test::run_in_child([] {
+        const std::size_t in_use = hold_purged_run();
+        // Room for the run and a new map of it.
+        CapSettings settings(2 * in_use);
+        void* second = nullptr;
+        Actor late;
+        late.start(CapProbe::BackChecked, 1,
+                   [&] { second = allocate(GIVEN_RUN, 16); });
+        if (!late.is(Actor::PAUSED)) ::_exit(3);
+        if (allocate(GIVEN_RUN, 16) != g_given) ::_exit(4);
+        late.finish();
+        if (second == nullptr || second == g_given) ::_exit(5);
+        ::_exit(backed_total() == page_reserved() ? 0 : 6);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+// Runs each step on a thread of its own while the asker is at the probe point.
+thread_local int t_race_step = -1;
+void lost_run_probe(CapProbe point) noexcept {
+    if (t_race_step == 0 && point == CapProbe::RoomScan) {
+        t_race_step = 1;
+        std::thread([] {
+            deallocate(g_given);
+            page_trim(Mode::All);
+        }).join();
+    } else if (t_race_step == 1 && point == CapProbe::BackChecked) {
+        t_race_step = 2;
+        std::thread([] {
+            if (allocate(GIVEN_RUN, 16) != g_given) ::_exit(3);
+        }).join();
+    }
+}
+
+TEST_CASE("a refused request that loses the cached run names the cap") {
+    const int status = memory_test::run_in_child([] {
+        // Room for the run and not for a new map of it. The hard cap has room
+        // for a second charge of the run.
+        constexpr std::size_t RESERVE = 2 * GIVEN_RUN;
+        static_cast<void>(allocate(8 * RESERVE, 16));
+        const std::size_t in_use = hold_purged_run();
+        if (allocate(GIVEN_RUN, 16) != g_given) ::_exit(4);
+        // Heaps for the asker and the thread of a step.
+        std::thread([] {
+            deallocate(allocate(64, 16));
+            std::thread([] { deallocate(allocate(64, 16)); }).join();
+        }).join();
+        page_trim(Mode::All);
+        set_fallible_reserve_max(RESERVE);
+        Config c;
+        c.hard_cap = std::max(in_use, backed_total()) + RESERVE;
+        configure(c);
+        set_cap_probe(lost_run_probe);
+        std::thread([] {
+            t_race_step = 0;
+            if (try_allocate(GIVEN_RUN, 16) != nullptr) ::_exit(5);
+            if (t_race_step != 2) ::_exit(6);
+            if (last_refused() != Refused::Cap) ::_exit(7);
+        }).join();
+        ::_exit(backed_total() == page_reserved() ? 0 : 8);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+TEST_CASE("cached span that a purge held" * doctest::skip()) {
+    fresh_process::announce();
+    set_cap_probe(actor_probe);
+    static const GiveBackWay span = {
+        "span",
+        [] {
+            // One span full, so one page more starts a second span.
+            for (int i = 0; i < 3; ++i) static_cast<void>(allocate(MIB, 16));
+            void* rest = allocate(GIVEN_PAGES, 16);
+            hold_block(HEAP_PAGE_SIZE);
+            deallocate(rest);
+            deallocate(g_given);
+            page_trim_thread();
+        },
+        [] { page_trim(Mode::All); }};
+    // One page more, for the asker's heap.
+    GivingAtFullCap full(span, CapProbe::GiveBack, HEAP_PAGE_SIZE);
+    const std::size_t held = backed_total();
+    void* got = nullptr;
+    Actor asker;
+    asker.start(CapProbe::RoomWait, 1, [&] { got = allocate(64, 16); });
+    if (!asker.is(Actor::PAUSED)) ::_exit(3);
+    full.giver.finish();
+    // The purge gives back one page: a second header and no block.
+    if (backed_total() != held) ::_exit(7);
+    asker.finish();
+    if (got == nullptr) ::_exit(4);
+    if (backed_total() != full.cap) ::_exit(5);
+    ::_exit(backed_total() == page_reserved() ? 0 : 6);
+}
+
+TEST_CASE("a request takes the cached span that a purge held") {
+    // In a new process no other empty span is cached.
+    CHECK(fresh_process::run("cached span that a purge held", 60000).ok());
+}
+
+TEST_CASE("a purged run that another thread takes at once is counted once") {
+    const int status = memory_test::run_in_child([] {
+        ::alarm(60);
+        trim(Mode::All);
+        hold_idle_run();
+        const std::size_t backed = backed_total();
+        const std::size_t purged = page_budget_purged();
+        // Any map passes this budget and purges the idle run.
+        Config c = no_cap();
+        c.budget = backed;
+        configure(c);
+        set_cap_probe(actor_probe);
+        Actor purger;
+        purger.start(CapProbe::Relisted, 1,
+                     [] { static_cast<void>(allocate(GIVEN_HUGE, 16)); });
+        if (!purger.is(Actor::PAUSED)) ::_exit(3);
+        const std::size_t freed = backed - backed_total();
+        if (freed < GIVEN_RUN) ::_exit(4);
+        // Backs the run again before the purger goes on.
+        if (allocate(GIVEN_RUN, 16) != g_given) ::_exit(5);
+        purger.finish();
+        ::_exit(page_budget_purged() - purged == freed ? 0 : 6);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+TEST_CASE("a run freed by a thread with no heap stays mapped") {
+    const int status = memory_test::run_in_child([] {
+        ::alarm(60);
+        std::atomic<bool> done{false};
+        std::vector<std::thread> holders = hold_free_heaps(done);
+        // This thread's own heap page comes before the count.
+        deallocate(allocate(64, 16));
+        trim(Mode::All);
+        const std::size_t before = backed_total();
+        hold_block(GIVEN_RUN);
+        // No fallible room, so the free gets no heap page.
+        FallibleFull settings;
+        const std::size_t heaps = page_heap_count();
+        std::thread([] { deallocate(g_given); }).join();
+        if (page_heap_count() != heaps) ::_exit(3);
+        // Its header page stays, for a thread that still looks at the run.
+        if (backed_total() != before + HEAP_PAGE_SIZE) ::_exit(4);
+        ::_exit(backed_total() == page_reserved() ? 0 : 6);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+// How a give-back lies to the attempt of a request that it can not serve.
+enum class Give { Inside, FromBefore, Past };
+
+std::atomic<CapProbe> g_give_end{CapProbe::RoomMissed};
+Actor* g_ending = nullptr;
+
+void give_run() {
+    deallocate(g_given);
+    page_trim(Mode::All);
+}
+
+// Ends the give-back at g_give_end, and starts it there when it did not run.
+void end_give_back(CapProbe point) noexcept {
+    if (t_actor == nullptr && point == g_give_end && g_ending != nullptr) {
+        Actor* giver = std::exchange(g_ending, nullptr);
+        if (!giver->thread.joinable())
+            giver->start(CapProbe::GiveBack, 0, give_run);
+        giver->finish();
+    }
+    actor_probe(point);
+}
+
+// No other thread owns a heap, so only the count of give-backs tells the
+// request to try again.
+void take_beside(Give give) {
+    trim(Mode::All);
+    hold_block(GIVEN_RUN);
+    page_trim_thread();
+    const std::size_t cap = backed_total();
+    const std::size_t heaps = page_heap_count();
+    CapSettings settings(cap);
+    set_cap_probe(end_give_back);
+    g_give_end = give == Give::Past ? CapProbe::RoomWait : CapProbe::RoomMissed;
+    Actor giver;
+    if (give != Give::Inside) {
+        giver.start(CapProbe::GiveBack, 1, give_run);
+        if (!giver.is(Actor::PAUSED)) ::_exit(3);
+    }
+    g_ending = &giver;
+    void* got = allocate(GIVEN_PAGES, 16);
+    set_cap_probe(nullptr);
+    if (g_ending != nullptr) ::_exit(4);
+    if (page_heap_count() != heaps) ::_exit(5);
+    if (backed_total() > cap || backed_total() != page_reserved()) ::_exit(6);
+    deallocate(got);
+}
+
+TEST_CASE("give-backs beside one attempt" * doctest::skip()) {
+    fresh_process::announce();
+    static Give give;
+    for (const Give each : {Give::Inside, Give::FromBefore, Give::Past}) {
+        give = each;
+        CAPTURE(static_cast<int>(each));
+        const int status = memory_test::run_in_child([] {
+            ::alarm(60);
+            take_beside(give);
+        });
+        CHECK(exit_code(status) == 0);
+    }
+}
+
+TEST_CASE("a give-back that starts or ends inside one attempt is seen") {
+    // In a new process no heap of an ended thread is free.
+    CHECK(fresh_process::run("give-backs beside one attempt", 60000).ok());
+}
+
+// Ends the process at a wait: the request must be refused without one.
+void no_wait_probe(CapProbe point) noexcept {
+    if (point == CapProbe::RoomWait) ::_exit(7);
+    actor_probe(point);
+}
+
+TEST_CASE("a fallible request never waits for bytes on their way out") {
+    const int status = memory_test::run_in_child([] {
+        set_cap_probe(no_wait_probe);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        void* got = &full;
+        std::thread([&] { got = try_allocate(64, 16); }).join();
+        ::_exit(got == nullptr && backed_total() == full.cap ? 0 : 3);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+TEST_CASE("a request past a lowered cap is refused without a wait") {
+    const int status = memory_test::run_in_child([] {
+        // A warm thread: its heap page fits the cap and could wait.
+        deallocate(allocate(64, 16));
+        set_cap_probe(no_wait_probe);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        Config c;
+        c.hard_cap = GIVEN_RUN / 2;
+        configure(c);
+        allocate(GIVEN_RUN, 16);
+        ::_exit(3);
+    });
+    CHECK(aborted(status));
+}
+
+TEST_CASE("a request with no other thread is refused without a wait") {
+    const int status = memory_test::run_in_child([] {
+        trim(Mode::All);
+        // The purged run of the asked class has no room, and each look at it
+        // counts as bytes on their way out.
+        void* kept = allocate(GIVEN_RUN + 4 * MIB, 16);
+        hold_idle_run();
+        page_trim(Mode::All);
+        set_cap_probe(no_wait_probe);
+        CapSettings settings(backed_total());
+        allocate(GIVEN_RUN, 16);
+        ::_exit(kept != nullptr ? 3 : 4);
+    });
+    CHECK(aborted(status));
+}
+
+std::atomic<bool> g_should_lower{false};
+
+// Lowers the cap once a request has read it and before it is refused, to less
+// than what stays backed, so a new read of it would refuse for ever.
+void lower_after_read(CapProbe point) noexcept {
+    if (point == CapProbe::RoomScan && g_should_lower.exchange(false))
+        set_hard_cap(HEAP_PAGE_SIZE);
+    actor_probe(point);
+}
+
+TEST_CASE("a request that waits keeps the cap it read when it is lowered") {
+    const int status = memory_test::run_in_child([] {
+        set_cap_probe(lower_after_read);
+        // Room for the asker's heap, its first span and its first block.
+        GivingAtFullCap full(GIVE_BY_TRIM, CapProbe::GiveBack,
+                             4 * HEAP_PAGE_SIZE);
+        void* got = nullptr;
+        Actor asker;
+        asker.start(CapProbe::RoomWait, 1, [&] {
+            deallocate(allocate(64, 16));
+            g_should_lower.store(true);
+            got = allocate(GIVEN_PAGES, 16);
+        });
+        if (!asker.is(Actor::PAUSED)) ::_exit(4);
+        if (hard_cap() != HEAP_PAGE_SIZE) ::_exit(6);
+        full.giver.finish();
+        asker.finish();
+        ::_exit(got != nullptr ? 0 : 5);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+std::thread* g_leaver = nullptr;
+std::atomic<bool> g_can_leave{false};
+
+// Lets the other thread end once a request was refused beside it.
+void end_other_thread(CapProbe point) noexcept {
+    if (point != CapProbe::RoomRefused || g_leaver == nullptr) return;
+    std::thread* leaver = std::exchange(g_leaver, nullptr);
+    g_can_leave.store(true, std::memory_order_release);
+    leaver->join();
+}
+
+TEST_CASE("a refused request takes the room of a thread that just ended") {
+    const int status = memory_test::run_in_child([] {
+        ::alarm(60);
+        trim(Mode::All);
+        deallocate(allocate(64, 16));
+        std::atomic<bool> has_idle{false};
+        std::thread leaver([&] {
+            // Idle pages that only this thread may purge.
+            deallocate(allocate(GIVEN_PAGES, 16));
+            has_idle.store(true, std::memory_order_release);
+            static_cast<void>(wait_for(g_can_leave));
+        });
+        static_cast<void>(wait_for(has_idle));
+        page_trim_thread();
+        CapSettings settings(backed_total());
+        g_leaver = &leaver;
+        set_cap_probe(end_other_thread);
+        void* got = allocate(GIVEN_PAGES, 16);
+        if (g_leaver != nullptr) ::_exit(4);
+        ::_exit(got != nullptr ? 0 : 5);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+TEST_CASE("a purge that never ends does not hold a request for ever") {
+    const std::uint64_t start = dstd::steady_now_ns();
+    const int status = memory_test::run_in_child([] {
+        set_cap_probe(actor_probe);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        std::thread([] { allocate(64, 16); }).join();
+        ::_exit(3);
+    });
+    CHECK(aborted(status));
+    CHECK(dstd::steady_now_ns() - start < 15'000'000'000ULL);
+}
+
+std::atomic<int> g_waits{0};
+
+void count_waits(CapProbe point) noexcept {
+    if (point == CapProbe::RoomWait) g_waits.fetch_add(1);
+    actor_probe(point);
+}
+
+TEST_CASE("a large request waits once") {
+    const int status = memory_test::run_in_child([] {
+        ::signal(SIGABRT, [](int) { ::_exit(g_waits.load() == 1 ? 0 : 5); });
+        // The purged run of the asked class has no room either, before the wait
+        // of the map and after it.
+        hold_idle_run();
+        page_trim(Mode::All);
+        static const GiveBackWay other = {"other class",
+                                          [] {
+                                              hold_block(GIVEN_RUN + 4 * MIB);
+                                              deallocate(g_given);
+                                          },
+                                          [] { page_trim(Mode::All); }};
+        set_cap_probe(count_waits);
+        GivingAtFullCap full(other);
+        allocate(GIVEN_RUN, 16);
+        ::_exit(3);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+TEST_CASE("a fork during a purge leaves the child nothing to wait for") {
+    const int status = memory_test::run_in_child([] {
+        set_cap_probe(no_wait_probe);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        const int child = memory_test::run_in_child([] {
+            t_actor = nullptr;
+            allocate(GIVEN_PAGES, 16);
+        });
+        ::_exit(aborted(child) ? 0 : 3);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+std::atomic<int> g_nested{0};
+
+// Allocates inside the first purge of the thread that set t_pause.
+void allocate_in_purge(CapProbe point) noexcept {
+    if (point == CapProbe::RoomWait) ::_exit(7);
+    if (point != CapProbe::GiveBack || !t_pause) return;
+    t_pause = false;
+    g_nested.store(allocate(GIVEN_PAGES, 16) != nullptr ? 1 : 2);
+}
+
+TEST_CASE("an allocation inside a purge never waits for that purge") {
+    // With room in a second run it succeeds, else it is refused at once.
+    const int with_room = memory_test::run_in_child([] {
+        ::alarm(60);
+        trim(Mode::All);
+        hold_block(8 * MIB + 9);
+        void* first = g_given;
+        hold_block(GIVEN_RUN);
+        deallocate(first);
+        deallocate(g_given);
+        CapSettings settings(backed_total());
+        set_cap_probe(allocate_in_purge);
+        t_pause = true;
+        page_trim(Mode::All);
+        ::_exit(g_nested.load() == 1 && backed_total() == page_reserved() ? 0
+                                                                          : 3);
+    });
+    CHECK(exit_code(with_room) == 0);
+    const int without = memory_test::run_in_child([] {
+        ::alarm(60);
+        trim(Mode::All);
+        hold_idle_run();
+        CapSettings settings(backed_total());
+        set_cap_probe(allocate_in_purge);
+        t_pause = true;
+        page_trim(Mode::All);
+        ::_exit(3);
+    });
+    CHECK(aborted(without));
+}
+
+std::atomic<int> g_winners{0};
+std::size_t g_two_cap = 0;
+
+// The loser's abort: one winner, and the cap holds.
+void on_loser_abort(int) {
+    const std::uint64_t end = dstd::steady_now_ns() + 30'000'000'000ULL;
+    while (g_winners.load() == 0 && dstd::steady_now_ns() < end) {
+    }
+    ::_exit(g_winners.load() == 1 && backed_total() <= g_two_cap ? 0 : 5);
+}
+
+TEST_CASE("two requests that wait for room for one: one gets it") {
+    const int status = memory_test::run_in_child([] {
+        ::signal(SIGABRT, on_loser_abort);
+        set_cap_probe(actor_probe);
+        // The slack backs the threads' heap pages, and no second block.
+        GivingAtFullCap full(GIVE_BY_TRIM, CapProbe::GiveBack, MIB);
+        g_two_cap = full.cap;
+        const auto ask = [] {
+            if (allocate(10 * MIB + 1, 16) == nullptr) ::_exit(6);
+            if (g_winners.fetch_add(1) != 0) ::_exit(4);
+            // Stays until the loser ends the process.
+            while (true) ::pause();
+        };
+        Actor a;
+        Actor b;
+        a.start(CapProbe::RoomWait, 1, ask);
+        b.start(CapProbe::RoomWait, 1, ask);
+        if (!a.is(Actor::PAUSED) || !b.is(Actor::PAUSED)) ::_exit(3);
+        full.giver.finish();
+        a.go.store(true);
+        b.go.store(true);
+        a.finish();
+        b.finish();
+    });
+    CHECK(exit_code(status) == 0);
 }
 
 #endif

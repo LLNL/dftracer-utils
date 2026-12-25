@@ -9,7 +9,9 @@
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/memory/vg.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
+#include <time.h>
 
 #include <algorithm>
 #include <array>
@@ -19,6 +21,8 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <type_traits>
+#include <utility>
 
 namespace dftracer::utils::memory::detail {
 
@@ -131,7 +135,7 @@ struct SpanHeader {
     // Pages freed after use and still backed: the idle bytes g_idle_backed
     // counts. A fresh page is never touched, so it is not counted.
     std::uint64_t dirty_mask;
-    std::uint64_t cached_since;
+    std::atomic<std::uint64_t> cached_since;
     // The backed bytes of a cached large run that g_large_idle counts.
     std::size_t idle_counted;
     std::atomic<SpanHeader*> cache_next;
@@ -194,6 +198,35 @@ std::atomic<std::ptrdiff_t> g_cache_reserved{0};
 std::atomic<std::ptrdiff_t> g_heap_reserved{0};
 std::atomic<std::size_t> g_budget_purged{0};
 
+// The threads that hold backed pages no list shows and may give them back, in
+// the low half. The high half rises each time one is done, so a scan that
+// overlaps one sees it even when both its ends are past. A line of its own: the
+// counters around it change on every large block.
+struct alignas(128) GivingState {
+    std::atomic<std::uint64_t> word{0};
+};
+GivingState g_giving;
+constexpr std::uint64_t GIVING_DONE = std::uint64_t{1} << 32;
+thread_local std::uint32_t t_giving = 0;
+// How often this thread was done with one.
+thread_local std::uint64_t t_given = 0;
+
+// Open before the pages leave their list and until they are uncharged and
+// listed again.
+struct GivingBack {
+    GivingBack() noexcept {
+        if (t_giving++ == 0)
+            g_giving.word.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~GivingBack() {
+        if (--t_giving != 0) return;
+        ++t_given;
+        g_giving.word.fetch_add(GIVING_DONE - 1, std::memory_order_acq_rel);
+    }
+    GivingBack(const GivingBack&) = delete;
+    GivingBack& operator=(const GivingBack&) = delete;
+};
+
 // Freed and still backed bytes of every heap and cache. Past g_idle_cap a
 // heap that frees purges its own idle pages at once, so retention follows this
 // bound instead of the free rate times the decay time, which grows with the
@@ -212,9 +245,19 @@ void idle_sub(std::size_t bytes) noexcept {
                             std::memory_order_relaxed);
 }
 
+// The fatal requests that the cap refused and that wait for the idle pages of
+// other heaps. While there is one, a heap that frees purges all its idle pages.
+std::atomic<std::uint32_t> g_room_asks{0};
+// The heaps that a running thread owns.
+std::atomic<std::uint32_t> g_owned_heaps{0};
+
+bool room_asked() noexcept {
+    return g_room_asks.load(std::memory_order_relaxed) != 0;
+}
+
 bool idle_over_cap() noexcept {
-    return g_idle_backed.load(std::memory_order_relaxed) >
-           g_idle_cap.load(std::memory_order_relaxed);
+    return room_asked() || g_idle_backed.load(std::memory_order_relaxed) >
+                               g_idle_cap.load(std::memory_order_relaxed);
 }
 
 // The backed bytes of cached large runs, under their own cap: a freed column
@@ -536,8 +579,9 @@ Node* tagged_pop(std::atomic<std::uint64_t>& head, From from, Pack pack,
         Node* n = from(old);
         if (n == nullptr) return nullptr;
         Node* next = next_of(n);
+        // A release, so who finds the node gone also sees g_giving raised.
         if (head.compare_exchange_weak(old, pack(next, tag_of(old) + 1),
-                                       std::memory_order_acquire,
+                                       std::memory_order_acq_rel,
                                        std::memory_order_acquire)) {
             return n;
         }
@@ -560,6 +604,21 @@ void push_free_heap(Heap* h) noexcept {
 }
 
 bool before_map(std::size_t bytes, BackCharge& charge);
+template <class Attempt>
+std::invoke_result_t<Attempt&> retry_with_idle_room(std::size_t bytes,
+                                                    Attempt attempt);
+
+// Another thread can list what the caller missed while before_map() purges. So
+// charged or refused, the caller looks once more, and what it finds takes the
+// place of the map and its charge. The look counts as a give-back, so waiters
+// see the refund.
+template <class Look>
+auto look_again(BackCharge& charge, Look look) noexcept {
+    const GivingBack giving;
+    auto* found = look();
+    if (found != nullptr) refund_backing(charge);
+    return found;
+}
 
 // A thread's heap page is allocator bookkeeping, one per live thread and
 // reused through g_free_heaps. It meets the cap as the request that needs it
@@ -567,7 +626,9 @@ bool before_map(std::size_t bytes, BackCharge& charge);
 // fallible_cap() leaves under the hard cap.
 Heap* make_heap() {
     BackCharge charge;
-    if (!before_map(HEAP_PAGE_SIZE, charge)) return nullptr;
+    const bool charged = before_map(HEAP_PAGE_SIZE, charge);
+    if (Heap* h = look_again(charge, pop_free_heap)) return h;
+    if (!charged) return nullptr;
     void* raw = map_aligned(HEAP_PAGE_SIZE);
     if (raw == nullptr) {
         refund_backing(charge);
@@ -674,12 +735,15 @@ void purge_heap(Heap& h, std::uint64_t now, std::uint64_t delay,
 
 void thread_exit(void* arg) {
     auto* h = static_cast<Heap*>(arg);
+    const GivingBack giving;
     flush_remote(*h);
     drain_inbox(*h);
     purge_heap(*h, now_ms(), 0, UNLIMITED);
     attrib_set_scope(h->attrib, GENERAL_POOL_ID);
     t_heap = nullptr;
     t_page_attrib = nullptr;
+    // Inside the GivingBack, so who sees the lower count sees that as well.
+    g_owned_heaps.fetch_sub(1, std::memory_order_release);
     push_free_heap(h);
 }
 
@@ -689,6 +753,9 @@ void thread_exit(void* arg) {
 void after_fork_child() noexcept {
     Heap* own = t_heap;
     g_free_heaps.store(0, std::memory_order_relaxed);
+    g_giving.word.store(t_giving != 0 ? 1 : 0, std::memory_order_relaxed);
+    g_room_asks.store(0, std::memory_order_relaxed);
+    g_owned_heaps.store(own != nullptr ? 1 : 0, std::memory_order_relaxed);
     for (Cache& c : g_caches) c.busy.store(false, std::memory_order_relaxed);
     for (Heap* h = g_all_heaps.load(std::memory_order_acquire); h != nullptr;
          h = h->all_next) {
@@ -715,6 +782,7 @@ Heap* attach_heap() {
     if (h == nullptr) h = make_heap();
     if (h == nullptr) return nullptr;
     t_heap = h;
+    g_owned_heaps.fetch_add(1, std::memory_order_relaxed);
     if (active_backend() == Backend::PageHeap) t_page_attrib = &h->attrib;
     if (::pthread_setspecific(g_key, h) != 0) {
         abort_with("dftracer-utils memory: cannot register thread heap\n");
@@ -733,6 +801,7 @@ Heap* local_heap_or_null() {
 // page when there is none.
 [[gnu::noinline]] Heap& attach_heap_or_die(std::size_t request) {
     Heap* h = attach_heap();
+    if (h == nullptr) h = retry_with_idle_room(HEAP_PAGE_SIZE, attach_heap);
     if (h == nullptr) out_of_memory(request);
     return *h;
 }
@@ -752,6 +821,9 @@ std::uint64_t run_bits(std::size_t index, std::size_t n) noexcept {
 std::uint64_t now_ms() noexcept { return dstd::coarse_now_ns() / 1000000ULL; }
 
 bool purge_range(void* p, std::size_t n) noexcept {
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::GiveBack);
+#endif
 #if defined(__APPLE__)
     // MADV_FREE_REUSABLE leaves the pages in the resident size until the
     // kernel is short of memory, so a purge would not lower what the process
@@ -843,8 +915,13 @@ void stack_push(std::atomic<std::uint64_t>& head, SpanHeader* s) noexcept {
                                          std::memory_order_relaxed));
 }
 
+// The head may be popped and used again at any time: only its atomics count.
+SpanHeader* stack_top(const std::atomic<std::uint64_t>& head) noexcept {
+    return span_from(head.load(std::memory_order_acquire));
+}
+
 bool stack_empty(const std::atomic<std::uint64_t>& head) noexcept {
-    return span_from(head.load(std::memory_order_relaxed)) == nullptr;
+    return stack_top(head) == nullptr;
 }
 
 SpanHeader* stack_take_all(std::atomic<std::uint64_t>& head) noexcept {
@@ -865,9 +942,13 @@ void stack_install(std::atomic<std::uint64_t>& head,
     }
 }
 
-SpanHeader* cache_pop(Cache& c) noexcept {
+SpanHeader* cache_pop_warm(Cache& c) noexcept {
     SpanHeader* s = stack_pop(c.young);
-    if (s == nullptr) s = stack_pop(c.old);
+    return s != nullptr ? s : stack_pop(c.old);
+}
+
+SpanHeader* cache_pop(Cache& c) noexcept {
+    SpanHeader* s = cache_pop_warm(c);
     if (s == nullptr) s = stack_pop(c.cold);
     return s;
 }
@@ -875,12 +956,13 @@ SpanHeader* cache_pop(Cache& c) noexcept {
 void cache_put(std::size_t index, SpanHeader* s, std::size_t backed) noexcept {
     g_cache_reserved.fetch_add(static_cast<std::ptrdiff_t>(backed),
                                std::memory_order_relaxed);
-    s->cached_since = now_ms();
+    s->cached_since.store(now_ms(), std::memory_order_relaxed);
     stack_push(g_caches[index].young, s);
     g_cache_live.fetch_or(std::uint64_t{1} << index, std::memory_order_acq_rel);
 }
 
 void cache_put_purged(std::size_t index, SpanHeader* s) noexcept {
+    const GivingBack giving;
     if (!purge_range(page_base(s, 1), s->map_bytes - HEAP_PAGE_SIZE)) {
         // Still backed, so it is counted even past the cap. Decay retries it.
         s->idle_counted = s->map_bytes - HEAP_PAGE_SIZE;
@@ -893,7 +975,7 @@ void cache_put_purged(std::size_t index, SpanHeader* s) noexcept {
     g_cache_reserved.fetch_add(static_cast<std::ptrdiff_t>(HEAP_PAGE_SIZE),
                                std::memory_order_relaxed);
     uncharge_backed(s->map_bytes - HEAP_PAGE_SIZE);
-    s->cached_since = now_ms();
+    s->cached_since.store(now_ms(), std::memory_order_relaxed);
     stack_push(g_caches[index].cold, s);
 }
 
@@ -902,19 +984,46 @@ void cache_take_accounting(std::size_t backed) noexcept {
                                std::memory_order_relaxed);
 }
 
-void purge_entry(SpanHeader* s) noexcept {
+// Returns the bytes it gave back.
+std::size_t purge_entry(SpanHeader* s) noexcept {
+    std::size_t bytes = 0;
     if (s->kind == SpanKind::Standard) {
-        std::size_t n = purge_pages(s, ALL_PAGES_FREE & ~s->purged_mask);
-        cache_take_accounting(n * HEAP_PAGE_SIZE);
-        uncharge_backed(n * HEAP_PAGE_SIZE);
+        bytes =
+            purge_pages(s, ALL_PAGES_FREE & ~s->purged_mask) * HEAP_PAGE_SIZE;
     } else if (s->purged_mask == 0 &&
                purge_range(page_base(s, 1), s->map_bytes - HEAP_PAGE_SIZE)) {
         s->purged_mask = 1;
-        cache_take_accounting(s->map_bytes - HEAP_PAGE_SIZE);
-        uncharge_backed(s->map_bytes - HEAP_PAGE_SIZE);
+        bytes = s->map_bytes - HEAP_PAGE_SIZE;
         large_idle_sub(s->idle_counted);
         s->idle_counted = 0;
     }
+    cache_take_accounting(bytes);
+    uncharge_backed(bytes);
+    return bytes;
+}
+
+struct Purged {
+    std::size_t bytes;
+    bool cold;
+};
+
+// Purges an entry taken off a warm list and lists it again. One the system
+// refused to purge is still backed: it stays warm. Once listed, the entry is
+// any thread's, so the caller reads the result and never the entry.
+Purged purge_taken(std::size_t index, SpanHeader* e) noexcept {
+    const std::size_t bytes = purge_entry(e);
+    const Purged purged{bytes, span_backed(e) == HEAP_PAGE_SIZE};
+    Cache& c = g_caches[index];
+    if (purged.cold) {
+        stack_push(c.cold, e);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::Relisted);
+#endif
+        return purged;
+    }
+    stack_push(c.young, e);
+    g_cache_live.fetch_or(std::uint64_t{1} << index, std::memory_order_acq_rel);
+    return purged;
 }
 
 void shrink_large_idle() noexcept;
@@ -929,21 +1038,28 @@ void decay_cache(std::size_t index, std::uint64_t now, std::uint64_t delay,
     bool flipped = false;
     std::size_t done = 0;
     while (done < budget) {
-        SpanHeader* e = stack_pop(c.old);
-        if (e == nullptr) {
+        // Looks before it takes: an entry too young to purge never leaves its
+        // list, so a pass that purges nothing touches no shared count.
+        SpanHeader* top = stack_top(c.old);
+        if (top == nullptr) {
             if (flipped) break;
             flipped = true;
+            if (stack_empty(c.young)) break;
+            const GivingBack giving;
             SpanHeader* batch = stack_take_all(c.young);
             if (batch == nullptr) break;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+            cap_probe(CapProbe::AgeMove);
+#endif
             stack_install(c.old, batch);
             continue;
         }
-        if (now - e->cached_since < delay) {
-            stack_push(c.old, e);
+        if (now < top->cached_since.load(std::memory_order_relaxed) + delay)
             break;
-        }
-        purge_entry(e);
-        stack_push(c.cold, e);
+        const GivingBack giving;
+        SpanHeader* e = stack_pop(c.old);
+        if (e == nullptr) continue;
+        purge_taken(index, e);
         ++done;
     }
     if (!stack_empty(c.young) || !stack_empty(c.old))
@@ -966,6 +1082,8 @@ void decay_live_caches(std::uint64_t now, std::uint64_t delay,
 // Purges warm cached large runs, oldest list first, until they fit their cap.
 // A class whose cache another thread decays is left to that thread.
 void shrink_large_idle() noexcept {
+    if (!large_idle_over_cap()) return;
+    const GivingBack giving;
     for (std::size_t i = 1; i < CACHE_COUNT && large_idle_over_cap(); ++i) {
         Cache& c = g_caches[i];
         if (c.busy.exchange(true, std::memory_order_acquire)) continue;
@@ -973,13 +1091,7 @@ void shrink_large_idle() noexcept {
             SpanHeader* e = stack_pop(c.old);
             if (e == nullptr) e = stack_pop(c.young);
             if (e == nullptr) break;
-            purge_entry(e);
-            if (e->purged_mask == 0) {
-                // Still backed and counted, so a later pass retries it.
-                stack_push(c.old, e);
-                break;
-            }
-            stack_push(c.cold, e);
+            if (!purge_taken(i, e).cold) break;
         }
         c.busy.store(false, std::memory_order_release);
     }
@@ -997,6 +1109,7 @@ void purge_span_pages(SpanHeader* s, std::uint64_t now,
         if (now - since >= delay) mask |= std::uint64_t{1} << i;
     }
     if (mask != 0) {
+        const GivingBack giving;
         const std::size_t purged = purge_pages(s, mask) * HEAP_PAGE_SIZE;
         charge_reserved(purged, false);
         uncharge_backed(purged);
@@ -1065,7 +1178,7 @@ void relieve_idle(Heap& h) noexcept {
     std::uint64_t now = now_ms();
     if (now < h.relief_next) return;
     h.relief_next = now + RELIEF_INTERVAL_MS;
-    purge_heap(h, now, RELIEF_AGE_MS, UNLIMITED);
+    purge_heap(h, now, room_asked() ? 0 : RELIEF_AGE_MS, UNLIMITED);
     // Cached large runs have their own cap, so only the span cache gives here.
     if (idle_over_cap()) decay_cache(0, now, RELIEF_AGE_MS, UNLIMITED);
 }
@@ -1096,25 +1209,35 @@ void cache_empty_span(Heap& h, SpanHeader* s) noexcept {
 // usable size and class.
 constexpr std::size_t WARM_LARGER_CLASSES = 2;
 
-SpanHeader* adopt_cached_run(std::size_t run) noexcept {
+// The pages of a cold run come out of @p held first.
+SpanHeader* adopt_cached_run(std::size_t run, BackCharge& held) noexcept {
     const std::size_t own = large_class(run);
     const std::size_t last =
         std::min(own + WARM_LARGER_CLASSES, LARGE_CLASS_COUNT - 1);
     SpanHeader* s = nullptr;
     for (std::size_t c = own; s == nullptr && c <= last; ++c) {
-        s = stack_pop(g_caches[1 + c].young);
-        if (s == nullptr) s = stack_pop(g_caches[1 + c].old);
+        s = cache_pop_warm(g_caches[1 + c]);
     }
     if (s == nullptr) {
-        s = stack_pop(g_caches[1 + own].cold);
-        if (s == nullptr) return nullptr;
-        // A cold run backs its pages again, so it passes the cap as a map does.
-        BackCharge charge;
-        if (s->purged_mask != 0 &&
-            !before_map(s->map_bytes - HEAP_PAGE_SIZE, charge)) {
-            stack_push(g_caches[1 + own].cold, s);
+        std::atomic<std::uint64_t>& list = g_caches[1 + own].cold;
+        if (stack_empty(list)) return nullptr;
+        // A run of this list backs @p run bytes again, so it passes the cap as
+        // a map does. The charge comes before the pop: a run popped for a
+        // charge that is then refused is missed by who looks meanwhile.
+        const GivingBack giving;
+        const bool charged_before = held.bytes >= run;
+        const Refused why = last_refused();
+        if (!charged_before && !before_map(run, held)) return nullptr;
+        s = stack_pop(list);
+        if (s == nullptr) {
+            if (!charged_before) {
+                refund_backing(std::exchange(held, {}));
+                // The charge cleared the cause of the refused map before it.
+                note_refused(why);
+            }
             return nullptr;
         }
+        held.bytes -= run;
     }
     if (s->purged_mask != 0) {
         s->purged_mask = 0;
@@ -1141,13 +1264,10 @@ void trim_dormant_heaps(std::uint64_t now) noexcept {
         h->stack_next.store(held, std::memory_order_relaxed);
         held = h;
     }
-    for (Heap* h = held; h != nullptr;
-         h = h->stack_next.load(std::memory_order_relaxed)) {
-        drain_inbox(*h);
-        purge_heap(*h, now, 0, UNLIMITED);
-    }
     while (held != nullptr) {
         Heap* next = held->stack_next.load(std::memory_order_relaxed);
+        drain_inbox(*held);
+        purge_heap(*held, now, 0, UNLIMITED);
         push_free_heap(held);
         held = next;
     }
@@ -1160,12 +1280,10 @@ void trim_all(std::uint64_t now) noexcept {
         purge_heap(*t_heap, now, 0, UNLIMITED);
     }
     trim_dormant_heaps(now);
-    for (Cache& c : g_caches) {
-        for (std::atomic<std::uint64_t>* stack : {&c.young, &c.old}) {
-            while (SpanHeader* e = stack_pop(*stack)) {
-                purge_entry(e);
-                stack_push(c.cold, e);
-            }
+    for (std::size_t i = 0; i < CACHE_COUNT; ++i) {
+        Cache& c = g_caches[i];
+        while (SpanHeader* e = cache_pop_warm(c)) {
+            if (!purge_taken(i, e).cold) break;
         }
     }
 }
@@ -1188,36 +1306,81 @@ void trim_decayed(std::uint64_t now) noexcept {
 }
 
 // Purges cached entries, old before young, until `want` backed bytes are gone.
-// A cache held by a decay pass is skipped.
+// The young pass looks at the old list again, since a decay pass moves entries
+// there.
 std::size_t purge_cached(std::size_t want) noexcept {
     std::size_t freed = 0;
     for (bool young : {false, true}) {
-        for (std::size_t i = 0; i < CACHE_COUNT && freed < want; ++i) {
+        for (std::size_t i = 0; i < CACHE_COUNT; ++i) {
             Cache& c = g_caches[i];
-            if (c.busy.exchange(true, std::memory_order_acquire)) continue;
-            std::atomic<std::uint64_t>& stack = young ? c.young : c.old;
-            while (freed < want) {
-                SpanHeader* e = stack_pop(stack);
+            while (freed < want &&
+                   (!stack_empty(c.old) || (young && !stack_empty(c.young)))) {
+                const GivingBack giving;
+                SpanHeader* e = stack_pop(c.old);
+                if (e == nullptr && young) e = stack_pop(c.young);
                 if (e == nullptr) break;
-                std::size_t backed = span_backed(e);
-                purge_entry(e);
-                freed += backed - span_backed(e);
-                stack_push(c.cold, e);
+                const Purged purged = purge_taken(i, e);
+                freed += purged.bytes;
+                if (!purged.cold) break;
             }
-            c.busy.store(false, std::memory_order_release);
         }
     }
-    // A cap lowered while a class was held here skipped it.
-    if (large_idle_over_cap()) shrink_large_idle();
     return freed;
+}
+
+// The wait of an infallible backing for the pages other threads give back. The
+// process ends when it is refused, so the limit is far above the time one
+// purge takes.
+constexpr std::uint64_t ROOM_WAIT_NS = 500'000'000;
+constexpr int ROOM_WAIT_YIELDS = 4;
+constexpr long ROOM_WAIT_MIN_NS = 50'000;
+constexpr long ROOM_WAIT_MAX_NS = 1'000'000;
+
+struct RoomWait {
+    std::uint64_t end = 0;
+    long sleep_ns = ROOM_WAIT_MIN_NS;
+    int yields = 0;
+
+    // False when the time is up.
+    bool next() noexcept {
+        const std::uint64_t now = dstd::steady_now_ns();
+        if (end == 0) {
+            end = now + ROOM_WAIT_NS;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+            cap_probe(CapProbe::RoomWait);
+#endif
+        } else if (now >= end) {
+            return false;
+        }
+        if (yields++ < ROOM_WAIT_YIELDS) {
+            ::sched_yield();
+            return true;
+        }
+        const timespec pause{0, sleep_ns};
+        ::nanosleep(&pause, nullptr);
+        sleep_ns = std::min(2 * sleep_ns, ROOM_WAIT_MAX_NS);
+        return true;
+    }
+};
+
+// Cached runs no one uses still count as backed: gives them back and charges
+// @p bytes.
+[[gnu::noinline]] bool charge_after_purge(std::size_t bytes, const Limit& limit,
+                                          BackCharge& charge) noexcept {
+    if (bytes > std::min(limit.hard, limit.fallible)) return false;
+    if (const std::size_t past = past_limit(bytes, limit); past != 0)
+        purge_cached(past);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::RoomScan);
+#endif
+    return charge_cap(bytes, limit, charge);
 }
 
 // Backed bytes are page_reserved(): mapped bytes less purged pages. Purges only
 // when the map would pass the budget. On true the bytes are charged; a caller
-// whose backing then fails gives @p charge to refund_backing(). @p limit gets
-// the caps the backing met, its retry after a purge included.
-bool before_map(std::size_t bytes, BackCharge& charge, Limit& limit) {
-    limit = limit_for(t_fallible);
+// whose backing then fails gives @p charge to refund_backing().
+bool before_map(std::size_t bytes, BackCharge& charge) {
+    const Limit limit = limit_for(t_fallible);
     std::size_t budget = map_budget();
     if (budget != 0) {
         std::size_t backed = page_reserved();
@@ -1226,35 +1389,79 @@ bool before_map(std::size_t bytes, BackCharge& charge, Limit& limit) {
             g_budget_purged.fetch_add(freed, std::memory_order_relaxed);
         }
     }
-    if (!charge_cap(bytes, limit, charge)) {
-        // Cached runs no one uses still count as backed: give them back
-        // before a map is refused.
-        const std::size_t past = past_limit(bytes, limit);
-        if (past != 0 && purge_cached(past) == 0) return false;
-        if (!charge_cap(bytes, limit, charge)) return false;
-    }
+    if (!charge_cap(bytes, limit, charge) &&
+        !charge_after_purge(bytes, limit, charge))
+        return false;
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     cap_probe(CapProbe::BackChecked);
 #endif
     return true;
 }
 
-bool before_map(std::size_t bytes, BackCharge& charge) {
-    Limit limit;
-    return before_map(bytes, charge, limit);
+// Repeats a fatal request that the cap refused while other threads can give
+// room back: only its own thread may purge a heap, and does as it frees or
+// parks. Null when none can or the time is up. A thread that gives back pages
+// itself never waits, so no two wait for each other.
+template <class Attempt>
+[[gnu::noinline]] std::invoke_result_t<Attempt&> retry_with_idle_room(
+    std::size_t bytes, Attempt attempt) {
+    std::invoke_result_t<Attempt&> got = nullptr;
+    if (last_refused() != Refused::Cap || bytes > last_refused_cap() ||
+        t_giving != 0)
+        return got;
+    const CapSnapshot snapshot(last_refused_cap());
+    g_room_asks.fetch_add(1, std::memory_order_relaxed);
+    {
+        // The caches stay: an attempt purges what it needs of them.
+        const GivingBack giving;
+        trim_own_heap(now_ms());
+        trim_dormant_heaps(now_ms());
+    }
+    RoomWait wait;
+    while (true) {
+        const std::uint64_t given = t_given;
+        // Read first: a thread that ends after this can still give room.
+        const std::uint32_t owned =
+            g_owned_heaps.load(std::memory_order_acquire);
+        const std::uint64_t before =
+            g_giving.word.load(std::memory_order_acquire);
+        got = attempt();
+        if (got != nullptr || last_refused() != Refused::Cap) break;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::RoomMissed);
+#endif
+        const std::uint64_t after =
+            g_giving.word.load(std::memory_order_acquire);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::RoomRefused);
+#endif
+        const std::uint32_t own = t_heap != nullptr ? 1 : 0;
+        const std::uint64_t by_own = (t_given - given) * GIVING_DONE;
+        if (after - before == by_own && after % GIVING_DONE == 0 &&
+            owned <= own)
+            break;
+        if (!wait.next()) break;
+        trim_own_heap(now_ms());
+    }
+    g_room_asks.fetch_sub(1, std::memory_order_relaxed);
+    return got;
 }
 
 // A fresh span counts only its header page: the other pages are untouched,
 // so they start purged and take_run backs them when it hands them out.
 SpanHeader* new_span(Heap& h, bool may_map) {
-    SpanHeader* s = cache_pop(g_caches[0]);
+    const auto cached = [] { return cache_pop(g_caches[0]); };
+    SpanHeader* s = cached();
+    BackCharge charge;
+    if (s == nullptr) {
+        if (!may_map) return nullptr;
+        const bool charged = before_map(HEAP_PAGE_SIZE, charge);
+        s = look_again(charge, cached);
+        if (s == nullptr && !charged) return nullptr;
+    }
     if (s != nullptr) {
         adopt_cached_span(h, s);
     } else {
-        BackCharge charge;
-        Limit limit;
-        if (!may_map || !before_map(HEAP_PAGE_SIZE, charge, limit))
-            return nullptr;
         void* base = map_aligned(HEAP_SPAN_SIZE);
         if (base == nullptr) {
             refund_backing(charge);
@@ -1394,6 +1601,13 @@ template <bool Fatal>
     PageDesc* d = h.avail[cls];
     if (d == nullptr) d = new_small_page(h, cls);
     if constexpr (Fatal) {
+        if (d == nullptr) {
+            d = retry_with_idle_room(HEAP_PAGE_SIZE, [&] {
+                slow_path(h);
+                PageDesc* page = h.avail[cls];
+                return page != nullptr ? page : new_small_page(h, cls);
+            });
+        }
         if (d == nullptr) out_of_memory(size);
     }
     return d;
@@ -1504,13 +1718,18 @@ void free_medium_run(Heap& h, SpanHeader* s, std::size_t index) noexcept {
     std::size_t run = kind == SpanKind::Large ? large_run(size)
                                               : round_up(size, HEAP_PAGE_SIZE);
     std::size_t bytes = offset + run;
-    SpanHeader* s = nullptr;
-    if (kind == SpanKind::Large && offset == HEAP_PAGE_SIZE) {
-        s = adopt_cached_run(run);
+    BackCharge charge;
+    const auto cached = [&]() -> SpanHeader* {
+        if (kind != SpanKind::Large || offset != HEAP_PAGE_SIZE) return nullptr;
+        return adopt_cached_run(run, charge);
+    };
+    SpanHeader* s = cached();
+    if (s == nullptr) {
+        const bool charged = before_map(bytes, charge);
+        s = look_again(charge, cached);
+        if (s == nullptr && !charged) return nullptr;
     }
     if (s == nullptr) {
-        BackCharge charge;
-        if (!before_map(bytes, charge)) return nullptr;
         void* base = map_aligned(bytes);
         if (base == nullptr) {
             refund_backing(charge);
@@ -1539,7 +1758,9 @@ void free_medium_run(Heap& h, SpanHeader* s, std::size_t index) noexcept {
     return p;
 }
 
-// With no heap @p h the run is unmapped, never cached.
+// A run that can have been cached is never unmapped, since a thread may still
+// read its header after a stale look at the list. With no heap @p h, no decay
+// pass follows, so the run is purged at once.
 [[gnu::noinline]] void free_mapped(Heap* h, SpanHeader* s,
                                    [[maybe_unused]] std::size_t size,
                                    [[maybe_unused]] bool sized) noexcept {
@@ -1550,12 +1771,13 @@ void free_medium_run(Heap& h, SpanHeader* s, std::size_t index) noexcept {
     charge_reserved(s->map_bytes, false);
     char* user = reinterpret_cast<char*>(s) + (s->map_bytes - s->usable);
     vg_free(user, s->usable);
-    if (h != nullptr && run_cacheable(s)) {
+    if (run_cacheable(s)) {
         asan_poison(user, s->usable);
         s->purged_mask = 0;
         const std::size_t index = 1 + large_class(s->usable);
         const std::size_t backed = s->map_bytes - HEAP_PAGE_SIZE;
-        if (s->usable < LARGE_PURGE_SIZE && large_idle_take(backed)) {
+        if (h != nullptr && s->usable < LARGE_PURGE_SIZE &&
+            large_idle_take(backed)) {
             s->idle_counted = backed;
             cache_put(index, s, s->map_bytes);
             // A cap lowered between the take and the put missed this run.
@@ -1563,6 +1785,7 @@ void free_medium_run(Heap& h, SpanHeader* s, std::size_t index) noexcept {
         } else {
             cache_put_purged(index, s);
         }
+        if (h == nullptr) return;
         decay_step(*h);
         if (idle_over_cap()) relieve_idle(*h);
         return;
@@ -1572,6 +1795,10 @@ void free_medium_run(Heap& h, SpanHeader* s, std::size_t index) noexcept {
         s->kind == SpanKind::Large ? 0 : (s->size & ~std::size_t{7});
     asan_unpoison(user + from, s->usable - from);
     const std::size_t unmapped = s->map_bytes;
+    const GivingBack giving;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::GiveBack);
+#endif
     os_munmap(s, unmapped);
     uncharge_backed(unmapped);
 }
@@ -1695,11 +1922,22 @@ void resize_in_place(SpanHeader* s, void* p, std::size_t old_size,
     vg_resize(p, old_size, new_size);
 }
 
+// A medium or mapped block; null only for a fallible call. Out of line, so the
+// small path saves no register for the retry.
 template <bool Fatal>
-void* finish_allocate(void* p, std::size_t size) {
+[[gnu::noinline]] void* allocate_pages(Heap& h, std::size_t size,
+                                       std::size_t align) {
+    const auto attempt = [&] {
+        return size <= MEDIUM_MAX && align <= MEDIUM_MAX
+                   ? allocate_medium(h, size, align)
+                   : allocate_mapped(h, size, align);
+    };
+    void* p = attempt();
     if constexpr (Fatal) {
-        if (p == nullptr) [[unlikely]]
-            out_of_memory(size);
+        if (p == nullptr) [[unlikely]] {
+            p = retry_with_idle_room(size, attempt);
+            if (p == nullptr) out_of_memory(size);
+        }
     }
     return p;
 }
@@ -1718,10 +1956,7 @@ void* allocate_on(Heap& h, std::size_t size, std::size_t align) {
     if (size <= SMALL_MAX && align <= SMALL_MAX_ALIGN) {
         return allocate_small<false, Fatal>(h, size, align, 0);
     }
-    if (size <= MEDIUM_MAX && align <= MEDIUM_MAX) {
-        return finish_allocate<Fatal>(allocate_medium(h, size, align), size);
-    }
-    return finish_allocate<Fatal>(allocate_mapped(h, size, align), size);
+    return allocate_pages<Fatal>(h, size, align);
 }
 
 template <bool Fatal>
@@ -1731,10 +1966,7 @@ void* allocate_on_to(Heap& h, std::size_t size, std::size_t align,
         return allocate_small<true, Fatal>(h, size, align, pool);
     }
     ScopeOverride scope{h.attrib, pool};
-    if (size <= MEDIUM_MAX && align <= MEDIUM_MAX) {
-        return finish_allocate<Fatal>(allocate_medium(h, size, align), size);
-    }
-    return finish_allocate<Fatal>(allocate_mapped(h, size, align), size);
+    return allocate_pages<Fatal>(h, size, align);
 }
 
 // A cold thread's heap page and its first block meet one cap read.
@@ -1799,12 +2031,14 @@ void page_deallocate(void* p, std::size_t size) noexcept {
 }
 
 void page_trim_thread() noexcept {
+    const GivingBack giving;
     const std::uint64_t now = now_ms();
     trim_own_heap(now);
     decay_live_caches(now, decay_ms(), UNLIMITED);
 }
 
 void page_trim(Mode mode) noexcept {
+    const GivingBack giving;
     std::uint64_t now = now_ms();
     if (mode == Mode::All) {
         trim_all(now);
@@ -1908,8 +2142,11 @@ void* page_reallocate(void* p, std::size_t old_size, std::size_t new_size,
     if (s->kind == SpanKind::Huge && new_size > s->size &&
         (addr(p) & (align - 1)) == 0) {
         void* grown = page_grow_huge(p, new_size, align);
-        if (grown == nullptr) [[unlikely]]
-            out_of_memory(new_size);
+        if (grown == nullptr) [[unlikely]] {
+            grown = retry_with_idle_room(
+                new_size, [&] { return page_grow_huge(p, new_size, align); });
+            if (grown == nullptr) out_of_memory(new_size);
+        }
         return grown;
     }
     void* moved;
@@ -1975,6 +2212,8 @@ std::size_t page_heap_count() noexcept {
 void page_flush_remote() noexcept {
     if (t_heap != nullptr) flush_remote(*t_heap);
 }
+
+bool page_room_asked() noexcept { return room_asked(); }
 
 bool page_checks_enabled() noexcept {
 #ifdef DFTRACER_UTILS_MEMORY_CHECKS

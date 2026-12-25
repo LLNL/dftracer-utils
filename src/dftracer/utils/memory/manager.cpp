@@ -1995,6 +1995,10 @@ bool cap_wait_parked() noexcept {
     return g_cap_parked.load(std::memory_order_relaxed);
 }
 
+bool cap_room_wanted() noexcept {
+    return cap_wait_parked() || page_room_asked();
+}
+
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 void set_cap_stall_ms(std::uint64_t ms) noexcept {
     g_cap_stall_ms.store(ms != 0 ? ms : constants::CAP_STALL_MS,

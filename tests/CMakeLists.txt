@@ -881,8 +881,10 @@ foreach(test_file ${TEST_CPP_SOURCES})
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
-  # Measures how fast a parked worker wakes, which other tests slow down.
-  if(bin_exec STREQUAL "runtime/test_executor_wakeups")
+  # Measures how fast a parked worker wakes, which other tests slow down, and
+  # has 96 workers give back pages while a request waits for them.
+  if(bin_exec STREQUAL "runtime/test_executor_wakeups"
+     OR bin_exec STREQUAL "runtime/scheduler/test_dynamic_workers")
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
@@ -939,6 +941,17 @@ foreach(test_file ${TEST_CPP_SOURCES})
     set_tests_properties(${bin_exec}_system PROPERTIES
       TIMEOUT ${default_test_timeout} RUN_SERIAL TRUE
       ENVIRONMENT "DFTRACER_UTILS_MEMORY_BACKEND=system")
+  endif()
+
+  # The sanitizer presets run on the system heap, where this case returns.
+  if(bin_exec STREQUAL "runtime/scheduler/test_dynamic_workers"
+     AND (DFTRACER_UTILS_ENABLE_ASAN OR DFTRACER_UTILS_ENABLE_TSAN
+          OR DFTRACER_UTILS_ENABLE_UBSAN))
+    add_test(NAME ${bin_exec}_page_heap
+             COMMAND ${target_name} "--test-case=a request at a full cap*")
+    set_tests_properties(${bin_exec}_page_heap PROPERTIES
+      TIMEOUT ${default_test_timeout} RUN_SERIAL TRUE
+      ENVIRONMENT "DFTRACER_UTILS_MEMORY_BACKEND=page_heap")
   endif()
 
   # Both check times of a few milliseconds.

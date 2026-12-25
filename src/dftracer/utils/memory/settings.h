@@ -84,6 +84,8 @@ struct Limit {
 class CapSnapshot {
    public:
     CapSnapshot() noexcept;
+    /// Fixes the hard cap that an earlier read of the operation gave.
+    explicit CapSnapshot(std::size_t hard) noexcept;
     ~CapSnapshot();
     CapSnapshot(const CapSnapshot&) = delete;
     CapSnapshot& operator=(const CapSnapshot&) = delete;
@@ -142,6 +144,9 @@ void uncharge_backed(std::size_t bytes) noexcept;
 /// memory layer wakes no one when backing goes back to the cap, so the owner of
 /// a wait calls retry_cap_wait() from time to time until the wait ends.
 bool cap_wait_parked() noexcept;
+/// True while a reservation or a fatal request waits for cap room, so a thread
+/// about to sit idle gives its freed pages back with trim_thread() first.
+bool cap_room_wanted() noexcept;
 /// wake_reservations() while cap_wait_parked(), and at most once in
 /// constants::CAP_RETRY_MIN_MS for the whole process, so many waiters that
 /// call it cost no more passes than one.
@@ -233,6 +238,24 @@ enum class CapProbe : std::uint8_t {
     CapStalled,
     /// A release gave its bytes back and has not woken the waiters yet.
     Released,
+    /// A thread is about to give back backed bytes that no list shows.
+    GiveBack,
+    /// A decay pass took the young entries of a cache and has not listed them
+    /// as old yet.
+    AgeMove,
+    /// A purged cache entry is in a list again, so any thread can take it.
+    Relisted,
+    /// A refused backing looked through the warm lists and has not read yet who
+    /// gave bytes back meanwhile.
+    RoomScan,
+    /// A request that asked for room was refused again and has not read yet who
+    /// gave bytes back meanwhile.
+    RoomMissed,
+    /// A request that asked for room was refused again and has not looked yet
+    /// whether another thread can give some.
+    RoomRefused,
+    /// A refused backing waits for the bytes other threads give back.
+    RoomWait,
 };
 using CapProbeHook = void (*)(CapProbe point) noexcept;
 /// Null removes the hook.

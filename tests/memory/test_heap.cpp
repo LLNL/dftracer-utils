@@ -895,7 +895,7 @@ TEST_CASE("full cap thread scenario" * doctest::skip()) {
     const std::size_t before = reserved();
     // The thread's first act is a free while the cap leaves no room for its
     // heap page: the blocks go back with no page backed for them, and the
-    // big one is unmapped.
+    // big one is purged.
     std::thread([p, big] {
         page_deallocate(p, 64);
         page_deallocate(big, BIG);

@@ -52,10 +52,10 @@ inline void run_slice(coro::Executor& executor, memory::Pool& general,
 }
 
 // What an idle thread keeps stays counted against the cap: its unused credit
-// always, and its freed pages, which only it can give back, when a reservation
-// waits for cap room.
+// always, and its freed pages, which only it can give back, when someone waits
+// for cap room.
 void give_back_idle_memory() noexcept {
-    if (memory::detail::cap_wait_parked()) [[unlikely]] {
+    if (memory::detail::cap_room_wanted()) [[unlikely]] {
         memory::detail::trim_thread();
     } else {
         memory::detail::return_thread_credit();
@@ -879,7 +879,7 @@ bool ThreadPoolExecutor::drive_until(
             }
         }
         // It waits next, idle as a parked worker is.
-        if (memory::detail::cap_wait_parked()) [[unlikely]]
+        if (memory::detail::cap_room_wanted()) [[unlikely]]
             memory::detail::trim_thread();
         if (io_backend_) {
             // Nothing else reads this thread's ring while it waits here, and a
