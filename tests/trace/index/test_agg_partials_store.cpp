@@ -2327,11 +2327,11 @@ TEST_SUITE("AggPartialsStore") {
         static std::atomic<bool> late{false};
         awaited = g_parses_awaited.load();
         late.store(false);
+        static constexpr auto LIMIT =
+            std::chrono::seconds(dftu_utils_test::SLOW_BUILD ? 600 : 10);
         // The last piece parses until the driver waits for it.
         trace::index::build::g_parse_probe.store([](std::size_t cp) {
             if (cp != PIECES) return;
-            constexpr auto LIMIT =
-                std::chrono::seconds(dftu_utils_test::SLOW_BUILD ? 600 : 10);
             const auto end = dstd::steady_now() + LIMIT;
             while (g_parses_awaited.load() == awaited) {
                 if (dstd::steady_now() > end) {
@@ -2345,10 +2345,17 @@ TEST_SUITE("AggPartialsStore") {
         Runtime runtime(4);
         auto drive = [&](coro::Scope& scope) -> coro::CoroTask<void> {
             driver.bind_scope(&scope);
-            for (std::size_t n = 1; n <= PIECES && stepped; ++n) {
-                const dstd::String text = text_of(n, n == PIECES ? LINE : 8);
+            for (std::size_t n = 1; n < PIECES && stepped; ++n) {
+                const dstd::String text = text_of(n, 8);
                 stepped = co_await driver.on_chunk(text, n);
             }
+            // A parse that still runs changes the use while it is read below.
+            const auto end = dstd::steady_now() + LIMIT;
+            while (charge.open_bytes() != 0 && dstd::steady_now() < end)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(charge.open_bytes() == 0);
+            const dstd::String text = text_of(PIECES, LINE);
+            if (stepped) stepped = co_await driver.on_chunk(text, PIECES);
             auto other = charge.open(charge.cap() - charge.exact() -
                                      charge.open_bytes() - LEFT);
             const bool pressed = other.has_value();

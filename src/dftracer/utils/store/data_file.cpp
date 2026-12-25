@@ -162,6 +162,10 @@ std::uint64_t random_writer_id() {
     return rng() ^ (rng() << 32U);
 }
 
+/// How often a header with a wrong checksum is read before it counts as
+/// damaged: a writer may be in the middle of it.
+constexpr int LIVE_READS = 4;
+
 dstd::Expected<HeaderInfo, dstd::Error> read_header(const dstd::File& file) {
     HeaderInfo info;
     auto bytes = pread_all(file, 0, FILE_HEADER_BYTES);
@@ -1541,7 +1545,7 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
     if (!opened) return io_error();
     auto size = opened->size();
     if (!size) return io_error();
-    const std::uint64_t file_size = *size;
+    std::uint64_t file_size = *size;
     if (file_size < FILE_HEADER_BYTES) return parse_error();
 
     auto direct = direct_reads_wanted();
@@ -1577,20 +1581,43 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
         return std::move(reader);
     };
 
-    auto header_result = read_header(file);
-    if (!header_result)
-        return dstd::Unexpected<dstd::Error>(header_result.error());
-    const HeaderInfo header = *header_result;
-    if (header.magic_ok && header.format_version != FORMAT_VERSION) {
-        return unsupported_error();
-    }
-    if (header.header_crc_ok) fill_header_fields(reader.index_, header);
+    HeaderInfo header;
+    bool broken = false;
+    for (int tries = LIVE_READS;;) {
+        --tries;
+        auto header_result = read_header(file);
+        if (!header_result)
+            return dstd::Unexpected<dstd::Error>(header_result.error());
+        header = *header_result;
+        if (header.magic_ok && header.format_version != FORMAT_VERSION) {
+            return unsupported_error();
+        }
 
-    if (header.header_crc_ok && header.tail_kind == 0) {
+        // A live file grows before its header names a record, so only a size
+        // read after the header holds that record.
+        size = file.size();
+        if (!size) return io_error();
+        file_size = *size;
+        reader.file_size_ = file_size;
+        if (!header.header_crc_ok) {
+            if (tries > 0) continue;
+            break;
+        }
+        fill_header_fields(reader.index_, header);
+        if (header.tail_kind != 0) break;
+        if (broken) return parse_error();
+
         auto recovered = scan_chain(file, file_size, reader.records_read_);
-        if (!recovered) return dstd::Unexpected<dstd::Error>(recovered.error());
-        if (*recovered) apply_chain(reader.index_, **recovered);
-        return finish();
+        if (recovered) {
+            if (*recovered) apply_chain(reader.index_, **recovered);
+            return finish();
+        }
+        if (!recovered.error().is(dstd::Condition::Parse))
+            return dstd::Unexpected<dstd::Error>(recovered.error());
+        // The scan of a live file can miss a record and meet the next one. The
+        // writer names the first in the header before it writes the second, so
+        // a header that still names none means damage.
+        broken = true;
     }
 
     dstd::Vector<Record> chain;

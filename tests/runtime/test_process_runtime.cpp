@@ -113,6 +113,9 @@ TEST_SUITE("ProcessRuntime") {
         configure_default_runtime({.threads = 4});
         CHECK(most_at_once(4) > 1);
         configure_default_runtime({.threads = 1});
+        // A worker that looked at the cap before it shrank may still take one
+        // task.
+        most_at_once(4);
         CHECK(most_at_once(4) == 1);
         configure_default_runtime({.threads = 2, .eager = false});
         CHECK(most_at_once(4) <= 2);

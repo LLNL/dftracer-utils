@@ -1227,9 +1227,13 @@ class MemberLog {
     }
     template <class T>
     static void reserve_next(dstd::Vector<T>& items) {
-        if (const std::size_t grown =
-                next_capacity(items.size(), items.capacity()))
-            items.reserve(grown);
+        const std::size_t grown = next_capacity(items.size(), items.capacity());
+        if (grown == 0) return;
+#if DFTRACER_UTILS_TEST_PROBES
+        if (auto* probe = g_records_grow_probe.load(std::memory_order_relaxed))
+            probe(grown * sizeof(T));
+#endif
+        items.reserve(grown);
     }
 
     // What the next record allocates.

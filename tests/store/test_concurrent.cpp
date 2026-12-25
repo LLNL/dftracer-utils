@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -114,11 +115,9 @@ dstd::Expected<void, dstd::Error> commit_waiting(engine::Writer& writer,
 dstd::Path copy_out(dstd::StringView source,
                     const dftu_utils_test::ScopedTestDir& target,
                     dstd::StringView name) {
-    const dstd::Vector<std::uint8_t> bytes = read_file(source);
-    dftu_utils_test::FileOut output(target.file(name));
-    output.write(reinterpret_cast<const char*>(bytes.data()),
-                 static_cast<std::streamsize>(bytes.size()));
-    output.close();
+    const dstd::String bytes =
+        dftu_utils_test::ok(dstd::fs::read_file(dstd::Path(source)));
+    dftu_utils_test::ok(dstd::fs::write_file(target.file(name), bytes));
     return target.path();
 }
 
@@ -242,6 +241,41 @@ TEST_CASE("many threads commit and one close keeps every key and every sum") {
     check_rows(*snapshot, put_spec("raw-b", 1), expected_b);
 
     check_sums(*snapshot, fold_spec("sums", FoldKind::SumI64), expected_sum);
+}
+
+TEST_CASE("a data file opens at each moment of its first commits") {
+    constexpr int FILES = SANITIZED ? 100 : 500;
+    constexpr int KEYS = 60;
+    dftu_utils_test::ScopedTestDir dir("store_concurrent_first");
+    const NamespaceSpec spec = put_spec("first", 0);
+    const ScopeKey scope = file_scope("/data/first.dft");
+    int refused = 0;
+    for (int file = 0; file < FILES; ++file) {
+        // A commit for each extent that fills.
+        auto writer =
+            make_writer(dir, store_options(EXTENT, 1, std::chrono::hours(1)));
+        const engine::NamespaceId space = require_ns(*writer, spec);
+        std::atomic<bool> done{false};
+        dstd::Thread worker([&] {
+            for (int b = 0; b < 3; ++b) {
+                Batch entries = writer->batch(space, scope, 0);
+                for (int k = 0; k < KEYS; ++k) {
+                    const dstd::String key = dstd::fmt<"{}{}">(batch_key(b), k);
+                    entries.put(view_of(key), view_of(key));
+                }
+                commit_waiting(*writer, std::move(entries)).discard();
+            }
+            close_writer(*writer).discard();
+            done = true;
+        });
+        const dstd::Path path(writer->path());
+        for (bool last = false; !last;) {
+            last = done;
+            if (!engine::DataFileReader::open(path)) ++refused;
+        }
+        worker.join();
+    }
+    CHECK(refused == 0);
 }
 
 TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {

@@ -42,6 +42,9 @@ namespace dftracer::utils::trace::index::gzip {
 inline std::atomic<std::uint64_t> g_member_flushes{0};
 /// Texts copied out of a buffer they filled little of. For tests.
 inline std::atomic<std::uint64_t> g_texts_copied{0};
+/// Runs before the member records of a file move to a buffer of the size it
+/// gets, while they still hold the old one. For tests.
+inline std::atomic<void (*)(std::uint64_t)> g_records_grow_probe{nullptr};
 /// Fails the last put of a file's member records. For tests.
 inline std::atomic<bool> g_fail_members_put{false};
 #endif

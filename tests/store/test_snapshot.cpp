@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -951,7 +952,11 @@ TEST_SUITE("index store snapshot") {
         // batch stays in an extent that is sealed only at close.
         const dstd::String longer(8000, 'n');
 
-        auto writer = make_writer(dir);
+        // A record for each write that lands, and none on a timer.
+        engine::WriterOptions options = small_extents();
+        options.commit_bytes = 1;
+        options.commit_interval = std::chrono::hours(1);
+        auto writer = make_writer(dir, options);
         auto put_id = add_ns(*writer, put);
         auto concat_id = add_ns(*writer, concat);
 
@@ -969,6 +974,17 @@ TEST_SUITE("index store snapshot") {
         fold_value("a");
         put_value(longer);
         fold_value(longer);
+        const auto recorded = [&] {
+            auto live =
+                engine::DataFileReader::open(dstd::Path(writer->path()));
+            REQUIRE(live.has_value());
+            return extent_refs_of(*live).size();
+        };
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
+        while (recorded() < 2 && dstd::steady_now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(recorded() == 2);
         close_ok(*writer);
 
         // The batch that came first is written last, so neither the records nor
@@ -992,7 +1008,7 @@ TEST_SUITE("index store snapshot") {
         for (const dstd::Pair<std::uint64_t, std::uint64_t>& pair : ordinals) {
             const store::engine::IndexedExtentRef older = ref_of(pair.first);
             const store::engine::IndexedExtentRef newer = ref_of(pair.second);
-            REQUIRE(older.sequence >= newer.sequence);
+            REQUIRE(older.sequence > newer.sequence);
             REQUIRE(older.ref.offset > newer.ref.offset);
         }
 
