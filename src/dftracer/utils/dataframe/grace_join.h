@@ -63,7 +63,8 @@ std::uint64_t grace_join_blocks();
 /// A list holds the key's right rows in their right order, as in memory. One
 /// key whose rows pass the budget makes one list that passes it, since a
 /// list cell is as large as its key's rows. A probe takes as many left rows
-/// as the output share allows from what the last ones made.
+/// as the output share allows from what the last ones made, and stops when the
+/// share is full, to go on from there at the next call.
 ///
 /// Call add_right() for every right morsel, add_left() for every left
 /// morsel, start(), then next() until it gives nothing. Not thread-safe.
@@ -122,7 +123,10 @@ class GraceJoin {
         dstd::UniquePtr<Cursor> left;
         dstd::Optional<DataFrame> left_rows;  // the left morsel being probed
         std::int64_t left_at = 0;             // its next row
+        dstd::Optional<DataFrame> piece;      // its rows from there, probed
+        ProbePlace place;                     // where the probe of them is
         std::int64_t left_base = 0;           // its first row in the partition
+        FlushPlace flushed;                   // the unmatched right rows given
         double expansion = 1.0;               // output rows per left row seen
         std::uint64_t out_row_bytes = 0;      // bytes per output row seen
         // Block by block only.

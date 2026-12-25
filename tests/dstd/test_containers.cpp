@@ -121,6 +121,22 @@ TEST_CASE("shrink_to_fit frees the capacity past the size") {
     CHECK(v.capacity() == 0);
 }
 
+TEST_CASE("hash_map_bytes is what a reserve of the map takes") {
+    // Each side of the entries that 2^17 buckets hold, where a bucket count
+    // worked out by hand goes wrong.
+    for (const std::size_t n :
+         {std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{1000},
+          std::size_t{104'857}, std::size_t{104'858}}) {
+        CAPTURE(n);
+        dstd::HashMap<std::uint64_t, std::int64_t> map;
+        using Map = decltype(map);
+        map.reserve(n);
+        CHECK(dstd::hash_map_bytes<std::uint64_t, std::int64_t>(n) ==
+              map.values().capacity() * sizeof(Map::value_type) +
+                  map.bucket_count() * sizeof(Map::bucket_type));
+    }
+}
+
 TEST_CASE("String behaves as std::string and keeps the small buffer") {
     memory::PoolHandle pool = root().child("strings");
     memory::detail::Scope s{*pool};

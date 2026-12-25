@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/deque.h>
@@ -230,6 +231,9 @@ bool append_cell_key(dstd::String& out, const dataframe::Series& s,
             return int_key<std::uint32_t>(out, s, r);
         case dataframe::TypeId::Uint64:
             return int_key<std::uint64_t>(out, s, r);
+        case dataframe::TypeId::Float16:
+            return float_key(out, static_cast<double>(dataframe::half_to_float(
+                                      s.data<std::uint16_t>()[r])));
         case dataframe::TypeId::Float32:
             return float_key(out, static_cast<double>(s.data<float>()[r]));
         case dataframe::TypeId::Float64:
