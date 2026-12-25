@@ -132,7 +132,7 @@ class GraceJoin {
     /// Right rows of a nest: the right side of the partition, or a file of
     /// some of its key groups.
     struct NestRun {
-        dstd::Path file;        // empty for the right side of the partition
+        common::RunFile file;   // no path for the right side of the partition
         int level = 0;          // the seed that splits its keys
         bool is_group = false;  // one group: all its rows are joined at once
     };

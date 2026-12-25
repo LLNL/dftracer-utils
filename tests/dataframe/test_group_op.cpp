@@ -43,9 +43,8 @@
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
-#include <signal.h>
+#include <small_files.h>
 #include <stdlib.h>
-#include <sys/resource.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
@@ -453,23 +452,23 @@ void truncate_files(const SpillDir& dir, std::size_t sixteenths) {
                     0);
 }
 
-// No file of this process grows past `bytes` until the guard ends.
-struct SmallFiles {
-    rlimit before{};
-    explicit SmallFiles(rlim_t bytes) {
-        ::signal(SIGXFSZ, SIG_IGN);
-        REQUIRE(::getrlimit(RLIMIT_FSIZE, &before) == 0);
-        rlimit small = before;
-        small.rlim_cur = bytes;
-        REQUIRE(::setrlimit(RLIMIT_FSIZE, &small) == 0);
+// Cuts each file after its first blob, which starts with its length and its
+// group count. Returns the files that lost a blob.
+int keep_first_blobs(const SpillDir& dir) {
+    int cut_count = 0;
+    for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path())) {
+        if (e.kind != dstd::fs::FileKind::File || e.size == 0) continue;
+        const dstd::String bytes = ok(dstd::fs::read_file(e.path));
+        std::uint32_t head[2];
+        REQUIRE(bytes.size() >= sizeof head);
+        std::memcpy(head, bytes.data(), sizeof head);
+        const std::uint64_t end = sizeof head + head[0];
+        if (end >= e.size) continue;
+        REQUIRE(dstd::fs::resize_file(e.path, end).has_value());
+        ++cut_count;
     }
-    ~SmallFiles() {
-        ::setrlimit(RLIMIT_FSIZE, &before);
-        ::signal(SIGXFSZ, SIG_DFL);
-    }
-    SmallFiles(const SmallFiles&) = delete;
-    SmallFiles& operator=(const SmallFiles&) = delete;
-};
+    return cut_count;
+}
 
 // A sum that two threads must not feed at once; `g_most` counts who did.
 std::atomic<int> g_active{0};
@@ -1653,7 +1652,7 @@ TEST_CASE("a part file that cannot be written is an error") {
     const dstd::Result<DataFrame> got = [&] {
         const Forced forced;
         exec::sink_run_probe().spill_at = 1;
-        const SmallFiles guard(64);
+        const dftu_utils_test::SmallFiles guard(64);
         return collected(plan, 1000);
     }();
     dftu_utils_test::expect_error(got, common::ErrorCode::Io);
@@ -1667,7 +1666,7 @@ TEST_CASE("a part file that cannot be written is an error") {
     const DataFrame wide = make_wide_frame(200'000, 60'000);
     const EagerShape& shape = eager_shapes().front();
     const dstd::Result<DataFrame> full = capped(24, [&] {
-        const SmallFiles guard(64);
+        const dftu_utils_test::SmallFiles guard(64);
         return wide.group_by(shape.keys, shape.aggs);
     });
     dftu_utils_test::expect_error(full, common::ErrorCode::Io);
@@ -1679,8 +1678,9 @@ TEST_CASE("a part file cut short and a stream left half read end cleanly") {
     const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s")};
     const LazyFrame plan = scan(in, {1000}).group_by(by_k(), aggs);
     const SpillDir dir;
-    // 16 is no cut. A file cut to 0 ends where a blob could start.
-    for (const std::size_t kept : {16, 8, 0}) {
+    // 16 is no cut and 1 a cut after the first blob. That one and the cut to 0
+    // end where a blob could start.
+    for (const std::size_t kept : {16, 8, 1, 0}) {
         CAPTURE(kept);
         const Forced forced;
         exec::sink_run_probe().spill_at = 0;
@@ -1696,7 +1696,10 @@ TEST_CASE("a part file cut short and a stream left half read end cleanly") {
                 CHECK(dir.empty());
                 continue;
             }
-            truncate_files(dir, kept);
+            if (kept == 1)
+                REQUIRE(keep_first_blobs(dir) > 0);
+            else
+                truncate_files(dir, kept);
             dstd::Optional<dstd::Error> failed;
             for (bool more = true; more;) {
                 MorselResult next =
@@ -1706,7 +1709,7 @@ TEST_CASE("a part file cut short and a stream left half read end cleanly") {
             }
             REQUIRE(failed.has_value());
             CHECK(common::errorcode_of(*failed) == common::ErrorCode::Io);
-            CHECK(dstd::StringView(failed->c_str()).find("part file") !=
+            CHECK(dstd::StringView(failed->c_str()).find("was cut from") !=
                   dstd::StringView::npos);
             CHECK(opened->resident_bytes() == 0);
         }
@@ -2870,15 +2873,20 @@ TEST_CASE("a large group whose disk fails is an error and leaves no file") {
         CAPTURE(bytes);
         const Counts before;
         const dstd::Result<DataFrame> got = [&] {
-            const SmallFiles guard(static_cast<rlim_t>(bytes));
+            const dftu_utils_test::SmallFiles guard(static_cast<rlim_t>(bytes));
             return collected(plan, 4096);
         }();
-        // The first write that fails ends the run.
-        if (bytes == 4096) CHECK(before.since().sliced == 1);
+        const Counts did = before.since();
+        if (bytes == 4096) {
+            // The first write that fails ends the run.
+            CHECK(did.sliced == 1);
+            CHECK(did.sorted == 0);
+        } else {
+            CHECK(did.sorted == 1);
+        }
         dftu_utils_test::expect_error(got, common::ErrorCode::Io);
         CHECK(dstd::StringView(got.error().c_str())
-                  .find(bytes == 4096 ? "cannot write" : "write failed") !=
-              dstd::StringView::npos);
+                  .find("cannot write a file in") != dstd::StringView::npos);
         CHECK(dir.empty());
     }
     // The small groups fill pieces, so the first one leaves large groups on

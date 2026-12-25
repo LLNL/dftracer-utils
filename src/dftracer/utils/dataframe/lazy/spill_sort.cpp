@@ -480,6 +480,7 @@ class SortMergeCursor : public EndingCursor {
         single_.reset();
         empty_.reset();
         dir_.reset();
+        run_bytes_ = dstd::Vector<std::uint64_t>();
         gov_.spilled(0);
     }
 
@@ -633,7 +634,19 @@ class SortMergeCursor : public EndingCursor {
         if (!wrote) return wrote.error();
         run_morsel_bytes_ = std::max(run_morsel_bytes_, wrote->bytes);
         record_reader(w, sorted.columns, std::min(chunk, total));
+        return close_run(w, id);
+    }
+
+    dstd::Result<void> close_run(spill::Writer& w, int id) {
+        const auto at = static_cast<std::size_t>(id);
+        if (run_bytes_.size() <= at) run_bytes_.resize(at + 1);
+        run_bytes_[at] = w.bytes();
         return w.close();
+    }
+
+    dstd::Result<dstd::UniquePtr<spill::Reader>> open_run(int id) const {
+        return spill::Reader::open(
+            {dir_->run_path(id), run_bytes_[static_cast<std::size_t>(id)]});
     }
 
     // A merge holds one morsel per run it reads (several times
@@ -724,7 +737,7 @@ class SortMergeCursor : public EndingCursor {
             admitted->release();
             RunMerger merger(key_idx_, descending_, nulls_last_);
             for (int id : ids) {
-                auto reader = spill::Reader::open(dir_->run_path(id));
+                auto reader = open_run(id);
                 if (!reader) co_return reader.error();
                 merger.add_run(std::move(*reader));
             }
@@ -747,7 +760,7 @@ class SortMergeCursor : public EndingCursor {
                 if (!wrote) co_return wrote.error();
                 record_reader(w, m->columns, m->rows);
             }
-            auto closed = w.close();
+            auto closed = close_run(w, out_id);
             if (!closed) co_return closed.error();
         }
         for (int id : ids) dir_->remove_run(dir_->run_path(id));
@@ -877,10 +890,11 @@ class SortMergeCursor : public EndingCursor {
             admitted->release();
             final_rows_ = out_rows;
             for (int id : ids) {
-                auto reader = spill::Reader::open(dir_->run_path(id));
+                auto reader = open_run(id);
                 if (!reader) co_return reader.error();
                 runs.push_back(std::move(*reader));
             }
+            run_bytes_ = dstd::Vector<std::uint64_t>();
         }
         if (runs.size() == 1) {
             single_ = std::move(runs.front());
@@ -895,6 +909,8 @@ class SortMergeCursor : public EndingCursor {
         co_return dstd::Result<void>{};
     }
 
+    // The bytes written to each run, by its id.
+    dstd::Vector<std::uint64_t> run_bytes_;
     std::uint64_t run_morsel_bytes_ = 0;
     std::size_t max_raw_ = 0;
     std::size_t max_compressed_ = 0;

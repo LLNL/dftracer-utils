@@ -1337,7 +1337,7 @@ class IntervalCursor final : public OrderedJoin {
         scanning_ = true;
         const std::uint64_t size = run_->writer.bytes();
         if (reader_ && read_size_ == size) return reader_->seek(0);
-        auto reader = spill::Reader::open(run_->path);
+        auto reader = spill::Reader::open({run_->path, size});
         if (!reader) return reader.error();
         reader_ = std::move(*reader);
         read_size_ = size;
@@ -1404,7 +1404,7 @@ class IntervalCursor final : public OrderedJoin {
         reader_.reset();
         const Run old = std::move(*run_);
         run_.reset();
-        auto opened = spill::Reader::open(old.path);
+        auto opened = spill::Reader::open({old.path, old.writer.bytes()});
         if (!opened) co_return opened.error();
         const dstd::UniquePtr<spill::Reader> reader = std::move(*opened);
         for (;;) {

@@ -2243,8 +2243,10 @@ DFTU_EXPORT dftu_dataframe* dftu_lazyframe_collect(dftu_lazyframe* lf,
  * and the frames they arrived in. Returns 0 on success. On any error - an
  * unknown sink name, a failed bind, a failed read or write - nothing is written
  * through the out pointers, the output is aborted exactly once, and the return
- * is non-zero. Returns non-zero and writes nothing when `lf` or `name` is NULL,
- * or when `n_options` is non-zero and an entry of either array is NULL. */
+ * is the negative dftu_status of the error, such as DFTU_E_NO_SPACE when the
+ * query filled the spill disk. Returns 1 and writes nothing when `lf` or `name`
+ * is NULL, or when `n_options` is non-zero and either array or an entry of it
+ * is NULL. */
 DFTU_EXPORT int32_t dftu_lazyframe_sink(const dftu_lazyframe* lf,
                                         const char* name,
                                         const char* const* option_keys,

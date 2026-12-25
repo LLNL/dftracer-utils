@@ -28,27 +28,31 @@
 // second execution path: PluginFold::step/merge/finalize call in.
 namespace dftracer::utils::plugins::host {
 
-const dstd::Path& SpillDir::path() {
+dstd::Result<dstd::PathView> SpillDir::path() {
     if (!dir_) {
         auto made =
             dftracer::utils::common::ScopedSpillSubdir::create("dftu_state");
-        if (!made) {
-            DFTRACER_UTILS_LOG_ERROR("Plugin state spill directory: {}",
-                                     made.error().format());
-            return empty_;
-        }
+        if (!made) return made.error();
         dir_.emplace(std::move(*made));
     }
-    return dir_->path();
+    return dir_->path().view();
 }
 
 void SpillDir::charge(std::uint64_t bytes) noexcept {
     if (dir_) dir_->charge().add(bytes);
 }
 
-const dstd::Path& StateAccum::dir_path() {
+dstd::Result<void> StateAccum::write_run(dstd::StringView blob) {
     if (!dir_) dir_ = dstd::make_shared<SpillDir>();
-    return dir_->path();
+    const auto dir = dir_->path();
+    if (!dir) return dir.error();
+    dstd::Path path = *dir / dstd::fmt<"run_{}.bin">(runs_.size());
+    const auto wrote = dstd::fs::write_file(path, blob);
+    if (!wrote)
+        return common::spill_error("write a file in", *dir, wrote.error());
+    dir_->charge(blob.size());
+    runs_.push_back({std::move(path), blob.size()});
+    return {};
 }
 
 dstd::Error StateAccum::error_of(const plugins::AbiContext& ctx,
@@ -57,6 +61,11 @@ dstd::Error StateAccum::error_of(const plugins::AbiContext& ctx,
     return callback_error(plugin_,
                           dstd::fmt<"state '{}' {}">(reg_->name, callback),
                           status, ctx.message());
+}
+
+dstd::Error StateAccum::run_error(const dstd::Error& cause) const {
+    return dstd::Error::from_format<"plugin '{}' state '{}': {}">(
+        cause.condition(), plugin_, reg_->name, cause.message());
 }
 
 StateAccum::StateAccum(const RegisteredState& reg, std::uint64_t budget,
@@ -127,25 +136,10 @@ dstd::Result<void> StateAccum::maybe_spill() {
                         reg_->name);
     }
 
-    const dstd::Path& dir = dir_path();
-    bool written = false;
-    if (!dir.empty()) {
-        const dstd::Path path =
-            dir.view() / dstd::fmt<"run_{}.bin">(runs_.size());
-        const dstd::StringView blob(static_cast<const char*>(out.data),
-                                    static_cast<std::size_t>(out.len));
-        if (dstd::fs::write_file(path, blob)) {
-            dir_->charge(out.len);
-            runs_.push_back(path);
-            written = true;
-        }
-    }
+    const auto written = write_run({static_cast<const char*>(out.data),
+                                    static_cast<std::size_t>(out.len)});
     if (out.free_fn) out.free_fn(const_cast<void*>(out.data), out.ud);
-    if (!written) {
-        return common::make_error<
-            "plugin '{}' state '{}': the host could not "
-            "write a spill run">(common::ErrorCode::Io, plugin_, reg_->name);
-    }
+    if (!written) return run_error(written.error());
 
     DFTRACER_UTILS_LOG_DEBUG(
         "Plugin state '{}' spilled run {} past the {} byte budget", reg_->name,
@@ -181,21 +175,23 @@ void StateAccum::adopt_runs(StateAccum& other) {
     // them over along with the in-memory half; the worker's temp directory has
     // to outlive the worker, hence the shared handle.
     if (other.dir_) adopted_dirs_.push_back(other.dir_);
-    for (dstd::Path& r : other.runs_) runs_.push_back(std::move(r));
+    for (common::RunFile& r : other.runs_) runs_.push_back(std::move(r));
     other.runs_.clear();
 }
 
 dstd::Result<void> StateAccum::drain_runs() {
     if (!state_ || runs_.empty() || !reg_->desc.deserialize) return {};
-    for (const dstd::Path& path : runs_) {
-        const auto read = dstd::fs::read_file(path.view());
-        if (!read) {
-            return common::make_error<
-                "plugin '{}' state '{}': the host could "
-                "not read spill run '{}'">(common::ErrorCode::Io, plugin_,
-                                           reg_->name, path);
-        }
+    for (const common::RunFile& run : runs_) {
+        const auto read = dstd::fs::read_file(run.path.view());
+        if (!read)
+            return run_error(common::spill_error("read a file in",
+                                                 run.path.view().parent(),
+                                                 read.error())
+                                 .error());
         const dstd::String& buf = *read;
+        const auto whole =
+            common::check_spill_size(run.path, run.bytes, buf.size());
+        if (!whole) return run_error(whole.error());
         ::dftu_bytes in{buf.data(), static_cast<std::uint64_t>(buf.size()),
                         nullptr, nullptr};
         plugins::AbiContext ctx;

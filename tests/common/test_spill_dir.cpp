@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/spill_dir.h>
@@ -142,6 +143,47 @@ TEST_CASE("no usable spill directory is an error naming the variable") {
     REQUIRE_FALSE(dir.has_value());
     CHECK(dir.error().message().find("DFTRACER_UTILS_SPILL_DIR") !=
           dstd::String::npos);
+}
+
+TEST_CASE(
+    "a failed spill operation tells the reason, the place and the way out") {
+    using common::ErrorCode;
+    const auto error = [](dstd::Condition condition, dstd::StringView text) {
+        return common::spill_error("write a file in", dstd::PathView("/tmp/x"),
+                                   dstd::Error(condition, text))
+            .error();
+    };
+    const auto full =
+        error(dstd::Condition::NoSpace, "No space left on device");
+    CHECK(full.is(dstd::Condition::NoSpace));
+    CHECK(full.message() ==
+          "spill: cannot write a file in '/tmp/x' (No space left on device); "
+          "free space there or set DFTRACER_UTILS_SPILL_DIR to a directory "
+          "with more space");
+    const auto refused = error(dstd::Condition::Io, "Permission denied");
+    CHECK(common::errorcode_of(refused) == ErrorCode::Io);
+    CHECK(refused.message() ==
+          "spill: cannot write a file in '/tmp/x' (Permission denied); set "
+          "DFTRACER_UTILS_SPILL_DIR to another writable directory");
+    // No argument of the caller is missing or wrong.
+    CHECK(common::errorcode_of(error(dstd::Condition::NotFound, "gone")) ==
+          ErrorCode::Io);
+    CHECK(error(dstd::Condition::OutOfMemory, "no memory")
+              .is(dstd::Condition::OutOfMemory));
+}
+
+TEST_CASE("a temporary file shorter than what went to it is an error") {
+    const dstd::PathView path("/tmp/x/run0");
+    CHECK(common::check_spill_size(path, 0, 0).has_value());
+    CHECK(common::check_spill_size(path, 10, 10).has_value());
+    // Another writer may add to the file while it is read.
+    CHECK(common::check_spill_size(path, 10, 11).has_value());
+    const auto cut = common::check_spill_size(path, 10, 9);
+    REQUIRE_FALSE(cut.has_value());
+    CHECK(common::errorcode_of(cut.error()) == common::ErrorCode::Io);
+    CHECK(cut.error().message() ==
+          "spill: the temporary file '/tmp/x/run0' was cut from 10 to 9 bytes "
+          "while a query used it");
 }
 
 TEST_CASE("the sweep removes dead directories of this host only") {

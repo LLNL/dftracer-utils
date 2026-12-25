@@ -103,7 +103,7 @@ dstd::Optional<Morsel> spill_round_trip(const Series& col, spill::Dir& dir,
     auto w = dftu_utils_test::ok(spill::Writer::open(path));
     dftu_utils_test::ok(w.write(cols, col.length()));
     dftu_utils_test::ok(w.close());
-    auto r = dftu_utils_test::ok(spill::Reader::open(path));
+    auto r = dftu_utils_test::ok(spill::Reader::open({path, w.bytes()}));
     return run(r->next(0));
 }
 

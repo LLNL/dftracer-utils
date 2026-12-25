@@ -35,7 +35,7 @@ class AggSpiller {
 
     /// Write `state` to a run and replace it with a fresh empty state over the
     /// same specs when it exceeds the budget. Gives true when it spilled, or
-    /// the @ref ErrorCode::Io error of a run that cannot be written.
+    /// the error of a run that cannot be written, NoSpace on a full disk.
     dstd::Result<bool> maybe_spill(AggStatePtr& state);
 
     /// Take over `other`'s runs, leaving it empty. For a driver that merges a
