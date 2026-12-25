@@ -836,6 +836,69 @@ class RowFilterCursor : public Cursor {
     }
 };
 
+// A cursor that lets its state go at its end, as a caller can keep it long
+// after its last row. `pull` gives the rows. Its end or its error runs `close`
+// once, and each later call gives that end or error again.
+class EndingCursor : public Cursor {
+   public:
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) final {
+        if (ended_) co_return last();
+        MorselResult out;
+        // Never asks try_pull(): it can have left a read of the input that only
+        // the input's next() ends. The frames go before the state they read.
+        if (!built_) {
+            auto building = build(max_rows);
+            auto built = co_await std::move(building);
+            if (!built) out = built.error();
+            built_ = built.has_value();
+        }
+        if (built_) {
+            auto pulling = pull(max_rows);
+            out = co_await std::move(pulling);
+        }
+        note(out);
+        co_return out;
+    }
+
+    bool try_next(std::int64_t max_rows, MorselResult& out) final {
+        if (ended_) {
+            out = last();
+            return true;
+        }
+        if (!try_pull(max_rows, out)) return false;
+        note(out);
+        return true;
+    }
+
+   protected:
+    // Runs once, before the first pull.
+    virtual coro::CoroTask<dstd::Result<void>> build(std::int64_t) {
+        co_return dstd::Result<void>{};
+    }
+    virtual coro::CoroTask<MorselResult> pull(std::int64_t max_rows) = 0;
+    // The try_next() of a cursor that can answer from what it holds.
+    virtual bool try_pull(std::int64_t, MorselResult&) { return false; }
+    // Frees the state first, then clears its charge.
+    virtual void close() = 0;
+
+   private:
+    MorselResult last() const {
+        if (failed_) return *failed_;
+        return dstd::Optional<Morsel>{};
+    }
+
+    void note(const MorselResult& out) {
+        if (out && *out) return;
+        if (!out) failed_ = out.error();
+        ended_ = true;
+        close();
+    }
+
+    dstd::Optional<dstd::Error> failed_;
+    bool built_ = false;
+    bool ended_ = false;
+};
+
 // ---- cursors ----------------------------------------------------------------
 
 // agg_merge grows the merged state's tables with no way to fail, so under a

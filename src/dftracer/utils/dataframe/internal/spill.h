@@ -345,7 +345,7 @@ class Spool {
     explicit Spool(std::uint64_t budget, dstd::SharedPtr<Dir> dir = nullptr);
     /// The overflow goes to one of `files`.
     Spool(std::uint64_t budget, dstd::SharedPtr<RunFiles> files);
-    ~Spool();
+    ~Spool() { drop(); }
     Spool(const Spool&) = delete;
     Spool& operator=(const Spool&) = delete;
     /// Take ownership of one morsel (it may go to memory or disk). An Io error
@@ -363,6 +363,9 @@ class Spool {
     /// and return the bytes freed. Does nothing after a reader or on RunFiles.
     /// The Io errors of @ref add.
     dstd::Result<std::uint64_t> spill();
+    /// Let every morsel and the run file go. No reader may be left, and no
+    /// call may follow but this one.
+    void drop() noexcept;
     std::uint64_t memory_bytes() const noexcept { return bytes_; }
     /// The bytes that @ref spill would free: none after a reader.
     std::uint64_t spillable_bytes() const noexcept {

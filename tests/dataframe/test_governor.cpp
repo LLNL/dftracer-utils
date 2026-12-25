@@ -1152,18 +1152,24 @@ struct AfterFirst {
 };
 
 // Asks for a little more than the budget has when the plan gave its first
-// rows: what the pool ending in `tail` holds then, and what a peer that can
-// spill is asked for.
-coro::CoroTask<AfterFirst> ask_after_first(LazyFrame lf, dstd::String tail) {
+// rows that come once `ready`: what the pool ending in `tail` holds then, and
+// what a peer that can spill is asked for.
+coro::CoroTask<AfterFirst> ask_after_first(
+    LazyFrame lf, dstd::String tail,
+    dstd::Function<bool()> ready = [] { return true; }) {
     constexpr std::uint64_t PEER_HOLDS = 256 << 10;
     AfterFirst out;
     Governor peer("peer");
     CHECK(peer.check(PEER_HOLDS) == 0);
     auto g = lf.stream(1024);
-    auto df = co_await g.next();
-    CHECK(df.has_value());
-    if (!df) co_return out;
-    CHECK(df->has_value());
+    bool found = false;
+    while (!found) {
+        auto df = co_await g.next();
+        CHECK(df.has_value());
+        if (!df) co_return out;
+        CHECK(df->has_value());
+        found = ready();
+    }
     for (const memory::detail::PoolStats& p : pools_named(tail))
         out.reserved += p.reserved;
     memory::detail::Manager& m = memory::detail::Manager::get();
@@ -1188,7 +1194,7 @@ TEST_CASE("a step that gives out its rows does not offer them") {
          },
          "query/group_by"},
         {[&](LazyFrame lf) { return lf.join(scanned(), {"v"}); }, "query/join"},
-        {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); }, "query/pivot"},
+        {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); }, "query/sort"},
         {[&](LazyFrame lf) { return lf.compare_agg(scanned(false), 1); },
          "query/compare_agg"},
         {window_variance, "query/window"},
@@ -1209,6 +1215,26 @@ TEST_CASE("a step that gives out its rows does not offer them") {
             ask_after_first(plan(scanned()).memory_budget(LAZY_BUDGET), tail)
                 .get());
         // An offer of it would go before the smaller one of the peer.
+        CHECK(r.reserved > 4 * MIB);
+        CHECK(r.peer_asked > 0);
+    }
+}
+
+TEST_CASE("unique and head_by do not offer the rows they read back") {
+    constexpr std::int64_t MANY = 4 * MORSELS;
+    Budget budget(64 * MIB);
+    const dstd::Pair<Plan, dstd::String> cases[] = {
+        {[](LazyFrame lf) { return lf.unique({"v"}); }, "query/unique"},
+        {[](LazyFrame lf) { return lf.head_by({"v"}, 1); }, "query/head_by"}};
+    for (const auto& [plan, tail] : cases) {
+        CAPTURE(tail);
+        bool all_read = false;
+        const LazyFrame scanned = LazyFrame::scan(dstd::make_shared<Hooked>(
+            MANY, 4 * ROWS, [&](std::int64_t i) { all_read = i == MANY - 1; }));
+        const AfterFirst r = dftu_utils_test::ok(
+            ask_after_first(plan(scanned).memory_budget(24 * MIB), tail, [&] {
+                return all_read;
+            }).get());
         CHECK(r.reserved > 4 * MIB);
         CHECK(r.peer_asked > 0);
     }

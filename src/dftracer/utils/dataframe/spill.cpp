@@ -1295,10 +1295,17 @@ Spool::Spool(std::uint64_t budget, dstd::SharedPtr<Dir> dir)
 Spool::Spool(std::uint64_t budget, dstd::SharedPtr<RunFiles> files)
     : budget_(budget), files_(std::move(files)) {}
 
-Spool::~Spool() {
+void Spool::drop() noexcept {
+    mem_ = dstd::Vector<Morsel>();
+    offsets_ = dstd::Vector<std::uint64_t>();
     if (files_) files_->held_ -= bytes_;
+    files_.reset();
+    bytes_ = 0;
+    prefix_.reset();
     writer_.reset();
     if (!run_.empty()) dir_->remove_run(run_);
+    run_ = dstd::Path();
+    dir_.reset();
 }
 
 dstd::Result<void> Spool::add(dstd::Vector<Series> columns, std::int64_t rows) {

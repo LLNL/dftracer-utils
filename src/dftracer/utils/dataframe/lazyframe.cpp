@@ -807,7 +807,7 @@ class WithColumnCursor : public MapCursor<WithColumnCursor> {
 // (so head() short-circuits the scan). With `drain`, a mask step runs below it
 // and tells a mask of the wrong length only where its input ends, so the rows
 // after the window are read and dropped one morsel at a time, none kept.
-class SliceCursor : public Cursor {
+class SliceCursor : public EndingCursor {
    public:
     SliceCursor(dstd::UniquePtr<Cursor> in, std::int64_t offset,
                 std::int64_t len, bool drain)
@@ -819,7 +819,8 @@ class SliceCursor : public Cursor {
                    : offset + len),
           drain_(drain) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         while (emitted_ < len_) {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
@@ -836,10 +837,10 @@ class SliceCursor : public Cursor {
     }
 
     // seen_/emitted_ track total rows consumed and rows emitted so far, both
-    // of which advance identically whether a morsel arrived via try_next or
-    // next(); a morsel entirely outside [offset_, offset_+len_) is skipped
+    // of which advance identically whether a morsel arrived via try_pull or
+    // pull(); a morsel entirely outside [offset_, offset_+len_) is skipped
     // (loop continues) with no output either way, exactly like FilterCursor.
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
+    bool try_pull(std::int64_t max_rows, MorselResult& out) override {
         while (emitted_ < len_) {
             MorselResult m;
             if (!in_->try_next(max_rows, m)) return false;
@@ -866,6 +867,8 @@ class SliceCursor : public Cursor {
         return true;
     }
 
+    void close() override { in_.reset(); }
+
    private:
     MorselResult apply(const Morsel& m) {
         const std::int64_t start = seen_;
@@ -889,20 +892,20 @@ class SliceCursor : public Cursor {
 
 // Keeps the last n rows: consumes the input streaming, holding at most n rows
 // (plus one morsel) in a ring, then emits the tail once.
-class TailCursor : public Cursor {
+class TailCursor : public EndingCursor {
    public:
     TailCursor(dstd::UniquePtr<Cursor> in, std::int64_t n, bool drain)
         : in_(std::move(in)), n_(n), drain_(drain) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (done_) co_return dstd::nullopt;
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (!in_) co_return dstd::nullopt;
         if (n_ <= 0) {
             while (drain_ && in_) {
                 auto task = in_->next(max_rows);
                 auto m = co_await std::move(task).or_fail();
                 if (!m) in_.reset();
             }
-            done_ = true;
             co_return dstd::nullopt;
         }
         for (;;) {
@@ -911,19 +914,18 @@ class TailCursor : public Cursor {
             if (!m) break;
             accumulate(std::move(*m));
         }
-        done_ = true;
         co_return finish();
     }
 
     // The ring-buffer fold below (accumulate) is a pure function of the
     // ORDERED sequence of upstream morsels: it does not care whether a given
-    // morsel arrived via try_next or next(), only the order they arrived in.
+    // morsel arrived via try_pull or pull(), only the order they arrived in.
     // buf_/total_ are members, so a partial synchronous drain here leaves
-    // exactly the state next() would have reached pulling the same prefix via
-    // co_await, and next() (or another try_next call) resumes the same fold
+    // exactly the state pull() would have reached pulling the same prefix via
+    // co_await, and pull() (or another try_pull call) resumes the same fold
     // from there - never a re-drain, never a skipped morsel.
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        if (done_) {
+    bool try_pull(std::int64_t max_rows, MorselResult& out) override {
+        if (!in_) {
             out = dstd::Optional<Morsel>{};
             return true;
         }
@@ -937,7 +939,6 @@ class TailCursor : public Cursor {
                 }
                 if (!*m) in_.reset();
             }
-            done_ = true;
             out = dstd::Optional<Morsel>{};
             return true;
         }
@@ -951,9 +952,13 @@ class TailCursor : public Cursor {
             if (!*m) break;
             accumulate(std::move(**m));
         }
-        done_ = true;
         out = finish();
         return true;
+    }
+
+    void close() override {
+        in_.reset();
+        buf_ = dstd::Deque<Morsel>();
     }
 
    private:
@@ -966,7 +971,9 @@ class TailCursor : public Cursor {
         }
     }
 
+    // Gives the kept rows out. The input has no more.
     MorselResult finish() {
+        in_.reset();
         if (buf_.empty()) return dstd::Optional<Morsel>{};
         const std::size_t ncols = buf_.front().columns.size();
         // Under the hard cap the join of the held rows is asked first: a
@@ -1000,6 +1007,7 @@ class TailCursor : public Cursor {
         }
         // The heap counts the joined rows now.
         room.release();
+        buf_ = dstd::Deque<Morsel>();
         if (total_ > n_) {
             auto tail = try_slice_morsel(out, total_ - n_, n_);
             if (!tail) return tail.error();
@@ -1011,7 +1019,6 @@ class TailCursor : public Cursor {
     dstd::UniquePtr<Cursor> in_;
     std::int64_t n_;
     bool drain_;
-    bool done_ = false;
     dstd::Deque<Morsel> buf_;
     std::int64_t total_ = 0;
 };
@@ -1227,12 +1234,13 @@ class WithRowIndexCursor : public MapCursor<WithRowIndexCursor> {
 };
 
 // Per-column null counts, accumulated streaming, emitted as one row.
-class NullCountCursor : public Cursor {
+class NullCountCursor : public EndingCursor {
    public:
     explicit NullCountCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (done_) co_return MorselResult(dstd::nullopt);
-        done_ = true;
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (!in_) co_return MorselResult(dstd::nullopt);
         dstd::Vector<std::int64_t> counts;
         for (;;) {
             auto task = in_->next(max_rows);
@@ -1243,6 +1251,7 @@ class NullCountCursor : public Cursor {
             for (std::size_t i = 0; i < (*m)->columns.size(); ++i)
                 counts[i] += (*m)->columns[i].null_count();
         }
+        in_.reset();
         if (counts.empty()) co_return MorselResult(dstd::nullopt);
         Morsel out;
         out.rows = 1;
@@ -1252,9 +1261,10 @@ class NullCountCursor : public Cursor {
         co_return out;
     }
 
+    void close() override { in_.reset(); }
+
    private:
     dstd::UniquePtr<Cursor> in_;
-    bool done_ = false;
 };
 
 // Wrap a morsel's columns in a DataFrame with real `names`, apply `fn`, return
@@ -1310,9 +1320,9 @@ class UnnestCursor : public MapCursor<UnnestCursor> {
 // make the output share. `Derived::rows_to_take(max_rows)` counts them and
 // `Derived::reshape(frame)` reshapes the taken rows.
 template <class Derived>
-class ReshapeCursor : public Cursor {
-   public:
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+class ReshapeCursor : public EndingCursor {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         auto fill_task = feed_.fill(*in_, max_rows);
         const auto filled = co_await std::move(fill_task).or_fail();
         if (!filled) co_return dstd::nullopt;
@@ -1325,7 +1335,7 @@ class ReshapeCursor : public Cursor {
     }
 
     // Without a budget a morsel is reshaped whole.
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
+    bool try_pull(std::int64_t max_rows, MorselResult& out) override {
         if (has_cap(budget_) || feed_.remaining() > 0) return false;
         MorselResult m;
         if (!in_->try_next(max_rows, m)) return false;
@@ -1337,7 +1347,11 @@ class ReshapeCursor : public Cursor {
         return true;
     }
 
-   protected:
+    void close() override {
+        in_.reset();
+        feed_ = MorselFeed();
+    }
+
     ReshapeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                   std::uint64_t budget)
         : in_(std::move(in)), sch_(std::move(sch)), budget_(budget) {}
@@ -1361,6 +1375,12 @@ class ExplodeCursor : public ReshapeCursor<ExplodeCursor> {
         : ReshapeCursor<ExplodeCursor>(std::move(in), std::move(sch), budget),
           column_(std::move(column)),
           ci_(column_index_of(sch_, column_)) {}
+
+   protected:
+    void close() override {
+        ReshapeCursor<ExplodeCursor>::close();
+        pieces_.reset();
+    }
 
    private:
     dstd::Result<DataFrame> reshape(DataFrame f) { return f.explode(column_); }
@@ -1503,7 +1523,7 @@ class ReplayCursor : public Cursor {
 // the first morsel's width do not fit the budget, the input goes to a spilling
 // sort instead and the first k rows of it leave: topk is the head of that
 // sort, so the rows are the same.
-class TopkCursor : public Cursor {
+class TopkCursor : public EndingCursor {
    public:
     TopkCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                dstd::String name, std::int64_t k, bool largest,
@@ -1515,7 +1535,15 @@ class TopkCursor : public Cursor {
           largest_(largest),
           budget_(budget) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+    std::uint64_t resident_bytes() const override {
+        return sorted_ ? sorted_->resident_bytes() : gov_.reserved();
+    }
+    coro::CoroTask<std::uint64_t> reclaim(std::uint64_t want) override {
+        co_return sorted_ ? co_await sorted_->reclaim(want) : 0;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (sorted_) co_return co_await sorted_->next(max_rows);
         if (done_) co_return dstd::nullopt;
         done_ = true;
@@ -1572,20 +1600,22 @@ class TopkCursor : public Cursor {
             }
         }
         gov_.settle();
+        in_.reset();
         if (!has) co_return dstd::nullopt;
         Morsel out;
         out.rows = best.num_rows();
         out.columns.reserve(best.columns.size());
         for (const Series& c : best.columns)
             out.columns.push_back(c.materialize());
+        best = DataFrame{};
+        gov_.spilled(0);
         co_return out;
     }
 
-    std::uint64_t resident_bytes() const override {
-        return sorted_ ? sorted_->resident_bytes() : gov_.reserved();
-    }
-    coro::CoroTask<std::uint64_t> reclaim(std::uint64_t want) override {
-        co_return sorted_ ? co_await sorted_->reclaim(want) : 0;
+    void close() override {
+        in_.reset();
+        sorted_.reset();
+        gov_.spilled(0);
     }
 
    private:
@@ -1618,7 +1648,7 @@ class TopkCursor : public Cursor {
 // mix64(global_row_index + seed) keys, matching DataFrame::sample. Bounded to n
 // rows (plus one morsel) regardless of input size; emits them in original row
 // order.
-class SampleCursor : public Cursor {
+class SampleCursor : public EndingCursor {
    public:
     SampleCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                  std::int64_t n, std::uint64_t seed)
@@ -1627,9 +1657,9 @@ class SampleCursor : public Cursor {
           n_(std::max<std::int64_t>(n, 0)),
           seed_(seed) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (done_) co_return dstd::nullopt;
-        done_ = true;
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (!in_) co_return dstd::nullopt;
         DataFrame best;                    // <= n_ rows
         dstd::Vector<std::uint64_t> keys;  // parallel to best's rows
         dstd::Vector<std::int64_t> idx;    // original global row indices
@@ -1680,6 +1710,7 @@ class SampleCursor : public Cursor {
             keys = std::move(nk);
             idx = std::move(ni);
         }
+        in_.reset();
         // DataFrame::sample returns survivors in original row order.
         dstd::Vector<std::int64_t> ord(
             static_cast<std::size_t>(best.num_rows()));
@@ -1691,6 +1722,8 @@ class SampleCursor : public Cursor {
         co_return morsel_of(take(best, ord));
     }
 
+    void close() override { in_.reset(); }
+
    private:
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
@@ -1698,7 +1731,6 @@ class SampleCursor : public Cursor {
         dstd::make_shared_strings(sch_);
     std::int64_t n_;
     std::uint64_t seed_;
-    bool done_ = false;
 };
 
 // A registered plan node (register_node): resolved at the .op() call, args
@@ -1714,14 +1746,18 @@ struct NodeOp {
 // pass with O(numeric columns) state: count/null_count and running min/max plus
 // Welford (mean, M2) for mean/sample-std. Output columns are data-dependent
 // (one per numeric input column), reported via out_names().
-class DescribeCursor : public Cursor {
+class DescribeCursor : public EndingCursor {
    public:
     DescribeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch)
         : in_(std::move(in)), sch_(std::move(sch)) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (done_) co_return dstd::nullopt;
-        done_ = true;
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return produced_;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (!in_) co_return dstd::nullopt;
         // Per-morsel SIMD reduction into one mergeable FieldStat per numeric
         // column (the engine's shared aggregation atom), so the numeric work is
         // vectorized and bounded by the column count.
@@ -1745,6 +1781,7 @@ class DescribeCursor : public Cursor {
                 acc[j].merge(field_stat_reduce(
                     m->columns[static_cast<std::size_t>(num_idx[j])]));
         }
+        in_.reset();
         DataFrame out;
         out.names.push_back(dstd::SharedString{"statistic"});
         const dstd::String stat_names[] = {"count", "null_count", "mean",
@@ -1768,14 +1805,11 @@ class DescribeCursor : public Cursor {
         co_return morsel_of(std::move(out));
     }
 
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return produced_;
-    }
+    void close() override { in_.reset(); }
 
    private:
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
-    bool done_ = false;
     dstd::Vector<dstd::String> produced_;
 };
 
@@ -2032,7 +2066,7 @@ class RunFlagCursor : public Cursor {
 // time. Pass 2 asks that state for each row's count, which is independent per
 // row, so it fans out too; the output Bool column is bit-packed, so each
 // parallel task owns whole bytes (8 rows) to avoid a shared-byte write race.
-class IsDupCursor : public Cursor {
+class IsDupCursor : public EndingCursor {
    public:
     IsDupCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget, bool unique)
         : first_(std::move(in)),
@@ -2042,13 +2076,15 @@ class IsDupCursor : public Cursor {
 
     std::uint64_t resident_bytes() const override { return gov_.reserved(); }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (!counted_) {
-            auto counting = count(max_rows);
-            auto counted = co_await std::move(counting);
-            if (!counted) co_return counted.error();
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (external_) {
+            auto task = external_->next(max_rows);
+            MorselResult out = co_await std::move(task);
+            // The sorts read every spooled row for their first one.
+            spool_.drop();
+            co_return out;
         }
-        if (external_) co_return co_await external_->next(max_rows);
         for (;;) {
             auto task = pass2_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
@@ -2112,8 +2148,17 @@ class IsDupCursor : public Cursor {
         co_return dstd::nullopt;
     }
 
+    void close() override {
+        first_.reset();
+        pass2_.reset();
+        external_.reset();
+        counts_.reset();
+        spool_.drop();
+        gov_.spilled(0);
+    }
+
    private:
-    coro::CoroTask<dstd::Result<void>> count(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         dstd::Vector<AggSpec> specs(1);
         specs[0].op = AggOp::Count;
         specs[0].out = "count";
@@ -2228,7 +2273,6 @@ class IsDupCursor : public Cursor {
             if (!by_row) co_return by_row.error();
             external_ = dstd::make_unique<SelectCursor>(std::move(*by_row),
                                                         dstd::Vector<int>{1});
-            counted_ = true;
             co_return dstd::Result<void>{};
         }
         // Pass 2 reads every count, so none of it is offered to a request.
@@ -2238,7 +2282,6 @@ class IsDupCursor : public Cursor {
         auto replay = spool_.reader();
         if (!replay) co_return replay.error();
         pass2_ = std::move(*replay);
-        counted_ = true;
         co_return dstd::Result<void>{};
     }
 
@@ -2263,7 +2306,6 @@ class IsDupCursor : public Cursor {
     std::uint64_t budget_;
     bool unique_;
     bool spilled_ = false;
-    bool counted_ = false;
     AggStatePtr counts_;
 };
 
@@ -2272,7 +2314,7 @@ class IsDupCursor : public Cursor {
 // place with one Int8 column per distinct value (ascending, named
 // "<column>_<value>"), matching DataFrame::to_dummies. Output columns are
 // data-dependent, reported via out_names().
-class ToDummiesCursor : public Cursor {
+class ToDummiesCursor : public EndingCursor {
    public:
     ToDummiesCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
                     dstd::Vector<dstd::String> sch, dstd::String column,
@@ -2289,12 +2331,12 @@ class ToDummiesCursor : public Cursor {
             }
     }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (!built_) {
-            auto building = build(max_rows);
-            auto built = co_await std::move(building);
-            if (!built) co_return built.error();
-        }
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return produced_;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         auto fill_task = feed_.fill(*pass2_, max_rows);
         const auto filled = co_await std::move(fill_task).or_fail();
         if (!filled) co_return dstd::nullopt;
@@ -2336,8 +2378,12 @@ class ToDummiesCursor : public Cursor {
         co_return out;
     }
 
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return produced_;
+    void close() override {
+        first_.reset();
+        pass2_.reset();
+        feed_ = MorselFeed();
+        spool_.drop();
+        uniq_idx_ = decltype(uniq_idx_)();
     }
 
    private:
@@ -2349,7 +2395,7 @@ class ToDummiesCursor : public Cursor {
             "key on">(column_, type_name(type));
     }
 
-    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         auto at = require_col(sch_, column_, "to_dummies");
         if (!at) co_return at.error();
         ci_ = *at;
@@ -2407,7 +2453,6 @@ class ToDummiesCursor : public Cursor {
         auto replay = spool_.reader();
         if (!replay) co_return replay.error();
         pass2_ = std::move(*replay);
-        built_ = true;
         co_return dstd::Result<void>{};
     }
 
@@ -2417,7 +2462,6 @@ class ToDummiesCursor : public Cursor {
     MorselFeed feed_;
     dstd::Vector<dstd::String> sch_;
     dstd::String column_;
-    bool built_ = false;
     int ci_ = 0;
     TypeId declared_ = TypeId::Unknown;
     dstd::HashMap<dstd::String, int> uniq_idx_;
@@ -2427,7 +2471,7 @@ class ToDummiesCursor : public Cursor {
 // Gathers the rows at `indices` in one pass: each input morsel yields the
 // wanted rows it holds, and the pieces are put in index order at the end, so
 // memory is the result (the size of `indices`), not the input.
-class TakeCursor : public Cursor {
+class TakeCursor : public EndingCursor {
    public:
     TakeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<std::int64_t> indices,
                std::uint64_t budget)
@@ -2440,9 +2484,9 @@ class TakeCursor : public Cursor {
                           });
     }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (!done_) {
-            done_ = true;
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (in_) {
             auto gathering = gather(max_rows);
             auto result = co_await std::move(gathering);
             if (!result) co_return result.error();
@@ -2450,6 +2494,13 @@ class TakeCursor : public Cursor {
         }
         if (chunks_.empty()) co_return dstd::nullopt;
         co_return chunks_.next(max_rows, output_share(budget_));
+    }
+
+    void close() override {
+        in_.reset();
+        indices_ = dstd::Vector<std::int64_t>();
+        order_ = dstd::Vector<std::int64_t>();
+        chunks_ = ResultChunks();
     }
 
    private:
@@ -2542,7 +2593,6 @@ class TakeCursor : public Cursor {
     dstd::Vector<std::int64_t> order_;
     std::uint64_t budget_;
     ResultChunks chunks_;
-    bool done_ = false;
 };
 
 // Hash join: collects the right plan on the first pull (the build side), then
@@ -2649,7 +2699,7 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> named_frames(
 // The right-side rows cross joins have spooled (see cross_join_spooled_rows).
 std::atomic<std::uint64_t> g_cross_spooled_rows{0};
 
-class JoinCursor : public Cursor {
+class JoinCursor : public EndingCursor {
    public:
     JoinCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                dstd::Vector<Field> left_fields, LazyFrame other,
@@ -2674,7 +2724,7 @@ class JoinCursor : public Cursor {
           gov_(probe_share_),
           right_rest_(has_rest(sch_) && how_ != JoinHow::Semi &&
                       how_ != JoinHow::Anti && how_ != JoinHow::Nest &&
-                      can_carry_rest(other_)),
+                      can_carry_rest(*other_)),
           suffix_extras_(suffix_extras),
           left_held_(std::move(left_held)),
           ordered_(pick != RowPick::Any),
@@ -2688,12 +2738,10 @@ class JoinCursor : public Cursor {
         return governor_.reserved();
     }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (!join_ && !grace_ && !cross_) {
-            auto building = build(max_rows);
-            auto built = co_await std::move(building);
-            if (!built) co_return built.error();
-        }
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        // The build has read it.
+        other_.reset();
         if (grace_) {
             auto spilled = next_spilled(max_rows);
             co_return co_await std::move(spilled);
@@ -2765,6 +2813,24 @@ class JoinCursor : public Cursor {
         co_return MorselResult(flush_.next(max_rows, output_share(budget_)));
     }
 
+    void close() override {
+        in_.reset();
+        other_.reset();
+        join_.reset();
+        // The sort reads the rows of the spilled join.
+        sorted_.reset();
+        grace_.reset();
+        pair_.reset();
+        right_reader_.reset();
+        cross_right_.reset();
+        block_.reset();
+        part_.reset();
+        feed_ = MorselFeed();
+        flush_ = ResultChunks();
+        templates_ = dstd::Vector<Series>();
+        governor_.spilled(0);
+    }
+
    private:
     // The row id of `rows` output rows of the `through` left rows from `id`.
     // The rows come out in left order, so that is the id of the first left
@@ -2794,13 +2860,13 @@ class JoinCursor : public Cursor {
     coro::AsyncGenerator<dstd::Result<DataFrame>> right_frames(
         std::int64_t max_rows) const {
         if (!right_rest_) {
-            return ordered_right_ ? stream_ordered(other_, max_rows)
-                                  : other_.stream(max_rows);
+            return ordered_right_ ? stream_ordered(*other_, max_rows)
+                                  : other_->stream(max_rows);
         }
-        dstd::Vector<dstd::String> names = other_.schema();
+        dstd::Vector<dstd::String> names = other_->schema();
         names.emplace_back(RIGHT_REST_COLUMN);
         auto side = concat_side(
-            other_, true, ordered_right_ ? RowPick::ByPlace : RowPick::Any);
+            *other_, true, ordered_right_ ? RowPick::ByPlace : RowPick::Any);
         if (!side) return failed_stream(side.error());
         return named_frames(std::move(*side), dstd::make_shared_strings(names),
                             max_rows);
@@ -2886,14 +2952,14 @@ class JoinCursor : public Cursor {
         co_return co_await std::move(starting);
     }
 
-    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         if (how_ == JoinHow::Cross && has_cap(budget_)) {
             auto crossing = build_cross(max_rows);
             co_return co_await std::move(crossing);
         }
         if (!right_rest_ && !ordered_right_ &&
             (budget_ == memory::NO_SPILL_BUDGET || how_ == JoinHow::Cross)) {
-            auto collecting = other_.collect();
+            auto collecting = other_->collect();
             DataFrame right = co_await std::move(collecting).or_fail();
             auto starting = start_in_memory(std::move(right));
             co_return co_await std::move(starting);
@@ -2946,7 +3012,7 @@ class JoinCursor : public Cursor {
     // that sent no frame to take the columns from.
     dstd::Result<DataFrame> empty_right() const {
         DataFrame f;
-        for (const Field& field : other_.output_schema().fields) {
+        for (const Field& field : other_->output_schema().fields) {
             f.names.push_back(dstd::SharedString{field.name});
             auto column = null_column_of(field, 0, "join",
                                          "the right side produced no rows");
@@ -3387,7 +3453,8 @@ class JoinCursor : public Cursor {
         dstd::make_shared_strings(sch_);
     mutable NameCache names_;
     dstd::Vector<Field> left_fields_;
-    LazyFrame other_;
+    // The right plan, until it is read.
+    dstd::Optional<LazyFrame> other_;
     dstd::Vector<dstd::String> left_on_;
     dstd::Vector<dstd::String> right_on_;
     JoinHow how_;
@@ -3452,7 +3519,7 @@ class JoinCursor : public Cursor {
 // Vertical concatenation: every morsel of the left plan, then every morsel
 // of the right one, which is opened only when the left is drained. Both plans
 // share a schema (checked when the op is built), so morsels pass through.
-class ConcatCursor : public Cursor {
+class ConcatCursor : public EndingCursor {
    public:
     ConcatCursor(dstd::UniquePtr<Cursor> in, LazyFrame other, bool rest,
                  RowPick pick)
@@ -3461,7 +3528,8 @@ class ConcatCursor : public Cursor {
           rest_(rest),
           pick_(pick) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (in_) {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
@@ -3472,20 +3540,23 @@ class ConcatCursor : public Cursor {
             }
             in_.reset();
             left_end_ = end_;
-            auto side = concat_side(other_, rest_, pick_);
+            auto side = concat_side(*other_, rest_, pick_);
             if (!side) co_return side.error();
             right_ = std::move(*side);
         }
-        if (!right_) co_return MorselResult(dstd::nullopt);
         auto right_task = right_->next(max_rows);
         auto m = co_await std::move(right_task).or_fail();
-        if (!m) {
-            right_.reset();
-            co_return MorselResult(dstd::nullopt);
-        }
+        if (!m) co_return MorselResult(dstd::nullopt);
         m->ordering = Ordering::Unordered;
         number(*m, right_seen_, left_end_);
         co_return MorselResult(std::move(m));
+    }
+
+    void close() override {
+        in_.reset();
+        // The plan holds the source that its cursor reads.
+        right_.reset();
+        other_.reset();
     }
 
    private:
@@ -3500,7 +3571,7 @@ class ConcatCursor : public Cursor {
     }
 
     dstd::UniquePtr<Cursor> in_;
-    LazyFrame other_;
+    dstd::Optional<LazyFrame> other_;
     bool rest_;
     RowPick pick_;
     dstd::UniquePtr<Cursor> right_;
@@ -3561,7 +3632,7 @@ class TapCursor : public Cursor {
 // morsel and each further frame operand's plan, runs the op once through
 // dftu_op_run_frame and emits the result in morsels. A pipeline breaker; the
 // output names come from the result.
-class FrameOpCursor : public Cursor {
+class FrameOpCursor : public EndingCursor {
    public:
     FrameOpCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                   dstd::Vector<Field> in_fields, dstd::String name, OpDesc op,
@@ -3577,10 +3648,15 @@ class FrameOpCursor : public Cursor {
                                 : memory::NO_SPILL_BUDGET),
           per_morsel_(per_morsel) {}
 
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return out_names_;
+    }
+
+   protected:
     // The registry op takes its input as one frame. The parts of the input
     // past a quarter of the budget are mapped from a spill file, so the op
     // sees one frame the system can page out; the result is held whole.
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (per_morsel_) {
             // The op's rows depend only on their own row: one morsel in, one
             // morsel out, nothing held.
@@ -3628,8 +3704,10 @@ class FrameOpCursor : public Cursor {
         co_return MorselResult(chunks_.next(max_rows, memory::NO_SPILL_BUDGET));
     }
 
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return out_names_;
+    void close() override {
+        in_.reset();
+        args_.reset();
+        chunks_ = ResultChunks();
     }
 
    private:

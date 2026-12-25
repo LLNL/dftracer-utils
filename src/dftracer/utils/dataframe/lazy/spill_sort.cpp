@@ -415,7 +415,7 @@ class RunMerger {
 // disk; budget 0 keeps one in-memory run), then k-way range-merges them into a
 // sorted stream. Peak memory is O(budget + one output morsel) when spilling.
 // The merge prefers the earlier run on a tie, so the sort is stable.
-class SortMergeCursor : public Cursor {
+class SortMergeCursor : public EndingCursor {
    public:
     // Sorting a run holds its concatenated rows, its sorted copy and the sort
     // permutation at once, and the allocator does not hand the freed morsels
@@ -444,34 +444,18 @@ class SortMergeCursor : public Cursor {
     // Sorting commutes with a row-wise narrowing, and the input is untouched
     // until the first next(), which is when a join sends one.
     coro::CoroTask<bool> narrow(const Expr& predicate) override {
-        if (built_) co_return false;
+        if (!in_) co_return false;
         co_return co_await in_->narrow(predicate);
     }
 
     std::uint64_t resident_bytes() const override { return gov_.reserved(); }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (drained_) {
-            if (failed_) co_return *failed_;
-            co_return MorselResult(dstd::nullopt);
-        }
-        if (!built_) {
-            auto building = build(max_rows);
-            auto built = co_await std::move(building);
-            if (!built) {
-                drain(built.error());
-                co_return built.error();
-            }
-        }
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (merger_) {
             // Each pull stays within the rows the merge room was asked for.
             auto merging = merger_->next(std::min(max_rows, final_rows_));
-            MorselResult r = co_await std::move(merging);
-            if (!r)
-                drain(r.error());
-            else if (!*r)
-                drain();
-            co_return r;
+            co_return co_await std::move(merging);
         }
         if (empty_) {
             dstd::Optional<Morsel> m = std::move(empty_);
@@ -480,13 +464,7 @@ class SortMergeCursor : public Cursor {
         }
         auto task = single_->next(max_rows);
         MorselResult r = co_await std::move(task);
-        if (!r || !*r) {
-            if (!r)
-                drain(r.error());
-            else
-                drain();
-            co_return r;
-        }
+        if (!r || !*r) co_return r;
         dstd::Optional<Morsel> m = std::move(*r);
         if (nulls_last_.front()) {
             m->ordering = Ordering::ByColumn;
@@ -496,16 +474,16 @@ class SortMergeCursor : public Cursor {
         co_return MorselResult(std::move(m));
     }
 
-   private:
-    // At the end or on an error the readers go, so a cursor kept after it is
-    // done holds no buffers.
-    void drain(dstd::Optional<dstd::Error> failed = dstd::nullopt) {
-        drained_ = true;
-        failed_ = std::move(failed);
+    void close() override {
+        in_.reset();
         merger_.reset();
         single_.reset();
+        empty_.reset();
+        dir_.reset();
+        gov_.spilled(0);
     }
 
+   private:
     dstd::Result<DataFrame> sort_rows(DataFrame df) const {
         if (keys_.size() == 1)
             return df.sort_by(keys_.front(), descending_.front(),
@@ -776,7 +754,7 @@ class SortMergeCursor : public Cursor {
         co_return out_id;
     }
 
-    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         for (const dstd::String& key : keys_) {
             auto at = require_col(sch_, key, "sort_by");
             if (!at) co_return at.error();
@@ -818,6 +796,8 @@ class SortMergeCursor : public Cursor {
         }
 
         gov_.settle();
+        in_.reset();
+
         if (run_id == 0) {  // everything fits in memory: one sorted run
             DataFrame buf;
             const bool any = !pending.empty();
@@ -912,7 +892,6 @@ class SortMergeCursor : public Cursor {
             auto opened = co_await std::move(opening);
             if (!opened) co_return opened.error();
         }
-        built_ = true;
         co_return dstd::Result<void>{};
     }
 
@@ -932,13 +911,9 @@ class SortMergeCursor : public Cursor {
     dstd::Vector<bool> descending_;
     dstd::Vector<bool> nulls_last_;
     std::uint64_t budget_;
-    bool built_ = false;
     dstd::Vector<int> key_idx_;
     dstd::SharedPtr<spill::Dir> dir_;
     dstd::Optional<RunMerger> merger_;
-    bool drained_ = false;
-    // The error that ended the cursor, given again on each later call.
-    dstd::Optional<dstd::Error> failed_;
     dstd::UniquePtr<Cursor> single_;
     dstd::Optional<Morsel> empty_;
     Governor gov_{"sort"};

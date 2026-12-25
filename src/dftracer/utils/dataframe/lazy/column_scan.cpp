@@ -45,7 +45,7 @@ constexpr ScanOp SCAN_OPS[] = {
 // front, then drops them from the result. The op runs on the real kernel, so
 // the types, the nulls and the wrap-around of an integer sum are those of the
 // op over the whole column. Every other column passes through shared.
-class ColumnScanCursor : public Cursor {
+class ColumnScanCursor : public EndingCursor {
    public:
     ColumnScanCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<Field> in_fields,
                      std::size_t column, OpDesc op, Carry carry,
@@ -58,11 +58,15 @@ class ColumnScanCursor : public Cursor {
           keep_(keep),
           shift_(shift) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        for (;;) {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        while (in_) {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
-            if (!m) break;
+            if (!m) {
+                in_.reset();
+                break;
+            }
             if (m->rows == 0) continue;
             sent_ = true;
             co_return scan(std::move(*m));
@@ -79,6 +83,11 @@ class ColumnScanCursor : public Cursor {
             none.columns.push_back(std::move(*column));
         }
         co_return scan(std::move(none));
+    }
+
+    void close() override {
+        in_.reset();
+        carry_ = Series();
     }
 
    private:
@@ -143,7 +152,7 @@ class ColumnScanCursor : public Cursor {
 
 // Adds or replaces one column of the frame, giving each morsel the rows of the
 // operand column that sit under it.
-class SeriesColumnCursor : public Cursor {
+class SeriesColumnCursor : public EndingCursor {
    public:
     SeriesColumnCursor(dstd::UniquePtr<Cursor> in,
                        dstd::Span<const dstd::String> sch, dstd::String name,
@@ -160,7 +169,12 @@ class SeriesColumnCursor : public Cursor {
         operand_.columns.push_back(std::move(column));
     }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return out_names_;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         auto task = in_->next(max_rows);
         auto m = co_await std::move(task).or_fail();
         if (!m) co_return MorselResult(dstd::nullopt);
@@ -179,8 +193,9 @@ class SeriesColumnCursor : public Cursor {
         co_return MorselResult(std::move(m));
     }
 
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return out_names_;
+    void close() override {
+        in_.reset();
+        operand_ = DataFrame();
     }
 
    private:

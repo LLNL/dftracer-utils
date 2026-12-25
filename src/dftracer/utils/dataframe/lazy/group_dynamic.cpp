@@ -50,7 +50,7 @@ constexpr std::uint64_t MAX_SLICE_PAIRS = std::uint64_t{1} << 20;
 // start, row) pair a window it is in, and a group-by folds the pairs in slices.
 // A window [s, s + period) leaves once a time of s + period is seen, so a time
 // that goes back is an error: a window it belongs to may have left.
-class GroupByDynamicCursor : public Cursor {
+class GroupByDynamicCursor : public EndingCursor {
    public:
     // `columns` names the columns `value_idx` of the input, then the window
     // start.
@@ -78,19 +78,24 @@ class GroupByDynamicCursor : public Cursor {
                            ? within_hard_cap(budget) / share::SMALL
                            : memory::NO_SPILL_BUDGET) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         while (chunks_.empty() && !done_) {
             auto stepping = step(max_rows);
             auto stepped = co_await std::move(stepping);
-            if (stepped) continue;
-            done_ = true;
-            stages_.clear();
-            morsel_.reset();
-            co_return stepped.error();
+            if (!stepped) co_return stepped.error();
         }
         if (chunks_.empty()) co_return MorselResult(dstd::nullopt);
         co_return MorselResult(
             chunks_.next(max_rows, output_share(within_hard_cap(budget_))));
+    }
+
+    void close() override {
+        in_.reset();
+        stages_ = dstd::Vector<Stage>();
+        morsel_.reset();
+        chunks_ = ResultChunks();
+        typed_ = TypedInput();
     }
 
    private:
@@ -149,7 +154,7 @@ class GroupByDynamicCursor : public Cursor {
             dstd::Span<const std::int64_t> row_base) override {
             return c_.fold(batch, row_base);
         }
-        dstd::Result<void> after_fold() override { return c_.close(); }
+        dstd::Result<void> after_fold() override { return c_.give_final(); }
         bool over_limit(dstd::Span<const Morsel> in_hand) override {
             return c_.target().op->over_limit(in_hand);
         }
@@ -294,7 +299,7 @@ class GroupByDynamicCursor : public Cursor {
     }
 
     // Gives the windows that are final once all pairs of a slice are folded.
-    dstd::Result<void> close() {
+    dstd::Result<void> give_final() {
         if (unfolded_ > 0 || target_ != 0) return {};
         if (listed_ < std::numeric_limits<std::int64_t>::min() + period_)
             return {};
@@ -311,6 +316,7 @@ class GroupByDynamicCursor : public Cursor {
                 auto m = co_await std::move(pulling).or_fail();
                 if (!m) {
                     ended_ = true;
+                    in_.reset();
                     break;
                 }
                 auto opened = open_morsel(std::move(*m));
