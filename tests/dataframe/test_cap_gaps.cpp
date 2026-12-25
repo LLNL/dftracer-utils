@@ -41,6 +41,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 #include <testing_runtime.h>
 #if DFTRACER_UTILS_TEST_PROBES
 #include <runtime/cap_wait.h>
@@ -1671,15 +1672,11 @@ TEST_CASE("a compressed spill read asks room for its stored bytes too") {
     std::size_t raw = 0;
     std::size_t stored = 0;
     {
-        const auto old =
-            common::Env::get(common::constants::SPILL_COMPRESS_ENV);
-        const dstd::String saved = old ? dstd::String(*old) : dstd::String();
-        ::setenv(common::constants::SPILL_COMPRESS_ENV, "on", 1);
-        auto writer = spill::Writer::open(path);
-        if (old)
-            ::setenv(common::constants::SPILL_COMPRESS_ENV, saved.c_str(), 1);
-        else
-            ::unsetenv(common::constants::SPILL_COMPRESS_ENV);
+        auto writer = [&] {
+            const dftu_utils_test::ScopedEnv compress(
+                common::constants::SPILL_COMPRESS_ENV, "on");
+            return spill::Writer::open(path);
+        }();
         REQUIRE(writer);
         REQUIRE(writer->write(columns, ROWS));
         raw = writer->max_raw_bytes();

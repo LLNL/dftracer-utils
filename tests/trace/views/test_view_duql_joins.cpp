@@ -13,12 +13,12 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <fstream>
 #include <string>
 
@@ -40,15 +40,6 @@ dstd::String json_number(double v) {
 
 struct NullSink : ExportSink {
     void write(dstd::StringView) override {}
-};
-
-// Sets an environment variable for one scope.
-struct ScopedEnv {
-    dstd::String name;
-    ScopedEnv(dstd::String n, dstd::CStringView v) : name(std::move(n)) {
-        setenv(name.c_str(), v.c_str(), 1);
-    }
-    ~ScopedEnv() { unsetenv(name.c_str()); }
 };
 
 // `lines` as an indexed NDJSON trace; `member_bytes` > 0 frames it into
@@ -953,8 +944,10 @@ TEST_SUITE("View duql joins") {
         const View v = view_of(write_records(env, "cap", lines));
         const dstd::String q =
             "let ks = where k >= 0 | select k, v = k; where k -> ks.v >= 0";
+        const dftu_utils_test::ScopedEnv no_rows("DUQL_LOOKUP_MAX_ROWS");
+        const dftu_utils_test::ScopedEnv no_bytes("DUQL_LOOKUP_MAX_BYTES");
         {
-            ScopedEnv cap("DUQL_LOOKUP_MAX_ROWS", "10");
+            const dftu_utils_test::ScopedEnv cap("DUQL_LOOKUP_MAX_ROWS", "10");
             const View planned = v.duql(q);
             CHECK(v.explain_duql(q).has_value());
             CHECK(has(error_of_frame([&] { return planned; }),
@@ -988,7 +981,7 @@ TEST_SUITE("View duql joins") {
                       .num_rows() == 11);
         }
         {
-            ScopedEnv cap("DUQL_LOOKUP_MAX_BYTES", "16");
+            const dftu_utils_test::ScopedEnv cap("DUQL_LOOKUP_MAX_BYTES", "16");
             CHECK(has(error_of_frame([&] { return v.duql(q); }),
                       {"'ks'", "DUQL_LOOKUP_MAX_BYTES", "16"}));
         }
@@ -1642,8 +1635,8 @@ TEST_SUITE("View duql joins") {
     TEST_CASE("sub-queries over the caps and the memory budget") {
         TestEnvironment env(10);
         const CorrelatedData d = correlated_data(CORRELATED_ROWS, 13);
-        ScopedEnv rows("DUQL_LOOKUP_MAX_ROWS", "10");
-        ScopedEnv bytes("DUQL_LOOKUP_MAX_BYTES", "1024");
+        const dftu_utils_test::ScopedEnv rows("DUQL_LOOKUP_MAX_ROWS", "10");
+        const dftu_utils_test::ScopedEnv bytes("DUQL_LOOKUP_MAX_BYTES", "1024");
         // Layout and pushdown are covered on their own above; these four runs
         // pair every value of checkpoint, budget and filter with every other.
         struct Config {
@@ -1760,8 +1753,9 @@ TEST_SUITE("View duql joins") {
             const View v =
                 view_of(write_records(env, "sp" + dstd::to_string(checkpoint),
                                       d.lines, 4096, checkpoint));
-            ScopedEnv rows("DUQL_LOOKUP_MAX_ROWS", "10");
-            ScopedEnv bytes("DUQL_LOOKUP_MAX_BYTES", "1024");
+            const dftu_utils_test::ScopedEnv rows("DUQL_LOOKUP_MAX_ROWS", "10");
+            const dftu_utils_test::ScopedEnv bytes("DUQL_LOOKUP_MAX_BYTES",
+                                                   "1024");
             for (const std::uint64_t budget :
                  {std::uint64_t{1024}, std::uint64_t{0}}) {
                 CAPTURE(checkpoint);

@@ -26,13 +26,13 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <doctest/doctest.h>
 #include <domains/server/viz_serve.h>
+#include <scoped_env.h>
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 
 using namespace dftracer::utils;
@@ -257,21 +257,6 @@ dstd::Vector<dstd::String> window_targets(int from, int to) {
     for (int i = from; i < to; ++i) out.push_back(window_target(i));
     return out;
 }
-
-// Sets an environment variable for one test case.
-class EnvVar {
-   public:
-    EnvVar(dstd::CStringView name, dstd::CStringView value)
-        : name_(name.c_str()) {
-        REQUIRE(::setenv(name.c_str(), value.c_str(), 1) == 0);
-    }
-    EnvVar(const EnvVar&) = delete;
-    EnvVar& operator=(const EnvVar&) = delete;
-    ~EnvVar() { CHECK(::unsetenv(name_) == 0); }
-
-   private:
-    const char* name_;
-};
 
 // Changes the working directory for one test case, so a folder can be named
 // relatively. Each test file is a process of its own and doctest runs one case
@@ -845,8 +830,9 @@ TEST_SUITE("viz_store_cache") {
         REQUIRE(limit > 0);
         dstd::Vector<dstd::String> bodies;
         {
-            const EnvVar bound("DFTRACER_UTILS_VIZ_RESULT_STORE_BYTES",
-                               dstd::to_string(limit));
+            const dftu_utils_test::ScopedEnv bound(
+                "DFTRACER_UTILS_VIZ_RESULT_STORE_BYTES",
+                dstd::to_string(limit));
             FolderServer server(f.directory, f.index_dir);
             bodies = server.request_all(targets);
             CHECK(server.computes() == targets.size());

@@ -41,6 +41,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
+#include <scoped_env.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -433,11 +434,10 @@ dstd::Result<DataFrame> capped(std::size_t room, Run run) {
 // The spill directory of this guard's life.
 struct SpillDir {
     dstd::TempDir dir;
+    dftu_utils_test::ScopedEnv var;
     explicit SpillDir(dstd::PathView parent = dstd::fs::temp_directory())
-        : dir(dftu_utils_test::make_temp_dir("dftu_group_op_", parent)) {
-        ::setenv("DFTRACER_UTILS_SPILL_DIR", dir.path().c_str(), 1);
-    }
-    ~SpillDir() { ::unsetenv("DFTRACER_UTILS_SPILL_DIR"); }
+        : dir(dftu_utils_test::make_temp_dir("dftu_group_op_", parent)),
+          var("DFTRACER_UTILS_SPILL_DIR", dir.path()) {}
     SpillDir(const SpillDir&) = delete;
     SpillDir& operator=(const SpillDir&) = delete;
     bool empty() const { return dftu_utils_test::list_dir(dir.path()).empty(); }
@@ -2117,17 +2117,11 @@ TEST_CASE("the system heap starts a plan in little room scenario" *
 }
 
 TEST_CASE("the system heap starts a plan in little room") {
-    const char* name = memory::detail::constants::MEMORY_BACKEND_ENV;
-    const auto before = common::Env::get(name);
-    const dstd::String old = before ? dstd::String(*before) : dstd::String();
-    ::setenv(name, "system", 1);
+    const dftu_utils_test::ScopedEnv backend(
+        memory::detail::constants::MEMORY_BACKEND_ENV, "system");
     CHECK(fresh_process::run(
               "the system heap starts a plan in little room scenario")
               .ok());
-    if (before)
-        ::setenv(name, old.c_str(), 1);
-    else
-        ::unsetenv(name);
 }
 
 TEST_CASE("the pieces written at once stay within their share of the budget") {

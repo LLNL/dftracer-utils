@@ -23,6 +23,7 @@
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 #include <stdlib.h>
 #include <task_result.h>
 #include <testing_runtime.h>
@@ -88,17 +89,15 @@ struct Budget {
 // tree. The system temp directory may be tmpfs.
 struct SpillDirVar {
     dstd::Path dir;
+    dstd::Optional<dftu_utils_test::ScopedEnv> var;
     SpillDirVar() {
         dir = dstd::fs::current_path().value() /
               (dstd::fmt<"spill_external_{}">(::getpid()));
         REQUIRE(dstd::fs::remove_all(dir).has_value());
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        ::setenv("DFTRACER_UTILS_SPILL_DIR", dir.c_str(), 1);
+        var.emplace("DFTRACER_UTILS_SPILL_DIR", dir);
     }
-    ~SpillDirVar() {
-        ::unsetenv("DFTRACER_UTILS_SPILL_DIR");
-        dstd::fs::remove_all(dir).discard();
-    }
+    ~SpillDirVar() { dstd::fs::remove_all(dir).discard(); }
 };
 
 }  // namespace

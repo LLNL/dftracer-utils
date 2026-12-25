@@ -32,6 +32,7 @@
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
@@ -506,12 +507,8 @@ struct SpillFolder {
     SpillFolder() {
         dstd::fs::remove_all(dir).has_value();
         dstd::fs::create_directories(dir).has_value();
-        ::setenv("DFTRACER_UTILS_SPILL_DIR", dir.c_str(), 1);
     }
-    ~SpillFolder() {
-        ::unsetenv("DFTRACER_UTILS_SPILL_DIR");
-        dstd::fs::remove_all(dir).has_value();
-    }
+    ~SpillFolder() { dstd::fs::remove_all(dir).has_value(); }
     SpillFolder(const SpillFolder&) = delete;
     SpillFolder& operator=(const SpillFolder&) = delete;
     // The spill directories open now.
@@ -521,6 +518,7 @@ struct SpillFolder {
 
     const dstd::Path dir = dstd::fs::temp_directory() /
                            (dstd::fmt<"dftu_governor_{}">(::getpid()));
+    const dftu_utils_test::ScopedEnv var{"DFTRACER_UTILS_SPILL_DIR", dir};
 };
 
 }  // namespace
