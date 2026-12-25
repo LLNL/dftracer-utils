@@ -244,6 +244,59 @@ inline char* to_chars_general(char* first, char* last, double v,
                                                                   v, precision);
 }
 
+/// `v` in scientific notation with the fewest digits that read back as `v`
+/// ("1.5e+00"). Returns past-the-end pointer on success, nullptr when
+/// [first, last) is too short.
+inline char* to_chars_scientific(char* first, char* last, double v) noexcept {
+    if (last <= first) return nullptr;
+    if (!std::isfinite(v)) return to_chars_nonfinite(first, last, v);
+#ifdef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
+    // "-1.7976931348623157e+308" and its end mark.
+    char text[25];
+    char* const digit_first = text + (std::signbit(v) ? 1 : 0);
+    // A normal number that 15 digits cannot tell from its neighbors needs more.
+    // A subnormal one can need fewer.
+    const bool is_subnormal = std::fabs(v) < std::numeric_limits<double>::min();
+    for (int digits = is_subnormal ? 1 : 15; digits <= 17; ++digits) {
+        const int n = std::snprintf(text, sizeof(text), "%.*e", digits - 1, v);
+        if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(text))
+            return nullptr;
+        char* const mark = static_cast<char*>(
+            std::memchr(text, 'e', static_cast<std::size_t>(n)));
+        // 17 digits are enough, and answer in any rounding mode.
+        bool reads_back = digits == 17 || std::strtod(text, nullptr) == v;
+        if (!reads_back) {
+            // The numbers above a power of two are twice as far apart as those
+            // below, so the next text up can read back where the nearest does
+            // not.
+            char* digit = mark - 1;
+            while (digit > digit_first && *digit == '9') *digit-- = '0';
+            if (*digit >= '0' && *digit < '9') {
+                ++*digit;
+                reads_back = std::strtod(text, nullptr) == v;
+            }
+        }
+        if (!reads_back) continue;
+        char* keep = mark;
+        if (digits > 1) {
+            while (keep[-1] == '0') --keep;
+            if (keep[-1] == '.') --keep;
+        }
+        const std::size_t kept = static_cast<std::size_t>(keep - text);
+        const std::size_t tail = static_cast<std::size_t>(text + n - mark);
+        if (kept + tail > static_cast<std::size_t>(last - first))
+            return nullptr;
+        std::memcpy(first, text, kept);
+        std::memcpy(first + kept, mark, tail);
+        return first + kept + tail;
+    }
+    return nullptr;
+#else
+    auto [p, ec] = std::to_chars(first, last, v, std::chars_format::scientific);
+    return ec == std::errc{} ? p : nullptr;
+#endif
+}
+
 /// std::from_chars for integers, float and double on every platform: no
 /// leading whitespace or '+', `ptr` at the first byte not consumed, `ec` set
 /// when no number starts there or the value is out of range for T.

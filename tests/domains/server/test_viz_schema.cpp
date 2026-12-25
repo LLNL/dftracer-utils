@@ -8,6 +8,7 @@
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz_api.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -68,8 +69,36 @@ fields:
   who: {type: int, role: entity}
 )";
 
+// Records with an "args" object of their own, which holds the entity.
+constexpr const char* ARGS_SCHEMA = R"(id: srv_args
+fields:
+  job: {type: string}
+  begin: {type: int, role: time, unit: us}
+  span: {type: int, role: duration, unit: us}
+  who: {type: int, path: args.who, role: entity}
+)";
+
+// A key with a bracket beside a list of the same name.
+constexpr const char* BRACKET_SCHEMA = R"(id: srv_bracket
+fields:
+  step: {type: string}
+  from: {type: int, role: time, unit: us}
+  lasts: {type: int, role: duration, unit: us}
+  worker: {type: string, path: "worker[0]", role: entity}
+)";
+
+// The records name the entity by numbers with a fraction, whatever the type.
+constexpr const char* FLOAT_SCHEMA = R"(id: srv_float
+fields:
+  phase: {type: string}
+  since: {type: int, role: time, unit: us}
+  took_us: {type: int, role: duration, unit: us}
+  zone: {type: int, role: entity}
+)";
+
 void register_schemas() {
-    for (const char* spec : {WEBLOG_SCHEMA, OTEL_SCHEMA, TWIN_SCHEMA})
+    for (const char* spec : {WEBLOG_SCHEMA, OTEL_SCHEMA, TWIN_SCHEMA,
+                             ARGS_SCHEMA, BRACKET_SCHEMA, FLOAT_SCHEMA})
         dftu_utils_test::ok_ref(
             trace::index::register_schema(spec, "test_viz_schema"));
 }
@@ -193,6 +222,15 @@ dstd::Map<dstd::String, dstd::Pair<std::uint64_t, double>> stat_rows(
         out[dstd::String(r["name"].get_string().value())] = {
             r["count"].get_uint64().value(), r["total"].get_double().value()};
     return out;
+}
+
+// Whether the summary answered: only a scan reports the time a row covers.
+bool from_summary(dstd::StringView body) {
+    simdjson::dom::parser p;
+    auto root = p.parse(simdjson::padded_string(body)).value();
+    for (auto r : root["names"].get_array())
+        if (r["coverage"].get_double().value() != 0) return false;
+    return true;
 }
 
 }  // namespace
@@ -334,6 +372,104 @@ TEST_SUITE("viz_schema") {
         CHECK(services == dstd::Set<dstd::String>{"api", "db"});
     }
 
+    // One key of each record holds the dots that the schema's paths spell.
+    TEST_CASE("role fields whose key holds a dot serve as nested ones") {
+        register_schemas();
+        dstd::String trace;
+        for (int i = 0; i < 100; ++i)
+            trace += dstd::fmt<
+                R"({"name":"handle","span.start_ns":{},"span.dur_ns":5000,"resource.service":"api"}
+)">(OTEL_T0 + i * 1000000LL);
+        auto s = serve("viz_schema_flat", trace);
+        CHECK(s->index->record_schema().id == "srv_otel");
+
+        const auto t = density_totals(
+            get(*s, "/api/viz/density?begin=0&end=10000000&width=300"));
+        CHECK(t.count == doctest::Approx(100));
+        CHECK(t.total == doctest::Approx(500));
+        // The summary answers the first, a scan the second.
+        for (const dstd::StringView extra :
+             {"", "&duql=name%20%3D%3D%20%22handle%22"}) {
+            INFO("extra " << extra);
+            const dstd::String body = get(
+                *s,
+                dstd::fmt<"/api/viz/stats?begin=0&end=10000000&group=pid{}">(
+                    extra));
+            CHECK(from_summary(body) == extra.empty());
+            const auto rows = stat_rows(body);
+            CHECK(rows.size() == 1);
+            CHECK(rows.count("api") == 1);
+        }
+    }
+
+    TEST_CASE("a role path with a bracket names a key, not an item") {
+        register_schemas();
+        dstd::String trace;
+        for (int i = 0; i < 100; ++i)
+            trace += dstd::fmt<
+                R"({"step":"s","from":{},"lasts":5,"worker":["list"],"worker[0]":"key"}
+)">(1000 + i * 10);
+        auto s = serve("viz_schema_bracket", trace);
+        CHECK(s->index->record_schema().id == "srv_bracket");
+        // The summary answers the first, a scan the second.
+        for (const dstd::StringView extra :
+             {"", "&duql=step%20%3D%3D%20%22s%22"}) {
+            INFO("extra " << extra);
+            const dstd::String body = get(
+                *s, dstd::fmt<"/api/viz/stats?begin=0&end=10000&ts_normalize=0"
+                              "&group=pid{}">(extra));
+            CHECK(from_summary(body) == extra.empty());
+            const auto rows = stat_rows(body);
+            CHECK(rows.size() == 1);
+            CHECK(rows.count("key") == 1);
+        }
+    }
+
+    TEST_CASE("a float entity is one group of the summary and of a scan") {
+        register_schemas();
+        dstd::String trace;
+        for (int i = 0; i < 100; ++i)
+            trace += dstd::fmt<
+                R"({"phase":"s","since":{},"took_us":5,"zone":{}}
+)">(1000 + i * 10, i % 2 ? "7.0" : "1.25");
+        auto s = serve("viz_schema_float", trace);
+        CHECK(s->index->record_schema().id == "srv_float");
+        // The summary answers the first, a scan the second.
+        for (const dstd::StringView extra :
+             {"", "&duql=phase%20%3D%3D%20%22s%22"}) {
+            INFO("extra " << extra);
+            const dstd::String body = get(
+                *s, dstd::fmt<"/api/viz/stats?begin=0&end=10000&ts_normalize=0"
+                              "&group=pid{}">(extra));
+            CHECK(from_summary(body) == extra.empty());
+            const auto rows = stat_rows(body);
+            CHECK(rows.size() == 2);
+            CHECK(rows.count("7") == 1);
+            CHECK(rows.count("1.25") == 1);
+        }
+    }
+
+    TEST_CASE("a fraction and its text have a lane each") {
+        register_schemas();
+        dstd::String trace;
+        for (int i = 0; i < 100; ++i)
+            trace += dstd::fmt<
+                R"({"phase":"s","since":{},"took_us":5,"zone":{}}
+)">(1000 + i * 10, i % 2 ? R"("1.25")" : "1.25");
+        auto s = serve("viz_schema_lanes", trace);
+        simdjson::dom::parser p;
+        const auto doc =
+            p.parse(simdjson::padded_string(
+                        get(*s,
+                            "/api/viz/events?begin=0&end=10000&ts_normalize=0"
+                            "&summary=1&width=100000")))
+                .value();
+        dstd::Set<std::int64_t> lanes;
+        for (auto e : doc["events"].get_array())
+            lanes.insert(e["pid"].get_int64().value());
+        CHECK(lanes.size() == 2);
+    }
+
     // Needs the containment fold to read a path schema's role and label
     // fields in microseconds; the endpoint passes it the schema's names.
     TEST_CASE("nested nanosecond spans nest into a call tree" *
@@ -422,5 +558,39 @@ TEST_SUITE("viz_schema") {
               get(*gen, "/api/viz/calltree?" + window + "&group=pid"));
         CHECK(get(*dft, "/api/viz/histogram?" + window) ==
               get(*gen, "/api/viz/histogram?" + window));
+    }
+
+    TEST_CASE("a path record's own args object is grouped by its full name") {
+        register_schemas();
+        dstd::String trace;
+        for (int i = 0; i < 200; ++i)
+            trace += dstd::fmt<
+                R"({"job":"j","begin":{},"span":5,"who":3,"b":1,"args":{"who":7,"b":9}}
+)">(1000 + i * 10);
+        auto s = serve("viz_schema_args", trace);
+        CHECK(s->index->record_schema().id == "srv_args");
+
+        const dstd::StringView window = "begin=0&end=10000&ts_normalize=0";
+        const dstd::StringView columns[][2] = {
+            {"b", "1"}, {"args.b", "1"}, {"args.args.b", "9"}};
+        for (const auto& [column, group] : columns) {
+            INFO("group_by=" << column);
+            const dstd::String body =
+                get(*s, dstd::fmt<"/api/viz/density?{}&width=100&group_by={}">(
+                            window, column));
+            CHECK(block_groups(body) ==
+                  dstd::Set<dstd::String>{dstd::String(group)});
+        }
+
+        // The summary answers the first, a scan the second.
+        for (const dstd::StringView extra : {"", "&duql=b%20%3D%3D%201"}) {
+            INFO("extra " << extra);
+            const dstd::String body = get(
+                *s, dstd::fmt<"/api/viz/stats?{}&group=pid{}">(window, extra));
+            CHECK(from_summary(body) == extra.empty());
+            const auto rows = stat_rows(body);
+            CHECK(rows.size() == 1);
+            CHECK(rows.count("7") == 1);
+        }
     }
 }

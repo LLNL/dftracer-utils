@@ -242,10 +242,13 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     dstd::Vector<const TraceIndex::FileInfo*> target_files =
         select_viz_target_files(index, params, scan_begin, end);
 
-    const dstd::String gcol = group == GroupBy::Cat     ? "cat"
-                              : group == GroupBy::Pid   ? fields.entity
-                              : group == GroupBy::Fhash ? "fhash"
-                                                        : "name";
+    dstd::String gcol = group == GroupBy::Cat     ? "cat"
+                        : group == GroupBy::Pid   ? fields.entity
+                        : group == GroupBy::Fhash ? "fhash"
+                                                  : "name";
+    // A path record's own fields are the event's args.
+    if (group == GroupBy::Pid && fields.by_path && !gcol.empty())
+        gcol.insert(0, common::ARGS_PREFIX);
 
     using StatMap = dstd::HashMap<dstd::String, StatAgg>;
     auto merge_stats = [](StatMap&& a, StatMap&& b) {
@@ -378,6 +381,9 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
             a.mark(lo, hi, begin, cov_bw);
         }
     }
+
+    // An event with no file has no row of files, as in the summary.
+    if (group == GroupBy::Fhash) by_key.erase("");
 
     dstd::Vector<StatRow> rows;
     rows.reserve(by_key.size());

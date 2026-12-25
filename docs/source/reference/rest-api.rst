@@ -324,7 +324,8 @@ Returns full-size events (with ``args``, for the detail panel) plus a ``density`
 Takes the same ``begin``, ``end``, and ``summary`` parameters as ``/api/viz/events``, with ``summary`` defaulting to ``2`` and ``width`` defaulting to ``1920``.
 
 Optional ``group_by=<column>`` splits blocks by an event column.
-The column is a top-level field or an ``args`` key.
+The column is a top-level field, or an ``args`` key when the event has no such field.
+Write ``args.<key>`` to read only the ``args`` key.
 Each block gets a ``group`` value.
 
 A hash column keeps the raw key and adds a ``group_names`` map in metadata.

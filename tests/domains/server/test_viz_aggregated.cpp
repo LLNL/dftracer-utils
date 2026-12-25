@@ -8,8 +8,10 @@
 #include <dftracer/utils/domains/server/viz/density.h>
 #include <dftracer/utils/domains/server/viz_api.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -18,6 +20,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_rechunker.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
+#include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
@@ -25,6 +28,7 @@
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
 
 #include <algorithm>
 #include <cmath>
@@ -115,9 +119,157 @@ dstd::Vector<dstd::String> plain_event_names(dstd::StringView body) {
     return names;
 }
 
+// A record with its own fields `root` and its args, below the pixel width.
+dstd::String group_record(int i, dstd::StringView root, dstd::StringView args) {
+    return dstd::fmt<
+        R"({"name":"r","cat":"POSIX","ph":1,"pid":1,"tid":1,"ts":{},"dur":5{},"args":{}}
+)">(1000 + i * 10, root, args);
+}
+
 }  // namespace
 
 TEST_SUITE("viz_aggregated") {
+    TEST_CASE("density groups by the field its column names") {
+        struct Column {
+            dstd::StringView name;
+            dstd::StringView group;
+        };
+        struct Record {
+            const char* root;
+            const char* args;
+            dstd::Vector<Column> columns;
+        };
+        const Record records[] = {
+            {R"(,"b":5)", R"({"b":1})", {{"b", "5"}, {"args.b", "1"}}},
+            {R"(,"b":5)", R"({"z":1})", {{"b", "5"}, {"args.b", ""}}},
+            {"", R"({"b":1})", {{"b", "1"}, {"args.b", "1"}}},
+            {R"(,"b":5)", "[3]", {{"b", "5"}, {"args.b", ""}}},
+            {"",
+             R"({"a":{"b":2}})",
+             {{"a.b", "2"}, {"args.a.b", "2"}, {"args.b", ""}}},
+            {"",
+             R"({"a.b":3})",
+             {{"a.b", "3"}, {"args.a.b", "3"}, {"args.b", ""}}},
+            {"", R"({"a.b":3,"a":{"b":2}})", {{"a.b", "2"}, {"args.a.b", "2"}}},
+            {"", R"({"a.b":3,"a":{"c":2}})", {{"a.b", "3"}, {"args.a.b", "3"}}},
+            {R"(,"a.b":7)",
+             R"({"a":{"b":2}})",
+             {{"a.b", "7"}, {"args.a.b", "2"}}},
+            {R"(,"a":{"b":6})",
+             R"({"a.b":3})",
+             {{"a.b", "6"}, {"args.a.b", "3"}}},
+            {"",
+             R"({"args":{"b":9}})",
+             {{"args.args.b", "9"}, {"args.b", ""}, {"b", ""}}},
+            {R"(,"b":2.0)", R"({"b":1.25})", {{"b", "2"}, {"args.b", "1.25"}}},
+        };
+        dftracer::utils::json::RecordParser parser;
+        dftracer::utils::json::Document document;
+        int k = 0;
+        for (const Record& rec : records) {
+            dstd::String trace = "[\n" + regular_event(500);
+            for (int i = 0; i < 200; ++i)
+                trace += group_record(i, rec.root, rec.args);
+            const dstd::String line = group_record(0, rec.root, rec.args);
+            const auto dir = dftu_utils_test::make_unique_test_path(
+                dstd::fmt<"viz_group_{}">(k++));
+            REQUIRE(dstd::fs::create_directories(dir).has_value());
+            gzip_member_helpers::write_single_member(dir / "trace.pfw.gz",
+                                                     trace + "]\n");
+            for (const bool indexed : {false, true}) {
+                const auto had = dstd::fs::exists(dir / "idx");
+                REQUIRE(had.has_value());
+                CHECK(*had == indexed);
+                auto index = index_over(dir);
+                CHECK(index->record_schema().id == "dftracer");
+                Router router;
+                register_viz_api(router, *index);
+                for (const Column& col : rec.columns) {
+                    INFO(line << " group_by=" << col.name << " indexed "
+                              << indexed);
+                    const std::size_t scans = index->viz_result_compute_count();
+                    const dstd::String body = get_body(
+                        router,
+                        dstd::fmt<"/api/viz/density?begin=900&end=9000"
+                                  "&width={}&ts_normalize=0&group_by={}">(
+                            indexed ? 120 : 100, col.name));
+                    CHECK(index->viz_result_compute_count() == scans + 1);
+                    CHECK(block_groups(body) ==
+                          dstd::Set<dstd::String>{dstd::String(col.group)});
+
+                    dstd::String padded = line;
+                    auto dom = parse_string(parser, padded);
+                    REQUIRE_FALSE(dom.error());
+                    CHECK(extract_one_group_value(dom.value_unsafe(),
+                                                  col.name) == col.group);
+                    auto parsed = document.parse(line);
+                    REQUIRE(parsed.has_value());
+                    CHECK(extract_one_group_value(*parsed, col.name) ==
+                          col.group);
+                }
+            }
+        }
+    }
+
+    // The viewer groups the events of a reply by String(v), so a block needs
+    // the same text.
+    TEST_CASE("a float group has the text of a JavaScript number") {
+        struct Number {
+            double value;
+            dstd::StringView text;
+        };
+        const Number numbers[] = {
+            {1.25, "1.25"},
+            {-2.5, "-2.5"},
+            {2.0, "2"},
+            {0.1, "0.1"},
+            {-0.0, "0"},
+            {100000.0, "100000"},
+            {1234567.5, "1234567.5"},
+            {0.0001, "0.0001"},
+            {0.05, "0.05"},
+            {0.000001, "0.000001"},
+            {1.5e-7, "1.5e-7"},
+            {1e-7, "1e-7"},
+            {123456789012345680000.0, "123456789012345680000"},
+            {9007199254740993.0, "9007199254740992"},
+            {1e21, "1e+21"},
+            {1.5e21, "1.5e+21"},
+            {-1.5e300, "-1.5e+300"},
+            {6.189700196426902e26, "6.189700196426902e+26"},
+            {5e-324, "5e-324"},
+            {std::numeric_limits<double>::infinity(), "Infinity"}};
+        for (const Number& n : numbers)
+            CHECK(js_number_text(n.value) == n.text);
+    }
+
+    // The window is narrow, so each event stays whole and its group is read
+    // from its line to resolve the hash.
+    TEST_CASE("density resolves the hash of the field its column names") {
+        dstd::String trace = "[\n" + regular_event(500);
+        for (const char* file : {"R", "A"})
+            trace += dstd::fmt<
+                R"({"name":"FH","cat":"dftracer","ph":"M","pid":1,"tid":1,"args":{"name":"/f/{}","value":"{}"}}
+)">(file, file);
+        for (int i = 0; i < 6; ++i)
+            trace += group_record(i, R"(,"fhash":"R")", R"({"fhash":"A"})");
+        const auto s = serve("viz_group_hash", trace + "]\n");
+        const dstd::StringView target =
+            "/api/viz/density?begin=900&end=1100&width=2000&ts_normalize=0"
+            "&summary=1&group_by=";
+        const auto names = [&](dstd::StringView column) {
+            const dstd::String body =
+                get(*s, dstd::fmt<"{}{}">(target, column));
+            simdjson::dom::parser p;
+            auto root = p.parse(simdjson::padded_string(body)).value();
+            CHECK(root["events"].get_array().size() == 6);
+            return dstd::String(
+                simdjson::minify(root["metadata"]["group_names"].value()));
+        };
+        CHECK(names("fhash") == R"({"R":"/f/R"})");
+        CHECK(names("args.fhash") == R"({"A":"/f/A"})");
+    }
+
     // ph=3 records surface on the unfiltered density path (the summary's
     // has_aggregated flag routes past the duration-built pyramid) and, since
     // the viewport is wider than the window here, extrapolate into one

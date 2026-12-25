@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/coro/detail/coro.h>
 #include <dftracer/utils/domains/server/http_request.h>
 #include <dftracer/utils/domains/server/http_response.h>
@@ -7,11 +8,17 @@
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
 #include <dftracer/utils/domains/server/viz_api.h>
+#include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/hash/fnv1a.h>
+#include <dftracer/utils/dstd/hash/hex64.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -19,12 +26,14 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <doctest/doctest.h>
 #include <domains/server/viz_serve.h>
+#include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
@@ -145,6 +154,7 @@ class FolderServer {
         return out;
     }
 
+    const TraceIndex& index() const { return index_; }
     std::size_t computes() const { return index_.viz_result_compute_count(); }
     std::size_t summary_computes() const {
         return index_.viz_summary_compute_count();
@@ -380,9 +390,162 @@ void check_removal(const RemovalCase& c, dstd::PathView directory) {
     CHECK(indexed_paths(root).size() == 1);
 }
 
+// A folder whose records carry a file hash as a field of their own (`C`), as
+// an arg (`B`) or as both (`R` and the arg `A`).
+Folder make_fhash_folder(dstd::StringView tag) {
+    Folder f = make_folder(tag);
+    dstd::String trace = "[\n";
+    const char* both = R"("fhash":"R","args":{"fhash":"A"})";
+    const char* arg = R"("args":{"fhash":"B"})";
+    const char* own = R"("fhash":"C","args":{})";
+    const char* hashes[] = {both, both, both, both, arg, arg, own};
+    for (int i = 0; i < 350; ++i)
+        trace += dstd::fmt<
+            R"({"name":"read","cat":"POSIX","ph":1,"pid":1,"tid":1,"ts":{},"dur":5,{}}
+)">(1000 + i * 10, hashes[i % 7]);
+    // Events with no file, which no row counts.
+    for (int i = 0; i < 40; ++i)
+        trace += dstd::fmt<
+            R"({"name":"read","cat":"POSIX","ph":1,"pid":1,"tid":1,"ts":{},"dur":5,"args":{}}
+)">(4500 + i * 10, i % 2 ? "{}" : R"({"fhash":""})");
+    dftu_utils_test::write_gz_trace(f.trace, trace + "]\n");
+    return f;
+}
+
+constexpr const char* FHASH_STATS =
+    "/api/viz/stats?begin=0&end=100000&ts_normalize=0&group=fhash";
+
+// name -> count of a stats body. Only a scan reports the time a row covers, so
+// that tells whether the summary answered.
+dstd::Map<dstd::String, std::uint64_t> stat_counts(dstd::StringView body,
+                                                   bool from_summary) {
+    simdjson::dom::parser parser;
+    auto root = parser.parse(simdjson::padded_string(body)).value();
+    dstd::Map<dstd::String, std::uint64_t> out;
+    for (auto row : root["names"].get_array()) {
+        CHECK((row["coverage"].get_double().value() == 0) == from_summary);
+        out[dstd::String(row["name"].get_string().value())] =
+            row["count"].get_uint64().value();
+    }
+    return out;
+}
+
+// The fingerprint of a folder whose summary grouped by the arg hash.
+dstd::String arg_hash_fingerprint(const TraceIndex& index) {
+    dstd::String bytes;
+    const auto put = [&bytes](auto v) {
+        bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    put(VIZ_SUMMARY_FORMAT_VERSION);
+    put(static_cast<std::uint32_t>(index.time_metric()));
+    put(std::uint64_t{index.record_schema().params_hash()});
+    put(index.global_min_timestamp_us());
+    put(index.global_max_timestamp_us());
+    for (const auto& file : index.files()) {
+        put(std::uint64_t{file.path.str().size()});
+        bytes.append(file.path.str());
+        common::InputFileStat st;
+        REQUIRE(common::stat_input(file.path, st));
+        put(std::uint64_t{st.size});
+        put(static_cast<std::uint64_t>(st.mtime_ns));
+        put(std::uint64_t{file.checkpoint_count});
+        put(std::uint64_t{file.min_timestamp_us});
+        put(std::uint64_t{file.max_timestamp_us});
+    }
+    return dstd::hash::format_hex64(
+        dstd::hash::fnv1a_hash(bytes.data(), bytes.size()));
+}
+
+// Rewrites the stored summary of `f` as a server that grouped by the arg hash
+// left it: that server's fingerprint and `A` in place of `R`.
+void store_arg_hash_summary(const Folder& f, dstd::StringView fingerprint) {
+    auto store = dftu_utils_test::ok(
+        store::Store::open(trace::index::store_of(index_root(f.index_dir))));
+    store::NamespaceSpec spec;
+    spec.name.assign(VIZ_SUMMARY_NAMESPACE.data(),
+                     VIZ_SUMMARY_NAMESPACE.size());
+    spec.format_version = VIZ_SUMMARY_FORMAT_VERSION;
+    auto ns = dftu_utils_test::ok(store.ns(spec));
+    const auto scope =
+        store::ScopeKey::file(fileio::get_logical_path(f.directory));
+
+    dstd::String value = stored_records(f.index_dir, VIZ_SUMMARY_NAMESPACE,
+                                        VIZ_SUMMARY_FORMAT_VERSION)
+                             .front()
+                             .value;
+    std::uint64_t size = 0;
+    REQUIRE(value.size() > sizeof(size) + fingerprint.size());
+    std::memcpy(&size, value.data(), sizeof(size));
+    REQUIRE(size == fingerprint.size());
+    value.replace(sizeof(size), size, fingerprint);
+    // A row starts with its key, a length and the text.
+    const dstd::StringView row("\x01\0\0\0\0\0\0\0R", 9);
+    const auto at = value.find(row);
+    REQUIRE(at != dstd::String::npos);
+    REQUIRE(value.find(row, at + 1) == dstd::String::npos);
+    value[at + row.size() - 1] = 'A';
+
+    auto batch = store.batch(ns, scope);
+    batch.put(dstd::ByteView("summary"),
+              dstd::ByteView(value.data(), value.size()));
+    Runtime rt(1);
+    auto task = coro::with_scope(
+        [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
+            auto committed = co_await store.commit(std::move(batch));
+            if (!committed) co_return committed.error();
+            co_return dstd::Result<void>{};
+        });
+    dftu_utils_test::ok(rt.submit(std::move(task), "store_summary").wait());
+    rt.shutdown();
+}
+
 }  // namespace
 
 TEST_SUITE("viz_store_cache") {
+    TEST_CASE("stats by file hash read the record's own hash on every path") {
+        const Folder f = make_fhash_folder("viz_fhash_paths");
+        using Counts = dstd::Map<dstd::String, std::uint64_t>;
+        const Counts all = {{"R", 200}, {"B", 100}, {"C", 50}};
+        for (const bool stored : {false, true}) {
+            INFO("summary stored " << stored);
+            FolderServer server(f.directory, f.index_dir);
+            CHECK(stat_counts(server.request(FHASH_STATS), true) == all);
+            CHECK(server.summary_computes() == (stored ? 0 : 1));
+
+            // A window of its own per run, so no stored response answers.
+            CHECK(
+                stat_counts(
+                    server.request(dstd::fmt<"/api/viz/stats?begin=1000&end={}"
+                                             "&ts_normalize=0&group=fhash">(
+                        stored ? 1697 : 1698)),
+                    false) == Counts{{"R", 40}, {"B", 20}, {"C", 10}});
+
+            CHECK(
+                stat_counts(server.request(dstd::fmt<"{}&duql=dur%20%3E%20{}">(
+                                FHASH_STATS, stored ? 1 : 0)),
+                            false) == all);
+        }
+    }
+
+    TEST_CASE("a summary that grouped by the arg hash is built again") {
+        const Folder f = make_fhash_folder("viz_fhash_old_summary");
+        dstd::String fingerprint;
+        {
+            FolderServer server(f.directory, f.index_dir);
+            server.request(FHASH_STATS);
+            REQUIRE(server.summary_computes() == 1);
+            fingerprint = arg_hash_fingerprint(server.index());
+        }
+        store_arg_hash_summary(f, fingerprint);
+        trace::index::release_all_roots();
+
+        FolderServer server(f.directory, f.index_dir);
+        const auto counts = stat_counts(server.request(FHASH_STATS), true);
+        CHECK(server.summary_computes() == 1);
+        CHECK(counts.count("R") == 1);
+        CHECK(counts.count("A") == 0);
+    }
+
     TEST_CASE("summary is served from the store on restart without compute") {
         const Folder f = make_folder("viz_store_restart");
 
