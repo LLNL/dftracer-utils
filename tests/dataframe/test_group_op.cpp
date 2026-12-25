@@ -1447,7 +1447,7 @@ TEST_CASE("a write asks room for the full cells of its state") {
     }
     const AggStatePtr st = folded(in, specs);
     const std::size_t light = agg_approx_bytes(*st);
-    agg_extract_groups(*st, {});
+    settled(*st);
     const std::size_t full = agg_approx_bytes(*st);
     REQUIRE(full > 2 * light);
     const std::size_t cap = heap_base() + 1024 * MIB;

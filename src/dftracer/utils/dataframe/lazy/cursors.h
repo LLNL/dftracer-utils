@@ -46,8 +46,8 @@ CursorResult make_sort_merge(dstd::UniquePtr<Cursor> in,
 using TypedInput = dstd::Function<dstd::Vector<Field>()>;
 
 /// `typed` is empty or gives the typed columns of `sch`, by name. A group-by
-/// with no key that reads no row binds its aggregates to them, so it gives what
-/// a frame of no row gives; a column that has no type there leaves it unbound.
+/// that reads no row binds its keys and aggregates to them, so it gives what a
+/// frame of no row gives; a column that has no type there leaves it unbound.
 CursorResult make_group_by(dstd::UniquePtr<Cursor> in,
                            dstd::Vector<dstd::String> sch,
                            dstd::Vector<dstd::String> keys,
@@ -72,7 +72,7 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
                                    std::int64_t period,
                                    dstd::Vector<GroupAgg> aggs,
                                    std::int64_t origin, bool origin_min,
-                                   std::uint64_t budget);
+                                   std::uint64_t budget, TypedInput typed = {});
 
 CursorResult make_head_by(dstd::UniquePtr<Cursor> in,
                           dstd::Vector<std::int64_t> key_idx, std::int64_t n,

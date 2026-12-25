@@ -58,6 +58,60 @@ inline std::int64_t floor_to_multiple(std::int64_t x, std::int64_t m) {
     return wrap_mul(q, m);
 }
 
+/// The windows of a @ref WindowGrid that a time is in: `count` of them from
+/// number `first` on. The times up to `same_for` after it are in the same ones.
+struct TimeWindows {
+    std::uint64_t first = 0;
+    std::uint64_t count = 0;
+    std::uint64_t same_for = 0;
+};
+
+/// The windows `[start + k * every, start + k * every + period)`, k >= 0, over
+/// times of which `first` is the least. The first one holds `first`, and its
+/// start wraps when it is no Int64. Unsigned, as the distance of two times can
+/// pass INT64_MAX.
+struct WindowGrid {
+    std::int64_t start = 0;
+    std::int64_t every = 1;
+    std::int64_t period = 1;
+    bool wraps = false;
+
+    WindowGrid() = default;
+    WindowGrid(std::int64_t first, std::int64_t origin, std::int64_t step,
+               std::int64_t span)
+        : start(wrap_add(origin,
+                         floor_to_multiple(wrap_sub(first, origin), step))),
+          every(step),
+          period(span),
+          wraps(start > first) {}
+
+    /// The last window that starts at `ts` or before.
+    std::uint64_t number_of(std::int64_t ts) const {
+        const auto step = static_cast<std::uint64_t>(every);
+        const std::uint64_t at =
+            static_cast<std::uint64_t>(ts) - static_cast<std::uint64_t>(start);
+        // A distance of 2^64 or more passes it by less than one step.
+        if (wraps && ts >= start) return (at - step) / step + 1;
+        return at / step;
+    }
+
+    std::int64_t start_of(std::uint64_t k) const {
+        return wrap_add(start, wrap_mul(static_cast<std::int64_t>(k), every));
+    }
+
+    TimeWindows windows_at(std::int64_t ts) const {
+        const auto step = static_cast<std::uint64_t>(every);
+        const auto span = static_cast<std::uint64_t>(period);
+        const std::uint64_t last = number_of(ts);
+        const std::uint64_t in = static_cast<std::uint64_t>(ts) -
+                                 static_cast<std::uint64_t>(start_of(last));
+        if (in >= span) return {last, 0, step - in - 1};
+        const std::uint64_t more = std::min((span - 1 - in) / step, last);
+        return {last - more, more + 1,
+                std::min(step - in, span - in - more * step) - 1};
+    }
+};
+
 /// String form of a cell, for pivot/to_dummies column naming. Every
 /// value_domain() != None type renders a distinct label.
 inline dstd::String cell_to_string(const Series& c, std::int64_t i) {

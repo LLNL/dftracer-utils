@@ -19,14 +19,26 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/pool.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #if DFTRACER_UTILS_TEST_PROBES
 #include <atomic>
 #endif
 
 namespace dftracer::utils::dataframe::ops {
+
+/// The values of the one Int64 key of a group-by that wants its groups in key
+/// order. They are `step` apart.
+struct KeyRange {
+    /// 0 for a group-by that asks no order.
+    std::int64_t step = 0;
+    /// The least distance from the first key on disk to
+    /// @ref GroupByOp::last_key.
+    std::int64_t width = 0;
+};
 
 /// What a group-by computes over the columns `columns` of its input.
 struct GroupBySpec {
@@ -39,6 +51,9 @@ struct GroupBySpec {
     dstd::String dyn_prefix;
     /// See @ref lazy_internal::make_group_by.
     lazy_internal::TypedInput typed;
+    /// With a range the pieces of @ref GroupByOp::finish_next come in the order
+    /// of the key: each key of a piece is above those of the piece before.
+    KeyRange range{};
 };
 
 /// The output a state finalizes to, and its flat copy, each at most about the
@@ -76,16 +91,44 @@ class GroupByOp final : public exec::SinkOp {
     /// is read once there are as many.
     dstd::Result<dstd::Optional<DataFrame>> finish_next(std::int64_t rows);
 
+    /// Before the end of the input: finalizes the groups whose key is at most
+    /// `key` and lets go of them; the others stay in place. Needs one Int64 key
+    /// that no row has null. Rows that show new keys in ascending order save it
+    /// a sort of the groups.
+    /// Gives nullopt when there is no such group, or the state is on disk: also
+    /// when a hard cap has no room for the output and sends it there now.
+    dstd::Result<dstd::Optional<DataFrame>> take_through(std::int64_t key);
+    /// Whether the state went to disk at least once.
+    bool spilled() const { return spilled_; }
+    /// With a KeyRange, the key the parts on disk reach to. A key above it goes
+    /// to the last part, which no split makes smaller.
+    std::int64_t last_key() const { return range_.last; }
+    /// Raises last_key() to `key`, until the state goes to disk.
+    void reach(std::int64_t key) {
+        if (!spilled_) range_.last = std::max(range_.last, key);
+    }
+    /// Whether no group is held, in memory or on disk.
+    bool empty() const {
+        return !spilled_ && (!base_ || agg_group_count(*base_) == 0);
+    }
+
     /// Rows per morsel that keep the state of one morsel within an eighth of
     /// the spill threshold. It changes as the op sees rows.
     const std::int64_t& slice_rows() const { return slice_rows_; }
     std::uint64_t resident_bytes() const { return gov_.reserved(); }
 
    private:
+    // The least and the greatest key of some groups.
+    struct KeySpan {
+        std::int64_t first = std::numeric_limits<std::int64_t>::max();
+        std::int64_t last = std::numeric_limits<std::int64_t>::min();
+    };
     struct Part {
         dstd::Path path;
         std::uint64_t bytes;
         int depth;
+        // With a KeyRange, of the groups in the file.
+        KeySpan span;
     };
 
     dstd::Vector<const Series*> pick(const Morsel& m,
@@ -104,14 +147,19 @@ class GroupByOp final : public exec::SinkOp {
     bool empty_input(Morsel& out) const;
     dstd::Result<dstd::Optional<DataFrame>> finish();
     static void flatten(DataFrame& f);
-    bool admit_finalize(memory::Reservation& room, const AggState& state);
+    bool admit_finalize(memory::Reservation& room, const AggState& state,
+                        std::size_t copies = FINALIZE_COPIES);
 
     dstd::Result<void> spill_state(const AggState& state);
     dstd::Result<void> close_parts();
+    dstd::Vector<dstd::Vector<std::int64_t>> split_groups(
+        const AggState& state, std::size_t parts, int salt,
+        const KeySpan& span) const;
     dstd::Result<void> write_split(const AggState& state,
                                    dstd::Vector<dstd::File>& out,
                                    dstd::Vector<std::uint64_t>& bytes,
-                                   int salt) const;
+                                   dstd::Vector<KeySpan>& spans, int salt,
+                                   const KeySpan& span) const;
     dstd::Result<void> write_slices(const AggState& state, std::int64_t g,
                                     std::size_t others, dstd::File& out,
                                     std::uint64_t& bytes) const;
@@ -168,11 +216,14 @@ class GroupByOp final : public exec::SinkOp {
     bool any_morsel_ = false;
     bool finished_ = false;
     bool spilled_ = false;
+    // With a KeyRange, what the first split divides.
+    KeySpan range_;
     AggDynLayout layout_;
     dstd::SharedPtr<spill::Dir> dir_;
     dstd::Vector<dstd::Path> part_paths_;
     dstd::Vector<dstd::File> part_out_;
     dstd::Vector<std::uint64_t> part_bytes_;
+    dstd::Vector<KeySpan> part_spans_;
     dstd::Vector<Part> todo_;
     // What queue_pieces() read, in the order it leaves.
     dstd::Deque<dstd::Result<DataFrame>> ready_;

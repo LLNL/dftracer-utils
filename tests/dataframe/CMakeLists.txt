@@ -61,7 +61,8 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_tz_kernels.cpp)
 # They read counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
 if(DFTRACER_UTILS_TEST_PROBES)
-  list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp test_group_op.cpp)
+  list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp test_group_op.cpp
+                                     test_group_dynamic.cpp)
 endif()
 
 foreach(test_file ${DATAFRAME_TEST_SOURCES})
@@ -100,8 +101,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
       "${CMAKE_CURRENT_BINARY_DIR}/workdirs/${target_name}")
   file(MAKE_DIRECTORY "${test_working_directory}")
 
-  # These two run in parts, below.
-  set(cap_sweeps test_group_kept test_cap_gaps)
+  # These run in parts, below.
+  set(cap_sweeps test_group_kept test_cap_gaps test_group_dynamic)
   # The slowest cases of test_join_spill run beside the others, since they are
   # too slow under a sanitizer for one time limit. They need the test probes.
   set(slow_cases)
@@ -213,6 +214,14 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
           "--subcase=${ops_b}"
           "--subcase=${ops_c}"
           "--subcase-exclude=${ops_a},${ops_b},${ops_c}")
+    elseif(bin_exec STREQUAL "test_group_dynamic")
+      set(part_firsts 1 1 2 6 12 12 13)
+      set(part_lasts 1 1 5 11 12 12 100000)
+      set(part_split 1 12)
+      set(rows_a "rows with no nulls")
+      set(times_a "null times")
+      set(part_subcases "--subcase=${rows_a}" "--subcase-exclude=${rows_a}"
+                        "--subcase=${times_a}" "--subcase-exclude=${times_a}")
     else()
       set(part_firsts 1 15 17 17 18)
       set(part_lasts 14 16 17 17 100000)
@@ -229,12 +238,17 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
       endif()
       set(part_name dataframe/${bin_exec}_part${part})
       add_test(NAME ${part_name} COMMAND ${target_name} ${part_args})
-      # Each part sweeps caps of up to a few GiB, so the parts take turns.
       set(part_dir "${test_working_directory}/part${part}")
       file(MAKE_DIRECTORY "${part_dir}")
       set_tests_properties(${part_name} PROPERTIES WORKING_DIRECTORY
-                                                   "${part_dir}"
-                                                   RESOURCE_LOCK group_kept)
+                                                   "${part_dir}")
+      # Each part sweeps caps of up to a few GiB, so the parts take turns.
+      if(NOT bin_exec STREQUAL "test_group_dynamic")
+        set_tests_properties(${part_name} PROPERTIES RESOURCE_LOCK group_kept)
+      elseif(part EQUAL 2)
+        # Cases 2 to 5 read peak memory, as test_group_by_memory below.
+        set_tests_properties(${part_name} PROPERTIES RUN_SERIAL TRUE)
+      endif()
       if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
          OR DFTRACER_UTILS_ENABLE_ASAN OR DFTRACER_UTILS_ENABLE_UBSAN)
         set_tests_properties(${part_name} PROPERTIES TIMEOUT 1800)
@@ -243,7 +257,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     endforeach()
   endif()
   # A thread polls live bytes for the peak; under a parallel run it gets too
-  # little CPU and misses the peak, so it runs serially.
+  # little CPU and misses the peak or reads it too high, so it runs serially.
   if(bin_exec STREQUAL "test_group_by_memory" OR bin_exec STREQUAL "test_dictionary_few_rows")
     set_tests_properties(dataframe/${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()

@@ -63,6 +63,8 @@ class SinkRun {
                                    window<std::int64_t>(row_base_, lo, count));
             if (!folded) return folded;
             room.release();
+            auto settled = op_.after_fold();
+            if (!settled) return settled;
             bool over = op_.over_limit({});
 #if DFTRACER_UTILS_TEST_PROBES
             SinkRunProbe& probe = sink_run_probe();

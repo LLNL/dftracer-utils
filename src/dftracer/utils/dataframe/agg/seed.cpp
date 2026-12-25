@@ -6,7 +6,9 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <numeric>
 #include <utility>
 
@@ -199,6 +201,31 @@ AggStatePtr empty_like(const AggState& st) {
     return out;
 }
 
+// Gives `out`, which holds no group, the light form of `st`.
+void adopt_light(AggState& out, const AggState& st) {
+    if (!st.light_on) return;
+    out.init_light();
+    out.light_on = true;
+    out.light_top = st.light_top;
+}
+
+// Moves the first `cells` cells of `from` to `to`. An array that held many more
+// groups gives its memory back.
+template <class Vec>
+void move_front(Vec& to, Vec& from, std::size_t cells) {
+    const auto end = from.begin() + static_cast<std::ptrdiff_t>(cells);
+    to.assign(std::make_move_iterator(from.begin()),
+              std::make_move_iterator(end));
+    from.erase(from.begin(), end);
+    if (from.size() < from.capacity() / 4) dstd::shrink_to_fit(from);
+}
+
+template <class... Vs>
+void move_front_members(AggState& to, AggState& from, std::size_t cells,
+                        Vs AggState::*... members) {
+    (move_front(to.*members, from.*members, cells), ...);
+}
+
 // Appends a group to `out` with the key of group `g` and empty cells.
 void add_group_like(AggState& out, const AggState& st, std::size_t g) {
     for (std::size_t k = 0; k < st.nkeys; ++k) {
@@ -216,13 +243,19 @@ void add_group_like(AggState& out, const AggState& st, std::size_t g) {
 void copy_cells(AggState& out, const AggState& st, std::size_t o,
                 std::size_t g) {
     out.counts[o] = st.counts[g];
-    copy_group(out.fstats, st.fstats, st.nf, o, g);
+    if (st.light_on) {
+        copy_group(out.light, st.light, st.light_stride, o, g);
+        for (std::size_t f = 0; f < st.nf && !st.light_carry.empty(); ++f)
+            if (const auto it = st.light_carry.find(g * st.nf + f);
+                it != st.light_carry.end())
+                out.light_carry[o * st.nf + f] = it->second;
+    } else {
+        copy_group(out.fstats, st.fstats, st.nf, o, g);
+    }
 #define DFTRACER_UTILS_COPY_ROW(flag, stride, ...) \
     if (st.flag) copy_members(out, st, st.stride, o, g, __VA_ARGS__);
     DFTRACER_UTILS_AGG_FIXED_ROWS(DFTRACER_UTILS_COPY_ROW)
 #undef DFTRACER_UTILS_COPY_ROW
-#undef DFTRACER_UTILS_AGG_MEMBER_ROWS
-#undef DFTRACER_UTILS_AGG_FIXED_ROWS
     if (st.has_dyn) {
         if (st.dyn_light_on)
             out.dyn_light[o] = st.dyn_light[g];
@@ -234,10 +267,10 @@ void copy_cells(AggState& out, const AggState& st, std::size_t o,
 
 }  // namespace
 
-AggStatePtr agg_extract_groups(const AggState& st_in,
+AggStatePtr agg_extract_groups(const AggState& st,
                                dstd::Span<const std::int64_t> groups) {
-    const AggState& st = settled(st_in);
     AggStatePtr out = empty_like(st);
+    adopt_light(*out, st);
     out->reserve_slots(groups.size(), true);
     for (std::size_t o = 0; o < groups.size(); ++o) {
         const auto g = static_cast<std::size_t>(groups[o]);
@@ -249,16 +282,80 @@ AggStatePtr agg_extract_groups(const AggState& st_in,
     return out;
 }
 
+AggStatePtr agg_take_front(AggState& st, std::size_t n) {
+    const auto groups = static_cast<std::size_t>(st.ngroups());
+    AggStatePtr out = empty_like(st);
+    adopt_light(*out, st);
+    if (st.has_udaf) {
+        // A UDAF state moves by a combine only, which reads both counts.
+        out->counts.assign(n, 0);
+        const dstd::Vector<std::int64_t> all = iota_to(groups);
+        const auto rows = dstd::Span<const std::int64_t>(all);
+        out->udaf_combine(st, rows.first(n), rows.first(n));
+        st.udaf_permute(rows.subspan(n));
+    }
+    for (std::size_t k = 0; k < st.nkeys; ++k) {
+        if (st.key_is_bytes[k])
+            move_front(out->skey_cols[k], st.skey_cols[k], n);
+        else
+            move_front(out->ikey_cols[k], st.ikey_cols[k], n);
+        move_front(out->nkey_cols[k], st.nkey_cols[k], n);
+    }
+    if (agg_first_rows_known(st))
+        move_front(out->group_first_row, st.group_first_row, n);
+    move_front(out->counts, st.counts, n);
+    if (st.light_on)
+        move_front(out->light, st.light, n * st.light_stride);
+    else
+        move_front(out->fstats, st.fstats, n * st.nf);
+    if (!st.light_carry.empty()) {
+        dstd::HashMap<std::size_t, std::int64_t> left;
+        for (const auto& [slot, wraps] : st.light_carry) {
+            if (slot < n * st.nf)
+                out->light_carry[slot] = wraps;
+            else
+                left[slot - n * st.nf] = wraps;
+        }
+        st.light_carry.swap(left);
+    }
+#define DFTRACER_UTILS_MOVE_ROW(flag, stride, ...) \
+    if (st.flag) move_front_members(*out, st, n* st.stride, __VA_ARGS__);
+    DFTRACER_UTILS_AGG_MEMBER_ROWS(DFTRACER_UTILS_MOVE_ROW)
+#undef DFTRACER_UTILS_MOVE_ROW
+#undef DFTRACER_UTILS_AGG_MEMBER_ROWS
+#undef DFTRACER_UTILS_AGG_FIXED_ROWS
+    if (st.has_dyn) {
+        if (st.dyn_light_on)
+            move_front(out->dyn_light, st.dyn_light, n);
+        else
+            move_front(out->dyn_fs, st.dyn_fs, n);
+        if (st.dyn_has_sketch) move_front(out->dyn_sketch, st.dyn_sketch, n);
+    }
+    // The groups left have new numbers, so the index over them is made again.
+    if (st.ngroups() < static_cast<std::int64_t>(groups / 4)) {
+        st.key_buckets = {};
+        dstd::Vector<std::int64_t>().swap(st.next_in_bucket);
+        dstd::Vector<std::int64_t>().swap(st.direct_groups);
+    }
+    st.rebuild_key_buckets(st.ngroups());
+    st.direct_refused = 0;
+    st.fast_refused = true;
+    st.fast_slots.clear();
+    st.fast_words.clear();
+    st.fast_hash.clear();
+    return out;
+}
+
 AggStatePtr agg_extract_group(const AggState& st, std::int64_t g) {
     return agg_extract_groups(st, dstd::Span<const std::int64_t>(&g, 1));
 }
 
-AggStatePtr agg_extract_slice(const AggState& st_in, std::int64_t g,
+AggStatePtr agg_extract_slice(const AggState& st, std::int64_t g,
                               std::size_t slot, std::size_t begin,
                               std::size_t end, bool rest) {
-    const AggState& st = settled(st_in);
     const auto gi = static_cast<std::size_t>(g);
     AggStatePtr out = empty_like(st);
+    adopt_light(*out, st);
     add_group_like(*out, st, gi);
     const double* values = st.qv[gi * st.n_qv + slot].data();
     out->qv[slot].assign(values + begin, values + end);

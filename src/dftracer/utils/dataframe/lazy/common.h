@@ -291,6 +291,15 @@ inline DataFrame frame_of(dstd::Vector<Series>&& columns,
     return out;
 }
 
+// Whether `c` is a text or binary dictionary or view, which a fold reads as it
+// is. A column of another layout it reads FLAT.
+inline bool is_text_by_ref(const Series& c) {
+    return (c.type() == TypeId::String || c.type() == TypeId::LargeString ||
+            c.type() == TypeId::Binary || c.type() == TypeId::LargeBinary) &&
+           (c.encoding() == Encoding::Dictionary ||
+            c.encoding() == Encoding::View);
+}
+
 // The rows [off, off + len) of a morsel, also for list and struct columns.
 inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
                            std::int64_t len) {
@@ -308,11 +317,7 @@ inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
         // FLAT only when the room is there; else it stays a slice of the same
         // buffers, and the op that reads it admits its own copy. Other types
         // are read as FLAT, so they are always made FLAT.
-        if (capped &&
-            (c.type() == TypeId::String || c.type() == TypeId::LargeString ||
-             c.type() == TypeId::Binary || c.type() == TypeId::LargeBinary) &&
-            (c.encoding() == Encoding::Dictionary ||
-             c.encoding() == Encoding::View)) {
+        if (capped && is_text_by_ref(c)) {
             const memory::Reservation room =
                 memory::detail::current_pool().try_reserve(
                     spill::flat_bytes(c));

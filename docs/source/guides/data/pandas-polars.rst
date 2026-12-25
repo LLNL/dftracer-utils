@@ -33,7 +33,7 @@ When the memory left under the hard limit does not hold what the plan admits, th
 Its sums then add in another order, so their last bits can differ.
 The streamed group-by writes its groups to disk when the room left does not hold them.
 It fails with an out-of-memory error only when not even one batch of groups fits.
-A ``group_by_dynamic`` that does not fit as one frame streams too, and holds only its open windows.
+A ``group_by_dynamic`` that does not fit as one frame streams too, and holds only its open windows, which go to disk when the room left does not hold them.
 
 ``dftracer.utils.pandas`` and ``dftracer.utils.polars`` are compatibility namespaces.
 They re-export the same engine classes that ``dftracer.utils`` exports, with the pandas or polars module-level functions beside them.

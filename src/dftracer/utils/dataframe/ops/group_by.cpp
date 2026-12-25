@@ -154,7 +154,11 @@ std::size_t GroupByOp::fold_need(const Morsel& m) const {
 std::size_t GroupByOp::need(dstd::Span<const Morsel> batch) const {
     // Sums that can pass the largest double fold a morsel into a partial and
     // merge it.
-    const std::size_t folds = base_ && base_->float_bound >= SUM_LIMIT ? 2 : 1;
+    std::size_t folds = base_ && base_->float_bound >= SUM_LIMIT ? 2 : 1;
+    // Groups in key order leave right after the fold, and what it adds is then
+    // held twice more. One row cannot be cut, so it is not refused for that.
+    if (in_.range.step != 0 && (batch.size() > 1 || batch.front().rows > 1))
+        folds += 2;
     // The base takes the room of a merge: a table that doubles holds its old
     // and new arrays at once, and a base that fills more of the cap would leave
     // no room to write it to disk.
@@ -388,24 +392,24 @@ dstd::Result<bool> GroupByOp::spill() {
 // Under the hard cap, room for the output a state finalizes to and its flat
 // copy, asked before either is made. The governor's hold on the state is let go
 // first, as the room covers it.
-bool GroupByOp::admit_finalize(memory::Reservation& room,
-                               const AggState& state) {
+bool GroupByOp::admit_finalize(memory::Reservation& room, const AggState& state,
+                               std::size_t copies) {
     if (memory::explicit_hard_cap() == 0) return true;
     gov_.spilled(0);
-    const std::size_t need = dstd::bits::mul_sat<std::size_t>(
-        FINALIZE_COPIES, agg_approx_bytes(state));
+    const std::size_t need =
+        dstd::bits::mul_sat<std::size_t>(copies, agg_approx_bytes(state));
     room = memory::detail::current_pool().try_reserve(need);
     return static_cast<bool>(room);
 }
 
-// A morsel of no row with the typed value columns, or false when the plan
-// gives one of them no type.
+// A morsel of no row with the typed key and value columns, or false when the
+// plan gives one of them no type.
 bool GroupByOp::empty_input(Morsel& out) const {
     if (!in_.typed) return false;
     const dstd::Vector<Field> fields = in_.typed();
     out.rows = 0;
     out.columns.resize(in_.columns.size());
-    for (int i : value_idx_) {
+    const auto bind = [&](int i) {
         const dstd::String& name = in_.columns[static_cast<std::size_t>(i)];
         const auto f =
             std::find_if(fields.begin(), fields.end(),
@@ -415,8 +419,10 @@ bool GroupByOp::empty_input(Morsel& out) const {
             null_column_of(*f, 0, "group_by", "the input has no rows");
         if (!column) return false;
         out.columns[static_cast<std::size_t>(i)] = std::move(*column);
-    }
-    return true;
+        return true;
+    };
+    return std::all_of(key_idx_.begin(), key_idx_.end(), bind) &&
+           std::all_of(value_idx_.begin(), value_idx_.end(), bind);
 }
 
 void GroupByOp::flatten(DataFrame& f) {
@@ -425,15 +431,15 @@ void GroupByOp::flatten(DataFrame& f) {
 
 // The whole result, or nullopt when it waits in part files.
 dstd::Result<dstd::Optional<DataFrame>> GroupByOp::finish() {
-    if (in_.keys.empty() && !spilled_ && !any_morsel_) {
-        // No row came: the one group binds to the types the plan gives its
+    if (!spilled_ && !any_morsel_) {
+        // No row came: the state binds to the types the plan gives its
         // columns, as the eager group-by binds to the frame's.
         base_ = agg_new(specs_, in_.dyn);
         Morsel none;
         if (in_.dyn.empty() && empty_input(none)) {
             auto bound = fold(*base_, none, 0);
             if (!bound) return bound.error();
-        } else {
+        } else if (in_.keys.empty()) {
             agg_open_global_group(*base_);
         }
     }
@@ -453,6 +459,34 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::finish() {
         return checked.error();
     base_.reset();
     flatten(r);
+    return dstd::Optional<DataFrame>(std::move(r));
+}
+
+dstd::Result<dstd::Optional<DataFrame>> GroupByOp::take_through(
+    std::int64_t key) {
+    if (spilled_ || empty()) return dstd::Optional<DataFrame>{};
+    const dstd::Vector<std::int64_t>& keys = base_->ikey_cols.front();
+    if (!std::is_sorted(keys.begin(), keys.end())) agg_sort_groups(*base_);
+    const auto n = static_cast<std::size_t>(
+        std::upper_bound(keys.begin(), keys.end(), key) - keys.begin());
+    if (n == 0) return dstd::Optional<DataFrame>{};
+    // The fixed cells of the groups that leave are copied once more.
+    memory::Reservation room;
+    if (!admit_finalize(room, *base_, FINALIZE_COPIES + 1)) {
+        auto out = spill();
+        if (!out.has_value()) return out.error();
+        return dstd::Optional<DataFrame>{};
+    }
+    const AggStatePtr front =
+        n == keys.size() ? std::move(base_) : agg_take_front(*base_, n);
+    DataFrame r = agg_finalize(*front, in_.keys);
+    if (dstd::Result<void> checked = agg_check(*front); !checked)
+        return checked.error();
+    if (base_)
+        if (auto kept = agg_check(*base_); !kept) return kept.error();
+    flatten(r);
+    base_bytes_ = base_ ? agg_approx_bytes(*base_) : 0;
+    gov_.spilled(base_bytes_);
     return dstd::Optional<DataFrame>(std::move(r));
 }
 
