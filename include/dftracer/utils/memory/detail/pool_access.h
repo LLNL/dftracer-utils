@@ -18,6 +18,13 @@ struct PoolAccess {
     static Status grow(Reservation& r, std::size_t bytes) noexcept {
         return r.grow(bytes);
     }
+    /// As grow(), for the holder of @p own: what that slot offers counts
+    /// toward a shortfall first and is not asked for, as the holder gives it
+    /// back when the grow is refused. Only the rest is asked of the others.
+    static Status grow(Reservation& r, std::size_t bytes,
+                       const ReclaimSlot& own) noexcept {
+        return r.grow(bytes, own);
+    }
     static Status try_grow(Reservation& r, std::size_t bytes) noexcept {
         return r.try_grow(bytes);
     }

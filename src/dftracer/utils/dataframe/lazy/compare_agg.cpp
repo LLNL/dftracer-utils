@@ -232,6 +232,7 @@ class CompareAggCursor : public Cursor {
             if (!governed) co_return governed;
         }
 
+        gov_.settle();
         auto left_fields = fields_of(lnames, ltypes);
         if (!left_fields) co_return left_fields.error();
         auto right_fields = fields_of(rnames, rtypes);

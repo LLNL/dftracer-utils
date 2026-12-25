@@ -817,6 +817,7 @@ class SortMergeCursor : public Cursor {
             }
         }
 
+        gov_.settle();
         if (run_id == 0) {  // everything fits in memory: one sorted run
             DataFrame buf;
             const bool any = !pending.empty();

@@ -225,12 +225,14 @@ void MemoryWatch::watch(PluginMemory& memory) {
 
 void MemoryWatch::poll(PluginMemory& memory, const void* tag) {
     if (!slot_) return;
-    slot_.set_reclaimable(memory.held_by(tag));
-    const std::size_t asked = slot_.take_request();
+    const std::size_t held = memory.held_by(tag);
+    slot_.set_reclaimable(held);
+    const std::size_t asked = slot_.request(held);
     if (asked == 0) return;
     auto reclaiming = slot_.begin_reclaim();
     memory.reclaim(tag, asked);
     slot_.set_reclaimable(memory.held_by(tag));
+    slot_.answer(asked);
 }
 
 }  // namespace dftracer::utils::plugins::host

@@ -540,6 +540,7 @@ void GroupByOp::flatten(DataFrame& f) {
 
 // The whole result, or nullopt when it waits in part files.
 dstd::Result<dstd::Optional<DataFrame>> GroupByOp::finish() {
+    gov_.settle();
     if (!spilled_ && !any_morsel_) {
         // No row came: the state binds to the types the plan gives its
         // columns, as the eager group-by binds to the frame's.

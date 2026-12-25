@@ -125,6 +125,29 @@ TEST_CASE("a shortfall larger than one slot spills over to the next") {
     CHECK(two.s_second.take_request() == 6 * MIB);
 }
 
+TEST_CASE("a grow counts what its own slot gives and asks it for nothing") {
+    TwoHolders two(10 * MIB, 30 * MIB);
+    Reservation held = PoolAccess::reserve(*two.b, 60 * MIB);
+    REQUIRE(held);
+    Reservation mine = PoolAccess::reserve(*two.a, 0);
+
+    SUBCASE("the rest is asked of the others") {
+        CHECK(PoolAccess::grow(mine, 20 * MIB, two.s_first) == Status::Pending);
+        CHECK(two.s_second.take_request() == 6 * MIB);
+    }
+    SUBCASE("less what was asked of it before") {
+        CHECK(PoolAccess::reserve(*two.a, 8 * MIB).status() == Status::Pending);
+        CHECK(PoolAccess::grow(mine, 20 * MIB, two.s_first) == Status::Pending);
+        CHECK(two.s_second.take_request() == 10 * MIB);
+        CHECK(two.s_first.take_request() == 4 * MIB);
+    }
+    SUBCASE("none is asked when its own covers all") {
+        CHECK(PoolAccess::grow(mine, 12 * MIB, two.s_first) == Status::Pending);
+        CHECK(two.s_second.take_request() == 0);
+    }
+    CHECK(two.s_first.take_request() == 0);
+}
+
 TEST_CASE("a request is taken once") {
     Attached attached(30 * MIB);
     attached.crowd(40 * MIB, 40 * MIB);

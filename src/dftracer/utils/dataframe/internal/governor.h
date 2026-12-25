@@ -2,7 +2,6 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_GOVERNOR_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_GOVERNOR_H
 
-#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
@@ -10,14 +9,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 
 namespace dftracer::utils::dataframe {
 
 // Governor state of a stateful cursor. It holds a Scratch pool below the
 // query run's pool, a Reservation following the resident state and a
 // ReclaimSlot for requests. The cursor spills on its own thread when check()
-// returns true. Inactive (every call a no-op) when the pool table is full.
+// returns nonzero. Inactive (every call a no-op) when the pool table is full.
 class Governor final : public memory::detail::Reclaimer {
    public:
     explicit Governor(dstd::StringView name) {
@@ -38,44 +36,62 @@ class Governor final : public memory::detail::Reclaimer {
 
     // As check(resident), when a spill would free only `spillable` of it. With
     // zero, the state is reserved but never offered, and the call returns
-    // nonzero only when the grow is refused.
+    // nonzero only when the grow is refused, once for each refusal. While a
+    // refusal stands, each quarter of growth that still does not fit orders a
+    // spill of what can leave.
     std::uint64_t check(std::uint64_t resident,
                         std::uint64_t spillable) noexcept {
         if (!slot_) return 0;
-        slot_.set_reclaimable(spillable);
-        const std::uint64_t asked =
-            std::min<std::uint64_t>(slot_.take_request(), spillable);
-        const std::uint64_t held = reservation_.bytes();
-        // A failed grow posts requests and trims the heap, so after one
-        // denial the next try waits until a spill has freed some of it.
-        if (resident > held && denied_at_ == 0) {
-            // Grow a quarter ahead, so a reservation that tracks a growing
-            // state reserves once per quarter, not once per morsel.
-            const std::uint64_t ahead = resident + resident / 4 - held;
-            if (memory::detail::PoolAccess::grow(reservation_, ahead) !=
-                    memory::Status::Ok &&
-                memory::detail::PoolAccess::grow(
-                    reservation_, resident - held) != memory::Status::Ok) {
-                denied_at_ = resident;
-                // The failed grows posted part of their shortfall to this
-                // slot. The spill the caller makes now answers it.
-                slot_.take_request();
-                return resident;
-            }
-        }
-        return asked;
+        offer(resident, spillable, reservation_.bytes());
+        // An order that no spill followed is dropped.
+        slot_.answer(ordered_);
+        // It stays in the slot until the spill ends, so a holder that asks in
+        // between is not sent to the same bytes.
+        const std::uint64_t asked = ordered_ = slot_.request(spillable);
+        denied_at_ = std::min(denied_at_, resident);
+        // The spill for a request comes first; the next check grows.
+        if (asked != 0 || resident <= reservation_.bytes()) return asked;
+        const std::uint64_t refused = grow_to(resident, spillable);
+        offer(resident, spillable, reservation_.bytes());
+        return refused;
     }
 
     // After a spill or a drop that leaves `resident` bytes held.
     void spilled(std::uint64_t resident) noexcept {
+        spilled(resident, resident);
+    }
+
+    // As spilled(resident), when a later spill would free only `spillable` of
+    // it. A part that is still not reserved keeps its refusal.
+    void spilled(std::uint64_t resident, std::uint64_t spillable) noexcept {
         if (!slot_) return;
-        if (resident < denied_at_) denied_at_ = 0;
-        slot_.set_reclaimable(resident);
-        if (reservation_.bytes() <= resident) return;
-        reservation_.release();
-        reservation_ = memory::detail::PoolAccess::reserve(*pool_, resident);
-        if (!reservation_)
-            reservation_ = memory::detail::PoolAccess::reserve(*pool_, 0);
+        step_denied_at_ = 0;
+        const std::uint64_t held = reservation_.bytes();
+        // Before the release, which wakes holders that read the offer. The
+        // offer goes first, so no holder sees these bytes free to ask for.
+        offer(resident, spillable, std::min(held, resident));
+        slot_.answer(std::max(ordered_, held - std::min(held, resident)));
+        ordered_ = 0;
+        if (held > resident) {
+            memory::Reservation freed;
+            memory::detail::PoolAccess::take_from(freed, reservation_,
+                                                  held - resident);
+        }
+        denied_at_ = resident <= held ? 0 : std::min(denied_at_, resident);
+    }
+
+    // As spilled(), when the rows left with the output and no spill was made. A
+    // request for more than they held stays while a spill can give the rest.
+    void gave_out(std::uint64_t resident, std::uint64_t spillable) noexcept {
+        if (spillable != 0) ordered_ = 0;
+        spilled(resident, spillable);
+    }
+
+    // The state is read back or given out from here on, so a spill frees only
+    // `spillable` of it, and no more is on offer until the next check.
+    void settle(std::uint64_t spillable = 0) noexcept {
+        slot_.set_reclaimable(
+            std::min<std::uint64_t>(spillable, reservation_.bytes()));
     }
 
     std::uint64_t reserved() const noexcept { return reservation_.bytes(); }
@@ -89,11 +105,78 @@ class Governor final : public memory::detail::Reclaimer {
     std::size_t reclaim(std::size_t) override { return 0; }
 
    private:
+    // Reserves all of `resident`. Returns zero, or `resident` when the caller
+    // must spill.
+    std::uint64_t grow_to(std::uint64_t resident,
+                          std::uint64_t spillable) noexcept {
+        const std::uint64_t need = resident - reservation_.bytes();
+        if (denied_at_ != 0) {
+            // A failed try can trim the heap, so a refused grow is tried again
+            // only when the state grew by a quarter or when the reserved bytes
+            // of the process with this need are fewer than at the last try.
+            const bool grew = grew_a_quarter(resident, denied_at_);
+            const std::uint64_t total = root_reserved() + need;
+            if (!grew && total >= denied_total_) return 0;
+            if (try_grow(need)) {
+                denied_at_ = 0;
+                step_denied_at_ = 0;
+                return 0;
+            }
+            denied_total_ = std::max(total, root_reserved() + need);
+            if (!grew) return 0;
+            denied_at_ = resident;
+            return spillable == 0 ? 0 : resident;
+        }
+        // Grow a quarter ahead, so a reservation that tracks a growing state
+        // reserves once per quarter, not once per morsel. Only the exact need
+        // below asks other holders to spill.
+        if (grew_a_quarter(resident, step_denied_at_)) {
+            if (try_grow(need + resident / 4)) return 0;
+            step_denied_at_ = resident;
+        }
+        // Read before and after the grow: bytes given back while it is refused,
+        // or after a reserve that came in between, count as room that came
+        // back.
+        const std::uint64_t total = root_reserved() + need;
+        if (memory::detail::PoolAccess::grow(reservation_, need, slot_) ==
+            memory::Status::Ok)
+            return 0;
+        denied_at_ = resident;
+        denied_total_ = std::max(total, root_reserved() + need);
+        return resident;
+    }
+    // A spill gives back what is `held` past the part that stays.
+    void offer(std::uint64_t resident, std::uint64_t spillable,
+               std::uint64_t held) noexcept {
+        const std::uint64_t stays = resident - std::min(resident, spillable);
+        slot_.set_reclaimable(held > stays ? std::min(spillable, held - stays)
+                                           : 0);
+    }
+    static bool grew_a_quarter(std::uint64_t resident,
+                               std::uint64_t since) noexcept {
+        return resident > since && resident - since > since / 4;
+    }
+    static std::uint64_t root_reserved() noexcept {
+        return memory::detail::Manager::get().root().reserved();
+    }
+    bool try_grow(std::uint64_t bytes) noexcept {
+        return memory::detail::PoolAccess::try_grow(reservation_, bytes) ==
+               memory::Status::Ok;
+    }
+
     memory::PoolHandle pool_;
     memory::Reservation reservation_;
     memory::detail::ReclaimSlot slot_;
-    // The resident size whose grow was refused, zero when none was.
+    // The size a quarter of growth counts from while a refusal stands, else
+    // zero: the smallest since the refusal or since the last try for growth.
+    // Then the reserved bytes of the process that the last failed try would
+    // have made.
     std::uint64_t denied_at_ = 0;
+    std::uint64_t denied_total_ = 0;
+    // The request that the last check() returned, until its spill.
+    std::uint64_t ordered_ = 0;
+    // The resident size of the last refused step ahead.
+    std::uint64_t step_denied_at_ = 0;
 };
 
 }  // namespace dftracer::utils::dataframe

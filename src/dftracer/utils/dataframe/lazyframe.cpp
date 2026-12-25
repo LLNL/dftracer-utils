@@ -1573,6 +1573,7 @@ class TopkCursor : public Cursor {
                 best = std::move(*top);
             }
         }
+        gov_.settle();
         if (!has) co_return dstd::nullopt;
         Morsel out;
         out.rows = best.num_rows();
@@ -2135,6 +2136,8 @@ class IsDupCursor : public Cursor {
                     spilled_ = true;
                     st.reset();
                     agg = 0;
+                    if (!asked && has_cap(budget_))
+                        gov_.spilled(spool_.memory_bytes());
                 }
                 if (asked) {
                     auto freed = spool_.spill();
@@ -2175,6 +2178,7 @@ class IsDupCursor : public Cursor {
             });
         auto accumulated = co_await std::move(accumulating);
         if (!accumulated) co_return accumulated.error();
+        gov_.settle();
         first_.reset();
         if (spilled_) {
             // The sorts hold their own copies of the rows, so the counts go
@@ -2926,6 +2930,7 @@ class JoinCursor : public Cursor {
             governor_.spilled(0);
         }
         if (grace_) co_return dstd::Result<void>{};
+        governor_.settle();
         auto starting = start_from_parts(std::move(parts));
         co_return co_await std::move(starting);
     }
@@ -8223,8 +8228,17 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> drive_cursor_chain(
     NameCache cache;
     bool any = false;
     for (;;) {
-        auto task = chain.cursor->next(rows);
-        auto m = co_await std::move(task);
+        dstd::Optional<MorselResult> read;
+        {
+            // The locals of a read that failed go with its task, which must go
+            // before the cursor.
+            auto task = chain.cursor->next(rows);
+            auto got = co_await std::move(task);
+            read.emplace(std::move(got));
+        }
+        MorselResult& m = *read;
+        // A stream kept after its last frame holds nothing of the plan.
+        if (!m || !*m) chain.cursor.reset();
         if (!m) {
             co_yield dstd::Result<DataFrame>(m.error());
             break;
@@ -8234,6 +8248,7 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> drive_cursor_chain(
                                      chain.cursor->out_names(),
                                      rest_before(chain), chain.rest_named);
         const bool failed = !out;
+        if (failed) chain.cursor.reset();
         any = true;
         co_yield std::move(out);
         if (failed) break;

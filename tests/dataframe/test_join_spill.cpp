@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/cap_guard.h>
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
@@ -33,7 +34,6 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
-#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
@@ -685,24 +685,11 @@ std::size_t peak_of(Work work) {
 }
 
 #if DFTRACER_UTILS_TEST_PROBES
-// A hard cap whose part that a reservation can take leaves `room` beside the
-// bytes held now. No cap after.
-struct AskedRoom {
-    explicit AskedRoom(std::size_t room) {
-        memory::detail::trim(memory::detail::Mode::All);
-        const std::size_t want = memory::detail::backed_total() + room;
-        std::size_t cap = want;
-        while (memory::detail::fallible_cap_for(cap) < want)
-            cap += want - memory::detail::fallible_cap_for(cap);
-        memory::Config c;
-        c.hard_cap = cap;
-        c.budget = cap;
-        memory::configure(c);
-    }
-    ~AskedRoom() { memory::configure(memory::Config{}); }
-    AskedRoom(const AskedRoom&) = delete;
-    AskedRoom& operator=(const AskedRoom&) = delete;
-};
+// The hard cap that leaves a reservation `room` beside the bytes held now.
+std::size_t asked_cap(std::size_t room) {
+    memory::detail::trim(memory::detail::Mode::All);
+    return cap_for(memory::detail::backed_total() + room);
+}
 #endif
 
 constexpr std::size_t MIB = std::size_t{1} << 20;
@@ -1080,7 +1067,7 @@ TEST_SUITE("join spill") {
         auto join = dftu_utils_test::ok(
             GraceJoin::make({"k"}, dstd::to_strings(right.names), {"k"}, {"k"},
                             JoinHow::Inner, "m", 1024 * MIB));
-        const AskedRoom cap(16 * MIB);
+        const CapGuard cap(asked_cap(16 * MIB));
         dftu_utils_test::ok(join->add_right(right));
     }
 
@@ -1103,7 +1090,7 @@ TEST_SUITE("join spill") {
             for (std::size_t mib = 16; mib < 160; mib += 12) {
                 CAPTURE(mib);
                 auto join = spilled_nest(left, right, MIB, 50'000);
-                const AskedRoom cap(mib * MIB);
+                const CapGuard cap(asked_cap(mib * MIB));
                 const auto seen = drained(*join);
                 if (seen.has_value()) {
                     ++fitted;
@@ -1136,7 +1123,8 @@ TEST_SUITE("join spill") {
                 CAPTURE(morsel);
                 CAPTURE(run);
                 auto join = spilled_nest(left, right, MIB, morsel);
-                const AskedRoom cap(static_cast<std::size_t>(run) * STEP);
+                const CapGuard cap(
+                    asked_cap(static_cast<std::size_t>(run) * STEP));
                 const auto seen = drained(*join);
                 if (seen.has_value()) {
                     ++fitted;
@@ -1178,7 +1166,8 @@ TEST_SUITE("join spill") {
             int refused = 0;
             for (int run = 0; run < RUNS; ++run) {
                 CAPTURE(run);
-                const AskedRoom cap(static_cast<std::size_t>(run) * STEP);
+                const CapGuard cap(
+                    asked_cap(static_cast<std::size_t>(run) * STEP));
                 const auto out =
                     default_runtime().submit(plan.collect(ROWS)).get();
                 if (out.has_value()) {

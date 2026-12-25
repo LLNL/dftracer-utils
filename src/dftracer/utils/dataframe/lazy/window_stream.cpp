@@ -662,6 +662,8 @@ class WindowStreamCursor : public Cursor {
     }
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (std::exchange(output_reserved_, false))
+            gov_.gave_out(held_bytes_, partition_bytes());
         while (true) {
             if (large_) {
                 auto reading = large_->next(max_rows);
@@ -677,6 +679,7 @@ class WindowStreamCursor : public Cursor {
                 auto m = co_await std::move(task).or_fail();
                 if (!m) {
                     eof_ = true;
+                    gov_.settle();
                     break;
                 }
                 if (!planned_) {
@@ -829,6 +832,15 @@ class WindowStreamCursor : public Cursor {
                     rest.columns.push_back(cols[c].take(tail).materialize());
                 held_bytes_ = spill::columns_bytes(rest.columns);
                 held_.push_back(std::move(rest));
+            }
+            // The caller holds the rows of the output until it asks for more,
+            // so they stay reserved unless another holder waits for them.
+            if (mode_ == Carry::Aligned && has_cap(budget_)) {
+                if (pressed)
+                    gov_.gave_out(held_bytes_, partition_bytes());
+                else
+                    gov_.settle(partition_bytes());
+                output_reserved_ = !pressed;
             }
             out_names_ = dstd::to_strings(res.names);
             co_return MorselResult(morsel_of(std::move(res)));
@@ -1429,6 +1441,7 @@ class WindowStreamCursor : public Cursor {
             auto task = in_->next(max_rows);
             m = co_await std::move(task).or_fail();
         }
+        gov_.settle();
         if (open) close(prev_last);
         if (close_error) co_return *close_error;
         auto finished = figures.finish();
@@ -1447,6 +1460,7 @@ class WindowStreamCursor : public Cursor {
             auto suffixing = suffix_pass(max_rows);
             auto suffixed = co_await std::move(suffixing);
             if (!suffixed) co_return suffixed;
+            gov_.settle();
             auto body_reader = body_->reader();
             if (!body_reader) co_return body_reader.error();
             auto back_reader = suffix_spool_->reverse_reader();
@@ -1713,18 +1727,32 @@ class WindowStreamCursor : public Cursor {
         co_return dstd::Result<void>{};
     }
 
+    std::uint64_t held_and_spooled_bytes() const noexcept {
+        return held_bytes_ + (body_ ? body_->memory_bytes() : 0) +
+               (suffix_spool_ ? suffix_spool_->memory_bytes() : 0);
+    }
+    // The held rows of a partition large enough for SpilledPartition.
+    std::uint64_t partition_bytes() const noexcept {
+        return can_spill_ && mode_ == Carry::Aligned &&
+                       held_bytes_ >= LARGE_PARTITION_MIN
+                   ? held_bytes_
+                   : 0;
+    }
+    std::uint64_t spillable_bytes() const noexcept {
+        return partition_bytes() + (body_ ? body_->spillable_bytes() : 0) +
+               (suffix_spool_ ? suffix_spool_->spillable_bytes() : 0);
+    }
+
     // The rows held for a chunk that cuts partitions cannot leave before the
     // kernel runs. The spools of a sequential pass can, when the governor asks,
     // and so can the rows of a partition that SpilledPartition can answer.
     dstd::Result<void> govern() {
         if (!has_cap(budget_)) return {};
-        const std::uint64_t spooled =
-            (body_ ? body_->memory_bytes() : 0) +
-            (suffix_spool_ ? suffix_spool_->memory_bytes() : 0);
-        const std::uint64_t rows =
-            can_spill_ && mode_ == Carry::Aligned ? held_bytes_ : 0;
-        if (gov_.check(held_bytes_ + spooled, spooled + rows) == 0) return {};
-        pressed_ = rows >= LARGE_PARTITION_MIN;
+        if (gov_.check(held_and_spooled_bytes(), spillable_bytes()) == 0)
+            return {};
+        // These rows leave in next(), which answers the governor then.
+        pressed_ = partition_bytes() > 0;
+        if (pressed_) return {};
         if (body_) {
             auto spilled = body_->spill();
             if (!spilled) return spilled.error();
@@ -1733,8 +1761,7 @@ class WindowStreamCursor : public Cursor {
             auto spilled = suffix_spool_->spill();
             if (!spilled) return spilled.error();
         }
-        gov_.spilled(held_bytes_ + (body_ ? body_->memory_bytes() : 0) +
-                     (suffix_spool_ ? suffix_spool_->memory_bytes() : 0));
+        gov_.spilled(held_and_spooled_bytes(), spillable_bytes());
         return {};
     }
 
@@ -2800,6 +2827,8 @@ class WindowStreamCursor : public Cursor {
     std::uint64_t chunk_bytes_;
     bool can_spill_;        // a large partition can be answered from disk
     bool pressed_ = false;  // the governor wants the held rows gone
+    // The reservation still counts the rows of the last output.
+    bool output_reserved_ = false;
     dstd::UniquePtr<SpilledPartition> large_;
     Governor gov_{"window"};
     dstd::Vector<SpecState> specs_;

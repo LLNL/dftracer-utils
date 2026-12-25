@@ -174,12 +174,13 @@ class FirstRowsSpill {
                                            spool_.memory_bytes()) != 0) {
             auto spilled = spool_.spill();
             if (!spilled) return spilled.error();
-            gov_.spilled(held_ + spool_.memory_bytes());
+            gov_.spilled(held_ + spool_.memory_bytes(), spool_.memory_bytes());
         }
         return {};
     }
 
     coro::CoroTask<dstd::Result<void>> finish() {
+        gov_.settle();
         auto closed = parts_.close();
         if (!closed) co_return closed;
         for (std::size_t p = 0; p < parts_.size(); ++p) {

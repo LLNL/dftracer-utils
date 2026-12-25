@@ -322,7 +322,8 @@ struct ManagerAccess {
     static void apply(Manager& m, const Config& config) noexcept;
     static std::uint16_t top_of(Manager& m, std::uint16_t id) noexcept;
     static std::size_t post_requests(Manager& m, const Pool& caller,
-                                     std::size_t shortfall) noexcept;
+                                     std::size_t shortfall,
+                                     const ReclaimEntry* own) noexcept;
     static ReclaimEntry* claim_reclaimer(Manager& m) noexcept;
     static ExternalEntry* claim_external(Manager& m) noexcept;
     static std::uint16_t pop_free(Manager& m) noexcept;
@@ -412,7 +413,8 @@ struct PoolInternals {
                          std::size_t cap,
                          const ManagerAccess::Settings& s) noexcept;
     static Admit attempt(Manager& m, Pool& p, std::size_t bytes) noexcept;
-    static Admit reserve(Manager& m, Pool& p, std::size_t bytes) noexcept;
+    static Admit reserve(Manager& m, Pool& p, std::size_t bytes,
+                         const ReclaimEntry* own) noexcept;
     static void uncharge(Manager& m, Pool& p, std::size_t bytes) noexcept;
     static std::ptrdiff_t charged(const Pool& p) noexcept {
         return p.charged_.load(std::memory_order_relaxed);
@@ -1597,7 +1599,8 @@ Admit PoolInternals::attempt(Manager& m, Pool& p, std::size_t bytes) noexcept {
 // A refusal a release can end tries once more. A cap refusal that holds
 // through both tries comes back transient: other requests hold the cap room,
 // and their release or refusal wakes.
-Admit PoolInternals::reserve(Manager& m, Pool& p, std::size_t bytes) noexcept {
+Admit PoolInternals::reserve(Manager& m, Pool& p, std::size_t bytes,
+                             const ReclaimEntry* own) noexcept {
     const bool reclaiming = p.reclaiming_.load(std::memory_order_relaxed) != 0;
     Admit admit = attempt(m, p, bytes);
     if (admit.status == Status::Ok ||
@@ -1606,7 +1609,7 @@ Admit PoolInternals::reserve(Manager& m, Pool& p, std::size_t bytes) noexcept {
     }
     std::size_t posted = 0;
     if (admit.shortfall != 0 && !reclaiming)
-        posted = ManagerAccess::post_requests(m, p, admit.shortfall);
+        posted = ManagerAccess::post_requests(m, p, admit.shortfall, own);
     m.trim(Mode::All);
     admit = attempt(m, p, bytes);
     if (admit.status != Status::Ok && admit.shortfall != 0 && posted != 0)
@@ -2262,11 +2265,22 @@ std::uint16_t ManagerAccess::top_of(Manager& m, std::uint16_t id) noexcept {
     return ROOT_POOL_ID;
 }
 
+// The bytes @p own, the caller's slot, can give are part of the result, and
+// nothing is asked of it.
 std::size_t ManagerAccess::post_requests(Manager& m, const Pool& caller,
-                                         std::size_t shortfall) noexcept {
+                                         std::size_t shortfall,
+                                         const ReclaimEntry* own) noexcept {
+    const auto give_of = [](const ReclaimEntry& e) noexcept {
+        // Pairs with request(), answer() and detach(): who sees a request
+        // lowered sees the offer that was lowered before it.
+        const std::size_t asked = e.requested.load(std::memory_order_acquire);
+        const std::size_t have = e.reclaimable.load(std::memory_order_relaxed);
+        return have > asked ? have - asked : 0;
+    };
     std::uint16_t home = top_of(m, caller.id_);
     std::uint64_t picked[RECLAIMER_SLOTS / 64] = {};
-    std::size_t posted = 0;
+    std::size_t posted =
+        own != nullptr ? std::min(give_of(*own), shortfall) : 0;
     for (std::size_t round = 0; round < MAX_POSTS && posted < shortfall;
          ++round) {
         std::size_t best = RECLAIMER_SLOTS;
@@ -2275,12 +2289,11 @@ std::size_t ManagerAccess::post_requests(Manager& m, const Pool& caller,
         for (std::size_t i = 0; i < RECLAIMER_SLOTS; ++i) {
             if ((picked[i / 64] >> (i % 64)) & 1) continue;
             ReclaimEntry& e = m.reclaimers_[i];
-            if (e.state.load(std::memory_order_acquire) != ENTRY_ATTACHED) {
+            if (&e == own ||
+                e.state.load(std::memory_order_acquire) != ENTRY_ATTACHED) {
                 continue;
             }
-            std::size_t have = e.reclaimable.load(std::memory_order_relaxed);
-            std::size_t asked = e.requested.load(std::memory_order_relaxed);
-            std::size_t give = have > asked ? have - asked : 0;
+            const std::size_t give = give_of(e);
             if (give == 0) continue;
             bool is_home =
                 top_of(m, e.pool_id.load(std::memory_order_relaxed)) == home;
@@ -2362,6 +2375,26 @@ std::size_t ReclaimSlot::take_request() noexcept {
     return entry_->requested.exchange(0, std::memory_order_relaxed);
 }
 
+std::size_t ReclaimSlot::request(std::size_t most) noexcept {
+    if (entry_ == nullptr) return 0;
+    std::size_t asked = entry_->requested.load(std::memory_order_relaxed);
+    while (asked > most && !entry_->requested.compare_exchange_weak(
+                               asked, most, std::memory_order_release,
+                               std::memory_order_relaxed)) {
+    }
+    return std::min(asked, most);
+}
+
+void ReclaimSlot::answer(std::size_t bytes) noexcept {
+    if (entry_ == nullptr || bytes == 0) return;
+    std::size_t asked = entry_->requested.load(std::memory_order_relaxed);
+    while (asked != 0 &&
+           !entry_->requested.compare_exchange_weak(
+               asked, asked - std::min(asked, bytes), std::memory_order_release,
+               std::memory_order_relaxed)) {
+    }
+}
+
 ReclaimGuard ReclaimSlot::begin_reclaim() noexcept {
     if (entry_ == nullptr) return ReclaimGuard{};
     pool_->reclaiming_.fetch_add(1, std::memory_order_relaxed);
@@ -2372,7 +2405,7 @@ void ReclaimSlot::detach() noexcept {
     if (entry_ == nullptr) return;
     if (entry_->generation.load(std::memory_order_relaxed) == generation_) {
         entry_->reclaimable.store(0, std::memory_order_relaxed);
-        entry_->requested.store(0, std::memory_order_relaxed);
+        entry_->requested.store(0, std::memory_order_release);
         entry_->generation.fetch_add(1, std::memory_order_relaxed);
         entry_->state.store(ENTRY_FREE, std::memory_order_release);
     }
@@ -2531,10 +2564,15 @@ Reservation& Reservation::operator=(Reservation&& other) noexcept {
 Reservation::~Reservation() { release(); }
 
 Status Reservation::grow(std::size_t bytes) noexcept {
+    return grow(bytes, detail::ReclaimSlot{});
+}
+
+Status Reservation::grow(std::size_t bytes,
+                         const detail::ReclaimSlot& own) noexcept {
     if (pool_ == nullptr) {
         return status_ == Status::Ok ? Status::OverBudget : status_;
     }
-    Reservation extra = untagged(pool_)->reserve(bytes);
+    Reservation extra = untagged(pool_)->reserve(bytes, own);
     if (!extra) return extra.status();
     take_from(extra, extra.bytes_);
     return Status::Ok;
@@ -2634,10 +2672,18 @@ PoolHandle Pool::child(std::string_view name, PoolKind kind, Limits limits) {
 // requests hold through both tries is Pending: their release or refusal
 // wakes, so the caller can try again.
 Reservation Pool::reserve(std::size_t bytes) noexcept {
+    return reserve(bytes, detail::ReclaimSlot{});
+}
+
+Reservation Pool::reserve(std::size_t bytes,
+                          const detail::ReclaimSlot& own) noexcept {
     if (bytes == 0) return Reservation{this, 0, Status::Ok};
     Manager& m = Manager::get();
-    const Admit admit = PoolInternals::reserve(m, *this, bytes);
+    const Admit admit = PoolInternals::reserve(m, *this, bytes, own.entry_);
     if (admit.status != Status::Ok) {
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::ReserveRefused);
+#endif
         // A failed attempt that took cap room or a level's charge and gave it
         // back can make a grant pass stop on room that is free again.
         ManagerAccess::wake(m);

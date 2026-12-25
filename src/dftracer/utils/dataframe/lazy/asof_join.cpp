@@ -1518,7 +1518,11 @@ class IntervalCursor final : public OrderedJoin {
         for (;;) {
             auto filling = feed_.fill(max_rows_);
             const auto fill_ok = co_await std::move(filling).or_fail();
-            if (!fill_ok) break;
+            if (!fill_ok) {
+                // Nothing asks for the active rows after the last right row.
+                gov_.settle();
+                break;
+            }
             if (feed_.morsels() != admitted_) {
                 relieve_ = !has_room();
                 if (relieve_) co_return false;

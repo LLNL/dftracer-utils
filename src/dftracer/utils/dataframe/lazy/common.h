@@ -621,6 +621,7 @@ class ResultChunks {
         out.ordered_descending = rest_.ordered_descending;
         pos_ += n;
         pending_ = pos_ < rest_.rows;
+        if (!pending_) rest_ = Morsel{};
         return dstd::Optional<Morsel>(std::move(out));
     }
 
