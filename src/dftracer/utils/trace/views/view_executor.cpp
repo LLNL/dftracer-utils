@@ -385,7 +385,7 @@ class SinkWriterVisitor
         const std::size_t last_nl = buf_.rfind('\n');
         if (last_nl == dstd::String::npos) co_return dstd::Result<void>{};
         if (!drop_metadata_) {
-            sink_->write(dstd::StringView(buf_.data(), last_nl + 1));
+            write(dstd::StringView(buf_.data(), last_nl + 1));
         } else {
             kept_.clear();
             std::size_t pos = 0;
@@ -398,7 +398,7 @@ class SinkWriterVisitor
                 }
                 pos = nl + 1;
             }
-            if (!kept_.empty()) sink_->write(kept_);
+            if (!kept_.empty()) write(kept_);
         }
         buf_.erase(0, last_nl + 1);
         co_return dstd::Result<void>{};
@@ -411,6 +411,11 @@ class SinkWriterVisitor
     }
 
    private:
+    void write(dstd::StringView lines) {
+        std::lock_guard<std::mutex> lk(SinkAccess::mutex(*sink_));
+        sink_->write(lines);
+    }
+
     trace::RecordPhase phase_of(dstd::StringView line) {
         auto parsed = doc_.parse(line);
         return parsed ? trace::event_phase(*parsed)
@@ -549,7 +554,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_export(const ViewPlan& base_plan,
     auto made = make_vdef(plan, /*for_aggregation=*/false);
     if (!made) co_return made.error();
     ViewDefinition vdef = std::move(*made);
-    std::mutex sink_mtx;
+    std::mutex& sink_mtx = SinkAccess::mutex(sink);
     // Pagination: skip `offset` events then write `limit`. The scan cap stops
     // the fan-out once offset+limit events are produced; the offset/limit
     // window is applied under the sink lock, so it is scan-order (not a stable
@@ -1244,10 +1249,14 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
     // later subsuming query reads it instead of rescanning the base.
     if (plan.group_by.empty() && plan.agg.empty() &&
         !plan.auto_numeric_metrics) {
-        if (dftracer::utils::trace::index::cache::view_is_fresh(plan))
+        ViewPlan stored = plan;
+        widen_to_saved(stored);
+        if (auto uncut = require_uncut(stored, "materialize"); !uncut)
+            co_return uncut.error();
+        if (dftracer::utils::trace::index::cache::view_is_fresh(stored))
             co_return ExportStats{};  // already built
         const dstd::Path dir =
-            dftracer::utils::trace::index::cache::materialize_view_dir(plan);
+            dftracer::utils::trace::index::cache::materialize_view_dir(stored);
         if (dir.empty()) co_return ExportStats{};
         // Single-flight: one builder per view root. A loser skips - the winner
         // produces the MV. Re-check freshness under the lock in case the winner
@@ -1256,7 +1265,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
             dftracer::utils::trace::index::cache::lock_view_dir(dir);
         if (!lock.is_open()) co_return ExportStats{};
         ViewDirLock lock_guard(std::move(lock));
-        if (dftracer::utils::trace::index::cache::view_is_fresh(plan))
+        if (dftracer::utils::trace::index::cache::view_is_fresh(stored))
             co_return ExportStats{};
         constexpr std::uint64_t DEFAULT_PART_SIZE = 128ull * 1024 * 1024;
         TraceWriteOptions opts;
@@ -1266,12 +1275,16 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
         opts.compress = true;
         // One gzip member per index checkpoint, so the user's checkpoint_size
         // is the member size to write at.
-        opts.member_size = plan.mv_checkpoint_size;
+        opts.member_size = stored.mv_checkpoint_size;
         opts.part_size =
-            plan.mv_part_size ? plan.mv_part_size : DEFAULT_PART_SIZE;
-        auto exported = co_await run_export_trace(plan, opts, progress);
+            stored.mv_part_size ? stored.mv_part_size : DEFAULT_PART_SIZE;
+        auto exported = co_await run_export_trace(stored, opts, progress);
         if (!exported) co_return exported.error();
-        dftracer::utils::trace::index::cache::register_view(dir, plan);
+        if (auto registered =
+                dftracer::utils::trace::index::cache::register_view(dir,
+                                                                    stored);
+            !registered)
+            co_return registered.error();
         co_return *exported;
     }
 
@@ -2168,18 +2181,17 @@ void add_materialize_branch(ViewSessionState& state,
 
 BranchHooks make_export_branch(ExportSink& sink,
                                dstd::SharedPtr<ExportStats> out) {
-    // The sink is one shared object, so writes still serialize on a mutex; only
-    // the count is per worker.
-    auto mtx = dstd::make_shared<std::mutex>();
+    // The sink is one shared object, so writes still serialize on its mutex;
+    // only the count is per worker.
     auto counts =
         dstd::make_shared<dstd::Vector<dstd::SharedPtr<std::uint64_t>>>();
 
     BranchHooks h;
-    h.make_consumer = [&sink, mtx, counts]() -> BranchConsumer {
+    h.make_consumer = [&sink, counts]() -> BranchConsumer {
         auto count = dstd::make_shared<std::uint64_t>(0);
         counts->push_back(count);
-        return [&sink, mtx, count](json::Value&, dstd::StringView raw) {
-            std::lock_guard<std::mutex> lk(*mtx);
+        return [&sink, count](json::Value&, dstd::StringView raw) {
+            std::lock_guard<std::mutex> lk(SinkAccess::mutex(sink));
             sink.write(raw);
             sink.write("\n");
             ++*count;
@@ -2203,15 +2215,19 @@ class BranchDriverFold : public UnitlessFold {
    public:
     // `gate_metadata`: the scan carries metadata records only for the
     // branches that read them, so the others must not see them.
+    // `args_fallback`: of the schema of the scan.
     BranchDriverFold(dstd::SharedPtr<dstd::Vector<const BranchHooks*>> branches,
-                     bool gate_metadata)
-        : branches_(std::move(branches)), gate_metadata_(gate_metadata) {}
+                     bool gate_metadata, bool args_fallback)
+        : branches_(std::move(branches)),
+          gate_metadata_(gate_metadata),
+          args_fallback_(args_fallback) {}
 
     bool accepts(const ScanShape&) const override { return true; }
     bool wants_raw() const override { return true; }
 
     dstd::UniquePtr<Fold> slice() const override {
-        auto s = dstd::make_unique<BranchDriverFold>(branches_, gate_metadata_);
+        auto s = dstd::make_unique<BranchDriverFold>(branches_, gate_metadata_,
+                                                     args_fallback_);
         s->consumers_.reserve(branches_->size());
         s->unit_consumers_.reserve(branches_->size());
         for (const auto* br : *branches_) {
@@ -2240,7 +2256,9 @@ class BranchDriverFold : public UnitlessFold {
             for (std::size_t i = 0; i < branches_->size(); ++i) {
                 const BranchHooks* br = (*branches_)[i];
                 if (metadata && !br->wants_metadata) continue;
-                if (br->predicate && !br->predicate->matches(event)) {
+                if (br->predicate &&
+                    !query_matches(event, *br->predicate,
+                                   br->matches_alone || args_fallback_)) {
                     if (json::detail::ValueAccess::broken(event)) break;
                     continue;
                 }
@@ -2275,10 +2293,26 @@ class BranchDriverFold : public UnitlessFold {
     dstd::Optional<dstd::Error> failure_;
     dstd::SharedPtr<dstd::Vector<const BranchHooks*>> branches_;
     bool gate_metadata_;
+    bool args_fallback_;
     dstd::Vector<BranchConsumer> consumers_;
     dstd::Vector<BranchUnitConsumer> unit_consumers_;
     json::Document doc_;
 };
+
+namespace {
+
+void add_counts(ExportStats& to, const ExportStats& from) {
+    to.events_matched += from.events_matched;
+    to.events_scanned += from.events_scanned;
+    to.lines_invalid += from.lines_invalid;
+    to.values_unconverted += from.values_unconverted;
+    to.chunks_scanned += from.chunks_scanned;
+    to.chunks_skipped += from.chunks_skipped;
+    to.chunks_covered += from.chunks_covered;
+    to.truncated = to.truncated || from.truncated;
+}
+
+}  // namespace
 
 coro::CoroTask<dstd::Result<ExportStats>> run_session(
     dstd::SharedPtr<ViewSessionState> state) {
@@ -2403,12 +2437,51 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     }
     if (auto resolved = resolve_record_schema(plan); !resolved)
         co_return resolved.error();
-    if (auto mv =
-            dftracer::utils::trace::index::cache::find_subsuming_view(plan))
-        scan_plan.files = std::move(*mv);
+    // The branches share one scan, so a view must hold the metadata records
+    // when one of them reads those. The base scan does not filter them by the
+    // query.
+    const bool branch_reads_metadata =
+        std::any_of(state->stream_branches.begin(),
+                    state->stream_branches.end(),
+                    [](const auto& sb) { return metadata_rows(*sb.plan); }) ||
+        std::any_of(scan_branches.begin(), scan_branches.end(),
+                    [](const auto& sb) {
+                        return sb.agg_plan ? metadata_rows(*sb.agg_plan)
+                                           : sb.br->wants_metadata;
+                    });
+    ViewPlan wanted = plan;
+    wanted.all_records =
+        plan.all_records || (branch_reads_metadata && !metadata_rows(plan));
+    dstd::Optional<dstd::Vector<ViewFile>> mv;
+    if (wanted.all_records == plan.all_records || !plan.query)
+        mv = index::cache::find_subsuming_view(wanted);
+    // A plugin's store is that of the files its scan reads, so its folds keep
+    // the view that they have with no other branch.
+    dstd::Optional<dstd::Vector<ViewFile>> own;
+    if (has_factories && wanted.all_records != plan.all_records)
+        own = index::cache::find_subsuming_view(plan);
+    const auto is_same = [](const ViewFile& a, const ViewFile& b) {
+        return a.file_path == b.file_path;
+    };
+    ExportStats own_stats;
+    if (own && !(mv && std::equal(own->begin(), own->end(), mv->begin(),
+                                  mv->end(), is_same))) {
+        auto alone = make_view_session_state(state->plan);
+        alone->fold_factories = std::move(state->fold_factories);
+        state->fold_factories.clear();
+        auto scan = run_session(std::move(alone));
+        auto ran = co_await std::move(scan);
+        if (!ran) co_return ran.error();
+        own_stats = *ran;
+    }
+    if (mv) scan_plan.files = std::move(*mv);
     auto made = make_vdef(scan_plan, /*for_aggregation=*/true);
     if (!made) co_return made.error();
     ViewDefinition avdef = std::move(*made);
+    // Without metadata in the shared plan, only the branches that read those
+    // records may see them.
+    const bool gate_metadata = branch_reads_metadata && !avdef.include_metadata;
+    if (branch_reads_metadata) avdef.include_metadata = true;
     // Streamed morsels hold the intern their ids resolve through, and outlive
     // this scan in their consumers' hands.
     auto intern_owner =
@@ -2419,7 +2492,6 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     streams.reserve(state->stream_branches.size());
     for (const StreamBranch& sb : state->stream_branches) {
         const bool keep_metadata = metadata_rows(*sb.plan);
-        if (keep_metadata) avdef.include_metadata = true;
         dstd::Vector<dstd::String> named;
         for (const dataframe::Field& f : sb.plan->named_columns)
             named.push_back(f.name);
@@ -2459,15 +2531,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     if (!raw_b.empty()) {
         auto branches = dstd::make_shared<dstd::Vector<const BranchHooks*>>();
         branches->reserve(raw_b.size());
-        bool any_metadata = false;
-        for (const auto* sb : raw_b) {
-            branches->push_back(sb->br);
-            any_metadata = any_metadata || sb->br->wants_metadata;
-        }
-        const bool gate = any_metadata && !avdef.include_metadata;
-        if (gate) avdef.include_metadata = true;
-        raw_fold =
-            dstd::make_unique<BranchDriverFold>(std::move(branches), gate);
+        for (const auto* sb : raw_b) branches->push_back(sb->br);
+        raw_fold = dstd::make_unique<BranchDriverFold>(
+            std::move(branches), gate_metadata, avdef.args_fallback);
     }
 
     // Externally-built folds (plugins), constructed with the shared intern so
@@ -2497,6 +2563,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     auto fused_stats = co_await std::move(fused);
     if (!fused_stats) co_return fused_stats.error();
     ExportStats stats = *fused_stats;
+    add_counts(stats, own_stats);
 
     if (raw_fold && raw_fold->failure()) co_return *raw_fold->failure();
     // One more scan answers every branch that met such a record.

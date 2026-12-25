@@ -207,12 +207,8 @@ class PluginFold : public trace::views::detail::Fold {
     const dstd::String& plugin_name() const { return plugin_name_; }
 
     dstd::Result<void> step(const FoldBatch& batch) override;
-    void seal_unit(const ScanUnit& unit) override {
-        note_index_path(unit.index_path);
-    }
-    void drop_unit(const ScanUnit& unit) override {
-        note_index_path(unit.index_path);
-    }
+    void seal_unit(const ScanUnit& unit) override { note_unit(unit); }
+    void drop_unit(const ScanUnit& unit) override { note_unit(unit); }
     dstd::Result<void> merge(Fold& other) override;
     coro::CoroTask<dstd::Result<bool>> finalize(
         const CoverageSet& covered) override;
@@ -318,7 +314,7 @@ class PluginFold : public trace::views::detail::Fold {
     /// names the same one, since the store state is shared per directory, and a
     /// handle the host made carries it so another directory's fold can refuse
     /// it.
-    dstd::PathView store_identity() const { return store_dir_; }
+    dstd::PathView store_identity() const { return store_root().dir; }
     /// Commits `batches` as one group; the error names their namespaces.
     dstd::Result<void> commit_store(dstd::Vector<StagedStoreBatch> batches);
     /// Flushes the plugin's store once, from finalize, so a reader in another
@@ -330,48 +326,31 @@ class PluginFold : public trace::views::detail::Fold {
     BatchTxn& txn() { return *txn_; }
     /// The same, for a handle that can outlive the fold.
     const dstd::SharedPtr<BatchTxn>& shared_txn() const { return txn_; }
-    /// Notes the index path of a unit the scan hands this fold. The first one
-    /// names the index root the store service opens; a unit of a second root is
-    /// a conflict the store call reports, since one store serves one root.
-    /// Units of one root may name its directory or a file inside it, so the two
-    /// index paths are compared by the store directory they resolve to.
-    void note_index_path(dstd::PathView index_path) {
-        if (index_path.empty() || index_path.str() == last_index_path_.str())
-            return;
-        last_index_path_ = dstd::Path(index_path);
-        dstd::Path dir = trace::index::store_of(index_path);
-        if (dir.empty()) return;
-        if (store_dir_.empty()) {
-            store_root_ = dstd::Path(index_path);
-            store_dir_ = std::move(dir);
-            return;
-        }
-        if (store_dir_ == dir) return;
-        if (store_conflict_.empty()) {
-            store_conflict_ = dstd::Path(index_path);
-            store_conflict_dir_ = std::move(dir);
-        }
+    /// Notes the index path of a unit the scan hands this fold.
+    void note_unit(const ScanUnit& unit) {
+        note_root(unit, last_unit_path_, unit_root_);
+    }
+    /// Notes the index path of a unit that gave the scan an event.
+    void note_events(const ScanUnit& unit) {
+        // The store is open there, so an event of another root is a conflict.
+        if (store_used_.load(std::memory_order_relaxed) &&
+            event_root_.dir.empty())
+            event_root_.take(unit_root_);
+        note_root(unit, last_event_path_, event_root_);
     }
 
     /// Takes another fold's notes: a slice saw the units, so the master learns
     /// the root, a conflict and that the store was handed out from it.
     void take_store_notes(const PluginFold& other) {
-        if (!other.store_dir_.empty()) {
-            if (store_dir_.empty()) {
-                store_root_ = other.store_root_;
-                store_dir_ = other.store_dir_;
-            } else if (!(store_dir_ == other.store_dir_) &&
-                       store_conflict_.empty()) {
-                store_conflict_ = other.store_root_;
-                store_conflict_dir_ = other.store_dir_;
-            }
-        }
-        if (store_conflict_.empty() && !other.store_conflict_.empty()) {
-            store_conflict_ = other.store_conflict_;
-            store_conflict_dir_ = other.store_conflict_dir_;
-        }
-        if (other.store_used_.load(std::memory_order_relaxed))
-            store_used_.store(true, std::memory_order_relaxed);
+        const auto is_used = [](const PluginFold& f) {
+            return f.store_used_.load(std::memory_order_relaxed);
+        };
+        if (is_used(*this) && event_root_.dir.empty())
+            event_root_.take(unit_root_);
+        event_root_.take(is_used(other) ? other.store_root()
+                                        : other.event_root_);
+        unit_root_.take(other.unit_root_);
+        if (is_used(other)) store_used_.store(true, std::memory_order_relaxed);
     }
 
     /// The plugin's name for an error message.
@@ -504,17 +483,51 @@ class PluginFold : public trace::views::detail::Fold {
     // reads as "every column".
     dstd::Vector<dstd::String> projection_;
 
-    // The index path of the scan's first unit, which names the index root of
-    // the store dftu.svc.store lends, that root's store directory, and the
-    // handle once opened. `store_used_` records that this fold or a slice it
-    // merged handed the store out, so finalize flushes the shared writer.
-    dstd::Path store_root_;
-    dstd::Path store_conflict_;
-    dstd::Path store_dir_;
-    dstd::Path store_conflict_dir_;
-    /// The index path note_index_path saw last, so a batch of the same unit
-    /// skips resolving its store directory again.
-    dstd::Path last_index_path_;
+    // An index root of the scan with its store directory, and a second one. One
+    // store serves one root, so a second one is an error of the store call.
+    // Units of one root may name its directory or a file inside it, so the
+    // store directories tell whether two index paths are of one root.
+    struct StoreRoot {
+        dstd::Path index_path;
+        dstd::Path dir;
+        dstd::Path second;
+
+        void add(dstd::PathView path, dstd::PathView store_dir) {
+            if (dir.empty()) {
+                index_path = dstd::Path(path);
+                dir = dstd::Path(store_dir);
+            } else if (second.empty() && dir.str() != store_dir.str()) {
+                second = dstd::Path(path);
+            }
+        }
+        void take(const StoreRoot& other) {
+            if (other.dir.empty()) return;
+            add(other.index_path, other.dir);
+            if (second.empty()) second = other.second;
+        }
+    };
+    static void note_root(const ScanUnit& unit, dstd::Path& last,
+                          StoreRoot& root) {
+        const dstd::PathView path = unit.index_path;
+        if (path.empty() || path.str() == last.str()) return;
+        last = dstd::Path(path);
+        const dstd::Path dir = trace::index::store_of(path);
+        if (!dir.empty()) root.add(path, dir);
+    }
+    /// The root of the events of the scan, or that of the units when there is
+    /// none. A shared scan also reads units for their metadata records alone.
+    const StoreRoot& store_root() const {
+        return event_root_.dir.empty() ? unit_root_ : event_root_;
+    }
+
+    // `store_used_` records that this fold or a slice it merged handed the
+    // store out, so finalize flushes the shared writer.
+    StoreRoot unit_root_;
+    StoreRoot event_root_;
+    /// The index paths noted last, so a batch of the same unit skips resolving
+    /// its store directory again.
+    dstd::Path last_unit_path_;
+    dstd::Path last_event_path_;
     std::atomic<bool> store_used_{false};
     std::atomic<::dftu_store_t*> store_{nullptr};
     /// Held for the open of `store_`, which two threads can ask for at once.

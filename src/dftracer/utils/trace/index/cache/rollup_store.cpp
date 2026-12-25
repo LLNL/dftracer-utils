@@ -123,13 +123,15 @@ void add_rest_fields(dstd::String& sig,
         for (const auto& in : c.inputs) add(in);
     }
     add(dstd::to_string(static_cast<int>(plan.phase)));
+    if (plan.phase == trace::views::Phase::Any)
+        add(plan.all_records ? "rows=all" : "rows=data");
     // time_bucket_us is intentionally NOT part of the rest basis: a coarser
     // query can be served by re-bucketing a finer rollup, so buckets must not
     // gate subsumption. It lands in plan_signature (row-key identity) only.
     add(dstd::to_string(plan.time_scale));
     if (plan.time_range) {
-        add(dstd::to_string(plan.time_range->first));
-        add(dstd::to_string(plan.time_range->second));
+        add(dstd::double_text(plan.time_range->first));
+        add(dstd::double_text(plan.time_range->second));
     }
     for (const auto& a : plan.agg) {
         add(dstd::to_string(static_cast<int>(a.op)));

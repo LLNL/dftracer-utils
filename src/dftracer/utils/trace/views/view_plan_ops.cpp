@@ -76,6 +76,17 @@ bool has_pin(const ViewPlan& plan) {
     return false;
 }
 
+dstd::Result<void> require_uncut(const ViewPlan& plan,
+                                 dstd::StringView method) {
+    const dstd::StringView op = !plan.select.empty() ? "select"
+                                : plan.limit         ? "limit"
+                                : plan.offset        ? "offset"
+                                                     : "";
+    if (op.empty()) return {};
+    return common::make_error<"View::{} cannot follow '{}'">(
+        common::ErrorCode::InvalidArgument, method, op);
+}
+
 dstd::Result<trace::index::Snapshot> snapshot_of(const ViewPlan& plan,
                                                  dstd::PathView index_path) {
     for (const auto& [path, snapshot] : plan.index_snapshots)
@@ -1855,18 +1866,37 @@ coro::CoroTask<dstd::Result<ExportStats>> run(ScanPlan plan,
     co_return co_await detail::run_materialize(*plan, progress);
 }
 
+ScanPlan saved_records(const ScanPlan& plan) {
+    if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
+        return failed_plan(plan, resolved.error());
+    auto next = clone(plan);
+    detail::widen_to_saved(*next);
+    return next;
+}
+
 dstd::Result<dstd::Path> materialize_dir(const ScanPlan& plan) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
+    if (auto uncut = detail::require_uncut(*plan, "materialize_dir"); !uncut)
+        return uncut.error();
     return dftracer::utils::trace::index::cache::materialize_view_dir(*plan);
+}
+
+dstd::Result<SavedView> saved_view(const ScanPlan& plan) {
+    const ScanPlan stored = saved_records(plan);
+    if (auto resolved = detail::resolve_record_schema(*stored); !resolved)
+        return resolved.error();
+    return dftracer::utils::trace::index::cache::saved_view(*stored, *plan);
 }
 
 dstd::Result<void> register_materialized(const ScanPlan& plan,
                                          dstd::PathView dir) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
-    dftracer::utils::trace::index::cache::register_view(dir, *plan);
-    return {};
+    if (auto uncut = detail::require_uncut(*plan, "register_materialized");
+        !uncut)
+        return uncut.error();
+    return dftracer::utils::trace::index::cache::register_view(dir, *plan);
 }
 
 dstd::Result<dstd::Vector<dstd::Path>> mv_source(const ScanPlan& plan) {

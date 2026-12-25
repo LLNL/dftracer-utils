@@ -2413,8 +2413,21 @@ class TraceViewer:
     def mv_source(self) -> list[str]:
         """Materialized-view files that would serve this query, or []."""
         ...
+    def saved_records(self) -> Self:
+        """This viewer over the records that ``materialize()`` saves for it:
+        whole ones, with the metadata records unless the record schema leaves
+        out others too."""
+        ...
     def materialize_dir(self) -> str:
         """Create and return the shared materialized-view directory."""
+        ...
+    def _saved_view(self) -> Literal["none", "other", "match"]:
+        """What a save left in the directory of ``materialize()``: no complete
+        view, one that a read of this viewer does not take, or one that it
+        takes."""
+        ...
+    def _trace_files(self) -> list[str]:
+        """The paths of the files that this viewer reads."""
         ...
     def register_materialized(self, dir: str, /) -> None:
         """Write the materialized-view manifest at ``dir``."""

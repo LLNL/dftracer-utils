@@ -543,14 +543,15 @@ const dftu_svc_store STORE_VTABLE = {
 
 dftu_status PluginFold::store_for(::dftu_ctx* ctx, ::dftu_store_t** out) {
     *out = nullptr;
-    if (!store_conflict_.empty())
+    const StoreRoot& root = store_root();
+    if (!root.second.empty())
         return host_fail(
             ctx, DFTU_E_INVALID,
             dstd::String("dftu.svc.store: the scan covers two index roots ('") +
-                dstd::String(store_root_.str()) + "' and '" +
-                dstd::String(store_conflict_.str()) +
+                dstd::String(root.index_path.str()) + "' and '" +
+                dstd::String(root.second.str()) +
                 "'); one store cannot serve both");
-    if (store_root_.empty())
+    if (root.dir.empty())
         return host_fail(
             ctx, DFTU_E_INVALID,
             "dftu.svc.store: the scan has named no trace file yet, so there "
@@ -566,7 +567,7 @@ dftu_status PluginFold::store_for(::dftu_ctx* ctx, ::dftu_store_t** out) {
     ::dftu_store_t* store = nullptr;
     dftu_error err = DFTU_ERROR_INIT;
     const dftu_status opened =
-        ::dftu_store_open(store_dir_.c_str(), &store, &err);
+        ::dftu_store_open(root.dir.c_str(), &store, &err);
     if (const dftu_status st = reported(ctx, opened, err); st < 0) return st;
     store_.store(store, std::memory_order_release);
     *out = store;
@@ -609,7 +610,7 @@ dstd::Result<void> PluginFold::store_flush() {
     // opens the same per-directory state to flush what the slices committed.
     ::dftu_store_t* store = store_.load(std::memory_order_acquire);
     if (store == nullptr && store_used_.load(std::memory_order_relaxed) &&
-        !store_root_.empty()) {
+        !store_root().dir.empty()) {
         AbiContext ctx;
         if (const ::dftu_status st = store_for(ctx.get(), &store); st < 0)
             return callback_error(plugin_label(), "store flush", st,

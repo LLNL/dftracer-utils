@@ -1407,12 +1407,25 @@ bool PluginFold::passes_query(const FoldEvent& ev) {
                                              qkeys_);
 }
 
+namespace {
+
+bool is_data(const trace::views::detail::FoldEvent& event) {
+    return event.phase != trace::RecordPhase::Metadata &&
+           event.phase != trace::RecordPhase::Unknown;
+}
+
+}  // namespace
+
 // Materialize the (query-passing, non-metadata) events of this batch into a
 // native DataFrame and hand it across the ABI as a dftu_dataframe, so the
 // plugin runs SIMD column ops instead of a per-event loop. build_row_frame is
 // the same columnar materializer NativeRowFold uses.
 dstd::Result<void> PluginFold::step(const FoldBatch& batch) {
-    note_index_path(batch.unit.index_path);
+    // Before the plugin's own filter, which does not choose the store.
+    if (std::any_of(batch.events.begin(), batch.events.end(), is_data))
+        note_events(batch.unit);
+    else
+        note_unit(batch.unit);
     if (slice_error_) return *slice_error_;
     // A transform steps by rewriting the batch; on_batch is not called
     // beside it (the transform accumulates inside its own call).
@@ -1431,9 +1444,7 @@ dstd::Result<void> PluginFold::step(const FoldBatch& batch) {
     } else {
         col_scratch_.clear();
         for (const auto& fe : batch.events) {
-            if (fe.phase == trace::RecordPhase::Metadata ||
-                fe.phase == trace::RecordPhase::Unknown)
-                continue;
+            if (!is_data(fe)) continue;
             if (query_ && !passes_query(fe)) continue;
             col_scratch_.push_back(fe);
         }

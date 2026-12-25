@@ -315,6 +315,10 @@ dstd::Result<const dftracer::utils::trace::index::Snapshot*> held_snapshot(
 
 /// True when a file of `plan` has a pin (@ref ViewFile::pinned_c_end).
 bool has_pin(const ViewPlan& plan);
+
+/// The error of saving the rows of `plan` as a view when a select, a limit or
+/// an offset cuts them: a saved view serves reads of whole records.
+dstd::Result<void> require_uncut(const ViewPlan& plan, dstd::StringView method);
 /// True when the index of a pinned file holds more than its pin, so an answer
 /// from the index covers rows the view must leave out. Such a plan reads
 /// chunks.

@@ -22,6 +22,12 @@ def _indexed(env):
     return gz
 
 
+def test_saved_records_keep_the_runtime():
+    with Environment(lines=5) as env, dftu_utils.runtime.Runtime(threads=1) as runtime:
+        viewer = TraceViewer(env.create_test_gzip_file(), runtime=runtime)
+        assert viewer.saved_records()._runtime is runtime
+
+
 def _concat(chunks):
     """Concatenate native DataFrame stream chunks (each its own schema) into one."""
     chunks = list(chunks)

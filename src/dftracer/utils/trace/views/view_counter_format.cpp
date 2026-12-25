@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 
 namespace dftracer::utils::trace::views::detail {
 
@@ -207,8 +208,10 @@ dstd::Result<void> emit_counters_from_state(
             value_cols.push_back(dyn_cols[k]);
             values.push_back(v);
         }
-        sink.write(
-            counter_line(group_cols, keys, value_cols, values, entity, lane));
+        const dstd::String line =
+            counter_line(group_cols, keys, value_cols, values, entity, lane);
+        std::lock_guard<std::mutex> lk(SinkAccess::mutex(sink));
+        sink.write(line);
         sink.write("\n");
     }
     return {};

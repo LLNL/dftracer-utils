@@ -307,9 +307,14 @@ A group is synced to disk when one of its namespaces is durable, so a machine
 crash can still lose a committed group of other namespaces.
 
 The store is the one writer per process of that directory, so a batch needs no
-open or close of its own. A scan covers one index root: a unit of a second root
-makes every call of this group fail with ``DFTU_E_INVALID`` and a message that
-names both roots.
+open or close of its own. The data events of a scan are of one index root:
+events of a second root make every call of this group fail with
+``DFTU_E_INVALID`` and a message that names both roots. A part of a trace that
+is read and gives no data event does not count, unless the scan gives none at
+all.
+
+When the scan reads a saved row view, the store is that of the view, which is a cache.
+It goes with the view when a trace changes, when the views pass the size limit of the cache or when the view is saved again.
 
 A namespace, batch or snapshot handle belongs to the store directory the host
 lent, compared by that directory rather than by the fold's address. Every fold

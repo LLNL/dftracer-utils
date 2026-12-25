@@ -432,7 +432,7 @@ re-scanning. A row query writes a filtered, re-split trace; an aggregation
 persists a rollup. It is idempotent and returns the scan stats dict, and
 ``mv_source()`` reports which
 materialized file(s) would serve the current query (empty if a read would scan
-the base).
+the base). A row query saves whole records, also after ``select``.
 
 .. code-block:: python
 

@@ -360,6 +360,10 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
         return self._trace(_ext.TraceViewer.phase(self, phase))
 
     @_trace_only
+    def saved_records(self) -> TraceViewer:
+        return self._trace(_ext.TraceViewer.saved_records(self))
+
+    @_trace_only
     def time_range(self, begin: float, end: float) -> TraceViewer:
         """Keep the events that start in ``[begin, end)``. Busy, concurrency,
         utilization and active take every event overlapping the window,

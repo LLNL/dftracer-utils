@@ -23,10 +23,13 @@
 #include <dftracer/utils/plugins/plugin.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/cache/phase_seed_store.h>
+#include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <plugins/slice_callbacks.h>
 #include <plugins/test_plugin_common.h>
 #include <testing_utilities.h>
@@ -235,9 +238,10 @@ struct Seeded {
     ViewFile indexed() const { return build_indexes({gz})[0]; }
 };
 
-// The seed source of a plan branched from `base` with `set` attached.
+// The seed source of a plan branched from `base` with `set` attached. With
+// `is_shared` a second query of `base` rides the same scan.
 SeedSource attach_and_collect(plugins::host::Plugins& set, const View& base,
-                              dstd::StringView tag) {
+                              dstd::StringView tag, bool is_shared = false) {
     SeedSource source = SeedSource::None;
     auto branch = [&](trace::views::ViewSession& s) {
         trace::views::Deferred<plugins::host::PluginRun> h = set.attach(s);
@@ -247,7 +251,15 @@ SeedSource attach_and_collect(plugins::host::Plugins& set, const View& base,
             });
     };
     dataframe::LazyFrame plan = base.branch(branch);
-    test_plugin_common::collect_on_runtime(plan, tag);
+    if (!is_shared) {
+        test_plugin_common::collect_on_runtime(plan, tag);
+        return source;
+    }
+    dstd::Vector<dataframe::LazyFrame> plans;
+    plans.push_back(std::move(plan));
+    plans.push_back(base.group_by({trace::views::GroupKey::field("tid")})
+                        .agg({{trace::views::AggOp::Count, "", "n"}}));
+    dftu_utils_test::ok(dataframe::collect_all(std::move(plans)).get());
     return source;
 }
 
@@ -417,6 +429,33 @@ TEST_SUITE("phase seeds: plugins") {
 
         CHECK(source != SeedSource::None);
         check_seen(reference_of({first_events()}));
+    }
+
+    TEST_CASE("the seed pass of a view with a named schema writes no catalog") {
+        dftu_utils_test::ok(trace::index::register_schema(
+            "id: phase_seed_named\n"
+            "extends: dftracer\n"
+            "fields:\n"
+            "  phase_seed_mark: {type: int, path: args.phase_seed_mark}\n",
+            "test"));
+        g_contribute = false;
+        // Whether the pass leaves a catalog in the index of a new file.
+        const auto has_catalog = [](dstd::StringView schema) {
+            Seeded s("named");
+            View base = View::from_file(s.gz);
+            if (!schema.empty())
+                base = base.record_schema(dstd::String(schema));
+            CHECK(attach_and_collect(*s.set, base, "phase-seed-named", true) ==
+                  SeedSource::Pass);
+            const auto snapshot = dftu_utils_test::index_snapshot(
+                trace::internal::determine_index_path(s.gz));
+            return trace::index::extension_current(
+                snapshot, dftu_utils_test::require_indexed_file(snapshot, s.gz),
+                trace::index::store::IndexExtension::Catalog);
+        };
+        CHECK(has_catalog(""));
+        CHECK(has_catalog("dftracer"));
+        CHECK_FALSE(has_catalog("phase_seed_named"));
     }
 }
 

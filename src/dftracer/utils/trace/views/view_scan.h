@@ -141,6 +141,11 @@ dstd::Result<dstd::Optional<duql::Query>> effective_query(const ViewPlan& plan);
 // duql's `all`.
 bool metadata_rows(const ViewPlan& plan);
 
+// Makes `plan` the one whose rows a saved view of it holds: whole records, with
+// the metadata ones when the schema leaves out no others, so that one view
+// serves reads with and without them. Its record_schema must be resolved.
+void widen_to_saved(ViewPlan& plan);
+
 // Build the scanner's ViewDefinition from a plan. `for_aggregation` drops
 // ph=4 metadata (aggregation ignores it); otherwise metadata follows the
 // plan's include/emit flags. Every terminal starts from one of these two
