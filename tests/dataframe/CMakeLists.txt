@@ -58,6 +58,10 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_plugin_frame.cpp test_udf_adapter.cpp
                            test_timestamp_histogram.cpp test_tz.cpp
                            test_tz_kernels.cpp)
+# It reads counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
+if(DFTRACER_UTILS_TEST_PROBES)
+  list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp)
+endif()
 
 foreach(test_file ${DATAFRAME_TEST_SOURCES})
   string(REPLACE ".cpp" "" bin_exec ${test_file})
@@ -105,6 +109,9 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
                    "a spilled join equals the nested loop*"
                    "one key that most rows of both sides*"
                    "a spilled join in order under*")
+  elseif(bin_exec STREQUAL "test_group_windows")
+    set(slow_cases "views folded by window equal a flat copy*"
+                   "a cap that refuses the flat copy still*")
   endif()
   if(NOT bin_exec IN_LIST cap_sweeps)
     list(JOIN slow_cases "," other_than)
