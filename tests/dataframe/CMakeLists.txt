@@ -102,7 +102,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   file(MAKE_DIRECTORY "${test_working_directory}")
 
   # These run in parts, below.
-  set(cap_sweeps test_group_kept test_cap_gaps test_group_dynamic)
+  set(cap_sweeps test_group_kept test_cap_gaps test_group_dynamic test_group_op)
   # The slowest cases of test_join_spill run beside the others, since they are
   # too slow under a sanitizer for one time limit. They need the test probes.
   set(slow_cases)
@@ -166,13 +166,13 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   # subcases the others do not name.
   if(bin_exec IN_LIST cap_sweeps)
     if(bin_exec STREQUAL "test_group_kept")
-      set(part_firsts 1 11 11 11 12 14 17 17 17 17 18 18 19 19 19 19 20 22 26 27
-                      28 30 35 37 37 37 37 37 37 37 37 38 40 40 40 40 40
-                      40 40 41)
-      set(part_lasts 10 11 11 11 13 16 17 17 17 17 18 18 19 19 19 19 21 25 26 27
-                     29 34 36 37 37 37 37 37 37 37 37 39 40 40 40 40 40
-                     40 40 100000)
-      set(part_split 11 17 18 19 37 40)
+      set(part_firsts 1 11 11 11 12 14 17 17 17 17 18 18 19 19 19 19 20 21 21
+                      21 21 22 26 27 28 30 35 37 37 37 37 37 37 37 37 38 40 40
+                      40 40 40 40 40 41)
+      set(part_lasts 10 11 11 11 13 16 17 17 17 17 18 18 19 19 19 19 20 21 21
+                     21 21 25 26 27 29 34 36 37 37 37 37 37 37 37 37 39 40 40
+                     40 40 40 40 40 100000)
+      set(part_split 11 17 18 19 21 37 40)
       set(keys_a "spread and unique keys")
       set(keys_b "short range and spread integer keys")
       set(rooms_a "rooms from the first step")
@@ -199,6 +199,10 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
           "--subcase=${rooms_b}"
           "--subcase=${rooms_c}"
           "--subcase-exclude=${rooms_a},${rooms_b},${rooms_c}"
+          "--subcase=${rooms_a}"
+          "--subcase=${rooms_b}"
+          "--subcase=${rooms_c}"
+          "--subcase-exclude=${rooms_a},${rooms_b},${rooms_c}"
           "--subcase=${lower_a},${rooms_a}"
           "--subcase=${lower_a},${rooms_b}"
           "--subcase=${lower_a},${rooms_c}"
@@ -214,6 +218,10 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
           "--subcase=${ops_b}"
           "--subcase=${ops_c}"
           "--subcase-exclude=${ops_a},${ops_b},${ops_c}")
+    elseif(bin_exec STREQUAL "test_group_op")
+      set(part_firsts 1 10 11 12 13 15 16 19 21 23 39)
+      set(part_lasts 9 10 11 12 14 15 18 20 22 38 100000)
+      set(part_split)
     elseif(bin_exec STREQUAL "test_group_dynamic")
       set(part_firsts 1 1 2 6 12 12 13)
       set(part_lasts 1 1 5 11 12 12 100000)
@@ -243,9 +251,12 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
       set_tests_properties(${part_name} PROPERTIES WORKING_DIRECTORY
                                                    "${part_dir}")
       # Each part sweeps caps of up to a few GiB, so the parts take turns.
-      if(NOT bin_exec STREQUAL "test_group_dynamic")
+      # Those of test_group_op hold a few hundred MiB and read only the heap of
+      # their own process, so they need no turn.
+      if(NOT bin_exec STREQUAL "test_group_op"
+         AND NOT bin_exec STREQUAL "test_group_dynamic")
         set_tests_properties(${part_name} PROPERTIES RESOURCE_LOCK group_kept)
-      elseif(part EQUAL 2)
+      elseif(bin_exec STREQUAL "test_group_dynamic" AND part EQUAL 2)
         # Cases 2 to 5 read peak memory, as test_group_by_memory below.
         set_tests_properties(${part_name} PROPERTIES RUN_SERIAL TRUE)
       endif()

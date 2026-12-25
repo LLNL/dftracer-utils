@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -1492,7 +1493,8 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
 
 static dstd::Result<DataFrame> group_by_raw(const DataFrame& b,
                                             dstd::Span<const dstd::String> keys,
-                                            dstd::Span<const GroupAgg> aggs) {
+                                            dstd::Span<const GroupAgg> aggs,
+                                            bool in_memory) {
     dstd::Vector<const Series*> key_cols;
     key_cols.reserve(keys.size());
     for (const dstd::String& key : keys) {
@@ -1520,7 +1522,9 @@ static dstd::Result<DataFrame> group_by_raw(const DataFrame& b,
         return group_agg_computed(key_cols, values, std::move(*specs), keys,
                                   whole);
     }
-    return group_agg(key_cols, values, std::move(*specs), keys);
+    return in_memory
+               ? group_agg_in_memory(key_cols, values, std::move(*specs), keys)
+               : group_agg(key_cols, values, std::move(*specs), keys);
 }
 
 dstd::Result<DataFrame> group_by(const DataFrame& b, dstd::StringView key,
@@ -3618,7 +3622,15 @@ dstd::Result<DataFrame> topk(const DataFrame& b, dstd::StringView name,
 dstd::Result<DataFrame> group_by(const DataFrame& b,
                                  dstd::Span<const dstd::String> keys,
                                  dstd::Span<const GroupAgg> aggs) {
-    dstd::Result<DataFrame> out = group_by_raw(b, keys, aggs);
+    dstd::Result<DataFrame> out = group_by_raw(b, keys, aggs, false);
+    if (out) index_keys<"group_by">(b, keys, *out);
+    return out;
+}
+
+dstd::Result<DataFrame> group_by_in_memory(const DataFrame& b,
+                                           dstd::Span<const dstd::String> keys,
+                                           dstd::Span<const GroupAgg> aggs) {
+    dstd::Result<DataFrame> out = group_by_raw(b, keys, aggs, true);
     if (out) index_keys<"group_by">(b, keys, *out);
     return out;
 }

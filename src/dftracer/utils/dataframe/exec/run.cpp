@@ -38,6 +38,16 @@ class SinkRun {
         row_base_.reserve(batch_morsels);
     }
 
+    // Takes the answer of one pull, and folds the batch when it ends with it.
+    // False at the end of the input.
+    dstd::Result<bool> push(dstd::Optional<Morsel> m) {
+        if (m && take(std::move(*m))) return true;
+        auto flushed = flush();
+        if (!flushed) return flushed.error();
+        return m.has_value();
+    }
+
+   private:
     // False when the batch ends with this morsel.
     bool take(Morsel m) {
         row_base_.push_back(m.numbered ? m.row_id() : rows_seen_);
@@ -63,6 +73,9 @@ class SinkRun {
                                    window<std::int64_t>(row_base_, lo, count));
             if (!folded) return folded;
             room.release();
+            // A spill takes the room of the rows that are folded.
+            for (std::size_t z = lo; z < lo + count; ++z)
+                batch_[z].columns = dstd::Vector<Series>{};
             auto settled = op_.after_fold();
             if (!settled) return settled;
             bool over = op_.over_limit({});
@@ -86,7 +99,6 @@ class SinkRun {
         return {};
     }
 
-   private:
     template <class T>
     static dstd::Span<const T> window(dstd::Span<const T> all, std::size_t at,
                                       std::size_t count) {
@@ -152,19 +164,33 @@ coro::CoroTask<dstd::Result<void>> run_sink(Cursor& source, SinkOp& op,
                                             std::int64_t morsel_rows,
                                             std::size_t batch_morsels) {
     SinkRun run(op, batch_morsels);
-    bool eof = false;
-    while (!eof) {
-        bool more = true;
-        while (more) {
-            auto next = source.next(morsel_rows);
-            auto m = co_await std::move(next).or_fail();
-            eof = !m;
-            more = m && run.take(std::move(*m));
-        }
-        auto flushed = run.flush();
-        if (!flushed) co_return flushed;
+    bool more = true;
+    while (more) {
+        auto next = source.next(morsel_rows);
+        auto m = co_await std::move(next).or_fail();
+        auto pushed = run.push(std::move(m));
+        if (!pushed.has_value()) co_return pushed.error();
+        more = *pushed;
     }
     co_return dstd::Result<void>{};
+}
+
+dstd::Result<void> run_sink_now(Cursor& source, SinkOp& op,
+                                std::int64_t morsel_rows,
+                                std::size_t batch_morsels) {
+    SinkRun run(op, batch_morsels);
+    bool more = true;
+    while (more) {
+        MorselResult m;
+        if (!source.try_next(morsel_rows, m))
+            return common::make_error<"{}: the source has to wait">(
+                common::ErrorCode::Internal, op.name());
+        if (!m) return m.error();
+        auto pushed = run.push(std::move(*m));
+        if (!pushed.has_value()) return pushed.error();
+        more = *pushed;
+    }
+    return {};
 }
 
 }  // namespace dftracer::utils::dataframe::exec

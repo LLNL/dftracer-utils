@@ -16,25 +16,27 @@ using namespace lazy_internal;
 
 namespace {
 
-// The rows of `in` in slices of at most `cap` rows, so a group-by whose state
-// grows fast per row (many dyn names) is checked against its budget before one
-// morsel has outgrown it.
+// The rows of `in` as `op` reads them, so a group-by whose state grows fast per
+// row (many dyn names) is checked against its budget before one morsel has
+// outgrown it.
 class SlicedRows : public Cursor {
    public:
-    SlicedRows(Cursor& in, const std::int64_t& cap) : in_(in), cap_(cap) {}
+    SlicedRows(Cursor& in, ops::GroupByOp& op) : in_(in), op_(op) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         auto fill_task = feed_.fill(in_, max_rows);
         const auto fill_ok = co_await std::move(fill_task).or_fail();
         if (!fill_ok) co_return MorselResult(dstd::nullopt);
-        auto m = feed_.try_take(std::min(max_rows, cap_));
+        auto m = op_.read(std::min(max_rows, feed_.remaining()),
+                          [&](std::int64_t n) { return feed_.try_peek(n); });
         if (!m) co_return m.error();
+        feed_.skip(m->rows);
         co_return MorselResult(std::move(*m));
     }
 
    private:
     Cursor& in_;
-    const std::int64_t& cap_;
+    ops::GroupByOp& op_;
     MorselFeed feed_;
 };
 
@@ -85,7 +87,7 @@ class GroupByCursor : public Cursor {
         auto op = ops::GroupByOp::bind(std::move(spec_), budget_, max_rows);
         if (!op) co_return op.error();
         op_ = std::move(*op);
-        SlicedRows sliced(*in_, op_->slice_rows());
+        SlicedRows sliced(*in_, *op_);
         auto running =
             exec::run_sink(sliced, *op_, max_rows, MAX_ACCUMULATE_BATCH);
         co_return co_await std::move(running);

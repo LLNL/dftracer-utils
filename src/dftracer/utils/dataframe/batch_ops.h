@@ -187,10 +187,11 @@ Series to_json_series(const Series& s);
 /// 64-bit offsets do not overflow.
 Series large_strings(dstd::Span<const dstd::StringView> values);
 
-/// Group the rows of `b` by the values of column `key` (first-seen order) and
-/// compute each aggregate. Re-aggregation over a materialized batch (e.g.
-/// merging partial results); the scan-time path is the View. A NotFound error
-/// on an unknown column or op, the error of @ref group_agg otherwise.
+/// Group the rows of `b` by the values of column `key` and compute each
+/// aggregate, with the groups in the order of @ref group_agg. Re-aggregation
+/// over a materialized batch (e.g. merging partial results); the scan-time path
+/// is the View. A NotFound error on an unknown column or op, the error of @ref
+/// group_agg otherwise.
 dstd::Result<DataFrame> group_by(const DataFrame& b, dstd::StringView key,
                                  dstd::Span<const GroupAgg> aggs);
 /// N-key form: a composite key over `keys` (hashed and compared
@@ -198,6 +199,11 @@ dstd::Result<DataFrame> group_by(const DataFrame& b, dstd::StringView key,
 dstd::Result<DataFrame> group_by(const DataFrame& b,
                                  dstd::Span<const dstd::String> keys,
                                  dstd::Span<const GroupAgg> aggs);
+/// @ref group_by that gives its OutOfMemory error under a hard cap, for a
+/// caller that then streams the rows.
+dstd::Result<DataFrame> group_by_in_memory(const DataFrame& b,
+                                           dstd::Span<const dstd::String> keys,
+                                           dstd::Span<const GroupAgg> aggs);
 
 /// Int32 column (length num_rows): the part in [0, n_parts) each row lands in
 /// under a stable hash of the `keys` columns (rows with equal keys share a

@@ -11,6 +11,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/udaf.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
@@ -308,6 +309,15 @@ void check_same(const DataFrame& got, const DataFrame& want) {
 
 std::uint64_t runs() { return agg_window_probe().runs.load(); }
 
+// How many group-bys left their routes in memory for the operator that spills.
+std::uint64_t left_memory() { return ops::group_columns_runs(); }
+
+// The operator may give the groups in another order.
+void check_same_groups(const DataFrame& got, const DataFrame& want) {
+    check_same(dftu_utils_test::ok(got.sort_by("k", false)),
+               dftu_utils_test::ok(want.sort_by("k", false)));
+}
+
 }  // namespace
 
 TEST_CASE("views folded by window equal a flat copy at every thread count") {
@@ -435,6 +445,7 @@ TEST_CASE("a cap that refuses the flat copy still groups the views") {
         const std::uint64_t at = runs();
         const std::uint64_t stops = probe.stopped_lanes.load();
         const std::uint64_t halvings = probe.halvings.load();
+        const std::uint64_t left = left_memory();
         const std::size_t cap = heap_base() + room;
         const Threads pool(finished % 2 ? 1 : 8);
         dstd::Result<DataFrame> got = [&] {
@@ -448,7 +459,10 @@ TEST_CASE("a cap that refuses the flat copy still groups the views") {
         halved += probe.halvings.load() - halvings;
         if (got) {
             ++finished;
-            check_same(*got, want);
+            if (left_memory() == left)
+                check_same(*got, want);
+            else
+                check_same_groups(*got, want);
         } else {
             ++refused;
             CHECK(got.error().condition() == dstd::Condition::OutOfMemory);
@@ -715,19 +729,22 @@ TEST_CASE("under a cap the windows refuse nothing the copy has room for") {
         // A tenth less for the copy, as two runs differ by a few heap pages.
         const bool copy_fits = [&] {
             const CapGuard guard(heap_base() + room / 10 * 9);
-            return group(in, specs).has_value();
+            const std::uint64_t left = left_memory();
+            return group(in, specs).has_value() && left_memory() == left;
         }();
         const std::size_t cap = heap_base() + room;
         const std::uint64_t before = runs();
         const std::uint64_t falls = agg_window_probe().fallbacks.load();
+        const std::uint64_t left = left_memory();
         const dstd::Result<DataFrame> got = [&] {
             const CapGuard guard(cap);
             const AlwaysWindows windows;
             return group(in, specs);
         }();
         CHECK(runs() > before);
-        if (!got.has_value()) {
+        if (!got.has_value() || left_memory() != left) {
             CHECK_FALSE(copy_fits);
+            if (got) check_same_groups(*got, want);
             continue;
         }
         ++finished;

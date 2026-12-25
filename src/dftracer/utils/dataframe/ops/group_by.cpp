@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
+#include <dftracer/utils/dataframe/exec/parts.h>
+#include <dftracer/utils/dataframe/exec/run.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
@@ -10,7 +12,9 @@
 #include <dftracer/utils/dstd/hash_map.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 namespace dftracer::utils::dataframe::ops {
@@ -26,7 +30,13 @@ constexpr std::int64_t MERGE_GRAIN = 1024;
 
 constexpr double SUM_LIMIT = std::numeric_limits<double>::max();
 
+std::atomic<std::uint64_t> g_group_columns_runs{0};
+
 }  // namespace
+
+std::uint64_t group_columns_runs() {
+    return g_group_columns_runs.load(std::memory_order_relaxed);
+}
 
 #if DFTRACER_UTILS_TEST_PROBES
 GroupByProbe& group_by_probe() {
@@ -92,13 +102,87 @@ dstd::Result<dstd::UniquePtr<GroupByOp>> GroupByOp::bind(
     }
     for (const AggDynSpec& d : op->in_.dyn)
         if (d.op == AggOp::Sum || d.op == AggOp::Mean) op->dyn_sums_ = true;
-    op->sum_cols_ = agg_float_sum_columns(op->specs_);
-    op->shape_ = agg_new(op->specs_, op->in_.dyn);
-    op->serial_ = agg_specs_serial(op->specs_);
+    op->open();
+    return op;
+}
+
+dstd::UniquePtr<GroupByOp> GroupByOp::bind(dstd::Span<const dstd::String> keys,
+                                           std::size_t values,
+                                           dstd::Vector<AggSpec> specs,
+                                           std::uint64_t budget,
+                                           std::int64_t morsel_rows) {
+    GroupBySpec spec;
+    spec.keys.assign(keys.begin(), keys.end());
+    auto op = dstd::make_unique<GroupByOp>(Bound{}, std::move(spec), budget,
+                                           morsel_rows);
+    op->key_idx_.resize(keys.size());
+    std::iota(op->key_idx_.begin(), op->key_idx_.end(), 0);
+    op->value_idx_.resize(values);
+    std::iota(op->value_idx_.begin(), op->value_idx_.end(),
+              static_cast<int>(keys.size()));
+    op->specs_ = std::move(specs);
+    op->open();
+    return op;
+}
+
+void GroupByOp::open() {
+    sum_cols_ = agg_float_sum_columns(specs_);
+    shape_ = agg_new(specs_, in_.dyn);
+    serial_ = agg_specs_serial(specs_);
+    for (const AggSpec& sp : specs_) {
+        if (sp.op != AggOp::Udaf) continue;
+        const auto add = [&](std::int32_t v) {
+            if (v >= 0)
+                udaf_idx_.push_back(value_idx_[static_cast<std::size_t>(v)]);
+        };
+        add(sp.value_col);
+        for (const std::int32_t v : sp.args) add(v);
+    }
 #if DFTRACER_UTILS_TEST_PROBES
     group_by_probe().runs.fetch_add(1);
 #endif
-    return op;
+}
+
+// Whether the fold reads text held by reference in column `at`. A UDAF takes
+// flat columns, and a copy that it makes under a hard cap asks for room while
+// the run holds the room of the fold.
+bool GroupByOp::reads_by_ref(int at) const {
+    return memory::explicit_hard_cap() == 0 ||
+           std::find(udaf_idx_.begin(), udaf_idx_.end(), at) == udaf_idx_.end();
+}
+
+bool GroupByOp::reads_as_is(int at, const Series& c) const {
+    return reads_by_ref(at) ? in_place_keep(c) : c.encoding() == Encoding::Flat;
+}
+
+std::size_t GroupByOp::copy_bytes(int at, const Series& c) const {
+    return reads_as_is(at, c) ? 0 : spill::flat_bytes(c);
+}
+
+dstd::Result<void> GroupByOp::make_flat(Morsel& m) const {
+    const auto each = [&](dstd::Span<const int> at) -> dstd::Result<void> {
+        for (const int i : at) {
+            Series& c = m.columns[static_cast<std::size_t>(i)];
+            if (reads_as_is(i, c)) continue;
+            memory::Reservation room;
+            if (memory::explicit_hard_cap() != 0) {
+                const std::size_t need = spill::flat_bytes(c);
+                room = memory::detail::current_pool().try_reserve(need);
+                if (!room)
+                    return dstd::Unexpected(
+                        dstd::Error::from_format<"group by: no memory for {} "
+                                                 "bytes of flat rows">(
+                            dstd::Condition::OutOfMemory, need));
+            }
+            c = flat_or_ref(c, reads_by_ref(i));
+        }
+        return {};
+    };
+    auto made = each(key_idx_);
+    if (made) made = each(value_idx_);
+    for (std::size_t d = 0; made && d < dyn_columns_.size(); ++d)
+        made = each(dstd::Span<const int>(&dyn_columns_[d].first, 1));
+    return made;
 }
 
 // The columns of a morsel at `at`, in order.
@@ -151,14 +235,33 @@ std::size_t GroupByOp::fold_need(const Morsel& m) const {
         rest_bytes);
 }
 
+dstd::Pair<double, std::size_t> GroupByOp::float_sums(const Morsel& m) const {
+    double growth = 0.0;
+    std::size_t bytes = 0;
+    const auto add = [&](const Series& c) {
+        if (c.type() != TypeId::Float64) return;
+        growth = std::max(growth, agg_float_sum_growth(c, m.rows));
+        bytes = dstd::bits::add_sat(bytes, agg_wide_part_bytes(c));
+    };
+    for (const std::int32_t v : sum_cols_)
+        add(m.columns[static_cast<std::size_t>(
+            value_idx_[static_cast<std::size_t>(v)])]);
+    if (!dyn_sums_) return {growth, bytes};
+    for (const auto& [at, name] : dyn_columns_)
+        add(m.columns[static_cast<std::size_t>(at)]);
+    if (rest_dyn_ && !m.columns.empty()) {
+        const Series& rest = m.columns.back();
+        // A child of a rest that is not flat is a copy, so take the worst.
+        if (rest.encoding() != Encoding::Flat)
+            return {SUM_LIMIT,
+                    dstd::bits::add_sat(bytes, spill::flat_bytes(rest))};
+        for (std::int64_t f = 0; f < rest.num_children(); ++f)
+            add(rest.child(f));
+    }
+    return {growth, bytes};
+}
+
 std::size_t GroupByOp::need(dstd::Span<const Morsel> batch) const {
-    // Sums that can pass the largest double fold a morsel into a partial and
-    // merge it.
-    std::size_t folds = base_ && base_->float_bound >= SUM_LIMIT ? 2 : 1;
-    // Groups in key order leave right after the fold, and what it adds is then
-    // held twice more. One row cannot be cut, so it is not refused for that.
-    if (in_.range.step != 0 && (batch.size() > 1 || batch.front().rows > 1))
-        folds += 2;
     // The base takes the room of a merge: a table that doubles holds its old
     // and new arrays at once, and a base that fills more of the cap would leave
     // no room to write it to disk.
@@ -166,10 +269,34 @@ std::size_t GroupByOp::need(dstd::Span<const Morsel> batch) const {
                             ? merge_room_bytes(agg_approx_bytes(*base_),
                                                agg_sketch_growth_bytes(*base_))
                             : 0;
-    for (const Morsel& m : batch)
+    double bound = base_ ? base_->float_bound : 0.0;
+    for (const Morsel& m : batch) {
+        const auto [growth, part_bytes] = float_sums(m);
+        bound += growth;
+        // Sums that can pass the largest double fold a morsel into a partial
+        // and merge it. A morsel that can pass it alone folds into two more,
+        // one for each part of its float columns.
+        std::size_t folds = bound >= SUM_LIMIT ? 2 : 1;
+        if (growth >= SUM_LIMIT) {
+            folds += 2;
+            bytes = dstd::bits::add_sat(bytes, part_bytes);
+        }
+        // Groups in key order leave right after the fold, and what it adds is
+        // then held twice more. One row cannot be cut, so it is not refused for
+        // that.
+        if (in_.range.step != 0 && (batch.size() > 1 || m.rows > 1)) folds += 2;
         bytes = dstd::bits::add_sat(bytes,
                                     dstd::bits::mul_sat(fold_need(m), folds));
+    }
     return bytes;
+}
+
+// Whether the hard cap has room to fold `m`, which is made. A copy can take
+// more than its bytes, up to the heap's next size.
+bool GroupByOp::can_fold(const Morsel& m) const {
+    return memory::explicit_hard_cap() == 0 ||
+           memory::detail::current_pool().try_reserve(
+               need(dstd::Span<const Morsel>(&m, 1)));
 }
 
 dstd::Result<void> GroupByOp::fold(AggState& st, const Morsel& m,
@@ -180,27 +307,8 @@ dstd::Result<void> GroupByOp::fold(AggState& st, const Morsel& m,
     DataFrame rest;
     dstd::Vector<AggDynInput> dyn;
     if (!in_.dyn.empty()) dyn = dyn_inputs(m, rest);
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
-        double growth = agg_float_sum_growth(sum_cols_, values, m.rows);
-        if (dyn_sums_)
-            growth = std::max(growth, agg_dyn_sum_growth(dyn, m.rows));
-        // Sums that can pass the largest double in one fold take two more
-        // partials. The first ones that can pass it with the rows before take
-        // one, and need() counts that one from then on.
-        const bool wide = growth >= SUM_LIMIT;
-        if (wide || (st.float_bound < SUM_LIMIT &&
-                     st.float_bound + growth >= SUM_LIMIT)) {
-            const std::size_t need =
-                dstd::bits::mul_sat(fold_need(m), std::size_t{wide ? 2U : 1U});
-            room = memory::detail::current_pool().try_reserve(need);
-            if (!room)
-                return dstd::Unexpected(
-                    dstd::Error::from_format<"group by: no memory to sum "
-                                             "floats in two parts ({} bytes)">(
-                        dstd::Condition::OutOfMemory, need));
-        }
-    }
+    // need() has the room of the parts.
+    st.parts_asked = true;
     return agg_accumulate_exact(st, keys, values, dyn, m.rows);
 }
 
@@ -380,10 +488,11 @@ dstd::Result<bool> GroupByOp::spill() {
         if (memory::explicit_hard_cap() != 0) gov_.spilled(0);
         auto spilled = spill_state(*base_);
         if (!spilled) return spilled.error();
+        // A state with no group stays, as it has the types of the columns.
+        base_.reset();
+        rows_held_ = 0;
+        base_bytes_ = 0;
     }
-    base_.reset();
-    rows_held_ = 0;
-    base_bytes_ = 0;
     asked_ = false;
     gov_.spilled(0);
     return wrote;
@@ -447,7 +556,8 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::finish() {
     // With no room for the output under the hard cap, the state goes to
     // disk and the parts finalize one at a time.
     memory::Reservation out_room;
-    if (spilled_ || !admit_finalize(out_room, *base_)) {
+    if (spilled_ ||
+        (agg_group_count(*base_) > 0 && !admit_finalize(out_room, *base_))) {
         auto spilled = spill();
         if (!spilled.has_value()) return spilled.error();
         auto closed = close_parts();
@@ -502,6 +612,137 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::finish_next(
         if (!whole || *whole) return whole;
     }
     return next_piece(rows);
+}
+
+namespace {
+
+// The rows of whole columns for `op`, the keys first and then the values, those
+// of `computed` made for the rows at hand alone. A frame of no row gives one
+// morsel, so the op sees the types.
+class ColumnRows final : public Cursor {
+   public:
+    ColumnRows(dstd::Span<const Series* const> keys,
+               dstd::Span<const Series* const> values, const Computed& computed,
+               GroupByOp& op, std::uint64_t budget)
+        : frame_(dstd::make_shared<DataFrame>()),
+          rows_(whole_columns(keys, values)),
+          computed_(computed),
+          op_(op),
+          keys_(keys.size()),
+          left_(frame_->num_rows()) {
+        std::size_t copies = 0;
+        int at = 0;
+        for (const dstd::Span<const Series* const> in : {keys, values})
+            for (const Series* c : in) {
+                if (c)
+                    copies = dstd::bits::add_sat(copies, op.copy_bytes(at, *c));
+                ++at;
+            }
+        if (copies != 0 && left_ > 0)
+            most_ =
+                rows_within(budget / share::CHUNK,
+                            copies / static_cast<std::size_t>(left_), left_);
+    }
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        MorselResult out;
+        try_next(max_rows, out);
+        co_return out;
+    }
+
+    bool try_next(std::int64_t max_rows, MorselResult& out) override {
+        if (left_ == 0 && at_ >= 0) {
+            out = dstd::Optional<Morsel>();
+            return true;
+        }
+        at_ = std::max<std::int64_t>(at_, 0);
+        auto m = op_.read(std::min({max_rows, most_, left_}),
+                          [&](std::int64_t n) { return take(n); });
+        if (!m) {
+            out = m.error();
+            return true;
+        }
+        at_ += m->rows;
+        left_ -= m->rows;
+        out = dstd::Optional<Morsel>(std::move(*m));
+        return true;
+    }
+
+   private:
+    dstd::SharedPtr<const DataFrame> whole_columns(
+        dstd::Span<const Series* const> keys,
+        dstd::Span<const Series* const> values) {
+        frame_->columns.reserve(keys.size() + values.size());
+        for (const dstd::Span<const Series* const> in : {keys, values})
+            for (const Series* c : in)
+                if (c) frame_->columns.push_back(c->share());
+        frame_->names.resize(frame_->columns.size());
+        return frame_;
+    }
+
+    // The next `n` rows, with a place for each value.
+    dstd::Result<Morsel> take(std::int64_t n) {
+        Morsel out;
+        if (n > 0) {
+            rows_.seek(at_);
+            MorselResult got;
+            rows_.try_next(n, got);
+            if (!got) return got.error();
+            out = std::move(**got);
+        } else {
+            for (const Series& c : frame_->columns)
+                out.columns.push_back(c.share());
+        }
+        if (!computed_.any()) return out;
+        // A refusal of more than one row is asked again for fewer.
+        auto made = computed_.windows->eval_admitted(at_, n, n < 2);
+        if (!made) return made.error();
+        for (std::size_t j = 0; j < made->size(); ++j)
+            out.columns.insert(
+                out.columns.begin() +
+                    static_cast<std::ptrdiff_t>(keys_ + computed_.slots[j]),
+                std::move((*made)[j]));
+        return out;
+    }
+
+    dstd::SharedPtr<DataFrame> frame_;
+    InMemoryCursor rows_;
+    const Computed& computed_;
+    GroupByOp& op_;
+    std::size_t keys_;
+    // The row of the next pull, -1 before the first one.
+    std::int64_t at_ = -1;
+    std::int64_t left_;
+    std::int64_t most_ = std::numeric_limits<std::int64_t>::max();
+};
+
+}  // namespace
+
+dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
+                                      dstd::Span<const Series* const> values,
+                                      dstd::Vector<AggSpec> specs,
+                                      dstd::Span<const dstd::String> key_names,
+                                      const AggComputed* computed) {
+    g_group_columns_runs.fetch_add(1, std::memory_order_relaxed);
+    const auto windows = compile_computed(computed);
+    if (!windows) return windows.error();
+    const std::uint64_t budget = spill_retry_budget(0);
+    auto op = GroupByOp::bind(key_names, values.size(), std::move(specs),
+                              budget, DEFAULT_BATCH_SIZE);
+    ColumnRows rows(keys, values, *windows, *op, budget);
+    auto ran =
+        exec::run_sink_now(rows, *op, DEFAULT_BATCH_SIZE, MAX_ACCUMULATE_BATCH);
+    if (!ran) return ran.error();
+    exec::PartHolder parts(budget);
+    while (true) {
+        auto piece = op->finish_next();
+        if (!piece) return piece.error();
+        if (!*piece) break;
+        auto added = parts.add(std::move(**piece));
+        if (!added) return added.error();
+    }
+    op.reset();
+    return exec::join_parts_now(parts.take());
 }
 
 }  // namespace dftracer::utils::dataframe::ops

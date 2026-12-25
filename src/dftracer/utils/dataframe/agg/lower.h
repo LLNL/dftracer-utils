@@ -32,6 +32,10 @@ dstd::Vector<std::int32_t> agg_float_sum_columns(
 /// double has no partial sum that overflows, and no direct fold into a state.
 double agg_float_sum_growth(const Series& column, std::int64_t rows);
 
+/// The bytes a fold takes to make one part of the Float64 `column` (@ref
+/// agg_wide_values), with its flat copy when it is not FLAT.
+std::size_t agg_wide_part_bytes(const Series& column);
+
 /// The most of that over the columns `columns` (@ref agg_float_sum_columns) of
 /// `values`.
 double agg_float_sum_growth(dstd::Span<const std::int32_t> columns,
@@ -48,7 +52,8 @@ double agg_dyn_sum_growth(dstd::Span<const AggDynInput> dyn, std::int64_t rows);
 /// the parts made, and `scaled` lists the entries of `columns` that were
 /// replaced: the only ones whose sums a patch (@ref agg_patch_wide) may take
 /// from the parts. Under a hard cap the copies are asked first, and the
-/// OutOfMemory error comes back when the room is not there.
+/// OutOfMemory error comes back when the room is not there, unless `asked` says
+/// that the caller holds it.
 struct AggWideValues {
     dstd::Vector<Series> owned;
     dstd::Vector<const Series*> values;
@@ -56,7 +61,7 @@ struct AggWideValues {
 };
 dstd::Result<void> agg_wide_values(dstd::Span<const std::int32_t> columns,
                                    dstd::Span<const Series* const> values,
-                                   std::int64_t rows, bool high,
+                                   std::int64_t rows, bool high, bool asked,
                                    AggWideValues& out);
 
 /// Makes the float sums of `into`, a partial that folded a morsel, right for

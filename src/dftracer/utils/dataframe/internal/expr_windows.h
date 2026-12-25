@@ -41,10 +41,12 @@ class ExprWindows {
     /// admits a bound made from that op's operands and parameters, and a
     /// result that is not flat is admitted and made flat. An OutOfMemory
     /// error when it finds no room, also after a second try with no other
-    /// window in flight. A UDF's output has no bound. With no hard cap,
-    /// @ref eval.
+    /// window in flight; with `retry` false it comes back at once, for a caller
+    /// that asks for fewer rows then. A UDF's output has no bound. With no hard
+    /// cap, @ref eval.
     dstd::Result<dstd::Vector<Series>> eval_admitted(std::int64_t offset,
-                                                     std::int64_t len) const;
+                                                     std::int64_t len,
+                                                     bool retry = true) const;
 
    private:
     // One admitted try of eval_admitted.

@@ -5,11 +5,16 @@
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/expr_windows.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/expected.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+
+#include <cstddef>
+#include <cstdint>
 
 namespace dftracer::utils::dataframe {
 
@@ -25,7 +30,20 @@ struct AggComputed {
     std::int64_t rows = -1;
 };
 
-/// @ref group_agg over `values` some of which @p computed supplies.
+/// The roots of an @ref AggComputed, compiled once: `windows` gives them for a
+/// row window and `slots[j]` is the value index its column j fills.
+struct Computed {
+    dstd::Optional<ExprWindows> windows;
+    dstd::Vector<std::size_t> slots;
+    std::int64_t rows = 0;
+    bool any() const { return windows.has_value(); }
+};
+
+/// The roots of `c`, none for a null `c`.
+dstd::Result<Computed> compile_computed(const AggComputed* c);
+
+/// @ref group_agg over `values` some of which @p computed supplies. With no key
+/// it stays in memory.
 dstd::Result<DataFrame> group_agg_computed(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,

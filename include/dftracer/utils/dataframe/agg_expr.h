@@ -95,7 +95,9 @@ AggExprSpec agg_set_union(Expr value, dstd::String out = "set_union",
 /// key column per `key_names` (in order) plus one column per spec. A spec that
 /// needs a bare column reference or a `by` column and lacks it, a value
 /// expression that is not numeric, and any @ref eval or @ref group_agg error
-/// come back as an error result.
+/// come back as an error result. When an explicit hard cap has no room for the
+/// groups, they go through part files on disk, and then come in no set order.
+/// With no key it stays in memory, and so does a computed key column.
 dstd::Result<DataFrame> group_agg_expr(
     dstd::Span<const Expr> keys, dstd::Span<const AggExprSpec> specs,
     dstd::Span<const Series* const> inputs,

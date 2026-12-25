@@ -13,6 +13,7 @@
 #include <dftracer/utils/dataframe/internal/float_divmod.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>  // scalar_as
+#include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
@@ -4185,12 +4186,38 @@ std::size_t count_of(std::int64_t v) {
     return v > 0 ? static_cast<std::size_t>(v) : 0;
 }
 
+// What making the rows [b, b + len) of the nested column `c` flat allocates,
+// with the index of their child rows: chunks are gathered one by one, and then
+// joined when the rows span more than one.
+std::size_t nested_bytes(const Series& c, std::int64_t b, std::int64_t len) {
+    const dftu_series& h = *c.handle();
+    if (!h.is_chunked()) return spill::nested_gather_bytes(c, b, len);
+    const auto* starts = reinterpret_cast<const std::int64_t*>(h.data.data());
+    std::size_t total = 0;
+    std::size_t spanned = 0;
+    for (std::size_t k = 0; k < h.nested.size(); ++k) {
+        const std::int64_t lo = std::max(b, starts[k]);
+        const std::int64_t hi = std::min(b + len, starts[k + 1]);
+        if (hi <= lo) continue;
+        const Series part{dftu_series_share(h.nested[k].series.get())};
+        total = add_bytes(total, nested_bytes(part, lo - starts[k], hi - lo));
+        ++spanned;
+    }
+    return spanned > 1 ? mul_bytes(total, 2) : total;
+}
+
+// What making the rows [b, b + len) of `c`, which is not flat, flat allocates.
+std::size_t gathered_bytes(const Series& c, std::int64_t b, std::int64_t len) {
+    return is_nested(c.type()) ? nested_bytes(c, b, len)
+                               : rows_bytes(c, b, len);
+}
+
 // What a kernel spends to read the rows of `c`: nothing for a flat column it
 // views, else the rows made flat.
 std::size_t read_bytes(const Series* c, std::int64_t len) {
     if (c == nullptr || !c->valid() || c->encoding() == Encoding::Flat)
         return 0;
-    std::size_t total = rows_bytes(*c, 0, len);
+    std::size_t total = gathered_bytes(*c, 0, len);
     // A selection over a dictionary, or one with its own nulls over any
     // column that is not flat, makes that column flat whole before it gathers.
     const dftu_series& h = *c->handle();
@@ -4198,7 +4225,7 @@ std::size_t read_bytes(const Series* c, std::int64_t len) {
         (h.child()->encoding == Encoding::Dictionary ||
          (h.child()->encoding != Encoding::Flat && h.validity.block()))) {
         const Series child{dftu_series_share(h.child().get())};
-        total = add_bytes(total, rows_bytes(child, 0, child.length()));
+        total = add_bytes(total, gathered_bytes(child, 0, child.length()));
     }
     return total;
 }
@@ -4210,7 +4237,7 @@ std::size_t list_child_read(const Series* c) {
     if (h == nullptr || !h->child() || h->child()->encoding == Encoding::Flat)
         return 0;
     const Series child{dftu_series_share(h->child().get())};
-    return rows_bytes(child, 0, child.length());
+    return gathered_bytes(child, 0, child.length());
 }
 
 // The text a kernel writes back for the rows of `c`: a dictionary kernel maps
@@ -4340,14 +4367,16 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
             return 0;
         case OpLoad: {
             // A flat, view, dictionary or selection slice is shared; chunks
-            // are joined and a nested column is taken, both copies.
+            // are joined and a flat nested column is taken, both copies.
             const Series& in = inputs[static_cast<std::size_t>(op.param)];
             const Encoding e = in.encoding();
-            const bool shared =
-                !is_nested(in.type()) &&
-                (e == Encoding::Flat || e == Encoding::View ||
-                 e == Encoding::Dictionary || e == Encoding::Selection);
-            return shared ? 0 : add_bytes(rows_bytes(in, offset, len), base);
+            const bool shared = e == Encoding::Selection ||
+                                (!is_nested(in.type()) &&
+                                 (e == Encoding::Flat || e == Encoding::View ||
+                                  e == Encoding::Dictionary));
+            if (shared) return 0;
+            // The gather of a nested window builds an index of its child rows.
+            return add_bytes(gathered_bytes(in, offset, len), base);
         }
         case OpConst:
         case OpFillna:
@@ -4519,6 +4548,10 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
                     return add_bytes(made_text(0), add_bytes(ta, tb) / 4 + 1);
             }
         }
+        case OpIsNull:
+            // A nested column gives its nulls and no values.
+            if (a != nullptr && a->valid() && is_nested(a->type())) return base;
+            [[fallthrough]];
         default:
             // A scan of text operands keeps two bits a byte at most; an
             // arithmetic, length or find kernel over a dictionary makes a
@@ -5362,9 +5395,9 @@ dstd::Result<dstd::Vector<Series>> ExprWindows::eval(std::int64_t offset,
 }
 
 dstd::Result<dstd::Vector<Series>> ExprWindows::eval_admitted(
-    std::int64_t offset, std::int64_t len) const {
+    std::int64_t offset, std::int64_t len, bool retry) const {
     if (memory::explicit_hard_cap() == 0 || len <= 0) return eval(offset, len);
-    return run_admitted([&] { return eval_room(offset, len); });
+    return run_admitted([&] { return eval_room(offset, len); }, retry);
 }
 
 dstd::Result<dstd::Vector<Series>> ExprWindows::eval_room(
@@ -5383,7 +5416,7 @@ dstd::Result<dstd::Vector<Series>> ExprWindows::eval_room(
     // becomes flat here, admitted, so no caller expands it on its own.
     for (Series& out : outs) {
         if (out.encoding() == Encoding::Flat) continue;
-        const std::size_t need = rows_bytes(out, 0, out.length());
+        const std::size_t need = read_bytes(&out, out.length());
         memory::Reservation room =
             memory::detail::current_pool().try_reserve(need);
         if (!room)

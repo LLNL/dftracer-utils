@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_OPS_GROUP_BY_H
 
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/exec/op.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -76,9 +77,51 @@ class GroupByOp final : public exec::SinkOp {
     static dstd::Result<dstd::UniquePtr<GroupByOp>> bind(
         GroupBySpec spec, std::uint64_t budget, std::int64_t morsel_rows);
 
+    /// The same for rows that hold `keys.size()` key columns and then `values`
+    /// value columns, which the specs name by index.
+    static dstd::UniquePtr<GroupByOp> bind(dstd::Span<const dstd::String> keys,
+                                           std::size_t values,
+                                           dstd::Vector<AggSpec> specs,
+                                           std::uint64_t budget,
+                                           std::int64_t morsel_rows);
+
     /// Only bind() makes one.
     GroupByOp(Bound, GroupBySpec spec, std::uint64_t budget,
               std::int64_t morsel_rows);
+
+    /// The next rows of a source as the fold reads them, at most `rows` and few
+    /// enough that the state of one morsel stays within an eighth of the spill
+    /// threshold. `take(n)` gives the next n rows, and the same rows when it is
+    /// called again. When a hard cap refuses a step or has no room to fold the
+    /// rows, the groups so far go to disk; with none to write, the rows are
+    /// halved, down to one.
+    template <class Take>
+    dstd::Result<Morsel> read(std::int64_t rows, Take take) {
+        rows = std::min(rows, slice_rows_);
+        // One row goes on with no room to fold it: the rows in hand fold first.
+        bool any = false;
+        while (true) {
+            dstd::Result<Morsel> m = take(rows);
+            if (m)
+                if (auto flat = make_flat(*m); !flat)
+                    m = dstd::Unexpected(flat.error());
+            if (m ? any || can_fold(*m)
+                  : m.error().condition() != dstd::Condition::OutOfMemory)
+                return m;
+            // The write takes the room of these rows.
+            if (m) *m = Morsel{};
+            auto wrote = spill();
+            if (!wrote.has_value()) return wrote.error();
+            if (*wrote) continue;
+            if (rows < 2 && !m) return m;
+            any = rows < 2;
+            if (rows > 1) rows /= 2;
+        }
+    }
+
+    /// The bytes read() copies to make column `at` of a morsel, which holds
+    /// `c`, flat; 0 when the fold reads it as it is.
+    std::size_t copy_bytes(int at, const Series& c) const;
 
     dstd::StringView name() const override { return "group by"; }
     std::size_t need(dstd::Span<const Morsel> batch) const override;
@@ -112,9 +155,6 @@ class GroupByOp final : public exec::SinkOp {
         return !spilled_ && (!base_ || agg_group_count(*base_) == 0);
     }
 
-    /// Rows per morsel that keep the state of one morsel within an eighth of
-    /// the spill threshold. It changes as the op sees rows.
-    const std::int64_t& slice_rows() const { return slice_rows_; }
     std::uint64_t resident_bytes() const { return gov_.reserved(); }
 
    private:
@@ -131,11 +171,23 @@ class GroupByOp final : public exec::SinkOp {
         KeySpan span;
     };
 
+    // The last step of bind(), once the specs are known.
+    void open();
+    bool reads_by_ref(int at) const;
+    bool reads_as_is(int at, const Series& c) const;
+    // Makes the columns of `m` that the fold cannot read as they are, such as
+    // the selections of a filter, flat. Under a hard cap the OutOfMemory error
+    // comes back when a copy has no room.
+    dstd::Result<void> make_flat(Morsel& m) const;
     dstd::Vector<const Series*> pick(const Morsel& m,
                                      dstd::Span<const int> at) const;
     dstd::Vector<AggDynInput> dyn_inputs(const Morsel& m,
                                          DataFrame& rest) const;
     std::size_t fold_need(const Morsel& m) const;
+    // How much a fold of `m` can add to a float sum, and the bytes of one part
+    // of its float columns.
+    dstd::Pair<double, std::size_t> float_sums(const Morsel& m) const;
+    bool can_fold(const Morsel& m) const;
     dstd::Result<void> fold(AggState& st, const Morsel& m,
                             std::int64_t row_base) const;
     bool folds_in_turn() const;
@@ -184,6 +236,8 @@ class GroupByOp final : public exec::SinkOp {
     std::int64_t morsel_rows_;
     dstd::Vector<int> key_idx_;
     dstd::Vector<int> value_idx_;
+    // The input columns that a UDAF reads.
+    dstd::Vector<int> udaf_idx_;
     dstd::Vector<AggSpec> specs_;
     // The input columns that feed a dyn aggregate, with their names less the
     // prefix.
@@ -230,6 +284,21 @@ class GroupByOp final : public exec::SinkOp {
     Governor gov_{"group_by"};
 };
 
+/// The group-by of whole columns, run by a GroupByOp on this thread, which
+/// writes its groups to disk when the hard cap has no room for them. The groups
+/// then come in no set order. Each key and value is a column of the same rows,
+/// and a null value is one that `computed` supplies, a window of rows at a
+/// time.
+dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
+                                      dstd::Span<const Series* const> values,
+                                      dstd::Vector<AggSpec> specs,
+                                      dstd::Span<const dstd::String> key_names,
+                                      const AggComputed* computed = nullptr);
+
+/// How many times group_columns() ran since the process started. For tests: a
+/// group-by that a hard cap refuses in memory raises it.
+std::uint64_t group_columns_runs();
+
 #if DFTRACER_UTILS_TEST_PROBES
 /// What the group-by operators of the process did.
 struct GroupByProbe {
@@ -258,6 +327,8 @@ struct GroupByProbe {
     /// the sort, 0 for the default.
     std::atomic<int> max_depth{-1};
     std::atomic<std::uint64_t> sort_bytes{0};
+    /// Set by a test: a refused eager group-by does not go to disk.
+    std::atomic<bool> no_disk{false};
 };
 GroupByProbe& group_by_probe();
 #endif

@@ -65,8 +65,9 @@ dftu_agg_spec dftu_agg_set_union(const dftu_expr* value, const char* out,
  * string category, is taken directly) and compute each of `n_specs` aggregates.
  * The value expressions compile into one program (CSE) and only referenced
  * inputs are materialized (pruner). Writes the key column to `*out_key` and one
- * owned column per spec into `out_values[0..n_specs)`. Returns n_specs, or -1
- * on error (writing nothing). */
+ * owned column per spec into `out_values[0..n_specs)`. When an explicit hard
+ * cap has no room for the groups, they go through part files on disk, and then
+ * come in no set order. Returns n_specs, or -1 on error (writing nothing). */
 int32_t dftu_dataframe_group_agg_expr(const dftu_expr* key,
                                       const dftu_agg_spec* specs,
                                       int32_t n_specs,

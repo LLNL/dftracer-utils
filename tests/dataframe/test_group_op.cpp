@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// The lazy group-by folds on many threads, waits for room under a hard cap and
-// sends its groups to disk, and gives the answers of one fold in memory.
+// The group-by operator folds on many threads, waits for room under a hard cap
+// and sends its groups to disk, and gives the answers of one fold in memory. A
+// lazy group-by runs it, and an eager one that a hard cap refuses.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
@@ -10,18 +11,24 @@
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/exec/run.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/view_builder.h>
+#include <dftracer/utils/dataframe/kernels/dictionary.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/udaf.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -42,10 +49,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <utility>
 
@@ -113,7 +123,11 @@ bool cap_holds() {
     return true;
 }
 
+// The bytes on the heap before a cap is set. The first runtime of the process
+// comes first: it sets the memory configuration, which would drop a cap, and
+// counts its threads into the room that a cap keeps back.
 std::size_t heap_base() {
+    default_runtime();
     memory::detail::trim(memory::detail::Mode::All);
     return memory::detail::backed_total();
 }
@@ -355,6 +369,97 @@ void check_near(const DataFrame& got, const DataFrame& want) {
     }
 }
 
+// make_frame with more kinds of keys. k32: k as Int32. s: k as text. w: s with
+// wide offsets. n: k with nulls. f: k as a double. r: the row.
+DataFrame make_wide_frame(std::int64_t rows, std::int64_t groups) {
+    DataFrame f = make_frame(rows, groups);
+    const std::int64_t* k = f.columns[0].data<std::int64_t>();
+    dstd::Vector<std::int32_t> narrow;
+    dstd::Vector<dstd::String> text;
+    dstd::Vector<double> real;
+    dstd::Vector<std::int64_t> row;
+    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(rows / 8 + 1),
+                                     0xFF);
+    for (std::int64_t r = 0; r < rows; ++r) {
+        narrow.push_back(static_cast<std::int32_t>(k[r]));
+        text.push_back(dstd::fmt<"some-longer-key-{}">(k[r]));
+        real.push_back(static_cast<double>(k[r]) / 4);
+        row.push_back(r);
+        if (k[r] % 101 == 0)
+            valid[static_cast<std::size_t>(r >> 3)] &=
+                static_cast<std::uint8_t>(~(1U << (r & 7)));
+    }
+    const auto add = [&f](dstd::StringView name, Series column) {
+        f.names.push_back(dstd::SharedString{dstd::String(name)});
+        f.columns.push_back(std::move(column));
+    };
+    add("n", Series::flat_i64(k, rows, valid.data()));
+    add("k32", Series::flat(TypeId::Int32, narrow.data(), rows));
+    add("s", Series::strings(dstd::Span<const dstd::String>(text)));
+    add("w", f.columns.back().cast(TypeId::LargeString));
+    add("f", Series::flat_f64(real.data(), rows));
+    add("r", Series::flat_i64(row.data(), rows));
+    return f;
+}
+
+struct EagerShape {
+    const char* name;
+    dstd::Vector<dstd::String> keys;
+    dstd::Vector<GroupAgg> aggs;
+    // MiB of room from which it has to answer.
+    std::size_t least;
+};
+
+// Each gives `at`, the first row of a group.
+const dstd::Vector<EagerShape>& eager_shapes() {
+    static const dstd::Vector<EagerShape> SHAPES = [] {
+        const GroupAgg at = agg(Agg::Min, "r", "at");
+        const dstd::Vector<GroupAgg> numbers{at, agg(Agg::Sum, "x", "sum"),
+                                             agg(Agg::Mean, "x", "mean"),
+                                             agg(Agg::Count, "", "n")};
+        return dstd::Vector<EagerShape>{
+            {"int key", {"k"}, numbers, 24},
+            {"narrow key", {"k32"}, numbers, 24},
+            {"float key", {"f"}, numbers, 24},
+            {"null keys", {"n"}, numbers, 24},
+            {"text key", {"s"}, numbers, 24},
+            {"wide text",
+             {"w"},
+             {at, agg(Agg::First, "w", "first"), agg(Agg::Last, "w", "last")},
+             48},
+            {"two keys", {"s", "i"}, numbers, 48},
+            {"median", {"k"}, {at, agg(Agg::Quantile, "x", "q", 0.5)}, 24},
+            {"position", {"k"}, {at, agg(Agg::ArgMaxPos, "i", "p")}, 24},
+            {"first and last",
+             {"k"},
+             {at, agg(Agg::First, "t", "first"), agg(Agg::Last, "t", "last"),
+              agg(Agg::First, "x", "fx")},
+             48},
+            {"lists",
+             {"k"},
+             {at, agg(Agg::ListSorted, "t", "list", 5.0, "i")},
+             48},
+        };
+    }();
+    return SHAPES;
+}
+
+DataFrame eager(const DataFrame& frame, const EagerShape& shape) {
+    return ok(frame.group_by(shape.keys, shape.aggs));
+}
+
+DataFrame in_first_order(const DataFrame& f) {
+    return ok(f.sort_by("at", false));
+}
+
+// `run` with `room` MiB of the hard cap free for data.
+template <class Run>
+dstd::Result<DataFrame> capped(std::size_t room, Run run) {
+    const std::size_t cap = cap_with(room * MIB);
+    const CapGuard guard(cap);
+    return run();
+}
+
 // The spill directory of this guard's life.
 struct SpillDir {
     dstd::TempDir dir;
@@ -400,6 +505,8 @@ std::atomic<int> g_active{0};
 std::atomic<int> g_most{0};
 // Its next combine fails.
 std::atomic<bool> g_fail{false};
+// Each update is out of memory.
+std::atomic<bool> g_full{false};
 struct OneThreadSum {
     static constexpr const char* NAME = "group_op_one_thread_sum";
     static constexpr UdafFlag FLAGS = UdafFlag::None;
@@ -412,6 +519,9 @@ struct OneThreadSum {
     }
     dstd::Result<void> update(UdafStateSet<State>& states,
                               const UdfBatch& batch) const {
+        if (g_full)
+            return dstd::Error::from_format<"the update has no room">(
+                dstd::Condition::OutOfMemory);
         g_most = std::max(g_most.load(), g_active.fetch_add(1) + 1);
         const auto in = batch.arg(0).values<std::int64_t>();
         for (std::uint64_t i = 0; i < states.size(); ++i)
@@ -437,6 +547,89 @@ struct OneThreadSum {
         return Column::from_int64(std::move(out));
     }
 };
+
+// The rows of a frame in the layouts that a fold cannot all read in place: the
+// rows a filter keeps, chunks that end inside a morsel, dictionaries of text.
+struct Layouts {
+    explicit Layouts(const DataFrame& flat) {
+        const std::int64_t* const i = flat.columns[1].data<std::int64_t>();
+        dstd::Vector<std::int64_t> kept;
+        for (std::int64_t r = 0; r < flat.num_rows(); ++r)
+            if (i[r] > 2) kept.push_back(r);
+        selected.names = flat.names;
+        selected.columns = select_rows(flat.columns, kept);
+        for (const Series& c : selected.columns)
+            REQUIRE(c.encoding() == Encoding::Selection);
+        chunked.names = flat.names;
+        encoded.names = flat.names;
+        const std::int64_t rows = flat.num_rows();
+        const std::int64_t cut = rows / 3 + 1;
+        for (const Series& c : flat.columns) {
+            dstd::Vector<Series> parts;
+            parts.push_back(c.slice(0, cut));
+            parts.push_back(c.slice(cut, rows - cut));
+            chunked.columns.push_back(ok(chunked_column(std::move(parts))));
+            encoded.columns.push_back(
+                c.type() == TypeId::String ? c.dictionary_encode() : c.share());
+        }
+        REQUIRE(chunked.columns[0].encoding() == Encoding::Chunked);
+        REQUIRE(encoded.columns[4].encoding() == Encoding::Dictionary);
+    }
+    DataFrame selected, chunked, encoded;
+};
+
+// The bytes of the text of a group. The text reaches it as one flat column.
+struct TextBytes {
+    static constexpr const char* NAME = "group_op_text_bytes";
+    struct State {
+        std::int64_t total = 0;
+    };
+    static dstd::Result<dstd::UniquePtr<TextBytes>> bind(UdfBind& bind) {
+        bind.result(TypeId::Int64);
+        return dstd::make_unique<TextBytes>();
+    }
+    dstd::Result<void> update(UdafStateSet<State>& states,
+                              const UdfBatch& batch) const {
+        const auto text = batch.arg(0);
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            if (State* s = states[i])
+                s->total += static_cast<std::int64_t>(
+                    text.string_at(static_cast<std::int64_t>(i)).size());
+        return {};
+    }
+    dstd::Result<void> combine(State& into, const State& from) const {
+        into.total += from.total;
+        return {};
+    }
+    dstd::Result<Column> finalize(UdafStateSet<State>& states) const {
+        dstd::Vector<std::int64_t> out;
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            out.push_back(states[i]->total);
+        return Column::from_int64(std::move(out));
+    }
+};
+
+// `f` with the columns "dict" and "view": each row has one of `texts` texts of
+// `bytes` bytes, held once.
+DataFrame with_big_text(DataFrame f, std::int64_t texts, std::size_t bytes) {
+    dstd::Vector<dstd::String> pool;
+    for (std::int64_t t = 0; t < texts; ++t) {
+        pool.push_back(dstd::fmt<"{}:">(t));
+        pool.back().resize(bytes - static_cast<std::size_t>(t), 'x');
+    }
+    const Series all = Series::strings(dstd::Span<const dstd::String>(pool));
+    dstd::Vector<std::int32_t> codes;
+    ViewBuilder views;
+    for (std::int64_t r = 0; r < f.num_rows(); ++r) {
+        codes.push_back(static_cast<std::int32_t>(r * 7 % texts));
+        views.append_row(*all.handle(), codes.back());
+    }
+    f.names.push_back(dstd::SharedString{dstd::String("dict")});
+    f.columns.push_back(dictionary_from_codes(codes, all.share(), nullptr));
+    f.names.push_back(dstd::SharedString{dstd::String("view")});
+    f.columns.push_back(views.finish(TypeId::String, false));
+    return f;
+}
 
 const dstd::Vector<std::size_t>& thread_counts() {
     static const dstd::Vector<std::size_t> COUNTS{
@@ -752,6 +945,16 @@ TEST_CASE("specs that need the row order fold on one thread") {
         by_key(eager(many, {{agg(Agg::Sum, "i", "u")}})));
     CHECK(before.since().written > 0);
     CHECK(g_most.load() == 1);
+    if (memory::config().backend != memory::Backend::System) {
+        const DataFrame wide = make_frame(200'000, 60'000);
+        g_most = 0;
+        const Counts eager_before;
+        check_same(by_key(ok(capped(
+                       16, [&] { return wide.group_by(by_k(), {{one}}); }))),
+                   by_key(eager(wide, {{agg(Agg::Sum, "i", "u")}})));
+        CHECK(eager_before.since().written > 0);
+        CHECK(g_most.load() == 1);
+    }
     // The first combine is the copy of a group for the write.
     const Forced forced;
     exec::sink_run_probe().spill_at = 0;
@@ -847,6 +1050,557 @@ TEST_CASE("a small hard cap sends the groups to disk and gives the answer") {
     }
 }
 
+TEST_CASE("an eager group-by a hard cap refuses goes to disk and answers") {
+    const DataFrame in = make_wide_frame(200'000, 60'000);
+    const SpillDir dir;
+    for (const EagerShape& shape : eager_shapes()) {
+        INFO("shape: " << doctest::String(shape.name));
+        const DataFrame free = eager(in, shape);
+        const DataFrame want = in_first_order(free);
+        std::uint64_t answered = 0;
+        for (const std::size_t room : {16, 24, 32, 48, 64, 96}) {
+            CAPTURE(room);
+            Counts before;
+            const dstd::Result<DataFrame> got = capped(
+                room, [&] { return in.group_by(shape.keys, shape.aggs); });
+            const Counts did = before.since();
+            CHECK(dir.empty());
+            CHECK(did.runs <= 1);
+            const dstd::String why =
+                got ? dstd::String() : got.error().format();
+            INFO("error: " << doctest::String(why.data()));
+            if (room >= shape.least) CHECK(got.has_value());
+            if (!got) {
+                CHECK(got.error().condition() == dstd::Condition::OutOfMemory);
+                continue;
+            }
+            answered += did.written > 0 ? 1 : 0;
+            if (did.runs == 1) CHECK(did.rows == 200'000);
+            for (std::size_t c = 0; c < free.columns.size(); ++c)
+                CHECK(got->columns[c].type() == free.columns[c].type());
+            check_same(in_first_order(*got), want);
+        }
+        if (memory::config().backend != memory::Backend::System)
+            CHECK(answered > 0);
+    }
+}
+
+TEST_CASE("an eager group-by that fits, or has no hard cap, runs no operator") {
+    const DataFrame in = make_wide_frame(200'000, 60'000);
+    const EagerShape& shape = eager_shapes().front();
+    Counts before;
+    const DataFrame want = eager(in, shape);
+    CHECK(before.since().runs == 0);
+    const dstd::Result<DataFrame> got =
+        capped(1024, [&] { return in.group_by(shape.keys, shape.aggs); });
+    CHECK(before.since().runs == 0);
+    REQUIRE(got.has_value());
+    // The order of the rows too.
+    check_same(*got, want);
+
+    // With no hard cap an error of the same kind is the answer.
+    auto reg = make_udaf<OneThreadSum>();
+    REQUIRE(reg.has_value());
+    GroupAgg full = agg(Agg::Udaf, "i", "u");
+    full.fn = OneThreadSum::NAME;
+    g_full = true;
+    const dstd::Result<DataFrame> failed = in.group_by(by_k(), {{full}});
+    g_full = false;
+    CHECK(before.since().runs == 0);
+    dftu_utils_test::expect_condition(failed, dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("an eager group-by on disk keeps its float sums") {
+    // Sums that round, and rows of one group that pass the largest double on
+    // the way to a sum of 0 or stay past it.
+    constexpr std::int64_t ROWS = 200'000;
+    constexpr std::int64_t GROUPS = 50'000;
+    constexpr double WIDE = 1e308;
+    dstd::Vector<std::int64_t> k, r;
+    dstd::Vector<double> big, d;
+    for (std::int64_t i = 0; i < ROWS; ++i) {
+        k.push_back(i % GROUPS);
+        r.push_back(i);
+        const bool late = i / GROUPS >= 2;
+        big.push_back(i % GROUPS % 3 == 0   ? (late ? -WIDE : WIDE)
+                      : i % GROUPS % 3 == 1 ? WIDE
+                                            : 1.0);
+        d.push_back(1.0 / static_cast<double>(i % 9973 + 3));
+    }
+    const DataFrame in = test_types::frame(
+        {"k", "r", "big", "d"}, Series::flat_i64(k.data(), ROWS),
+        Series::flat_i64(r.data(), ROWS), Series::flat_f64(big.data(), ROWS),
+        Series::flat_f64(d.data(), ROWS));
+    const EagerShape wide{"wide",
+                          {"k"},
+                          {agg(Agg::Min, "r", "at"), agg(Agg::Sum, "big", "s"),
+                           agg(Agg::Mean, "big", "m")},
+                          0};
+    dstd::Vector<GroupAgg> rounded = rounded_aggs();
+    rounded.insert(rounded.begin(), agg(Agg::Min, "r", "at"));
+    const DataFrame want = in_first_order(eager(in, wide));
+    CHECK(want.columns[2].materialize().data<double>()[0] == 0.0);
+    const DataFrame want_near =
+        in_first_order(ok(in.group_by(by_k(), rounded)));
+    for (const std::size_t room : {48, 64}) {
+        CAPTURE(room);
+        const Counts before;
+        const Forced forced;
+        exec::sink_run_probe().spill_at = SinkRunProbe::EVERY;
+        const DataFrame got = in_first_order(
+            ok(capped(room, [&] { return in.group_by(by_k(), wide.aggs); })));
+        const DataFrame near = in_first_order(
+            ok(capped(room, [&] { return in.group_by(by_k(), rounded); })));
+        if (memory::config().backend != memory::Backend::System) {
+            CHECK(before.since().runs == 2);
+            CHECK(before.since().written > 0);
+        }
+        check_same(got, want);
+        // `at` is an integer column.
+        check_same(ok(near.select(dstd::Vector<dstd::String>{"k", "at"})),
+                   ok(want_near.select(dstd::Vector<dstd::String>{"k", "at"})));
+        const dstd::Vector<dstd::String> cols{"k", "dsum", "dmean", "dvar"};
+        check_near(ok(near.select(cols)), ok(want_near.select(cols)));
+    }
+}
+
+TEST_CASE("a group-by over columns that are not flat goes to disk") {
+    const DataFrame flat = make_wide_frame(200'000, 60'000);
+    dstd::Vector<GroupAgg> aggs = eager_shapes().front().aggs;
+    aggs.push_back(agg(Agg::First, "t", "first"));
+    aggs.push_back(agg(Agg::Last, "s", "last"));
+    const Layouts in(flat);
+    const DataFrame* const inputs[] = {&in.selected, &in.chunked, &in.encoded};
+    for (const DataFrame* f : inputs)
+        for (const dstd::StringView key : {"k", "s"}) {
+            CAPTURE(static_cast<int>(f->columns[4].encoding()));
+            const dstd::Vector<dstd::String> keys{dstd::String(key)};
+            const DataFrame want = in_first_order(ok(f->group_by(keys, aggs)));
+            Counts before;
+            check_same(in_first_order(ok(capped(
+                           64, [&] { return f->group_by(keys, aggs); }))),
+                       want);
+            if (memory::config().backend != memory::Backend::System)
+                CHECK(before.since().written > 0);
+            before = Counts{};
+            check_same(
+                in_first_order(ok(collected(
+                    f->lazy().group_by(keys, aggs).memory_budget(4 * MIB),
+                    8192))),
+                want);
+            CHECK(before.since().written > 0);
+        }
+}
+
+TEST_CASE("an expression group-by a hard cap refuses goes to disk") {
+    const DataFrame flat = make_wide_frame(200'000, 60'000);
+    const Layouts other(flat);
+    // Columns 0, 1, 2 are k, i, x; 7 is s and 10 is r.
+    const Expr doubled = expr_binary(BinaryOp::Mul, col(2), lit(2.0));
+    const Expr odd = expr_binary(BinaryOp::Add, col(1), col(0));
+    const dstd::Vector<AggExprSpec> numbers{
+        agg_min(expr_binary(BinaryOp::Add, col(10), lit(std::int64_t{0})),
+                "at"),
+        agg_sum(doubled, "sum"),
+        agg_mean(doubled, "mean"),
+        agg_max(odd, "max"),
+        agg_sum(col(1), "plain"),
+        agg_count("n")};
+    const dstd::Vector<AggExprSpec> bare{
+        agg_min(col(10), "at"), agg_sum(col(2), "sum"), agg_count("n")};
+    struct Case {
+        const char* name;
+        const DataFrame* in;
+        dstd::Vector<Expr> keys;
+        const dstd::Vector<AggExprSpec>* aggs;
+    };
+    const Case cases[] = {
+        {"int key", &flat, {col(0)}, &numbers},
+        {"text key", &flat, {col(7)}, &numbers},
+        {"two keys", &flat, {col(7), col(1)}, &numbers},
+        {"computed key",
+         &flat,
+         {expr_binary(BinaryOp::Add, col(0), col(1))},
+         &numbers},
+        {"bare columns", &flat, {col(0)}, &bare},
+        {"selected rows", &other.selected, {col(0)}, &numbers},
+        {"chunks", &other.chunked, {col(7)}, &numbers}};
+    const SpillDir dir;
+    for (const Case& c : cases) {
+        INFO("case: " << doctest::String(c.name));
+        const auto run = [&] { return c.in->group_by(c.keys, *c.aggs); };
+        const DataFrame free = ok(run());
+        const DataFrame want = in_first_order(free);
+        for (const std::size_t room : {32, 40}) {
+            CAPTURE(room);
+            const Counts before;
+            const dstd::Result<DataFrame> got = capped(room, run);
+            CHECK(dir.empty());
+            const dstd::String why =
+                got ? dstd::String() : got.error().format();
+            INFO("error: " << doctest::String(why.data()));
+            CHECK(got.has_value());
+            if (!got) continue;
+            if (memory::config().backend != memory::Backend::System) {
+                CHECK(before.since().runs == 1);
+                CHECK(before.since().written > 0);
+            }
+            for (std::size_t k = 0; k < free.columns.size(); ++k)
+                CHECK(got->columns[k].type() == free.columns[k].type());
+            check_same(in_first_order(*got), want);
+        }
+    }
+    // One group is a fold in memory, and with no cap no operator runs.
+    const Counts before;
+    ok(flat.group_by(dstd::Span<const Expr>{}, numbers));
+    ok(flat.group_by(cases[0].keys, numbers));
+    CHECK(before.since().runs == 0);
+}
+
+TEST_CASE("an expression group-by on disk keeps its wide float sums") {
+    constexpr std::int64_t ROWS = 200'000;
+    constexpr std::int64_t GROUPS = 50'000;
+    dstd::Vector<std::int64_t> k;
+    dstd::Vector<double> x;
+    for (std::int64_t r = 0; r < ROWS; ++r) {
+        k.push_back(r % GROUPS);
+        x.push_back(r / GROUPS >= 2 ? -0.5e308 : 0.5e308);
+    }
+    const DataFrame in =
+        test_types::frame({"k", "x"}, Series::flat_i64(k.data(), ROWS),
+                          Series::flat_f64(x.data(), ROWS));
+    const dstd::Vector<Expr> keys{col(0)};
+    const dstd::Vector<AggExprSpec> aggs{
+        agg_sum(expr_binary(BinaryOp::Mul, col(1), lit(2.0)), "s")};
+    const auto run = [&] { return in.group_by(keys, aggs); };
+    const DataFrame want = by_key(ok(run()));
+    CHECK(want.columns[1].materialize().data<double>()[0] == 0.0);
+    // The largest room first, as the first run takes heap pages that stay.
+    for (const std::size_t room : {24, 20, 16, 12, 10}) {
+        CAPTURE(room);
+        check_same(by_key(ok(capped(room, run))), want);
+    }
+}
+
+TEST_CASE("a frame of no row has the same types and errors through disk") {
+    const DataFrame in = make_wide_frame(64, 8).slice(0, 0);
+    struct Case {
+        dstd::Vector<std::size_t> keys;
+        std::size_t value;
+        AggOp op;
+    };
+    const Case cases[] = {{{0}, 2, AggOp::Sum},
+                          {{0}, 1, AggOp::Sum},
+                          {{7}, 1, AggOp::Max},
+                          {{9, 6}, 4, AggOp::First},
+                          {{5}, 4, AggOp::Max},
+                          {{8}, 2, AggOp::ListSorted},
+                          {{0}, 1, AggOp::SetUnion},
+                          // An error: the op reads text.
+                          {{0}, 1, AggOp::SketchQuantile},
+                          {{0}, 4, AggOp::ArgMaxPos}};
+    for (const Case& c : cases) {
+        CAPTURE(static_cast<int>(c.op));
+        dstd::Vector<const Series*> keys;
+        dstd::Vector<dstd::String> names;
+        for (const std::size_t k : c.keys) {
+            keys.push_back(&in.columns[k]);
+            names.push_back(dstd::String(in.names[k].view()));
+        }
+        const Series* const value = &in.columns[c.value];
+        AggSpec spec;
+        spec.op = c.op;
+        spec.out = "v";
+        spec.value_col = 0;
+        spec.by_col = 0;
+        const dstd::Span<const Series* const> values(&value, 1);
+        const auto want = group_agg_in_memory(keys, values, {spec}, names);
+        const auto got = ops::group_columns(keys, values, {spec}, names);
+        REQUIRE(got.has_value() == want.has_value());
+        if (!want) {
+            CHECK(got.error().format() == want.error().format());
+            continue;
+        }
+        CHECK(got->num_rows() == 0);
+        REQUIRE(got->columns.size() == want->columns.size());
+        for (std::size_t k = 0; k < want->columns.size(); ++k) {
+            CHECK(got->names[k].view() == want->names[k].view());
+            CHECK(got->columns[k].type() == want->columns[k].type());
+        }
+    }
+}
+
+TEST_CASE("a lazy group-by of columns that are not flat fits a small cap") {
+    // The text of the rows folded at once takes most of the room.
+    DataFrame flat = make_wide_frame(80'000, 40'000);
+    dstd::Vector<dstd::String> wide;
+    for (std::int64_t r = 0; r < flat.num_rows(); ++r) {
+        wide.push_back(dstd::fmt<"{}:">(r % 50));
+        wide.back().resize(1024, 'x');
+    }
+    flat.names.push_back(dstd::SharedString{dstd::String("big")});
+    flat.columns.push_back(
+        Series::strings(dstd::Span<const dstd::String>(wide)));
+    wide = {};
+    dstd::Vector<GroupAgg> aggs = eager_shapes().front().aggs;
+    aggs.push_back(agg(Agg::CountValid, "big", "texts"));
+    const Layouts in(flat);
+    const DataFrame* const inputs[] = {&in.selected, &in.chunked, &in.encoded};
+    for (const DataFrame* frame : inputs) {
+        CAPTURE(static_cast<int>(frame->columns[4].encoding()));
+        const LazyFrame plan = frame->lazy().group_by(by_k(), aggs);
+        const DataFrame want = in_first_order(ok(collected(plan, 8192)));
+        // The first run also takes heap pages that stay, so it has most room.
+        for (const std::size_t room : {24, 20, 16, 12, 10}) {
+            CAPTURE(room);
+            const Counts before;
+            const dstd::Result<DataFrame> got =
+                capped(room, [&] { return collected(plan, 8192); });
+            const dstd::String why =
+                got ? dstd::String() : got.error().format();
+            INFO("error: " << doctest::String(why.data()));
+            CHECK(got.has_value());
+            if (!got) continue;
+            check_same(in_first_order(*got), want);
+            if (memory::config().backend != memory::Backend::System)
+                CHECK(before.since().written > 0);
+        }
+    }
+}
+
+TEST_CASE("a few long texts among short ones fit a small cap") {
+    // 64 rows in a row hold 1 MiB each, more than the cap has room for at once.
+    constexpr std::int64_t ROWS = 80'000;
+    constexpr std::int64_t LONG_AT = 40'000;
+    constexpr std::int64_t LONG = 64;
+    dstd::Vector<std::int64_t> k, n, r;
+    dstd::Vector<dstd::String> t;
+    for (std::int64_t i = 0; i < ROWS; ++i) {
+        k.push_back(i % 59'999);
+        n.push_back(i % 13);
+        r.push_back(i);
+        t.push_back(dstd::fmt<"text {}">(i));
+        if (i >= LONG_AT && i < LONG_AT + LONG) t.back().resize(MIB, 'x');
+    }
+    const Layouts layouts(test_types::frame(
+        {"k", "i", "r", "f", "t"}, Series::flat_i64(k.data(), ROWS),
+        Series::flat_i64(n.data(), ROWS), Series::flat_i64(r.data(), ROWS),
+        Series::flat_i64(r.data(), ROWS),
+        Series::strings(dstd::Span<const dstd::String>(t))));
+    t = {};
+    const DataFrame& in = layouts.selected;
+    const dstd::Vector<GroupAgg> aggs{agg(Agg::Min, "r", "at"),
+                                      agg(Agg::CountValid, "t", "n")};
+    const DataFrame want = in_first_order(ok(in.group_by(by_k(), aggs)));
+    const LazyFrame plan = in.lazy().group_by(by_k(), aggs);
+    ok(collected(plan, 8192));
+    for (const bool lazy : {false, true}) {
+        CAPTURE(lazy);
+        const Counts before;
+        const dstd::Result<DataFrame> got = capped(24, [&] {
+            return lazy ? collected(plan, 8192) : in.group_by(by_k(), aggs);
+        });
+        const dstd::String why = got ? dstd::String() : got.error().format();
+        INFO("error: " << doctest::String(why.data()));
+        CHECK(got.has_value());
+        if (memory::config().backend != memory::Backend::System)
+            CHECK(before.since().runs == 1);
+        if (got) check_same(in_first_order(*got), want);
+    }
+}
+
+TEST_CASE("a UDAF over text held by reference fits a small cap") {
+    auto reg = make_udaf<TextBytes>();
+    REQUIRE(reg.has_value());
+    const DataFrame in =
+        with_big_text(make_wide_frame(100'000, 50'000), 40, 2048);
+    REQUIRE(in.columns[11].encoding() == Encoding::Dictionary);
+    REQUIRE(in.columns[12].encoding() == Encoding::View);
+    for (const dstd::StringView column : {"dict", "view"}) {
+        INFO("column: " << doctest::String(column.data()));
+        GroupAgg bytes = agg(Agg::Udaf, column, "bytes");
+        bytes.fn = TextBytes::NAME;
+        const dstd::Vector<GroupAgg> aggs{agg(Agg::Min, "r", "at"), bytes};
+        const DataFrame want = in_first_order(ok(in.group_by(by_k(), aggs)));
+        const LazyFrame plan = in.lazy().group_by(by_k(), aggs);
+        ok(collected(plan, 8192));
+        for (const std::size_t room : {12, 16, 20, 24})
+            for (const bool lazy : {false, true}) {
+                CAPTURE(room);
+                CAPTURE(lazy);
+                const Counts before;
+                const dstd::Result<DataFrame> got = capped(room, [&] {
+                    return lazy ? collected(plan, 8192)
+                                : in.group_by(by_k(), aggs);
+                });
+                const dstd::String why =
+                    got ? dstd::String() : got.error().format();
+                INFO("error: " << doctest::String(why.data()));
+                CHECK(got.has_value());
+                if (memory::config().backend != memory::Backend::System)
+                    CHECK(before.since().runs == 1);
+                if (got) check_same(in_first_order(*got), want);
+            }
+    }
+}
+
+TEST_CASE("an eager group-by with no room at all is a typed error") {
+    const DataFrame in = make_wide_frame(200'000, 60'000);
+    const EagerShape& shape = eager_shapes().front();
+    const SpillDir dir;
+    if (memory::config().backend != memory::Backend::System) {
+        // No room to start the operator. Idle workers give their pages back
+        // first, so none come free during the call.
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        const Counts before;
+        const dstd::Result<DataFrame> none = [&] {
+            const CapGuard guard(heap_base() + 4 * MIB);
+            return in.group_by(shape.keys, shape.aggs);
+        }();
+        CHECK(before.since().runs == 0);
+        dftu_utils_test::expect_condition(none, dstd::Condition::OutOfMemory);
+        CHECK(dir.empty());
+    }
+    const Forced forced;
+    exec::sink_run_probe().refuse_at = SinkRunProbe::EVERY;
+    exec::sink_run_probe().refusals = 1000;
+    const Counts before;
+    const dstd::Result<DataFrame> got =
+        capped(16, [&] { return in.group_by(shape.keys, shape.aggs); });
+    if (memory::config().backend == memory::Backend::System) return;
+    CHECK(before.since().runs == 1);
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().condition() == dstd::Condition::OutOfMemory);
+    const dstd::String why = got.error().format();
+    CHECK(why.find("no memory to fold a morsel") != dstd::String::npos);
+    CHECK(why.find(" bytes") != dstd::String::npos);
+    CHECK(dir.empty());
+}
+
+TEST_CASE("eager group-bys on every pool worker go to disk and finish") {
+    const DataFrame in = make_wide_frame(100'000, 60'000);
+    const EagerShape& shape = eager_shapes().front();
+    const DataFrame want = in_first_order(eager(in, shape));
+    Runtime& runtime = default_runtime();
+    const std::size_t tasks = runtime.threads() + 2;
+    // One task alone, which has no room to finish in memory, then more than the
+    // pool has workers.
+    for (const std::size_t count : {std::size_t{1}, tasks}) {
+        CAPTURE(count);
+        const Counts before;
+        dstd::Vector<dstd::Result<DataFrame>> got;
+        const std::size_t cap = cap_with((47 + count) * MIB);
+        {
+            const CapGuard guard(cap);
+            auto group = [](const DataFrame& frame, const EagerShape& how)
+                -> coro::CoroTask<dstd::Result<DataFrame>> {
+                co_return frame.group_by(how.keys, how.aggs);
+            };
+            dstd::Vector<TypedTaskHandle<dstd::Result<DataFrame>>> running;
+            for (std::size_t t = 0; t < count; ++t)
+                running.push_back(runtime.submit(group(in, shape)));
+            for (auto& task : running) got.push_back(task.get());
+        }
+        const Counts did = before.since();
+        std::uint64_t answered = 0;
+        for (const dstd::Result<DataFrame>& one : got) {
+            if (!one) {
+                CHECK(one.error().condition() == dstd::Condition::OutOfMemory);
+                continue;
+            }
+            ++answered;
+            check_same(in_first_order(*one), want);
+        }
+        CHECK(answered > 0);
+        if (memory::config().backend != memory::Backend::System)
+            CHECK(did.runs > 0);
+    }
+}
+
+// A group-by while idle workers hold the freed pages that fill the cap. With
+// `scarce` only 3 MiB can come back, less than a run takes with ease.
+static void group_beside_idle_pages(bool scarce) {
+    dstd::Optional<Threads> alone;
+    if (scarce) {
+        // A few workers keep few pages of their own. No runtime is up yet.
+        ::setenv("DFTRACER_UTILS_THREADS", "4", 1);
+        alone.emplace(1U);
+    }
+    const DataFrame in = scarce ? make_wide_frame(20'000, 5'000)
+                                : make_wide_frame(100'000, 60'000);
+    const EagerShape& shape = eager_shapes().front();
+    const DataFrame want = in_first_order(eager(in, shape));
+    Runtime& runtime = default_runtime();
+    const std::size_t workers = runtime.threads();
+    if (scarce) CHECK(workers == 4);
+    using Block = std::array<char, 4096>;
+    // The tasks wait for each other, so that each takes a worker. Nothing makes
+    // all the workers run at once, so the wait has an end.
+    auto fill = [](std::atomic<std::size_t>& missing, std::size_t top,
+                   std::size_t most) -> coro::CoroTask<bool> {
+        missing.fetch_sub(1);
+        const auto end = dstd::steady_now() + std::chrono::milliseconds(200);
+        while (missing.load() != 0 && dstd::steady_now() < end)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        dstd::Vector<dstd::UniquePtr<Block>> held;
+        while (held.size() < most &&
+               memory::detail::backed_total() + MIB / 2 < top)
+            held.push_back(dstd::make_unique<Block>());
+        co_return true;
+    };
+    const auto fill_all = [&](std::size_t top, std::size_t most) {
+        std::atomic<std::size_t> missing{workers};
+        dstd::Vector<TypedTaskHandle<bool>> filled;
+        for (std::size_t w = 0; w < workers; ++w)
+            filled.push_back(runtime.submit(fill(missing, top, most)));
+        for (auto& task : filled) CHECK(ok(task.get()));
+    };
+    // The heap base has the heap of every worker.
+    fill_all(std::numeric_limits<std::size_t>::max(), 1);
+    const std::size_t cap = cap_with(24 * MIB);
+    const std::size_t limit = memory::detail::fallible_cap_for(cap);
+    const CapGuard guard(cap);
+    if (!cap_holds()) return;
+    dstd::Vector<char> held;
+    if (scarce) {
+        held.resize(limit - heap_base() - 3 * MIB);
+        CHECK(memory::detail::Manager::get().stats().live + 8 * MIB > limit);
+    }
+    // Each worker fills its own heap with small blocks and frees them. Only it
+    // can give the pages back, so the cap has no room for a while. On a busy
+    // machine some give them back before the last is done, and all fill again.
+    const std::size_t most = 48 * MIB / sizeof(Block) / workers;
+    const auto full = [&] {
+        return memory::detail::backed_total() + (scarce ? 1 : 6) * MIB > limit;
+    };
+    for (int tries = 0; tries < 50 && !full(); ++tries) fill_all(limit, most);
+    CHECK(full());
+
+    const Counts before;
+    const dstd::Result<DataFrame> got = in.group_by(shape.keys, shape.aggs);
+    const dstd::String why = got ? dstd::String() : got.error().format();
+    INFO("error: " << doctest::String(why.data()));
+    REQUIRE(got.has_value());
+    CHECK(before.since().runs == 1);
+    check_same(in_first_order(*got), want);
+}
+
+TEST_CASE("an eager group-by waits for the freed pages of idle workers") {
+    group_beside_idle_pages(false);
+}
+
+TEST_CASE("a wait for few freed pages scenario" * doctest::skip()) {
+    fresh_process::announce();
+    group_beside_idle_pages(true);
+}
+
+// The pages that the workers of other cases keep would be past the room.
+TEST_CASE("an eager group-by waits for few freed pages") {
+    const auto result =
+        fresh_process::run("a wait for few freed pages scenario");
+    CHECK(result.ok());
+}
+
 TEST_CASE("a merge that fails before a spill is an error") {
     const dstd::Vector<std::int64_t> k(4096, 1);
     const auto rows = static_cast<std::int64_t>(k.size());
@@ -936,6 +1690,17 @@ TEST_CASE("a part file that cannot be written is an error") {
           dstd::StringView::npos);
     CHECK(dir.empty());
     check_same(by_key(ok(collected(plan, 1000))), by_key(eager(in, aggs)));
+
+    // An eager call that a hard cap sends to disk gives the same error.
+    if (memory::config().backend == memory::Backend::System) return;
+    const DataFrame wide = make_wide_frame(200'000, 60'000);
+    const EagerShape& shape = eager_shapes().front();
+    const dstd::Result<DataFrame> full = capped(24, [&] {
+        const SmallFiles guard(64);
+        return wide.group_by(shape.keys, shape.aggs);
+    });
+    dftu_utils_test::expect_error(full, common::ErrorCode::Io);
+    CHECK(dir.empty());
 }
 
 TEST_CASE("a part file cut short and a stream left half read end cleanly") {
@@ -1202,6 +1967,36 @@ TEST_CASE("a lazy collect and a lazy stream each run one operator") {
     CHECK(rows == want.num_rows());
     CHECK(before.since().runs == 1);
     CHECK(before.since().rows == 20'000);
+}
+
+TEST_CASE("a lazy group-by a hard cap refuses goes to disk one time") {
+    const DataFrame in = make_wide_frame(200'000, 60'000);
+    const EagerShape& shape = eager_shapes().front();
+    // The first collect starts the pool, and a group-by with no pool needs less
+    // room.
+    const LazyFrame grouped = in.lazy().group_by(shape.keys, shape.aggs);
+    const DataFrame want = in_first_order(ok(collected(grouped, 0)));
+    const std::size_t cap = cap_with(24 * MIB);
+    for (const bool sorted : {false, true}) {
+        CAPTURE(sorted);
+        const LazyFrame plan =
+            sorted ? grouped.sort_by(shape.keys.front()) : grouped;
+        const std::uint64_t eager_runs = ops::group_columns_runs();
+        const Counts before;
+        const dstd::Result<DataFrame> got = [&] {
+            const CapGuard guard(cap);
+            return collected(plan, 0);
+        }();
+        if (memory::config().backend == memory::Backend::System) return;
+        const dstd::String why = got ? dstd::String() : got.error().format();
+        INFO("error: " << doctest::String(why.data()));
+        REQUIRE(got.has_value());
+        CHECK(before.since().runs == 1);
+        // A plan that ends in the group-by streams it. Any other plan has no
+        // second way, so the eager call goes to disk.
+        CHECK(ops::group_columns_runs() - eager_runs == (sorted ? 1 : 0));
+        check_same(in_first_order(*got), want);
+    }
 }
 
 TEST_CASE("the partials of a batch stay within their share of the budget") {
@@ -1515,6 +2310,36 @@ TEST_CASE("many partials merged at once keep the bound and the arrays") {
     CHECK(all->float_bound == bound);
 }
 
+TEST_CASE("a spec that names a missing value column is refused") {
+    auto reg = make_udaf<OneThreadSum>();
+    REQUIRE(reg.has_value());
+    const dstd::Vector<std::int64_t> k{1, 2, 2};
+    const DataFrame f = keys_only(k, 2.0);
+    const Series* key = &f.columns[0];
+    const Series* value = &f.columns[1];
+    const dstd::Vector<dstd::String> names{"k"};
+    auto refused = [&](AggSpec spec) {
+        const auto got =
+            group_agg(dstd::Span<const Series* const>(&key, 1),
+                      dstd::Span<const Series* const>(&value, 1),
+                      dstd::Vector<AggSpec>{std::move(spec)}, names);
+        return !got &&
+               got.error().condition() == dstd::Condition::InvalidArgument;
+    };
+    constexpr std::int32_t MISSING = std::int32_t{1} << 28;
+    AggSpec udaf{AggOp::Udaf, MISSING, "u"};
+    udaf.fn = OneThreadSum::NAME;
+    CHECK(refused(udaf));
+    udaf.value_col = 0;
+    udaf.args = {MISSING};
+    CHECK(refused(udaf));
+    CHECK(refused({AggOp::Sum, MISSING, "s"}));
+    AggSpec by{AggOp::ArgMax, 0, "a"};
+    by.by_col = MISSING;
+    CHECK(refused(by));
+    CHECK_FALSE(refused({AggOp::Count, MISSING, "n"}));
+}
+
 namespace {
 
 // `large` rows for each of the keys 0 to `hot` - 1 and 5 rows for each of the
@@ -1767,6 +2592,8 @@ Merged merge_with(ops::GroupByOp& op, std::size_t room) {
 TEST_CASE("one group of 10 times the budget finishes within 3 budgets") {
     constexpr std::size_t BUDGET = 4 * MIB;
     constexpr std::int64_t ROWS = 10 * BUDGET / sizeof(double);
+    // Its workers' memory is not the query's.
+    default_runtime();
     const SpillDir dir;
     for (const std::size_t threads : {std::size_t{1}, thread_counts().back()}) {
         CAPTURE(threads);

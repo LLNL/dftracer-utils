@@ -970,9 +970,12 @@ class LazyFrame {
           flags_(flags) {}
     LazyFrame with_op(LazyOp op) const;
     // The ops over a resident frame, whole-column: an op with an eager form
-    // runs it, any other runs its own cursor over the frame as one morsel.
+    // runs it, any other runs its own cursor over the frame as one morsel. With
+    // `streams_next`, the caller streams the ops when a group by at their end
+    // is out of memory, so that one writes no file.
     static coro::CoroTask<dstd::Result<DataFrame>> run_ops_in_memory(
-        DataFrame df, dstd::Vector<dstd::SharedPtr<const LazyOp>> ops);
+        DataFrame df, dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
+        bool streams_next);
     // This plan with `error` kept as its first error, unless it holds one.
     LazyFrame failed(dstd::Error error) const;
     // This plan with the first error of `other` kept, unless it holds one.

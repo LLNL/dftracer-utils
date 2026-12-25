@@ -5,6 +5,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/cap_guard.h>
+#include <dataframe/disk_turns.h>
 #include <dataframe/string_view_put.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
@@ -21,6 +22,7 @@
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dataframe/udaf.h>
@@ -242,7 +244,8 @@ bool list_rows_match(const Series& l, std::int64_t rows, Len&& row_len,
 // Runs `op` under caps of the heap base plus `start`, `start + step`, ... up
 // to `last`, and stops `folds` folds after the first. Each run folds to the
 // output of the run with no cap or refuses with OutOfMemory. It never ends
-// the process. Returns the refused and folded counts.
+// the process. Returns the refused and folded counts. An eager group-by that
+// went through disk was refused in memory, so it counts as refused.
 template <class Op>
 dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
                                            std::size_t step, std::size_t last,
@@ -259,6 +262,7 @@ dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
          room += step) {
         CAPTURE(room);
         const std::size_t base = heap_base();
+        const std::uint64_t disk_runs = ops::group_columns_runs();
         dstd::Result<DataFrame> tight = [&] {
             const CapGuard cap(base + room);
             return op();
@@ -274,7 +278,9 @@ dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
         // A sketch merged in another order rounds its last bits apart.
         for (std::size_t c = 0; c < got.size(); ++c)
             CHECK(std::fabs(got[c] - want[c]) <= 1e-9 * std::fabs(want[c]));
-        if (refused == 0 && again-- > 0)
+        if (ops::group_columns_runs() != disk_runs)
+            ++refused;
+        else if (refused == 0 && again-- > 0)
             room -= step;
         else
             ++folded;
@@ -987,7 +993,9 @@ TEST_CASE("a lazy UDAF over dictionary text admits its argument copy") {
         sweep(run, std::size_t{16} << 20, std::size_t{32} << 20,
               std::size_t{3} << 30, 2);
     CHECK(folded > 0);
-    CHECK(refused > 0);
+    // One morsel made FLAT takes 256 MiB. The rows are cut to fit, so the
+    // fourth step, with 112 MiB, has the answer.
+    CHECK(refused <= 3);
 }
 
 TEST_CASE("a named percentile read back fits a small spare room") {
@@ -1972,28 +1980,52 @@ TEST_CASE("an eager group-by of few integer groups admits them, not its rows") {
     // A state a row is 176 bytes for these specs, 176 MiB here; the groups
     // and the rows' ids take under 20 MiB.
     const std::size_t base = heap_base();
+    const std::uint64_t disk_runs = ops::group_columns_runs();
     dstd::Result<DataFrame> tight = [&] {
         const CapGuard cap(base + (std::size_t{96} << 20));
         return group();
     }();
     if (!tight) MESSAGE("refused: " << tight.error().message());
     REQUIRE(tight.has_value());
+    CHECK(ops::group_columns_runs() == disk_runs);
     CHECK(tight->num_rows() == 16);
     CHECK(column_sums(*tight) == want);
 }
 
 namespace {
 
+test_types::DiskTurns disk_turns;
+
+dstd::Result<DataFrame> group_in_room(const DataFrame& frame,
+                                      dstd::Span<const GroupAgg> aggs) {
+    const dstd::String keys[] = {"k"};
+    return disk_turns.run([&](bool disk) {
+        return disk ? frame.group_by(keys, aggs)
+                    : group_by_in_memory(frame, keys, aggs);
+    });
+}
+
+// Whether `run` passes at `room`, and again after the idle workers had the time
+// to give their freed pages back: while they hold them the heap base reads too
+// high, and a room that is too small passes.
+template <class Run>
+bool passes_twice(Run&& run, std::size_t room) {
+    if (!run(room)) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    return run(room);
+}
+
 // The smallest room past the heap base, in steps of `fine`, at which `op`
-// folds: a scan in steps of `coarse` up to `last`, then in steps of `fine`
-// over the step that folded first. Every run folds to `want` or refuses with
-// OutOfMemory.
+// folds in memory: a scan in steps of `coarse` up to `last`, then in steps of
+// `fine` over the step that folded first. Every run folds to `want` or refuses
+// with OutOfMemory.
 template <class Op>
 std::size_t first_room(Op&& op, dstd::Span<const double> want,
                        std::size_t coarse, std::size_t fine, std::size_t last) {
     auto folds = [&](std::size_t room) {
         CAPTURE(room);
         const std::size_t base = heap_base();
+        const std::uint64_t disk_runs = ops::group_columns_runs();
         dstd::Result<DataFrame> tight = [&] {
             const CapGuard cap(base + room);
             return op();
@@ -2006,16 +2038,13 @@ std::size_t first_room(Op&& op, dstd::Span<const double> want,
         REQUIRE(got.size() == want.size());
         for (std::size_t c = 0; c < got.size(); ++c)
             CHECK(std::fabs(got[c] - want[c]) <= 1e-9 * std::fabs(want[c]));
-        return true;
+        return ops::group_columns_runs() == disk_runs;
     };
-    // A base read while threads still hold freed pages is too high and lets a
-    // room pass that is too small, so a room must pass from two bases.
-    auto passes = [&](std::size_t room) { return folds(room) && folds(room); };
     std::size_t hi = coarse;
-    while (hi <= last && !passes(hi)) hi += coarse;
+    while (hi <= last && !passes_twice(folds, hi)) hi += coarse;
     REQUIRE(hi <= last);
     std::size_t room = hi - coarse + fine;
-    while (room < hi && !passes(room)) room += fine;
+    while (room < hi && !passes_twice(folds, room)) room += fine;
     return room;
 }
 
@@ -2063,7 +2092,7 @@ TEST_CASE("a packed group-by runs under the cap that admits its pages") {
     const dstd::Vector<GroupAgg> aggs{
         GroupAgg{Agg::Count, "v", "n"}, GroupAgg{Agg::Sum, "v", "s"},
         GroupAgg{Agg::Min, "v", "lo"}, GroupAgg{Agg::Max, "v", "hi"}};
-    auto group = [&] { return frame.group_by("k", aggs); };
+    auto group = [&] { return group_in_room(frame, aggs); };
     const std::uint64_t before = agg_packed_runs();
     auto free = group();
     REQUIRE(free.has_value());
@@ -2091,10 +2120,10 @@ TEST_CASE("a packed group-by runs under the cap that admits its pages") {
         return agg_packed_runs() != runs;
     };
     std::size_t hi = COARSE;
-    while (hi <= LAST && !packs(hi)) hi += COARSE;
+    while (hi <= LAST && !passes_twice(packs, hi)) hi += COARSE;
     REQUIRE(hi <= LAST);
     std::size_t room = hi - COARSE + FINE;
-    while (room < hi && !packs(room)) room += FINE;
+    while (room < hi && !passes_twice(packs, room)) room += FINE;
     REQUIRE(room > 2 * HELD_SLACK);
     // Below that room the packed driver does not run.
     CHECK_FALSE(packs(room - HELD_SLACK));
@@ -2126,8 +2155,11 @@ TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
     q.param = 0.5;
     auto run = [&](dstd::Vector<AggSpec> specs) {
         return [&keys, &values, specs] {
-            return group_agg(keys, values, specs,
-                             dstd::Vector<dstd::String>{"k"});
+            const dstd::String names[] = {"k"};
+            return disk_turns.run([&](bool disk) {
+                return disk ? group_agg(keys, values, specs, names)
+                            : group_agg_in_memory(keys, values, specs, names);
+            });
         };
     };
     auto first = [&](dstd::Vector<AggSpec> specs) {
@@ -2162,12 +2194,14 @@ TEST_CASE("a by-id group-by of a sum and a quantile counts each room once") {
     REQUIRE(free.has_value());
     const dstd::Vector<double> want = column_sums(*free);
     const std::size_t base = heap_base();
+    const std::uint64_t disk_runs = ops::group_columns_runs();
     dstd::Result<DataFrame> tight = [&] {
         const CapGuard cap(base + predicted);
         return both();
     }();
     if (!tight) MESSAGE("refused: " << tight.error().message());
     REQUIRE(tight.has_value());
+    CHECK(ops::group_columns_runs() == disk_runs);
     CHECK(column_sums(*tight) == want);
 }
 
@@ -2200,7 +2234,7 @@ TEST_CASE("an eager group-by counts a UDAF state's growth once") {
         with.push_back(std::move(udaf));
     }
     auto run = [&](dstd::Vector<GroupAgg> aggs) {
-        return [&frame, aggs] { return frame.group_by("k", aggs); };
+        return [&frame, aggs] { return group_in_room(frame, aggs); };
     };
     constexpr std::size_t STEP = std::size_t{1} << 20;
     auto sums_op = run(sum_aggs);
@@ -2228,12 +2262,14 @@ TEST_CASE("an eager group-by counts a UDAF state's growth once") {
     REQUIRE(free.has_value());
     const dstd::Vector<double> want = column_sums(*free);
     const std::size_t base = heap_base();
+    const std::uint64_t disk_runs = ops::group_columns_runs();
     dstd::Result<DataFrame> tight = [&] {
         const CapGuard cap(base + predicted);
         return wide();
     }();
     if (!tight) MESSAGE("refused: " << tight.error().message());
     REQUIRE(tight.has_value());
+    CHECK(ops::group_columns_runs() == disk_runs);
     CHECK(column_sums(*tight) == want);
 }
 

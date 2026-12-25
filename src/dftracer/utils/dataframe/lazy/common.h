@@ -48,6 +48,7 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
 #include <cmath>
@@ -329,12 +330,12 @@ inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
     return out;
 }
 
-// The bytes slice_morsel copies for `len` rows of `m`. A validity bitmap that
-// does not start on a byte edge is copied for any column. A FLAT column that
-// is not nested slices in place, but its bool bits are copied the same way. A
-// text dictionary or view slice stays shared when the room is not there, and
-// any other column is gathered FLAT, with an index a row.
-inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len) {
+// The bytes slice_morsel copies for `len` rows of `m` from `off`: a validity
+// bitmap, bool bits, and each column that is not FLAT made FLAT with an index
+// a row, but for a text dictionary or view, which stays shared with no room.
+// Only the rows asked for count, as a few can hold most of the text.
+inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len,
+                                    std::int64_t off = 0) {
     if (m.rows <= 0 || len <= 0) return 0;
     const auto rows = static_cast<std::size_t>(m.rows);
     const auto n = static_cast<std::size_t>(len);
@@ -353,10 +354,14 @@ inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len) {
             if (t == TypeId::Bool) need = dstd::bits::add_sat(need, bitmap);
             continue;
         }
+        const Series part = is_nested(t) ? Series{} : c.slice(off, len);
+        if (part.valid() && part.encoding() == Encoding::Flat) continue;
         need = dstd::bits::add_sat(
             need, dstd::bits::add_sat(
-                      dstd::bits::add_sat(spill::part_flat_bytes(c, n, rows),
-                                          spill::child_index_bytes(c)),
+                      dstd::bits::add_sat(
+                          part.valid() ? spill::flat_bytes(part)
+                                       : spill::part_flat_bytes(c, n, rows),
+                          spill::child_index_bytes(c)),
                       dstd::bits::mul_sat(n, sizeof(std::int64_t))));
     }
     return need;
@@ -471,7 +476,7 @@ inline dstd::Result<Morsel> try_slice_morsel(const Morsel& m, std::int64_t off,
                                              std::int64_t len) {
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
-        const std::size_t need = slice_copy_bytes(m, len);
+        const std::size_t need = slice_copy_bytes(m, len, off);
         if (need != 0) {
             room = memory::detail::current_pool().try_reserve(need);
             if (!room)
@@ -497,6 +502,23 @@ inline std::uint64_t within_hard_cap(std::uint64_t budget) {
     const std::uint64_t cap = memory::explicit_hard_cap();
     if (cap == 0) return budget;
     return has_cap(budget) ? std::min(budget, cap) : cap;
+}
+
+// The budget of a group by that runs again and spills, after a run in memory
+// was out of memory: a share of the room left under the hard cap, which the
+// automatic budget ignores, and no more than half of what a reservation can
+// take, as a state asks for twice its bytes when it is written. Live bytes
+// count, not the pages the failed run left cached.
+inline std::uint64_t spill_retry_budget(std::uint64_t memory_budget) {
+    const std::size_t cap = memory::explicit_hard_cap();
+    if (cap == 0) return memory_budget;
+    const std::size_t used = memory::detail::Manager::get().stats().live;
+    const auto left = [used](std::size_t most) {
+        return used < most ? most - used : 0;
+    };
+    return std::max<std::uint64_t>(
+        1, std::min(left(cap) / 4,
+                    left(memory::detail::fallible_cap_for(cap)) / 2));
 }
 
 // The bytes one output morsel may take of `budget`.
@@ -540,24 +562,26 @@ class MorselFeed {
     // The next `n` rows, at most the rows left. Under the hard cap the
     // slice's copies are asked first.
     dstd::Result<Morsel> try_take(std::int64_t n) {
-        n = std::min(n, remaining());
-        auto out = try_slice_morsel(*cur_, pos_, n);
-        if (!out) return out.error();
-        carry(*out, n);
+        auto out = try_peek(n);
+        if (out) skip(out->rows);
         return out;
     }
 
-   private:
-    // The dyn names and order claim go with the slice, and the rows are
-    // taken.
-    void carry(Morsel& out, std::int64_t n) {
-        if (cur_->dyn) out.dyn = dstd::make_unique<MorselDyn>(*cur_->dyn);
-        out.ordering = cur_->ordering;
-        out.ordered_column = cur_->ordered_column;
-        out.ordered_descending = cur_->ordered_descending;
-        pos_ += n;
+    // The rows of try_take(), which stay to be taken.
+    dstd::Result<Morsel> try_peek(std::int64_t n) const {
+        n = std::min(n, remaining());
+        auto out = try_slice_morsel(*cur_, pos_, n);
+        if (!out) return out.error();
+        // The dyn names and order claim go with the slice.
+        if (cur_->dyn) out->dyn = dstd::make_unique<MorselDyn>(*cur_->dyn);
+        out->ordering = cur_->ordering;
+        out->ordered_column = cur_->ordered_column;
+        out->ordered_descending = cur_->ordered_descending;
+        return out;
     }
+    void skip(std::int64_t n) { pos_ += n; }
 
+   private:
     dstd::Optional<Morsel> cur_;
     std::int64_t pos_ = 0;
 };
@@ -1258,6 +1282,9 @@ class InMemoryCursor : public Cursor {
         if (!filled) co_return filled.error();
         co_return out;
     }
+
+    // The next pull starts at `row`.
+    void seek(std::int64_t row) { off_ = row; }
 
     bool try_next(std::int64_t max_rows, MorselResult& out) override {
         dstd::Optional<Morsel> m;

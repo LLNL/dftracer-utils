@@ -526,7 +526,9 @@ void agg_seed_finalize(AggState& state);
 
 /// Fused group-by: accumulate the whole batch in one pass over all specs (the
 /// sync driver chunks via the parallel_for seam and merges), then finalize.
-/// Errors are those of @ref agg_accumulate.
+/// Errors are those of @ref agg_accumulate. When an explicit hard cap has no
+/// room for the groups, they go through part files on disk, and then come in no
+/// set order.
 dstd::Result<DataFrame> group_agg(dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
                                   dstd::Vector<AggSpec> specs,
@@ -539,7 +541,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_kept(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const Series& keep);
-/// Single-key convenience: forwards to the N-key form.
+/// Single-key convenience for the N-key form in memory: under a hard cap with
+/// no room for the groups it gives the OutOfMemory error and writes no file.
 dstd::Result<DataFrame> group_agg(const Series& key,
                                   dstd::Span<const Series* const> values,
                                   dstd::Vector<AggSpec> specs,
