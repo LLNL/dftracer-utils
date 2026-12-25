@@ -18,14 +18,20 @@
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/hash/partition.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <instrumentation.h>
@@ -36,6 +42,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <utility>
@@ -233,34 +240,16 @@ dstd::String error_of(const DataFrame& l, const DataFrame& r, JoinHow how,
     return result.error().c_str();
 }
 
-// Cell `r` of the flat column `c` as text, a list or struct value by value.
-dstd::String cell_text(const Series& c, std::int64_t r) {
-    if (c.is_null(r)) return "null";
-    dstd::String out;
-    if (c.type() == TypeId::List) {
-        const Series values = c.child(0).materialize();
-        for (std::int32_t j = c.offsets()[r]; j < c.offsets()[r + 1]; ++j)
-            out += dstd::fmt<"[{}]">(cell_text(values, j));
-        return out;
-    }
-    if (c.type() == TypeId::Struct) {
-        for (std::int64_t f = 0; f < c.num_children(); ++f)
-            out += dstd::fmt<"{};">(cell_text(c.child(f).materialize(), r));
-        return out;
-    }
-    return repr(c, r);
-}
-
 // Every row of `parts` as text, in the order they came.
 dstd::Vector<dstd::String> texts_of(dstd::Span<const DataFrame> parts) {
     dstd::Vector<dstd::String> out;
     for (const DataFrame& f : parts) {
-        dstd::Vector<Series> flat;
-        for (const Series& c : f.columns) flat.push_back(c.materialize());
+        dstd::Vector<dstd::Vector<dstd::String>> columns;
+        for (const Series& c : f.columns) columns.push_back(cell_texts(c));
         for (std::int64_t r = 0; r < f.num_rows(); ++r) {
             dstd::String row;
-            for (const Series& c : flat)
-                row += dstd::fmt<"{}|">(cell_text(c, r));
+            for (const auto& c : columns)
+                dstd::fmt_append<"{}|">(row, c[static_cast<std::size_t>(r)]);
             out.push_back(std::move(row));
         }
     }
@@ -327,16 +316,24 @@ Series row_numbers(std::int64_t rows, std::int64_t from) {
     return Series::flat_i64(v.data(), rows);
 }
 
-// Gives each frame as one morsel, and declares only the first column.
+// Gives each frame as one morsel, and declares only the first column, and the
+// last one when `declares_last`.
 class UndeclaredParts : public Source {
    public:
-    explicit UndeclaredParts(dstd::Vector<DataFrame> parts)
+    explicit UndeclaredParts(dstd::Vector<DataFrame> parts,
+                             bool declares_last = false)
         : parts_(dstd::make_shared<const dstd::Vector<DataFrame>>(
-              std::move(parts))) {}
+              std::move(parts))),
+          declares_last_(declares_last) {}
     Schema schema() const override {
+        const DataFrame& f = parts_->front();
         Schema s;
-        s.fields.push_back(Field{dstd::String(parts_->front().names[0].view()),
-                                 scalar(TypeId::Int64), true});
+        const auto declare = [&](std::size_t c) {
+            s.fields.push_back(Field{dstd::String(f.names[c].view()),
+                                     f.columns[c].data_type(), true});
+        };
+        declare(0);
+        if (declares_last_) declare(f.columns.size() - 1);
         return s;
     }
     bool undeclared_columns() const override { return true; }
@@ -349,6 +346,7 @@ class UndeclaredParts : public Source {
 
    private:
     dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
+    bool declares_last_;
 };
 
 // Gives each frame as one morsel, its row id from `ids`, or none for -1.
@@ -418,6 +416,134 @@ DataFrame collected(const LazyFrame& plan, std::int64_t rows = 1000) {
     return dftu_utils_test::ok(
         default_runtime().submit(plan.collect(rows)).get());
 }
+
+// Integer keys that every split of a GraceJoin into at most `parts` parts
+// leaves together, so that their partition is joined block by block.
+dstd::Vector<std::int64_t> keys_no_split_cuts(std::size_t count,
+                                              std::size_t parts) {
+    constexpr std::int64_t BATCH = 4096;
+    constexpr std::size_t FIRST_PARTS = 32;
+    dstd::Vector<std::int64_t> out;
+    dstd::String key;
+    for (std::int64_t from = 0; out.size() < count; from += BATCH) {
+        const Series batch = row_numbers(BATCH, from);
+        for (std::int64_t i = 0; i < BATCH && out.size() < count; ++i) {
+            key.clear();
+            query::append_cell_key(key, batch, i);
+            const std::uint64_t hash = dstd::hash::xxh3_64(key);
+            if (dstd::hash::partition_of(hash, FIRST_PARTS, 0) == 0 &&
+                dstd::hash::partition_of(hash, parts, 1) == 0)
+                out.push_back(from + i);
+        }
+    }
+    return out;
+}
+
+// A nest of left(k) and `right` on k under `budget`, ready to give its rows.
+dstd::UniquePtr<GraceJoin> spilled_nest(const DataFrame& left,
+                                        const DataFrame& right,
+                                        std::uint64_t budget,
+                                        std::int64_t morsel) {
+    auto join = dftu_utils_test::ok(GraceJoin::make(
+        dstd::to_strings(left.names), dstd::to_strings(right.names), {"k"},
+        {"k"}, JoinHow::Nest, "m", budget));
+    for (std::int64_t at = 0; at < right.num_rows(); at += morsel)
+        dftu_utils_test::ok(join->add_right(
+            right.slice(at, std::min(morsel, right.num_rows() - at))));
+    for (std::int64_t at = 0; at < left.num_rows(); at += morsel)
+        dftu_utils_test::ok(join->add_left(
+            left.slice(at, std::min(morsel, left.num_rows() - at))));
+    dstd::Vector<Series> templates;
+    for (const Series& c : left.columns) templates.push_back(c.share());
+    join->start(std::move(templates));
+    return join;
+}
+
+// `bytes` of rows of 16 fixed-width columns. The first `large` of `keys` share
+// the rows, and each of the others has one row.
+DataFrame fixed_rows(dstd::Span<const std::int64_t> keys, std::size_t large,
+                     std::size_t bytes) {
+    constexpr std::size_t COLUMNS = 16;
+    const std::size_t rows = bytes / (COLUMNS * sizeof(std::int64_t));
+    dstd::Vector<std::int64_t> k;
+    for (std::size_t i = 0; i < rows; ++i) k.push_back(keys[i % large]);
+    for (std::size_t i = large; i < keys.size(); ++i) k[i * 500] = keys[i];
+    DataFrame f = test_types::frame(
+        {"k"}, Series::flat_i64(k.data(), static_cast<std::int64_t>(rows)));
+    for (std::size_t c = 1; c < COLUMNS; ++c) {
+        f.names.emplace_back(dstd::StringView(dstd::fmt<"v{}">(c)));
+        f.columns.push_back(row_numbers(static_cast<std::int64_t>(rows),
+                                        static_cast<std::int64_t>(c)));
+    }
+    return f;
+}
+
+struct NestCount {
+    std::int64_t rows = 0;
+    std::int64_t listed = 0;
+};
+
+// Counts the rows and the list values of `join`, and drops each output.
+dstd::Result<NestCount> drained(GraceJoin& join) {
+    const auto run =
+        [](GraceJoin& j) -> coro::CoroTask<dstd::Result<NestCount>> {
+        NestCount seen;
+        for (;;) {
+            auto task = j.next(1 << 16);
+            auto out = co_await std::move(task);
+            if (!out) co_return out.error();
+            if (!*out) co_return seen;
+            const DataFrame& f = **out;
+            seen.rows += f.num_rows();
+            const Series& lists = f.columns.back();
+            seen.listed += lists.offsets()[f.num_rows()] - lists.offsets()[0];
+        }
+    };
+    return default_runtime().submit(run(join)).get();
+}
+
+std::size_t live_bytes() {
+    return memory::detail::Manager::get().root().live();
+}
+
+// The most live bytes beyond those at the start that `work` holds.
+template <class Work>
+std::size_t peak_of(Work work) {
+    const std::size_t before = live_bytes();
+    std::atomic<bool> stop{false};
+    std::size_t high = before;
+    dstd::Thread sampler([&] {
+        while (!stop.load(std::memory_order_acquire))
+            high = std::max(high, live_bytes());
+    });
+    work();
+    stop.store(true, std::memory_order_release);
+    sampler.join();
+    return high - before;
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+// A hard cap whose part that a reservation can take leaves `room` beside the
+// bytes held now. No cap after.
+struct AskedRoom {
+    explicit AskedRoom(std::size_t room) {
+        memory::detail::trim(memory::detail::Mode::All);
+        const std::size_t want = memory::detail::backed_total() + room;
+        std::size_t cap = want;
+        while (memory::detail::fallible_cap_for(cap) < want)
+            cap += want - memory::detail::fallible_cap_for(cap);
+        memory::Config c;
+        c.hard_cap = cap;
+        c.budget = cap;
+        memory::configure(c);
+    }
+    ~AskedRoom() { memory::configure(memory::Config{}); }
+    AskedRoom(const AskedRoom&) = delete;
+    AskedRoom& operator=(const AskedRoom&) = delete;
+};
+#endif
+
+constexpr std::size_t MIB = std::size_t{1} << 20;
 
 const JoinHow HOWS[] = {JoinHow::Inner, JoinHow::Left, JoinHow::Right,
                         JoinHow::Outer, JoinHow::Semi, JoinHow::Anti};
@@ -549,6 +675,330 @@ TEST_SUITE("join spill") {
             nest_rows_of(join(lf, rf, JoinHow::Nest,
                               dftracer::utils::memory::NO_SPILL_BUDGET, "m")));
     }
+
+    TEST_CASE("a nest over very many keys that no split cuts") {
+        constexpr std::int64_t KEYS = 120'000;
+        constexpr std::uint64_t BUDGET = MIB;
+        // 16 bytes a row make 1.8 MiB, which splits into 4 parts.
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 4);
+        const DataFrame right =
+            test_types::frame({"k", "r"}, Series::flat_i64(keys.data(), KEYS),
+                              row_numbers(KEYS, 0));
+        // Every tenth key, and as many with no match.
+        dstd::Vector<std::int64_t> some;
+        for (std::size_t i = 0; i < keys.size(); i += 10) {
+            some.push_back(keys[i]);
+            some.push_back(-1 - keys[i]);
+        }
+        const auto lefts = static_cast<std::int64_t>(some.size());
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(some.data(), lefts));
+        auto join = spilled_nest(left, right, BUDGET, 16384);
+        const std::uint64_t blocks = grace_join_blocks();
+#if DFTRACER_UTILS_TEST_PROBES
+        const std::uint64_t read = g_grace_rows_read.load();
+#endif
+        NestCount seen;
+        const std::size_t peak =
+            peak_of([&] { seen = dftu_utils_test::ok(drained(*join)); });
+        CHECK(seen.rows == lefts);
+        CHECK(seen.listed == KEYS / 10);
+        CHECK(grace_join_blocks() - blocks > 8);
+        CAPTURE(peak);
+        CHECK(peak < 3 * BUDGET);
+#if DFTRACER_UTILS_TEST_PROBES
+        // A split of both sides, then the right rows are sized, written to
+        // their groups and read once more.
+        CHECK(g_grace_rows_read.load() - read <=
+              static_cast<std::uint64_t>(4 * KEYS + lefts));
+#endif
+    }
+
+    TEST_CASE("a nest sizes the rows of each key and not the average row") {
+        // One key of many small rows hides the size of 20 keys whose rows are
+        // over a thousand times larger.
+        constexpr std::uint64_t BUDGET = MIB;
+        constexpr std::int64_t WIDE_KEYS = 20;
+        constexpr std::int64_t WIDE_ROWS = 10;
+        constexpr std::int64_t SMALL_ROWS = 60'000;
+        const dstd::Vector<std::int64_t> keys =
+            keys_no_split_cuts(static_cast<std::size_t>(WIDE_KEYS) + 1, 32);
+        dstd::Vector<std::int64_t> rk;
+        dstd::Vector<dstd::String> text;
+        constexpr std::int64_t ROWS = SMALL_ROWS + WIDE_KEYS * WIDE_ROWS;
+        for (std::int64_t i = 0; i < ROWS; ++i) {
+            const bool is_wide =
+                i % 300 == 0 && i / 300 < WIDE_KEYS * WIDE_ROWS;
+            rk.push_back(
+                is_wide
+                    ? keys[static_cast<std::size_t>(1 + i / 300 % WIDE_KEYS)]
+                    : keys[0]);
+            text.push_back(dstd::String(is_wide ? 50'000 : 8, 'x'));
+        }
+        const DataFrame right =
+            test_types::frame({"k", "t"}, Series::flat_i64(rk.data(), ROWS),
+                              Series::strings(text));
+        const DataFrame left = test_types::frame(
+            {"k"}, Series::flat_i64(keys.data(), WIDE_KEYS + 1));
+        text.clear();
+        auto join = spilled_nest(left, right, BUDGET, 4096);
+        const std::uint64_t blocks = grace_join_blocks();
+        NestCount seen;
+        const std::size_t peak =
+            peak_of([&] { seen = dftu_utils_test::ok(drained(*join)); });
+        CHECK(seen.rows == WIDE_KEYS + 1);
+        CHECK(seen.listed == ROWS);
+        CHECK(grace_join_blocks() - blocks == WIDE_KEYS + 1);
+        CAPTURE(peak);
+        CHECK(peak < 5 * BUDGET);
+    }
+
+    TEST_CASE("a nest holds a list that passes its budget once and alone") {
+        // Two keys of 16 MiB in fixed-width columns, and 200 small ones.
+        constexpr std::uint64_t BUDGET = MIB;
+        constexpr std::int64_t KEYS = 202;
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 32);
+        const DataFrame right = fixed_rows(keys, 2, 32 * MIB);
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
+        auto join = spilled_nest(left, right, BUDGET, 16'000);
+        NestCount seen;
+        const std::size_t peak =
+            peak_of([&] { seen = dftu_utils_test::ok(drained(*join)); });
+        CHECK(seen.rows == KEYS);
+        CHECK(seen.listed == right.num_rows());
+        CAPTURE(peak);
+        CHECK(peak < 16 * MIB + 6 * BUDGET);
+    }
+
+    TEST_CASE("a nest splits the keys of a bucket that is over a block") {
+        // A block holds one row of 18 counted bytes, and a bucket by key hash
+        // holds some, so its keys are split again until each is alone.
+        constexpr std::int64_t KEYS = 2000;
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 32);
+        const DataFrame right =
+            test_types::frame({"k", "r"}, Series::flat_i64(keys.data(), KEYS),
+                              row_numbers(KEYS, 0));
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
+        auto join = spilled_nest(left, right, 256, 1000);
+        const std::uint64_t blocks = grace_join_blocks();
+        const auto run = [](GraceJoin& j)
+            -> coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> {
+            dstd::Vector<DataFrame> parts;
+            for (;;) {
+                auto task = j.next(1000);
+                auto out = co_await std::move(task);
+                if (!out) co_return out.error();
+                if (!*out) co_return parts;
+                parts.push_back(std::move(**out));
+            }
+        };
+        dstd::Vector<DataFrame> parts =
+            dftu_utils_test::ok(default_runtime().submit(run(*join)).get());
+        dstd::Vector<dstd::String> got = texts_of(parts);
+        std::sort(got.begin(), got.end());
+        HashJoin once = make_join(right, JoinHow::Nest);
+        dstd::Vector<DataFrame> whole;
+        whole.push_back(dftu_utils_test::ok(once.probe(left)));
+        dstd::Vector<dstd::String> want = texts_of(whole);
+        std::sort(want.begin(), want.end());
+        CHECK(got == want);
+        CHECK(grace_join_blocks() - blocks == KEYS);
+    }
+
+    TEST_CASE("a spilled nest equals the nest in memory at any skew") {
+        Rng rng{11};
+        for (const int skew : {0, 40, 95})
+            for (const int keys : {5, 300}) {
+                CAPTURE(skew);
+                CAPTURE(keys);
+                const Table l = random_table(rng, 300, keys, skew, 1);
+                const Table r = random_table(rng, 1500, keys, skew, 1);
+                const Table none;
+                for (const Table* left : {&l, &none})
+                    for (const Table* right : {&r, &none}) {
+                        const DataFrame lf = frame_of(*left, "lk", "lv");
+                        const DataFrame rf = frame_of(*right, "rk", "rv");
+                        const auto want =
+                            nest_rows_of(join(lf, rf, JoinHow::Nest,
+                                              memory::NO_SPILL_BUDGET, "m"));
+                        for (const std::uint64_t budget :
+                             {std::uint64_t{256}, std::uint64_t{1024},
+                              std::uint64_t{4096}, std::uint64_t{16384}})
+                            CHECK(nest_rows_of(join(lf, rf, JoinHow::Nest,
+                                                    budget, "m")) == want);
+                    }
+            }
+    }
+
+    TEST_CASE("a spilled join matches keys that have no value key") {
+        constexpr std::int64_t KEYS = 60;
+        constexpr std::int64_t ROWS = 1800;
+        const auto check = [&](dstd::StringView what, auto keys_of) {
+            CAPTURE(what);
+            dstd::Vector<std::int64_t> lk, rk;
+            for (std::int64_t i = 0; i < KEYS; ++i) lk.push_back(i);
+            for (std::int64_t i = 0; i < ROWS; ++i) rk.push_back(i % KEYS);
+            const DataFrame left = test_types::frame({"k"}, keys_of(lk));
+            const DataFrame right = test_types::frame({"k", "r"}, keys_of(rk),
+                                                      row_numbers(ROWS, 0));
+            for (const std::uint64_t budget :
+                 {std::uint64_t{256}, std::uint64_t{4096},
+                  std::uint64_t{MIB}}) {
+                CAPTURE(budget);
+                auto join = spilled_nest(left, right, budget, 100);
+                const NestCount seen = dftu_utils_test::ok(drained(*join));
+                CHECK(seen.rows == KEYS);
+                CHECK(seen.listed == ROWS);
+                const auto plain = [&](JoinHow how, const DataFrame& of) {
+                    return collected(left.lazy().memory_budget(budget).join(
+                        of.lazy(), {"k"}, how));
+                };
+                CHECK(plain(JoinHow::Inner, right).num_rows() == ROWS);
+                // A lookup wants one value for each key.
+                const DataFrame looked =
+                    plain(JoinHow::Lookup,
+                          test_types::frame({"k", "r"}, keys_of(rk),
+                                            Series::flat_i64(rk.data(), ROWS)));
+                CHECK(looked.num_rows() == KEYS);
+                CHECK(looked.columns[1].null_count() == 0);
+            }
+        };
+        const auto text = [](dstd::Span<const std::int64_t> keys) {
+            dstd::Vector<dstd::String> out;
+            for (const std::int64_t i : keys)
+                out.push_back(i % 3 == 0   ? dstd::fmt<"[{}]">(i)
+                              : i % 3 == 1 ? dstd::fmt<"{{\"a\":{}}}">(i)
+                                           : dstd::to_string(i));
+            return Series::strings(out);
+        };
+        check("json", [&](const auto& keys) { return text(keys).as_json(); });
+        check("binary", [&](const auto& keys) {
+            return text(keys).cast(TypeId::Binary);
+        });
+        check("wide binary", [&](const auto& keys) {
+            return text(keys).cast(TypeId::Binary).cast(TypeId::LargeBinary);
+        });
+        check("wide text", [&](const auto& keys) {
+            return text(keys).cast(TypeId::LargeString);
+        });
+        check("time", [](const auto& keys) {
+            Series s = Series::flat_i64(keys.data(),
+                                        static_cast<std::int64_t>(keys.size()));
+            s.handle()->type = TypeId::Timestamp;
+            return s;
+        });
+    }
+
+    TEST_CASE("a nest refuses equal nulls with and without a budget") {
+        const DataFrame f = test_types::frame({"k", "v"}, row_numbers(3000, 0),
+                                              row_numbers(3000, 0));
+        for (const std::uint64_t budget :
+             {std::uint64_t{4096}, memory::NO_SPILL_BUDGET}) {
+            const auto out =
+                default_runtime()
+                    .submit(f.lazy()
+                                .memory_budget(budget)
+                                .join(f.lazy(), dstd::Vector<dstd::String>{"k"},
+                                      dstd::Vector<dstd::String>{"k"},
+                                      JoinHow::Nest, "m", true)
+                                .collect(200))
+                    .get();
+            dftu_utils_test::expect_error(out,
+                                          common::ErrorCode::InvalidArgument);
+        }
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a split shares a morsel that goes to one part whole") {
+        // A copy of the 32 MiB would not fit in the room.
+        const dstd::Vector<std::int64_t> one{7};
+        const DataFrame right = fixed_rows(one, 1, 32 * MIB);
+        auto join = dftu_utils_test::ok(
+            GraceJoin::make({"k"}, dstd::to_strings(right.names), {"k"}, {"k"},
+                            JoinHow::Inner, "m", 1024 * MIB));
+        const AskedRoom cap(16 * MIB);
+        dftu_utils_test::ok(join->add_right(right));
+    }
+
+    TEST_CASE("a nest of mostly null text under a hard cap never aborts") {
+        constexpr std::int64_t ROWS = 2'000'000;
+        const dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(ROWS),
+                                              7);
+        const dstd::Vector<dstd::StringView> none(
+            static_cast<std::size_t>(ROWS));
+        const dstd::Vector<std::uint8_t> bits(ROWS / 8, 0x01);
+        const Series plain = Series::strings(none, bits.data());
+        REQUIRE(plain.null_count() == ROWS / 8 * 7);
+        for (const Series& text : {plain.share(), plain.as_json(),
+                                   plain.cast(TypeId::LargeString)}) {
+            const DataFrame right = test_types::frame(
+                {"k", "t"}, Series::flat_i64(keys.data(), ROWS), text.share());
+            const DataFrame left =
+                test_types::frame({"k"}, Series::flat_i64(keys.data(), 1));
+            int fitted = 0;
+            for (std::size_t mib = 16; mib < 160; mib += 12) {
+                CAPTURE(mib);
+                auto join = spilled_nest(left, right, MIB, 50'000);
+                const AskedRoom cap(mib * MIB);
+                const auto seen = drained(*join);
+                if (seen.has_value()) {
+                    ++fitted;
+                    CHECK(seen->listed == ROWS);
+                } else {
+                    dftu_utils_test::expect_condition(
+                        seen, dstd::Condition::OutOfMemory);
+                }
+            }
+            CHECK(fitted > 0);
+        }
+    }
+
+    TEST_CASE("a nest block by block under a tight hard cap never aborts") {
+        // The copies of a 16 MiB key are larger than what the engine keeps
+        // free for allocations that ask for no room, joined out of small
+        // morsels or taken out of a large one. The groups of one such key are
+        // read out of the right side, those of three are written first.
+        constexpr std::int64_t KEYS = 203;
+        constexpr std::size_t STEP = 2 * MIB;
+        constexpr int RUNS = 30;
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 32);
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
+        DataFrame right;
+        const auto check = [&](std::int64_t morsel) {
+            int fitted = 0;
+            int refused = 0;
+            for (int run = 0; run < RUNS; ++run) {
+                CAPTURE(morsel);
+                CAPTURE(run);
+                auto join = spilled_nest(left, right, MIB, morsel);
+                const AskedRoom cap(static_cast<std::size_t>(run) * STEP);
+                const auto seen = drained(*join);
+                if (seen.has_value()) {
+                    ++fitted;
+                    CHECK(seen->rows == KEYS);
+                    CHECK(seen->listed == right.num_rows());
+                } else {
+                    ++refused;
+                    dftu_utils_test::expect_condition(
+                        seen, dstd::Condition::OutOfMemory);
+                    // With 40 MiB of room nothing is refused.
+                    CHECK(run * STEP < 40 * MIB);
+                }
+            }
+            CHECK(fitted > 0);
+            CHECK(refused > 0);
+        };
+        for (const std::size_t large : {1, 3}) {
+            CAPTURE(large);
+            right = fixed_rows(keys, large, large * 16 * MIB);
+            check(16'000);
+            check(large == 1 ? right.num_rows() : 32'768);
+        }
+    }
+#endif
 
     TEST_CASE("an empty side and no matching key") {
         Rng rng{2};
@@ -894,6 +1344,74 @@ TEST_SUITE("join spill") {
         CHECK(texts_of({&held, 1}) == texts_of({&want, 1}));
     }
 
+    TEST_CASE("a join types a declared column by its name, not its place") {
+        const auto text = [](TypeId type) {
+            const Series s = text_column(40, 9, 't');
+            return type == TypeId::String ? s.share() : s.cast(type);
+        };
+        dstd::Vector<DataFrame> parts;
+        parts.push_back(
+            test_types::frame({"k", "found", "said"}, row_numbers(40, 0),
+                              text(TypeId::String), text(TypeId::LargeString)));
+        const LazyFrame right = LazyFrame::scan(
+            dstd::make_shared<UndeclaredParts>(std::move(parts), true));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(40, 0));
+        const DataFrame nested = collected(
+            left.lazy().join(right, {"k"}, {"k"}, JoinHow::Nest, "n"));
+        const Series list = nested.columns[1].materialize();
+        const Series rows = list.child(0);
+        REQUIRE(rows.num_children() == 3);
+        for (std::int64_t c = 0; c < 3; ++c) {
+            const dstd::String name{rows.field_name(c)};
+            CAPTURE(name);
+            CHECK(rows.child(c).type() == (name == "k" ? TypeId::Int64
+                                           : name == "said"
+                                               ? TypeId::LargeString
+                                               : TypeId::String));
+        }
+        const DataFrame flat =
+            collected(left.lazy().join(right, {"k"}, {"k"}, JoinHow::Inner));
+        std::size_t text_columns = 0;
+        for (std::size_t c = 0; c < flat.columns.size(); ++c) {
+            const dstd::StringView name = flat.names[c].view();
+            if (name == "k") continue;
+            ++text_columns;
+            CHECK(flat.columns[c].type() ==
+                  (name == "said" ? TypeId::LargeString : TypeId::String));
+        }
+        CHECK(text_columns == 2);
+    }
+
+    TEST_CASE("a side whose columns come from the data joins") {
+        const std::int64_t rows = 400;
+        const DataFrame wide =
+            test_types::frame({"k", "c", "v"}, row_numbers(rows, 0),
+                              text_column(rows, 3, 'c'), row_numbers(rows, 7));
+        const DataFrame other = test_types::frame(
+            {"k", "o"}, row_numbers(50, 9), text_column(50, 30, 'o'));
+        const LazyFrame plan = wide.lazy().pivot("k", "c", "v");
+        REQUIRE(plan.output_schema().fields.empty());
+        const DataFrame found = collected(plan);
+        const dstd::Vector<dstd::String> on{"k"};
+        for (const std::uint64_t budget :
+             {dftracer::utils::memory::NO_SPILL_BUDGET,
+              std::uint64_t{64} << 10}) {
+            CAPTURE(budget);
+            const auto check = [&](const LazyFrame& l, const LazyFrame& r,
+                                   const DataFrame& le, const DataFrame& re) {
+                const DataFrame got = collected(
+                    l.memory_budget(budget).join(r, on, JoinHow::Inner));
+                const DataFrame want =
+                    dftu_utils_test::ok(le.join(re, on, JoinHow::Inner));
+                CHECK(got.names == want.names);
+                CHECK(got.num_rows() == 50);
+                CHECK(texts_of({&got, 1}) == texts_of({&want, 1}));
+            };
+            check(plan, other.lazy(), found, other);
+            check(other.lazy(), plan, other, found);
+        }
+    }
+
     TEST_CASE("a slice of a spooled cross join takes the rows it takes whole") {
         const DataFrame left = test_types::frame({"a"}, row_numbers(30, 0));
         const DataFrame right = test_types::frame(
@@ -1227,6 +1745,34 @@ TEST_SUITE("join spill") {
             CHECK(out->num_rows() == 1);
         }
         CHECK(at.left == 3);
+    }
+
+    TEST_CASE("a key that takes the width of the left key asks for offsets") {
+        // The one right key is twice the room, and only its offsets are new.
+        constexpr std::size_t VALUE = 16 << 20;
+        const dstd::Vector<dstd::String> a{"a"};
+        const dstd::Vector<dstd::String> big{dstd::String(VALUE, 'b')};
+        const Series narrow = Series::strings(big).materialize();
+        const dstd::Pair<TypeId, TypeId> widths[] = {
+            {TypeId::LargeString, TypeId::String},
+            {TypeId::String, TypeId::LargeString}};
+        for (const auto& [left_type, right_type] : widths) {
+            CAPTURE(dstd::StringView(type_name(left_type)));
+            const DataFrame left =
+                test_types::frame({"k"}, Series::strings(a).cast(left_type));
+            const DataFrame right =
+                test_types::frame({"k"}, narrow.cast(right_type));
+            const LazyFrame plan =
+                left.lazy()
+                    .memory_budget(memory::NO_SPILL_BUDGET)
+                    .join(right.lazy(), dstd::Vector<dstd::String>{"k"},
+                          JoinHow::Right);
+            const cap_wait::CapRoom cap(VALUE / 2);
+            const auto out = test_types::morsels(plan);
+            REQUIRE(out.size() == 1);
+            CHECK(out[0].columns[0].type() == left_type);
+            CHECK(out[0].columns[0].string_at(0).size() == VALUE);
+        }
     }
 
     TEST_CASE("right rows that all have no match are shared") {

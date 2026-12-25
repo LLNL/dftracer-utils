@@ -8,10 +8,12 @@ baseline, attach resolved names to an aggregate, or intersect two result sets.
 The join is a hash join keyed by name: ``on`` names the key column(s) both
 frames carry, or ``left_on`` / ``right_on`` name each side's keys when they
 differ. Keys compare exactly, each pair must share a type, and a null key never
-matches (SQL semantics).
+matches (SQL semantics). ``string`` and ``large_string`` count as one type here,
+and so do ``binary`` and ``large_binary``.
 
 The output is the left frame's columns, then the right frame's, except a right
-key that shares its left key's name (emitted once). Any other right column whose
+key that shares its left key's name (emitted once, in the type of the left key).
+Any other right column whose
 name collides with a left column gets a suffix (``_right`` by default). Matched
 rows keep the left frame's order; ``right`` / ``outer`` append the unmatched
 right rows at the end. ``semi`` / ``anti`` return the left frame's columns only,

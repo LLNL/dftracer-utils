@@ -56,8 +56,11 @@ void rebase_text(dftu_series& h) {
 bool normalize_text(dftu_series& h) {
     bool changed = false;
     for (auto& n : h.nested) {
-        auto* kid = new dftu_series(*n.series);
-        if (normalize_text(*kid)) {
+        const bool flat = n.series->encoding == dataframe::Encoding::Flat;
+        auto* kid = flat ? new dftu_series(*n.series)
+                         : dftu_series_materialize(n.series.get());
+        if (kid == nullptr) continue;
+        if (normalize_text(*kid) || !flat) {
             n.series = adopt_series(kid);
             changed = true;
         } else {

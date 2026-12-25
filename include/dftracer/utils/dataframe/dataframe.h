@@ -349,15 +349,18 @@ struct DataFrame {
     /// Hash join with `other` on `left_on[i]` = `right_on[i]` (exact match; a
     /// null key never matches unless `nulls_equal`, which makes a null key cell
     /// match another null key cell and is refused for Cross, Lookup and Nest;
-    /// each pair must share a type). Output: this
-    /// frame's columns, then `other`'s except a key sharing its left key's
-    /// name (emitted once); any other colliding name gets `suffix`. Matched
-    /// rows keep this frame's order; Right / Outer append the unmatched right
-    /// rows. Semi / Anti return this frame's columns only; Cross ignores the
-    /// keys. Lookup and Nest keep each row of this frame once and compare keys
-    /// by value (dftu_join_how); Nest names its list column `suffix`. A
-    /// NotFound error on an absent key; an InvalidArgument one on an empty
-    /// or uneven key list, a key type mismatch (not for Lookup or Nest), or a
+    /// each pair must share a type, where text or binary of 32-bit and 64-bit
+    /// offsets count as one). Output: this frame's columns, then `other`'s
+    /// except a key sharing its left key's name (emitted once, in the type of
+    /// the left key); any other colliding name gets `suffix`. Every other
+    /// column, and each field in the list of Nest, keeps the type of its input.
+    /// Matched rows keep this frame's order; Right / Outer append the unmatched
+    /// right rows. Semi / Anti return this frame's columns only; Cross ignores
+    /// the keys. Lookup and Nest keep each row of this frame once and compare
+    /// keys by value (dftu_join_how); Nest names its list column `suffix`. A
+    /// NotFound error on an absent key; an InvalidArgument one on an empty or
+    /// uneven key list, a key type mismatch (not for Lookup or Nest), more
+    /// unmatched right text than a left key of 32-bit offsets holds, or a
     /// Lookup key whose right rows differ or whose filled left cell holds a
     /// value.
     dstd::Result<DataFrame> join(const DataFrame& other,

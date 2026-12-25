@@ -962,7 +962,9 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
     const char* payload = blob_.data();
     std::int64_t stored = static_cast<std::int64_t>(blob_.size());
     const std::int64_t raw = stored;
-    if (codec_ && blob_.size() >= COMPRESS_MIN_BYTES) {
+    if (codec_ && !codec_->ctx)
+        codec_->ctx = ZSTD_createCCtx_advanced(TRACKED_MEM);
+    if (codec_ && codec_->ctx && blob_.size() >= COMPRESS_MIN_BYTES) {
         codec_->out.resize(ZSTD_compressBound(blob_.size()));
         const std::size_t n = ZSTD_compressCCtx(codec_->ctx, codec_->out.data(),
                                                 codec_->out.size(),
@@ -1095,6 +1097,20 @@ dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
     return largest;
 }
 
+void Writer::drop_scratch(std::size_t most) {
+    if (blob_.capacity() > most) dstd::String().swap(blob_);
+    if (codec_ && (codec_->out.capacity() > most ||
+                   ZSTD_sizeof_CCtx(codec_->ctx) > most)) {
+        dstd::String().swap(codec_->out);
+        ZSTD_freeCCtx(std::exchange(codec_->ctx, nullptr));
+    }
+}
+
+namespace {
+// The most that a partition keeps of its write buffers between two morsels.
+constexpr std::size_t MOST_KEPT_SCRATCH = 256 << 10;
+}  // namespace
+
 HashPartitions::HashPartitions(std::size_t parts)
     : bytes_(parts, 0), rows_(parts, 0) {
     paths_.reserve(parts);
@@ -1117,7 +1133,9 @@ dstd::Result<void> HashPartitions::write(std::size_t p,
                                          std::int64_t rows) {
     bytes_[p] += columns_bytes(cols);
     rows_[p] += rows;
-    return writers_[p].write(cols, rows);
+    auto wrote = writers_[p].write(cols, rows);
+    writers_[p].drop_scratch(MOST_KEPT_SCRATCH);
+    return wrote;
 }
 
 dstd::Result<void> HashPartitions::close() {

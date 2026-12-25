@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
+#include <dataframe/morsel_stream.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/arrow/arrow.h>
+#include <dftracer/utils/arrow/ipc.h>
 #include <dftracer/utils/arrow/schema_reconcile.h>
 #include <dftracer/utils/arrow/stream.h>
 #include <dftracer/utils/common/config.h>
@@ -9,20 +12,24 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <nanoarrow/nanoarrow.h>
 #include <span_list.h>
 #include <task_result.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -921,4 +928,325 @@ TEST_CASE(
     ArrowArray second{};
     CHECK(out.stream.get_next(&out.stream, &second) == EIO);
     CHECK(second.release == nullptr);
+}
+
+namespace {
+
+struct JoinWidths {
+    TypeId left;
+    TypeId right;
+};
+
+struct Rows {
+    std::int64_t from;
+    std::int64_t to;
+};
+
+dstd::Vector<std::int64_t> ids_of(Rows rows) {
+    dstd::Vector<std::int64_t> out;
+    for (std::int64_t i = rows.from; i < rows.to; ++i) out.push_back(i);
+    return out;
+}
+
+dstd::String text_of(std::int64_t id) {
+    return dstd::fmt<"the key of a row, longer than a view holds inline: {}">(
+        id);
+}
+
+/// The text of `ids` as `type` in the column `key`, and again in `name`.
+DataFrame keyed_frame(dstd::Span<const std::int64_t> ids, TypeId type,
+                      dstd::StringView key, dstd::StringView name) {
+    dstd::Vector<dstd::String> text;
+    for (const std::int64_t id : ids) text.push_back(text_of(id));
+    const Series keys =
+        Series::strings(text).cast(narrow_varwidth_type(type)).cast(type);
+    return test_types::frame_of(key, keys.share(), name, keys.share());
+}
+
+/// @ref keyed_frame in frames of `morsel` rows.
+LazyFrame keyed_scan(dstd::Span<const std::int64_t> ids, TypeId type,
+                     dstd::StringView key, dstd::StringView name,
+                     std::size_t morsel = 50) {
+    dstd::Vector<DataFrame> frames;
+    for (std::size_t at = 0; at < ids.size(); at += morsel)
+        frames.push_back(
+            keyed_frame(ids.subspan(at, std::min(morsel, ids.size() - at)),
+                        type, key, name));
+    Schema schema;
+    schema.fields.push_back(Field{dstd::String{key}, scalar(type), true});
+    schema.fields.push_back(Field{dstd::String{name}, scalar(type), true});
+    return LazyFrame::scan(
+        dstd::make_shared<const ScriptedSource>(schema, std::move(frames)));
+}
+
+void add_rows(dstd::Vector<dstd::String>& rows, const DataFrame& frame) {
+    dstd::Vector<dstd::Vector<dstd::String>> columns;
+    for (const Series& c : frame.columns) columns.push_back(cell_texts(c));
+    for (std::int64_t r = 0; r < frame.num_rows(); ++r) {
+        dstd::String row;
+        for (const auto& c : columns)
+            dstd::fmt_append<"{}|">(row, c[static_cast<std::size_t>(r)]);
+        rows.push_back(std::move(row));
+    }
+}
+
+dstd::Vector<dstd::String> sorted_rows(dstd::Span<const DataFrame> frames) {
+    dstd::Vector<dstd::String> out;
+    for (const DataFrame& f : frames) add_rows(out, f);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void check_types(const DataFrame& frame, const Schema& declared) {
+    REQUIRE(frame.columns.size() == declared.fields.size());
+    for (std::size_t c = 0; c < frame.columns.size(); ++c) {
+        CAPTURE(c);
+        CHECK(frame.columns[c].data_type() == declared.fields[c].type);
+    }
+}
+
+/// Each batch of `plan`, alone, in an IPC file and in an Arrow stream, has the
+/// types that the plan declares, and the rows are `want`.
+void check_batches(const LazyFrame& plan, dstd::Span<const dstd::String> want) {
+    const Schema declared = plan.output_schema();
+    const auto same = [&](dstd::Span<const DataFrame> frames) {
+        const auto rows = sorted_rows(frames);
+        CHECK(std::equal(rows.begin(), rows.end(), want.begin(), want.end()));
+    };
+    const auto frames = test_types::morsels(plan);
+    Writer writer = Writer::to_buffer();
+    for (const DataFrame& f : frames) {
+        check_types(f, declared);
+        CHECK(writer.write(f).has_value());
+    }
+    same(frames);
+
+    StreamGuard out;
+    REQUIRE(to_arrow_stream(plan, default_runtime(), &out.stream).has_value());
+    const auto streamed = dataframe_from_arrow_stream(&out.stream);
+    CHECK(streamed.has_value());
+    if (streamed) same({&*streamed, 1});
+}
+
+std::uint64_t rows_from_disk() {
+    std::uint64_t rows = cross_join_spooled_rows();
+#if DFTRACER_UTILS_TEST_PROBES
+    rows += g_grace_rows_read.load();
+#endif
+    return rows;
+}
+
+/// Whether `rows_from_disk` counts the rows of a join of this kind.
+constexpr bool counts_disk(JoinHow how) {
+    return how == JoinHow::Cross || DFTRACER_UTILS_TEST_PROBES;
+}
+
+constexpr JoinHow JOIN_KINDS[] = {
+    JoinHow::Inner, JoinHow::Left,   JoinHow::Right,
+    JoinHow::Outer, JoinHow::Semi,   JoinHow::Anti,
+    JoinHow::Cross, JoinHow::Lookup, JoinHow::Nest};
+
+constexpr JoinWidths JOIN_WIDTHS[] = {
+    {TypeId::String, TypeId::String},
+    {TypeId::LargeString, TypeId::String},
+    {TypeId::String, TypeId::LargeString},
+    {TypeId::LargeString, TypeId::LargeString},
+    {TypeId::Binary, TypeId::Binary},
+    {TypeId::LargeBinary, TypeId::Binary},
+    {TypeId::Binary, TypeId::LargeBinary},
+    {TypeId::LargeBinary, TypeId::LargeBinary},
+};
+
+constexpr std::uint64_t JOIN_SMALL_BUDGET = 16384;
+constexpr std::uint64_t JOIN_LARGE_BUDGET = std::uint64_t{64} << 20;
+constexpr std::uint64_t JOIN_BUDGETS[] = {memory::NO_SPILL_BUDGET,
+                                          JOIN_LARGE_BUDGET, JOIN_SMALL_BUDGET};
+
+}  // namespace
+
+TEST_CASE("arrow stream: a join gives each column its declared type") {
+    // A cross join makes a row of each pair, so its sides are small.
+    struct Sides {
+        Rows left;
+        Rows right;
+        Rows cross_left;
+        Rows cross_right;
+    };
+    const Sides sides[] = {
+        {{0, 300}, {200, 900}, {0, 3}, {0, 120}},
+        {{0, 0}, {200, 900}, {0, 0}, {0, 120}},
+        {{0, 300}, {200, 200}, {0, 3}, {0, 0}},
+    };
+    for (const JoinWidths& w : JOIN_WIDTHS)
+        for (const JoinHow how : JOIN_KINDS)
+            for (const Sides& side : sides)
+                for (const dstd::StringView right_key : {"k", "rk"}) {
+                    CAPTURE(dstd::StringView(type_name(w.left)));
+                    CAPTURE(dstd::StringView(type_name(w.right)));
+                    CAPTURE(static_cast<int>(how));
+                    CAPTURE(right_key);
+                    const bool cross = how == JoinHow::Cross;
+                    const Rows l = cross ? side.cross_left : side.left;
+                    const Rows r = cross ? side.cross_right : side.right;
+                    const auto left_ids = ids_of(l);
+                    const auto right_ids = ids_of(r);
+                    CAPTURE(l.to);
+                    CAPTURE(r.to);
+                    dstd::Vector<dstd::String> left_on;
+                    dstd::Vector<dstd::String> right_on;
+                    if (!cross) {
+                        left_on.emplace_back("k");
+                        right_on.emplace_back(right_key);
+                    }
+                    const DataFrame left =
+                        keyed_frame(left_ids, w.left, "k", "l");
+                    const DataFrame right =
+                        keyed_frame(right_ids, w.right, right_key, "r");
+                    const DataFrame eager = dftu_utils_test::ok(
+                        left.join(right, left_on, right_on, how));
+                    const auto want = sorted_rows({&eager, 1});
+                    const LazyFrame resident =
+                        left.lazy().join(right.lazy(), left_on, right_on, how);
+                    check_types(eager, resident.output_schema());
+                    const DataFrame collected = dftu_utils_test::ok(
+                        default_runtime().submit(resident.collect()).get());
+                    check_types(collected, resident.output_schema());
+                    CHECK(sorted_rows({&collected, 1}) == want);
+
+                    const bool both = l.to > l.from && r.to > r.from;
+                    if (both &&
+                        (how == JoinHow::Right || how == JoinHow::Outer)) {
+                        dstd::Vector<dstd::String> pairs;
+                        for (std::int64_t i = 0; i < r.to; ++i) {
+                            if (i < r.from && how == JoinHow::Right) continue;
+                            const auto text = text_of(i);
+                            const dstd::StringView key = text;
+                            const dstd::StringView none = "<null>";
+                            const auto lt = i < l.to ? key : none;
+                            const auto rt = i < r.from ? none : key;
+                            pairs.push_back(
+                                right_key == "k"
+                                    ? dstd::fmt<"{}|{}|{}|">(key, lt, rt)
+                                    : dstd::fmt<"{}|{}|{}|{}|">(lt, lt, rt,
+                                                                rt));
+                        }
+                        std::sort(pairs.begin(), pairs.end());
+                        CHECK(want == pairs);
+                    }
+                    for (const std::uint64_t budget : JOIN_BUDGETS) {
+                        CAPTURE(budget);
+                        const std::uint64_t before = rows_from_disk();
+                        check_batches(keyed_scan(left_ids, w.left, "k", "l")
+                                          .memory_budget(budget)
+                                          .join(keyed_scan(right_ids, w.right,
+                                                           right_key, "r"),
+                                                left_on, right_on, how),
+                                      want);
+                        if (both && counts_disk(how))
+                            CHECK((rows_from_disk() > before) ==
+                                  (budget == JOIN_SMALL_BUDGET));
+                    }
+                }
+}
+
+TEST_CASE("arrow stream: a join on a join gives the declared types") {
+    for (const JoinWidths& w : JOIN_WIDTHS)
+        for (const JoinHow how : JOIN_KINDS) {
+            CAPTURE(dstd::StringView(type_name(w.left)));
+            CAPTURE(dstd::StringView(type_name(w.right)));
+            CAPTURE(static_cast<int>(how));
+            const bool cross = how == JoinHow::Cross;
+            const Rows l = cross ? Rows{0, 3} : Rows{0, 300};
+            const Rows r = cross ? Rows{0, 120} : Rows{200, 900};
+            const auto left_ids = ids_of(l);
+            const auto right_ids = ids_of(r);
+            const dstd::Vector<dstd::String> k{"k"};
+            const dstd::Vector<dstd::String> on =
+                cross ? dstd::Vector<dstd::String>{} : k;
+            const DataFrame inner = dftu_utils_test::ok(
+                keyed_frame(right_ids, w.right, "k", "r")
+                    .join(keyed_frame(right_ids, w.left, "k", "s"), k,
+                          JoinHow::Inner));
+            const DataFrame eager =
+                dftu_utils_test::ok(keyed_frame(left_ids, w.left, "k", "l")
+                                        .join(inner, on, on, how));
+            const auto want = sorted_rows({&eager, 1});
+            for (const std::uint64_t budget : JOIN_BUDGETS) {
+                CAPTURE(budget);
+                const std::uint64_t before = rows_from_disk();
+                check_batches(
+                    keyed_scan(left_ids, w.left, "k", "l")
+                        .memory_budget(budget)
+                        .join(keyed_scan(right_ids, w.right, "k", "r")
+                                  .memory_budget(JOIN_LARGE_BUDGET)
+                                  .join(keyed_scan(right_ids, w.left, "k", "s"),
+                                        k, JoinHow::Inner),
+                              on, on, how),
+                    want);
+                if (counts_disk(how))
+                    CHECK((rows_from_disk() > before) ==
+                          (budget == JOIN_SMALL_BUDGET));
+            }
+        }
+}
+
+TEST_CASE("arrow stream: a join of uneven parts gives the declared types") {
+    struct Side {
+        std::int64_t rows;
+        std::size_t morsel;
+        // The rows below this one share one key, each `step`th one of them.
+        std::int64_t shared = 0;
+        std::int64_t step = 1;
+    };
+    struct Shape {
+        JoinHow how;
+        Side left;
+        Side right;
+        std::uint64_t budget;
+    };
+    // A nest whose partitions hold none, one or many right morsels, one with a
+    // key that fills a partition, and a cross join that joins the morsels of
+    // its right side, then of its left one.
+    const Shape shapes[] = {
+        {JoinHow::Nest, {500, 500}, {45, 15}, 2048},
+        {JoinHow::Nest, {200, 50, 200, 2}, {350, 50, 250}, 8192},
+        {JoinHow::Cross, {1, 1}, {14, 10}, 1024},
+        {JoinHow::Cross, {300, 100}, {300, 100}, 32768},
+        {JoinHow::Cross, {300, 100}, {400, 100}, 65536},
+    };
+    const auto ids = [](const Side& side) {
+        dstd::Vector<std::int64_t> out;
+        for (std::int64_t i = 0; i < side.rows; ++i)
+            out.push_back(i < side.shared && i % side.step == 0 ? 1000 : i);
+        return out;
+    };
+    const dstd::Vector<dstd::String> on{"k"};
+    for (const Shape& shape : shapes)
+        for (const JoinWidths& w :
+             {JoinWidths{TypeId::LargeString, TypeId::LargeString},
+              JoinWidths{TypeId::String, TypeId::LargeString},
+              JoinWidths{TypeId::LargeBinary, TypeId::Binary}}) {
+            CAPTURE(dstd::StringView(type_name(w.left)));
+            CAPTURE(dstd::StringView(type_name(w.right)));
+            CAPTURE(static_cast<int>(shape.how));
+            CAPTURE(shape.left.rows);
+            CAPTURE(shape.right.rows);
+            CAPTURE(shape.budget);
+            const auto left = ids(shape.left);
+            const auto right = ids(shape.right);
+            const auto keys =
+                shape.how == JoinHow::Cross ? dstd::Vector<dstd::String>{} : on;
+            const DataFrame eager = dftu_utils_test::ok(
+                keyed_frame(left, w.left, "k", "l")
+                    .join(keyed_frame(right, w.right, "k", "r"), keys, keys,
+                          shape.how));
+            const std::uint64_t before = rows_from_disk();
+            check_batches(keyed_scan(left, w.left, "k", "l", shape.left.morsel)
+                              .memory_budget(shape.budget)
+                              .join(keyed_scan(right, w.right, "k", "r",
+                                               shape.right.morsel),
+                                    keys, keys, shape.how),
+                          sorted_rows({&eager, 1}));
+            if (counts_disk(shape.how)) CHECK(rows_from_disk() > before);
+        }
 }

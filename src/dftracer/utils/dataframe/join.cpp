@@ -480,6 +480,144 @@ dstd::Error no_index_room(std::size_t bytes) {
         dstd::Condition::OutOfMemory, bytes);
 }
 
+// What a cast of `h` to the offset width of `type` writes: the offsets, and
+// the text of a column that it reads FLAT first.
+std::size_t offset_cast_bytes(const dftu_series& h, TypeId type) {
+    std::size_t need = 0;
+    if (h.is_chunked()) {
+        for (const dftu_nested& chunk : h.nested)
+            need += offset_cast_bytes(*chunk.series, type);
+        return need;
+    }
+    if (h.is_flat_dictionary()) return offset_cast_bytes(*h.child(), type);
+    if (h.encoding != Encoding::Flat)
+        need = spill::flat_bytes(Series{dftu_series_share(&h)});
+    const std::size_t width =
+        is_wide_offset_type(type) ? sizeof(std::int64_t) : sizeof(std::int32_t);
+    return dstd::bits::add_sat(
+        need, (static_cast<std::size_t>(h.length) + 1) * width);
+}
+
+// Whether `h` holds its values in `nested` as they are, and not the chunks or
+// the base of another layout.
+bool holds_fields(const dftu_series& h) {
+    return h.encoding == Encoding::Flat || h.encoding == Encoding::Constant;
+}
+
+// The declared types of the columns of a frame or the parts of a column. A name
+// that is there twice gives each its own type: its first column takes the first
+// field of that name, in any order of the names.
+class DeclaredTypes {
+   public:
+    DeclaredTypes(dstd::Span<const Field> fields, bool by_name)
+        : fields_(fields), by_name_(by_name) {}
+
+    // Null when no field of `name` is left.
+    const DataType* next(dstd::StringView name) {
+        if (!firsts_) {
+            if (first_ == fields_.size()) return nullptr;
+            if (!by_name_ || fields_[first_].name == name)
+                return &fields_[first_++].type;
+            list_names();
+        }
+        const auto it = firsts_->find(name);
+        if (it == firsts_->end() || it->second == fields_.size())
+            return nullptr;
+        const std::size_t i = it->second;
+        it->second = later_[i];
+        return &fields_[i].type;
+    }
+
+   private:
+    // From the first column out of order on, so each column is found in one
+    // step also beside many absent fields.
+    void list_names() {
+        firsts_.emplace();
+        later_.resize(fields_.size());
+        for (std::size_t i = fields_.size(); i-- > first_;) {
+            const auto [it, added] = firsts_->try_emplace(fields_[i].name, i);
+            later_[i] = added ? fields_.size() : it->second;
+            it->second = i;
+        }
+    }
+
+    dstd::Span<const Field> fields_;
+    std::size_t first_ = 0;  // all fields before it are taken
+    // The first field of each name that is not taken, and for each field the
+    // next one of its name. fields_.size() is none.
+    dstd::Optional<dstd::HashMap<dstd::StringView, std::size_t>> firsts_;
+    dstd::Vector<std::size_t> later_;
+    bool by_name_;
+};
+
+// The declared types of the parts of a column of `type`. Only a struct has
+// names to go by: Arrow lets a list and the entries of a map name theirs as
+// they like.
+DeclaredTypes parts_of(const DataType& type, bool map_entries) {
+    return {type.fields, type.id == TypeId::Struct && !map_entries};
+}
+
+// Whether `h`, or a column inside it, has offsets of another width than `type`.
+// `map_entries` when it is the entries of a map.
+bool offsets_differ(const dftu_series& h, const DataType& type,
+                    bool map_entries = false) {
+    if (same_offset_family(h.type, type.id)) return true;
+    if (h.type != type.id || type.fields.empty()) return false;
+    if (!holds_fields(h))
+        return std::ranges::any_of(h.nested, [&](const dftu_nested& part) {
+            return offsets_differ(*part.series, type, map_entries);
+        });
+    DeclaredTypes declared = parts_of(type, map_entries);
+    for (const dftu_nested& part : h.nested) {
+        const DataType* want = declared.next(part.name);
+        if (want != nullptr &&
+            offsets_differ(*part.series, *want, type.id == TypeId::Map))
+            return true;
+    }
+    return false;
+}
+
+// `c` with the offsets that differ at the widths of `type`, and all else
+// shared. `name` is the column that an error names.
+dstd::Result<Series> with_offsets_of(const Series& c, const DataType& type,
+                                     dstd::StringView name,
+                                     bool map_entries = false) {
+    const bool capped = memory::explicit_hard_cap() != 0;
+    Series out = c.share();
+    if (same_offset_family(c.type(), type.id)) {
+        auto room =
+            join_room(capped ? offset_cast_bytes(*c.handle(), type.id) : 0);
+        if (!room) return room.error();
+        out = c.cast(type.id);
+        if (!out.valid())
+            return invalid_argument<
+                "join: the text of column '{}' is too large for its {} type; "
+                "cast that column to {}">(name, type_name(type.id),
+                                          type_name(c.type()));
+    }
+    if (!offsets_differ(*out.handle(), type, map_entries)) return out;
+    if (!holds_fields(*out.handle())) {
+        auto room = join_room(capped ? spill::flat_bytes(out) : 0);
+        if (!room) return room.error();
+        out = out.materialize();
+        if (!out.valid() || !holds_fields(*out.handle()))
+            return invalid_argument<
+                "join: column '{}' cannot take the offsets of its type">(name);
+    }
+    const bool map = type.id == TypeId::Map;
+    DeclaredTypes declared = parts_of(type, map_entries);
+    for (dftu_nested& field : out.handle()->nested) {
+        const DataType* want = declared.next(field.name);
+        if (want == nullptr || !offsets_differ(*field.series, *want, map))
+            continue;
+        auto typed = with_offsets_of(
+            Series{dftu_series_share(field.series.get())}, *want, name, map);
+        if (!typed) return typed.error();
+        field.series = adopt_series(typed->release());
+    }
+    return out;
+}
+
 using RowsByKey = dstd::StringViewMap<dstd::Vector<std::int64_t>>;
 
 // The rows [0, n) of `keys` by their value key, with room asked for each block
@@ -541,6 +679,15 @@ dstd::Result<RowsByKey> rows_by_key_in_room(dstd::Span<const Series> keys,
     return out;
 }
 
+dstd::Vector<Field> fields_of(const DataFrame& f) {
+    dstd::Vector<Field> out;
+    out.reserve(f.names.size());
+    for (std::size_t c = 0; c < f.names.size(); ++c)
+        out.push_back(Field{dstd::String{f.names[c].view()},
+                            f.columns[c].data_type(), true});
+    return out;
+}
+
 }  // namespace
 
 #if DFTRACER_UTILS_TEST_PROBES
@@ -554,11 +701,40 @@ dstd::Result<memory::Reservation> join_room(std::size_t bytes) {
     return room;
 }
 
+dstd::Result<void> match_offsets(DataFrame& frame,
+                                 dstd::Span<const Field> fields) {
+    DeclaredTypes declared(fields, true);
+    for (std::size_t c = 0; c < frame.columns.size(); ++c) {
+        const dstd::StringView name = frame.names[c].view();
+        const DataType* want = declared.next(name);
+        if (want == nullptr ||
+            !offsets_differ(*frame.columns[c].handle(), *want))
+            continue;
+        auto typed = with_offsets_of(frame.columns[c], *want, name);
+        if (!typed) return typed.error();
+        frame.columns[c] = std::move(*typed);
+    }
+    return {};
+}
+
 std::size_t gathered_bytes(dstd::Span<const Series> columns,
                            dstd::Span<const std::int64_t> picks) {
     RowSizer sizer;
     for (const Series& c : columns) sizer.add(c);
     return sizer.sum(picks);
+}
+
+dstd::Vector<std::size_t> gathered_row_bytes(dstd::Span<const Series> columns,
+                                             std::int64_t rows) {
+    RowSizer sizer;
+    for (const Series& c : columns) sizer.add(c);
+    dstd::Vector<std::size_t> out(static_cast<std::size_t>(rows), sizer.fixed);
+    if (sizer.varies())
+        parallel_for(rows, PROBE_GRAIN, [&](std::int64_t b, std::int64_t e) {
+            for (std::int64_t r = b; r < e; ++r)
+                out[static_cast<std::size_t>(r)] = sizer.at(r);
+        });
+    return out;
 }
 
 std::uint64_t join_probe_pauses() {
@@ -973,7 +1149,8 @@ dstd::Result<DataFrame> HashJoin::probe_some(
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
         const Series& lc = left.columns[static_cast<std::size_t>(key_idx[p])];
         const Series& rc = right_keys_[p];
-        if (lc.type() != rc.type())
+        // Rows read back from a spill have the narrow type of a wide text.
+        if (narrow_varwidth_type(lc.type()) != narrow_varwidth_type(rc.type()))
             return invalid_argument<
                 "join: key '{}' is {} on the left but '{}' is {} on the "
                 "right">(left_on_[p], type_name(lc.type()), right_on_[p],
@@ -1672,8 +1849,10 @@ dstd::Result<DataFrame> HashJoin::probe_values(
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
         const Series& lc = left.columns[static_cast<std::size_t>(key_idx[p])];
         const Series& rc = right_keys_[p];
-        typed = typed && lc.type() == rc.type() && !is_float(lc.type()) &&
-                is_orderable_type(lc.type());
+        typed = typed &&
+                narrow_varwidth_type(lc.type()) ==
+                    narrow_varwidth_type(rc.type()) &&
+                !is_float(lc.type()) && is_orderable_type(lc.type());
     }
     // The index comes before the rows that must fit beside it.
     if (!typed)
@@ -1989,13 +2168,26 @@ static dstd::Result<DataFrame> join_raw(const DataFrame& left,
         dstd::Vector<dstd::String>(right_on.begin(), right_on.end()), how,
         dstd::String(suffix), nulls_equal);
     if (!hj) return hj.error();
-    auto matched = hj->probe(left);
-    if (!matched) return matched.error();
+    // A cross join has no keys, whatever the caller names.
+    if (how == JoinHow::Cross) left_on = right_on = {};
+    const auto fields = join_out_fields(fields_of(left), fields_of(right),
+                                        left_on, right_on, how, suffix);
+    if (!fields) return fields.error();
+    auto out = hj->probe(left);
+    if (!out) return out.error();
     auto rest = hj->flush(left.names, left.columns);
     if (!rest) return rest.error();
-    if (rest->num_rows() == 0) return matched;
-    const DataFrame* const parts[] = {&*matched, &*rest};
-    return concat(parts);
+    if (rest->num_rows() > 0) {
+        const auto fits = match_offsets(*rest, *fields);
+        if (!fits) return fits.error();
+        const DataFrame* const parts[] = {&*out, &*rest};
+        out = concat(parts);
+        if (!out) return out.error();
+    }
+    // The concat joins text as views of the narrow type.
+    const auto typed = match_offsets(*out, *fields);
+    if (!typed) return typed.error();
+    return out;
 }
 
 namespace {

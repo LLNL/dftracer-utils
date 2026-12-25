@@ -101,9 +101,21 @@ extern std::atomic<std::uint64_t> g_join_list_bytes;
 /// once the bytes are taken, or they count twice.
 dstd::Result<memory::Reservation> join_room(std::size_t bytes);
 
+/// Gives each column, and the columns inside it, the offset widths of the field
+/// of its name. A column with no such field stays as it is, and so does a
+/// difference in more than the offsets. An OutOfMemory error as
+/// @ref join_room gives, and an InvalidArgument one for more text than 32-bit
+/// offsets hold.
+dstd::Result<void> match_offsets(DataFrame& frame,
+                                 dstd::Span<const Field> fields);
+
 /// The bytes the rows `picks` of `columns` take once gathered FLAT.
 std::size_t gathered_bytes(dstd::Span<const Series> columns,
                            dstd::Span<const std::int64_t> picks);
+
+/// The same for each of the `rows` rows of `columns`.
+dstd::Vector<std::size_t> gathered_row_bytes(dstd::Span<const Series> columns,
+                                             std::int64_t rows);
 
 /// The size of the right rows a join gathers, once FLAT.
 struct RowSpread {
