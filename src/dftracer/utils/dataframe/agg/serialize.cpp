@@ -292,7 +292,12 @@ constexpr char DYN_LIGHT_MAGIC[4] = {'D', 'F', 'T', 'E'};
 
 dstd::String agg_serialize(const AggState& st, bool compact) {
     dstd::String s;
-    if (compact) s.append(COMPACT_MAGIC, sizeof(COMPACT_MAGIC));
+    if (compact) {
+        // A spill asks room for a blob of its state's size, and a blob that
+        // doubles past one long value would take far more.
+        s.reserve(agg_approx_bytes(st));
+        s.append(COMPACT_MAGIC, sizeof(COMPACT_MAGIC));
+    }
     put(s, static_cast<std::uint32_t>(st.specs.size()));
     put(s, static_cast<std::uint32_t>(st.nkeys));
     put_all<std::uint8_t>(s, st.key_is_bytes);

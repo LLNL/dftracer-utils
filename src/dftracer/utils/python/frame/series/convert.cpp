@@ -8,6 +8,7 @@
 #include <dftracer/utils/common/calendar.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -16,6 +17,10 @@
 #include <dftracer/utils/dstd/hash/fnv1a.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/str_helpers.h>
 
@@ -887,6 +892,20 @@ PyObject* strings_to_list(const Series& col, PyObject* na) {
 
 }  // namespace
 
+bool admit_import(memory::Reservation& room, std::size_t bytes) {
+    if (memory::explicit_hard_cap() == 0 || bytes == 0) return true;
+    // The page heap rounds a large block up by at most an eighth.
+    const bool rounds =
+        memory::detail::active_backend() == memory::Backend::PageHeap;
+    room = memory::detail::current_pool().try_reserve(rounds ? bytes + bytes / 8
+                                                             : bytes);
+    if (room) return true;
+    core::set_py_error(
+        dstd::Error::from_format<"Series: no memory for {} bytes of values">(
+            dstd::Condition::OutOfMemory, bytes));
+    return false;
+}
+
 // np_parts(nullable, na) -> (values, mask, dtype): the column in one native
 // pass, ready for numpy.frombuffer with no Python object per row (strings
 // aside).
@@ -1072,6 +1091,20 @@ PyObject* Series_item_unlabelled(PyObject* self, PyObject* arg) {
 
 namespace {
 
+std::size_t bitmap_bytes(Py_ssize_t n) {
+    return dataframe::buffer_bytes(TypeId::Bool, n);
+}
+
+std::size_t offset_bytes(Py_ssize_t n) {
+    return (static_cast<std::size_t>(n) + 1) * sizeof(std::int32_t);
+}
+
+// `values` bytes of `n` rows and their validity, once in the lists that a
+// build fills and once in the column that copies them.
+std::size_t copied_bytes(Py_ssize_t n, std::size_t values) {
+    return 2 * (values + bitmap_bytes(n));
+}
+
 // One value per item: a None clears its validity bit, any other item goes
 // through `convert(item, value)`, which returns false with a Python error set.
 template <class T, class Convert>
@@ -1131,33 +1164,50 @@ PyObject* build_plain(PyObject** items, Py_ssize_t n, Bits& bits, bool any_bool,
             out = Series::flat(TypeId::Int64, data.data(), n, bits.data());
         }
     } else if (any_str || any_bytes) {
-        dftracer::utils::dstd::Vector<std::int32_t> offsets(
-            static_cast<std::size_t>(n) + 1, 0);
-        dftracer::utils::dstd::String bytes;
+        // The text of a str is made once and kept in it, so the second read of
+        // the items only copies.
+        auto text_of = [any_str](PyObject* v, Py_ssize_t& size) -> const char* {
+            if (any_str) return PyUnicode_AsUTF8AndSize(v, &size);
+            size = PyBytes_GET_SIZE(v);
+            return PyBytes_AS_STRING(v);
+        };
+        Py_ssize_t total = 0;
         for (Py_ssize_t i = 0; i < n; ++i) {
             if (items[i] == Py_None) {
                 clear_bit(bits, static_cast<std::size_t>(i));
-            } else if (any_str) {
-                Py_ssize_t len = 0;
-                const char* s = PyUnicode_AsUTF8AndSize(items[i], &len);
-                if (!s) {
-                    return nullptr;
-                }
-                bytes.append(s, static_cast<std::size_t>(len));
-            } else {
-                bytes.append(
-                    PyBytes_AS_STRING(items[i]),
-                    static_cast<std::size_t>(PyBytes_GET_SIZE(items[i])));
+                continue;
             }
-            if (bytes.size() > static_cast<std::size_t>(INT32_MAX)) {
+            Py_ssize_t size = 0;
+            if (!text_of(items[i], size)) return nullptr;
+            total += size;
+            if (total > INT32_MAX)
                 return type_error("string data exceeds 2 GiB");
-            }
-            offsets[static_cast<std::size_t>(i) + 1] =
-                static_cast<std::int32_t>(bytes.size());
         }
-        out = Series{dftu_series_new_string(
+        memory::Reservation room;
+        if (!admit_import(room, static_cast<std::size_t>(total) +
+                                    offset_bytes(n) + bitmap_bytes(n)))
+            return nullptr;
+        std::int32_t* offsets = nullptr;
+        void* data = nullptr;
+        out = Series{dftu_series_new_string_uninit(
             static_cast<dftu_dtype>(any_str ? TypeId::String : TypeId::Binary),
-            offsets.data(), bytes.data(), n, bits.data())};
+            n, total, bits.data(), &offsets, &data)};
+        if (!out.valid()) return type_error("cannot build a text column");
+        auto* bytes = static_cast<char*>(data);
+        std::int32_t at = 0;
+        offsets[0] = 0;
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            if (items[i] != Py_None) {
+                Py_ssize_t size = 0;
+                const char* text = text_of(items[i], size);
+                if (!text) return nullptr;
+                if (size > 0)
+                    std::memcpy(bytes + at, text,
+                                static_cast<std::size_t>(size));
+                at += static_cast<std::int32_t>(size);
+            }
+            offsets[i + 1] = at;
+        }
     }
     return make_series(std::move(out));
 }
@@ -1365,8 +1415,15 @@ constexpr int MAX_DECIMAL_DIGITS = 38;
 
 struct DecimalParts {
     bool negative = false;
-    dftracer::utils::dstd::Vector<int> digits;
+    // The digits as one number, while there are at most MAX_DECIMAL_DIGITS.
+    U128 value = 0;
+    long digits = 0;
     long exponent = 0;
+
+    void add(int digit) {
+        if (++digits <= MAX_DECIMAL_DIGITS)
+            value = value * 10 + static_cast<U128>(digit);
+    }
 };
 
 // The sign, digits and exponent of a Decimal or int; false on error.
@@ -1381,7 +1438,7 @@ bool decimal_parts(PyObject* v, DecimalParts& out) {
         }
         out.negative = s[0] == '-';
         for (const char* c = s + (out.negative ? 1 : 0); *c; ++c)
-            out.digits.push_back(*c - '0');
+            out.add(*c - '0');
         Py_DECREF(text);
         out.exponent = 0;
         return true;
@@ -1427,7 +1484,7 @@ bool decimal_parts(PyObject* v, DecimalParts& out) {
                             "as_tuple() digits must be ints 0 to 9");
             ok = false;
         } else {
-            out.digits.push_back(static_cast<int>(digit));
+            out.add(static_cast<int>(digit));
         }
     }
     if (ok) {
@@ -1465,13 +1522,11 @@ PyObject* build_decimals(PyObject** items, Py_ssize_t n, Bits& bits) {
     for (Py_ssize_t i = 0; i < n; ++i) {
         if (items[i] == Py_None) continue;
         const DecimalParts& p = parts[static_cast<std::size_t>(i)];
-        const long digits =
-            static_cast<long>(p.digits.size()) + p.exponent + scale;
+        const long digits = p.digits + p.exponent + scale;
         if (digits > MAX_DECIMAL_DIGITS)
             return bad_value(
                 "decimal values wider than 38 digits are not supported");
-        U128 v = 0;
-        for (const int d : p.digits) v = v * 10 + static_cast<U128>(d);
+        U128 v = p.value;
         for (long k = 0; k < p.exponent + scale; ++k) v *= 10;
         if (p.negative) v = static_cast<U128>(0) - v;
         std::memcpy(bytes.data() + static_cast<std::size_t>(i) * 16, &v, 16);
@@ -1484,6 +1539,12 @@ PyObject* build_decimals(PyObject** items, Py_ssize_t n, Bits& bits) {
 }
 
 PyObject* typed_nulls(TypeId type, Py_ssize_t n) {
+    memory::Reservation room;
+    const bool text = type == TypeId::String || type == TypeId::Binary;
+    if (!admit_import(room,
+                      copied_bytes(n, text ? offset_bytes(n)
+                                           : dataframe::buffer_bytes(type, n))))
+        return nullptr;
     switch (type) {
         case TypeId::Date32:
             return make_series(retype_series(Series::nulls(TypeId::Int32, n),
@@ -1537,9 +1598,20 @@ struct OwnedRefs {
 
 // The elements of every list (or tuple) as one child column.
 PyObject* build_lists(PyObject** items, Py_ssize_t n, Bits& bits) {
+    std::size_t total = 0;
+    for (Py_ssize_t i = 0; i < n; ++i)
+        if (items[i] != Py_None)
+            total +=
+                static_cast<std::size_t>(PySequence_Fast_GET_SIZE(items[i]));
+    memory::Reservation room;
+    if (!admit_import(room, offset_bytes(n) + total * sizeof(PyObject*)))
+        return nullptr;
     OwnedRefs flat;
+    flat.refs.reserve(total);
     dftracer::utils::dstd::Vector<std::int32_t> offsets(
         static_cast<std::size_t>(n) + 1, 0);
+    // Both lists are made, so the heap counts them now.
+    room.release();
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* v = items[i];
         if (v == Py_None) {
@@ -1561,6 +1633,10 @@ PyObject* build_lists(PyObject** items, Py_ssize_t n, Bits& bits) {
         from_items(flat.refs.data(), static_cast<Py_ssize_t>(flat.refs.size()),
                    0, static_cast<int>(TypeId::String));
     if (!child) return nullptr;
+    if (!admit_import(room, offset_bytes(n) + bitmap_bytes(n))) {
+        Py_DECREF(child);
+        return nullptr;
+    }
     Series* c = as_native<Series>(child);
     Series list = Series::list(offsets, c->share());
     Py_DECREF(child);
@@ -1592,7 +1668,15 @@ PyObject* build_structs(PyObject** items, Py_ssize_t n, Bits& bits) {
         PyObject* key = PyUnicode_FromStringAndSize(
             name.data(), static_cast<Py_ssize_t>(name.size()));
         if (!key) return nullptr;
+        memory::Reservation room;
+        if (!admit_import(room,
+                          static_cast<std::size_t>(n) * sizeof(PyObject*))) {
+            Py_DECREF(key);
+            return nullptr;
+        }
         OwnedRefs column;
+        column.refs.reserve(static_cast<std::size_t>(n));
+        room.release();
         for (Py_ssize_t i = 0; i < n; ++i) {
             PyObject* value = items[i] == Py_None
                                   ? nullptr
@@ -1617,6 +1701,8 @@ PyObject* build_structs(PyObject** items, Py_ssize_t n, Bits& bits) {
         if (items[i] == Py_None) clear_bit(bits, static_cast<std::size_t>(i));
     if (fields.empty())
         return bad_value("cannot infer the fields of empty dicts");
+    memory::Reservation room;
+    if (!admit_import(room, bitmap_bytes(n))) return nullptr;
     return with_validity(Series::structs(std::move(names), std::move(fields)),
                          bits, n);
 }
@@ -1700,7 +1786,72 @@ bool ints_fit(PyObject** items, Py_ssize_t n, IntRange range, TypeId want) {
     return true;
 }
 
+// The most bytes that `to_text` of the cast kernel holds at once: a string and
+// a view of each row, and the column.
+std::size_t text_cast_bytes(const Series& from) {
+    // A text past what a string holds inside takes a block of its own.
+    constexpr std::size_t BLOCK = 32;
+    const std::size_t inside = dstd::String().capacity();
+    std::size_t bytes = 0;
+    const auto add = [&](auto* values) {
+        for (std::int64_t i = 0; i < from.length(); ++i) {
+            if (from.is_null(i)) continue;
+            const auto value = values[i];
+            char text[32];
+            auto size = static_cast<std::size_t>(
+                dstd::to_chars(text, text + sizeof text, value).ptr - text);
+            if constexpr (std::is_floating_point_v<decltype(value)>)
+                size += value == std::trunc(value) ? 2 : 0;  // the ".0"
+            bytes += size + (size > inside ? BLOCK : 0);
+        }
+    };
+    const auto rows = static_cast<std::size_t>(from.length());
+    switch (from.type()) {
+        case TypeId::Bool:
+            bytes = rows * dstd::StringView("false").size();
+            break;
+        case TypeId::Int64:
+            add(from.data<std::int64_t>());
+            break;
+        case TypeId::Uint64:
+            add(from.data<std::uint64_t>());
+            break;
+        case TypeId::Float64:
+            add(from.data<double>());
+            break;
+        default:
+            return 0;
+    }
+    return bytes + rows * (sizeof(dstd::String) + sizeof(dstd::StringView)) +
+           offset_bytes(from.length()) + bitmap_bytes(from.length());
+}
+
+// The most bytes that the cast of `from`, a column that `from_items` built,
+// holds at once beside it.
+std::size_t cast_bytes(const Series& from, TypeId to) {
+    const Py_ssize_t n = from.length();
+    const TypeId type = from.type();
+    const bool text = type == TypeId::String;
+    if (text && to == TypeId::Binary) return 0;  // It shares the buffers.
+    if (to == TypeId::Bool || (type == TypeId::Binary && to == TypeId::String))
+        return 2 * bitmap_bytes(n);
+    if (to == TypeId::String) return text_cast_bytes(from);
+    if (dataframe::is_wide_offset_type(to)) return 2 * offset_bytes(n);
+    const std::size_t wide = dataframe::buffer_bytes(TypeId::Int64, n);
+    std::size_t bytes = dataframe::buffer_bytes(to, n);
+    // Bools and text are first read as Int64 or Float64, the bools through a
+    // list, and a Float16 is made from a list of doubles.
+    const bool read = type == TypeId::Bool || text;
+    if (read && (to == TypeId::Int64 || (text && to == TypeId::Float64)))
+        bytes = 0;
+    if (read) bytes += wide;
+    if (type == TypeId::Bool) bytes += wide;
+    if (to == TypeId::Float16) bytes += wide;
+    return bytes + (text ? bitmap_bytes(n) : 0);
+}
+
 PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
+    const auto rows = static_cast<std::size_t>(n);
     bool seen[12] = {};
     bool any_other = false, any_negative = false, any_big = false,
          any_value = false;
@@ -1755,7 +1906,21 @@ PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
             "beside a negative or float one)");
     }
 
-    auto bits = valid_bitmap(static_cast<std::size_t>(n));
+    // Text, lists and dicts ask for their own values once they are counted.
+    const bool counted = has(Kind::Str) || has(Kind::Bytes) ||
+                         has(Kind::List) || has(Kind::Dict);
+    const TypeId stored = has(Kind::Bool)   ? TypeId::Bool
+                          : has(Kind::Date) ? TypeId::Date32
+                          : decimal         ? TypeId::Decimal128
+                                            : TypeId::Int64;
+    const std::size_t need =
+        counted ? bitmap_bytes(n)
+                : copied_bytes(n, dataframe::buffer_bytes(stored, n)) +
+                      (decimal ? rows * sizeof(DecimalParts) : 0);
+    memory::Reservation room;
+    if (!admit_import(room, need)) return nullptr;
+    auto bits = valid_bitmap(rows);
+    if (counted) room.release();
     PyObject* built = nullptr;
     if (has(Kind::List)) {
         built = build_lists(items, n, bits);
@@ -1776,6 +1941,8 @@ PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
                             has(Kind::Float), has(Kind::Str), has(Kind::Bytes),
                             any_big);
     }
+    // The column is made, so the heap counts it now.
+    room.release();
     if (!built || want == 0) return built;
     Series* got = as_native<Series>(built);
     if (!got || static_cast<int>(got->type()) == want) return built;
@@ -1785,7 +1952,15 @@ PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
         Py_DECREF(built);
         return nullptr;
     }
-    Series cast = got->cast(static_cast<TypeId>(want));
+    // A pair that no cast knows takes no memory and gives its TypeError below.
+    const TypeId to = static_cast<TypeId>(want);
+    if (memory::explicit_hard_cap() != 0 &&
+        dataframe::cast_supported(got->type(), to) &&
+        !admit_import(room, cast_bytes(*got, to))) {
+        Py_DECREF(built);
+        return nullptr;
+    }
+    Series cast = got->cast(to);
     Py_DECREF(built);
     if (!cast.valid())
         return fail("cannot convert the list to the requested type");

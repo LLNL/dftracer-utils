@@ -150,7 +150,7 @@ void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
     }
     // The caches in front of key_buckets go; the hash chains keep their
     // members, renumbered.
-    st.direct_refused = true;
+    st.direct_refused = AggState::NO_DIRECT;
     st.direct_groups.clear();
     st.fast_refused = true;
     st.fast_slots.clear();
@@ -191,6 +191,7 @@ AggStatePtr agg_extract_groups(const AggState& st_in,
     out->dyn_light_on = st.dyn_light_on;
     out->adopt_keys(st);
     out->adopt_forms(st);
+    out->reserve_slots(groups.size(), true);
     for (std::size_t o = 0; o < groups.size(); ++o) {
         const std::int64_t g = groups[o];
         for (std::size_t k = 0; k < st.nkeys; ++k) {

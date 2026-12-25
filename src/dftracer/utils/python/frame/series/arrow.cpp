@@ -178,6 +178,16 @@ PyObject* vec_from_numpy(PyObject* /*self*/, PyObject* call_args) {
     }
     const std::int64_t n = view->shape ? view->shape[0] : 0;
 
+    // A bitmap of the nulls and one of the bools. A Bool column copies both.
+    const std::size_t bitmaps = type == TypeId::Bool
+                                    ? (mask_obj != Py_None ? 4 : 2)
+                                    : (mask_obj != Py_None ? 1 : 0);
+    memory::Reservation room;
+    if (!admit_import(room, bitmaps * static_cast<std::size_t>((n + 7) / 8))) {
+        PyBuffer_Release(view);
+        return nullptr;
+    }
+
     // Null rows: a byte per row, nonzero where null.
     dstd::Vector<std::uint8_t> validity;
     if (mask_obj != Py_None) {

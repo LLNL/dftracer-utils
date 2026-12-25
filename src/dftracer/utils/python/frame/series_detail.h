@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 
@@ -439,6 +440,9 @@ PyObject* Series_str_into(PyObject* self, PyObject* args);
 PyObject* Series_item(PyObject* self, PyObject* arg);
 PyObject* Series_item_unlabelled(PyObject* self, PyObject* arg);
 PyObject* vec_from_list(PyObject* self, PyObject* args);
+// Under a hard cap, room for `bytes` that an import makes with no way to fail.
+// False with a MemoryError set when there is none. Defined in convert.cpp.
+bool admit_import(memory::Reservation& room, std::size_t bytes);
 
 // series/typed.cpp
 // `s` (or its materialization) read as `type` with the given parameters,

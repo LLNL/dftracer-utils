@@ -487,6 +487,13 @@ inline bool has_cap(std::uint64_t budget) {
     return budget != memory::NO_SPILL_BUDGET && budget > 0;
 }
 
+// A budget no larger than the hard cap, so a batch is cut to fit under it.
+inline std::uint64_t within_hard_cap(std::uint64_t budget) {
+    const std::uint64_t cap = memory::explicit_hard_cap();
+    if (cap == 0) return budget;
+    return has_cap(budget) ? std::min(budget, cap) : cap;
+}
+
 // The bytes one output morsel may take of `budget`.
 inline std::uint64_t output_share(std::uint64_t budget) {
     return has_cap(budget) ? std::max<std::uint64_t>(budget / share::OUTPUT, 1)

@@ -147,9 +147,9 @@ namespace {
 constexpr std::size_t MAP_NODE_BYTES = 4 * sizeof(void*);
 constexpr std::size_t HASH_NODE_BYTES = 2 * sizeof(void*);
 
-template <class V>
-std::size_t cap_bytes(const V& v) {
-    return v.capacity() * sizeof(typename V::value_type);
+template <class... V>
+std::size_t cap_bytes(const V&... v) {
+    return ((v.capacity() * sizeof(typename V::value_type)) + ...);
 }
 
 // Heap bytes of a string with this capacity, 0 while it fits in place.
@@ -159,13 +159,11 @@ std::size_t heap_bytes(std::size_t capacity) {
 
 }  // namespace
 
-std::size_t agg_approx_bytes(const AggState& st) {
+std::size_t agg_cell_bytes(const AggState& st) {
     std::size_t total = 0;
     for (std::size_t k = 0; k < st.nkeys; ++k) {
         if (st.key_is_bytes[k]) {
             total += st.skey_cols[k].capacity() * sizeof(dstd::String);
-            for (const dstd::String& v : st.skey_cols[k])
-                total += v.capacity() > SSO_CAPACITY ? v.capacity() : 0;
         } else {
             total += st.ikey_cols[k].capacity() * sizeof(std::int64_t);
         }
@@ -179,87 +177,89 @@ std::size_t agg_approx_bytes(const AggState& st) {
     total += (st.fast_slots.capacity() + st.fast_words.capacity() +
               st.fast_hash.capacity()) *
              sizeof(std::uint64_t);
-    total += st.counts.capacity() * sizeof(std::uint64_t);
-    total += st.fstats.capacity() * sizeof(FieldStat);
-    total += st.light.capacity() * sizeof(std::uint64_t);
     // Each per-group array counts its whole capacity, since a group's slot
-    // (a sketch or a map object) can be large before it holds any value.
+    // (a sketch or a map object) can be large before it holds any value. The
+    // arrays of an aggregate that the specs do not have are empty.
+    total += cap_bytes(st.counts, st.fstats, st.light);
+    total += cap_bytes(st.fl_first, st.fl_last, st.fl_first_idx, st.fl_last_idx,
+                       st.fl_first_s, st.fl_last_s);
+    total += cap_bytes(st.arg_by, st.arg_has, st.arg_row, st.arg_repr);
+    total += cap_bytes(st.apos_bits, st.apos_rank, st.apos_dom);
+    total += cap_bytes(st.bitor_acc, st.bw_acc, st.bw_seen, st.prod_acc, st.co);
+    total += cap_bytes(st.sketches, st.msk, st.qv, st.kmv, st.lst);
+    total += cap_bytes(st.ss_counters, st.sets, st.set_elem_type);
+    total += cap_bytes(st.occ_total, st.occ_ts, st.occ_te, st.occ_deltas);
+    total += cap_bytes(st.dyn_fs, st.dyn_light, st.dyn_sketch);
+    return total;
+}
+
+std::size_t agg_text_bytes(const AggState& st,
+                           dstd::Span<const std::int64_t> groups) {
+    std::size_t total = 0;
+    for (const std::int64_t at : groups) {
+        const auto g = static_cast<std::size_t>(at);
+        for (std::size_t k = 0; k < st.nkeys; ++k)
+            if (st.key_is_bytes[k])
+                total += heap_bytes(st.skey_cols[k][g].capacity());
+        for (std::size_t i = g * st.nf; st.has_fl && i < (g + 1) * st.nf; ++i)
+            total += heap_bytes(st.fl_first_s[i].capacity()) +
+                     heap_bytes(st.fl_last_s[i].capacity());
+    }
+    return total;
+}
+
+std::size_t agg_approx_bytes(const AggState& st) {
+    std::size_t total = agg_cell_bytes(st);
+    for (std::size_t k = 0; k < st.nkeys; ++k)
+        if (st.key_is_bytes[k])
+            for (const dstd::String& v : st.skey_cols[k])
+                total += heap_bytes(v.capacity());
     if (st.has_fl) {
-        total += cap_bytes(st.fl_first) + cap_bytes(st.fl_last) +
-                 cap_bytes(st.fl_first_idx) + cap_bytes(st.fl_last_idx) +
-                 cap_bytes(st.fl_first_s) + cap_bytes(st.fl_last_s);
         for (const dstd::String& v : st.fl_first_s)
             total += heap_bytes(v.capacity());
         for (const dstd::String& v : st.fl_last_s)
             total += heap_bytes(v.capacity());
     }
-    if (st.has_sketch) {
-        total += cap_bytes(st.sketches);
+    if (st.has_sketch)
         for (const DDSketch& sk : st.sketches)
             total += sk.memory_usage() - sizeof(DDSketch);
-    }
-    if (st.has_arg) {
-        total += cap_bytes(st.arg_by) + cap_bytes(st.arg_has) +
-                 cap_bytes(st.arg_row) + cap_bytes(st.arg_repr);
+    if (st.has_arg)
         for (const dstd::String& v : st.arg_repr)
             total += heap_bytes(v.capacity());
-    }
-    if (st.has_apos)
-        total += cap_bytes(st.apos_bits) + cap_bytes(st.apos_rank) +
-                 cap_bytes(st.apos_dom);
-    if (st.has_bitor) total += cap_bytes(st.bitor_acc);
-    if (st.has_bw) total += cap_bytes(st.bw_acc) + cap_bytes(st.bw_seen);
-    if (st.has_prod) total += cap_bytes(st.prod_acc);
-    if (st.has_qv) {
-        total += cap_bytes(st.qv);
+    if (st.has_qv)
         for (const dstd::Vector<double>& v : st.qv) total += cap_bytes(v);
-    }
-    if (st.has_msk) {
-        total += cap_bytes(st.msk);
+    if (st.has_msk)
         for (const MergeSketch& sk : st.msk)
             total += sk.memory_usage() - sizeof(MergeSketch);
-    }
-    if (st.has_kmv) {
-        total += cap_bytes(st.kmv);
+    if (st.has_kmv)
         for (const KmvMap& m : st.kmv)
             for (const auto& [h, v] : m)
                 total += MAP_NODE_BYTES + sizeof(std::uint64_t) +
                          sizeof(dstd::String) + heap_bytes(v.capacity());
-    }
-    if (st.has_lst) {
-        total += cap_bytes(st.lst);
+    if (st.has_lst)
         for (const ListItems& items : st.lst) {
             total += cap_bytes(items);
             for (const auto& [by, repr] : items)
                 total += heap_bytes(repr.capacity());
         }
-    }
-    if (st.has_ss) {
-        total += cap_bytes(st.ss_counters);
+    if (st.has_ss)
         for (const SpaceSavingMap& m : st.ss_counters)
             for (const auto& [v, c] : m)
                 total += MAP_NODE_BYTES + sizeof(dstd::String) +
                          sizeof(std::uint64_t) + heap_bytes(v.capacity());
-    }
-    if (st.has_co) total += cap_bytes(st.co);
     if (st.has_udaf) total += st.udaf_bytes();
-    if (st.has_set) {
-        total += cap_bytes(st.sets) + cap_bytes(st.set_elem_type);
+    if (st.has_set)
         for (const AggState::StringSet& gset : st.sets) {
             total += gset.bucket_count() * sizeof(void*);
             for (const dstd::String& v : gset)
                 total += HASH_NODE_BYTES + sizeof(dstd::String) +
                          heap_bytes(v.capacity());
         }
-    }
-    if (st.has_occ) {
-        total += cap_bytes(st.occ_total) + cap_bytes(st.occ_ts) +
-                 cap_bytes(st.occ_te) + cap_bytes(st.occ_deltas);
+    if (st.has_occ)
         for (const AggState::OccDeltas& d : st.occ_deltas)
             total += d.bucket_count() * sizeof(void*) +
                      d.size() * (HASH_NODE_BYTES + sizeof(std::uint64_t) +
                                  sizeof(std::int64_t));
-    }
     if (st.has_dyn) {
         total += st.dyn_names.capacity() * sizeof(dstd::String) +
                  st.dyn_domain.capacity() * sizeof(FieldStatDomain) +
@@ -268,22 +268,17 @@ std::size_t agg_approx_bytes(const AggState& st) {
                  st.dyn_ids.bucket_count() * sizeof(std::uint32_t);
         for (const dstd::String& n : st.dyn_names)
             total += n.capacity() > SSO_CAPACITY ? n.capacity() + 1 : 0;
-        total += st.dyn_fs.capacity() * sizeof(dstd::Vector<DynCell>);
         for (const dstd::Vector<DynCell>& cells : st.dyn_fs)
             total += cells.capacity() * sizeof(DynCell);
-        total += st.dyn_light.capacity() * sizeof(DynLightCells);
         for (const DynLightCells& cells : st.dyn_light)
             total += cells.words.capacity() * sizeof(std::uint64_t) +
                      cells.carry.capacity() *
                          sizeof(dstd::Pair<std::uint32_t, std::int64_t>);
-        if (st.dyn_has_sketch) {
-            total +=
-                st.dyn_sketch.capacity() * sizeof(dstd::Vector<DynSketchCell>);
+        if (st.dyn_has_sketch)
             for (const dstd::Vector<DynSketchCell>& cells : st.dyn_sketch)
                 for (const DynSketchCell& c : cells)
                     total += sizeof(DynSketchCell) + c.sketch.memory_usage() -
                              sizeof(c.sketch);
-        }
     }
     return total;
 }
