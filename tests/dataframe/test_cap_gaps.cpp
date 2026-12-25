@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/cap_guard.h>
 #include <dataframe/string_view_put.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
@@ -33,13 +34,15 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <testing_runtime.h>
+#if DFTRACER_UTILS_TEST_PROBES
+#include <runtime/cap_wait.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -80,19 +83,6 @@ std::size_t heap_base() {
     WARN_MESSAGE(false, "heap base did not settle, last read " << last);
     return last;
 }
-
-// Sets the hard cap and the budget to `cap` until the guard ends.
-struct CapGuard {
-    explicit CapGuard(std::size_t cap) {
-        memory::Config capped;
-        capped.hard_cap = cap;
-        capped.budget = cap;
-        memory::configure(capped);
-    }
-    ~CapGuard() { memory::configure(memory::Config{}); }
-    CapGuard(const CapGuard&) = delete;
-    CapGuard& operator=(const CapGuard&) = delete;
-};
 
 std::atomic<int> g_active{0};
 std::atomic<int> g_max_active{0};
@@ -1611,6 +1601,42 @@ TEST_CASE("a spill read asks room for its buffers and decoded columns") {
     REQUIRE_FALSE(read);
     CHECK(read.error().condition() == dstd::Condition::OutOfMemory);
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a wider spill page fits in the room of the buffer it replaces") {
+    // The room holds the buffer and the columns of the second page only once
+    // the buffer of the first page is gone.
+    constexpr std::size_t FIRST = std::size_t{8} << 20;
+    constexpr std::size_t SECOND = std::size_t{12} << 20;
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    const dstd::Path path = (*dir)->run_path(0);
+    {
+        auto writer = spill::Writer::open(path);
+        REQUIRE(writer);
+        for (const std::size_t bytes : {FIRST, SECOND}) {
+            dstd::Vector<dstd::String> value(1, dstd::String(bytes, 'v'));
+            dstd::Vector<Series> columns;
+            columns.push_back(Series::strings(value));
+            REQUIRE(writer->write(columns, 1));
+        }
+        REQUIRE(writer->close());
+    }
+    auto reader = spill::Reader::open(path);
+    REQUIRE(reader);
+    {
+        auto first = dftu_utils_test::run_here((*reader)->next(0));
+        REQUIRE(first);
+        REQUIRE(*first);
+    }
+    CAPTURE(heap_base());  // settles the heap before the cap is set
+    const cap_wait::CapRoom room(2 * SECOND - FIRST / 2);
+    auto second = dftu_utils_test::run_here((*reader)->next(0));
+    REQUIRE(second);
+    REQUIRE(*second);
+    CHECK((**second).rows == 1);
+}
+#endif
 
 TEST_CASE("a compressed spill read asks room for its stored bytes too") {
     // Half of each value is noise, so zstd keeps about half the bytes. The

@@ -1163,6 +1163,15 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     // Under the hard cap a read asks room for the buffers it grows and the
     // columns it decodes, about one raw copy, and drops it once they exist.
     memory::Reservation room;
+    // A buffer too small for this morsel goes first, so its bytes are room too.
+    const auto drop_small = [](dstd::UniquePtr<char[]>& buf, std::size_t& cap,
+                               std::size_t need) {
+        if (need <= cap) return;
+        buf.reset();
+        cap = 0;
+    };
+    drop_small(raw_, raw_cap_, raw);
+    if (stored != raw) drop_small(stored_, stored_cap_, stored);
     if (memory::explicit_hard_cap() != 0) {
         std::size_t need = raw;
         if (raw > raw_cap_) need = dstd::bits::add_sat(need, raw);
@@ -1178,7 +1187,6 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     const auto grow = [](dstd::UniquePtr<char[]>& buf, std::size_t& cap,
                          std::size_t need) {
         if (need <= cap) return;
-        buf.reset();
         buf = dstd::make_unique_for_overwrite<char[]>(need);
         cap = need;
     };
