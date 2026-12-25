@@ -184,6 +184,16 @@ class ReclaimSlot {
     /// The bytes asked for since the last call. Resets them to zero.
     std::size_t take_request() noexcept;
 
+    /// The bytes asked for and not answered, at most @p most, which the holder
+    /// can give. What was asked past @p most is dropped, and the rest counts as
+    /// asked until @ref answer. Call it after @ref set_reclaimable.
+    std::size_t request(std::size_t most) noexcept;
+
+    /// Tell the manager that the holder gave back @p bytes, so that much of
+    /// what was asked for is answered. Call it after the @ref set_reclaimable
+    /// that takes these bytes off the offer.
+    void answer(std::size_t bytes) noexcept;
+
     /// Mark the pool as reclaiming until the guard dies.
     ReclaimGuard begin_reclaim() noexcept;
 

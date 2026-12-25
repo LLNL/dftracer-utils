@@ -280,6 +280,7 @@ class PivotCursor : public Cursor {
                 gov_.spilled(spool_.memory_bytes());
             }
         }
+        gov_.settle();
         first_.reset();
         if (!index_proto_.valid() && fields_.size() == 3) {
             // No row came in: take the types from the plan when it has them.

@@ -1048,6 +1048,8 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::merge_next() {
         return dstd::Optional<DataFrame>(std::move(*out));
     };
     while (true) {
+        // The groups of the part before have left.
+        gov_.spilled(0);
         if (todo_.empty()) return dstd::Optional<DataFrame>{};
         const Part part = std::move(todo_.back());
         todo_.pop_back();
@@ -1097,6 +1099,7 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::merge_next() {
             if (!split) return split.error();
             continue;
         }
+        gov_.settle();
         if (agg_group_count(*merged) == 0) continue;
         memory::Reservation out_room;
         if (!admit_finalize(out_room, *merged)) {

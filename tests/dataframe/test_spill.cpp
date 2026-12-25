@@ -672,6 +672,24 @@ TEST_SUITE("spill errors") {
         }
     }
 
+    TEST_CASE("a spool offers its bytes until it has a reader") {
+        for (const bool reverse : {false, true}) {
+            CAPTURE(reverse);
+            dstd::Vector<std::int64_t> a{1, 2, 3};
+            spill::Spool spool(std::uint64_t{1} << 20);
+            dstd::Vector<Series> cols;
+            cols.push_back(Series::flat_i64(a.data(), 3));
+            dftu_utils_test::ok(spool.add(std::move(cols), 3));
+            REQUIRE(spool.memory_bytes() > 0);
+            CHECK(spool.spillable_bytes() == spool.memory_bytes());
+            auto reader = dftu_utils_test::ok(reverse ? spool.reverse_reader()
+                                                      : spool.reader());
+            CHECK(spool.memory_bytes() > 0);
+            CHECK(spool.spillable_bytes() == 0);
+            CHECK(dftu_utils_test::ok(spool.spill()) == 0);
+        }
+    }
+
     TEST_CASE("spilling a spool releases its prefix after overflow") {
         spill::Spool spool(1);
         for (std::int64_t value : {1, 2, 3}) {

@@ -236,6 +236,9 @@ enum class CapProbe : std::uint8_t {
     GrantPassed,
     /// The head's stall window ended and its last try comes next.
     CapStalled,
+    /// A reservation that may ask the holders was refused and its caller does
+    /// not know it yet.
+    ReserveRefused,
     /// A release gave its bytes back and has not woken the waiters yet.
     Released,
     /// A thread is about to give back backed bytes that no list shows.

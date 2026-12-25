@@ -364,6 +364,10 @@ class Spool {
     /// The Io errors of @ref add.
     dstd::Result<std::uint64_t> spill();
     std::uint64_t memory_bytes() const noexcept { return bytes_; }
+    /// The bytes that @ref spill would free: none after a reader.
+    std::uint64_t spillable_bytes() const noexcept {
+        return read_ ? 0 : bytes_;
+    }
     /// Whether the overflow went to disk.
     bool spilled() const noexcept { return spilling_; }
     /// The bytes of every morsel added, in memory or on disk.

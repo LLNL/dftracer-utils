@@ -85,6 +85,7 @@ class Reservation {
         : pool_(pool), bytes_(bytes), status_(status) {}
 
     Status grow(std::size_t bytes) noexcept;
+    Status grow(std::size_t bytes, const detail::ReclaimSlot& own) noexcept;
     Status try_grow(std::size_t bytes) noexcept;
     std::size_t take_from(Reservation& other, std::size_t bytes) noexcept;
 
@@ -191,6 +192,8 @@ class Pool {
     Pool() = default;
 
     Reservation reserve(std::size_t bytes) noexcept;
+    Reservation reserve(std::size_t bytes,
+                        const detail::ReclaimSlot& own) noexcept;
     void raise_limit(std::size_t bytes) noexcept;
     detail::ReclaimSlot attach(detail::Reclaimer& reclaimer);
 
