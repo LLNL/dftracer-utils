@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/memory/attrib.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <memory/fresh_process.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -94,6 +99,75 @@ struct Children {
     std::size_t before = 0;
     std::size_t before_blocks = 0;
 };
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+int g_report_count = 0;
+
+/// Moves the count of one thread step by step while another thread reads it.
+/// Step 0 is before the move, 1 and 2 are halfway and MOVED is after it.
+struct CountMove {
+    static constexpr int MOVED = 3;
+
+    static inline thread_local bool t_is_moving = false;
+    static inline std::atomic<int> reached{0};
+    static inline std::atomic<int> allowed{0};
+    static inline thread_local int t_remaining_read_count = 0;
+    static inline thread_local int t_next_step = 0;
+
+    CountMove() {
+        reached.store(0);
+        allowed.store(0);
+        set_cap_probe(on_probe);
+    }
+    ~CountMove() { set_cap_probe(nullptr); }
+    CountMove(const CountMove&) = delete;
+    CountMove& operator=(const CountMove&) = delete;
+
+    static void wait_for(const std::atomic<int>& value, int step) noexcept {
+        while (value.load(std::memory_order_acquire) < step)
+            std::this_thread::yield();
+    }
+    /// Lets the other thread go on until it stands at @p step.
+    static void go_to(int step) noexcept {
+        allowed.store(step, std::memory_order_release);
+        wait_for(reached, step);
+    }
+    /// Lets it go to @p step once this thread's next read passed @p read_count
+    /// places.
+    static void go_during_read(int step, int read_count) noexcept {
+        t_next_step = step;
+        t_remaining_read_count = read_count;
+    }
+    /// Runs @p move on this thread, one step for each @ref go_to.
+    template <class Move>
+    static void run(Move move) {
+        wait_for(allowed, 1);
+        t_is_moving = true;
+        move();
+        t_is_moving = false;
+        reached.store(MOVED, std::memory_order_release);
+    }
+
+   private:
+    static void on_probe(CapProbe point) noexcept {
+        if (point == CapProbe::CountMoving && t_is_moving) {
+            const int step = reached.load(std::memory_order_relaxed) + 1;
+            reached.store(step, std::memory_order_release);
+            wait_for(allowed, step + 1);
+        }
+        if (point == CapProbe::CountRead && t_remaining_read_count > 0 &&
+            --t_remaining_read_count == 0)
+            go_to(t_next_step);
+    }
+};
+
+/// A thread can take over the cache of one that ended, with counts that wait
+/// there for a flush.
+void flush_all(AttribCache& cache) {
+    attrib_flush(cache.hot);
+    for (AttribEntry& entry : cache.entries) attrib_flush(entry);
+}
+#endif
 
 /// Allocates @p count blocks of random sizes in @p pool, giving each to
 /// @p sink.
@@ -214,6 +288,223 @@ TEST_CASE("pools opened and closed on many threads end with clean slots") {
     CHECK(failures.load() == 0);
     CHECK(root().live() == before);
 }
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a count that moves during a read adds no byte and hides no block") {
+    constexpr std::size_t SIZE = 448 * KIB;
+    constexpr int STOP = -1;
+    enum class Move { Flush, Leave, LeaveAndReturn, Replace };
+    const PoolHandle pool = root().child("moved");
+    bool is_free = false;
+    Move move = Move::Flush;
+    std::atomic<int> round{0};
+    std::atomic<int> ready{0};
+    std::atomic<int> ended{0};
+    const auto wait_change = [](const std::atomic<int>& value, int seen) {
+        while (value.load(std::memory_order_acquire) == seen)
+            std::this_thread::yield();
+        return value.load(std::memory_order_acquire);
+    };
+    const CountMove steps;
+
+    // The pool holds one block of SIZE. The count that moves is that block, or
+    // the free of a second one. Replace frees the second one, leaves the scope
+    // and takes a new one there. One thread serves each round, because each new
+    // thread is one more place to read.
+    std::thread worker([&] {
+        AttribCache& cache = attrib_local();
+        flush_all(cache);
+        for (int seen = 0; (seen = wait_change(round, seen)) != STOP;) {
+            const Scope scope{*pool};
+            void* const kept = allocate(SIZE, 16);
+            void* second = nullptr;
+            if (is_free) {
+                second = allocate(SIZE, 16);
+                attrib_flush(cache.hot);
+                if (move != Move::Replace) deallocate(second, SIZE);
+            }
+            ready.store(seen, std::memory_order_release);
+            CountMove::run([&] {
+                if (move == Move::Flush) {
+                    attrib_flush(cache.hot);
+                    return;
+                }
+                if (move == Move::Replace) deallocate(second, SIZE);
+                attrib_set_scope(cache, GENERAL_POOL_ID);
+                if (move == Move::Replace) second = allocate(SIZE, 16);
+                if (move == Move::LeaveAndReturn)
+                    attrib_set_scope(cache, PoolAccess::id(*pool));
+            });
+            CountMove::wait_for(CountMove::allowed, CountMove::MOVED + 1);
+            if (move == Move::Replace) deallocate(second, SIZE);
+            attrib_set_scope(cache, PoolAccess::id(*pool));
+            deallocate(kept, SIZE);
+            flush_all(cache);
+            ended.store(seen, std::memory_order_release);
+        }
+    });
+
+    // Reads with the move at one more place in each round, until the read ends
+    // before that place.
+    const auto check_moves = [&](int from, int to, auto check) {
+        for (int read_count = 1;; ++read_count) {
+            CountMove::reached.store(0);
+            CountMove::allowed.store(0);
+            const int now = round.load() + 1;
+            round.store(now, std::memory_order_release);
+            wait_change(ready, now - 1);
+            const std::ptrdiff_t total = attrib_live_total();
+            CountMove::go_to(from);
+            if (to != from) CountMove::go_during_read(to, read_count);
+            CAPTURE(is_free);
+            CAPTURE(static_cast<int>(move));
+            CAPTURE(from);
+            CAPTURE(to);
+            CAPTURE(read_count);
+            check(total);
+            const bool is_last =
+                to == from || CountMove::t_remaining_read_count > 0;
+            CountMove::t_remaining_read_count = 0;
+            CountMove::go_to(CountMove::MOVED);
+            CountMove::allowed.store(CountMove::MOVED + 1);
+            wait_change(ended, now - 1);
+            if (is_last) return;
+        }
+    };
+    for (int kind = 0; kind < 7; ++kind) {
+        is_free = kind % 2 != 0 || kind == 6;
+        move = std::array{Move::Flush, Move::Leave, Move::LeaveAndReturn,
+                          Move::Replace}[static_cast<std::size_t>(kind) / 2];
+        for (int from = 0; from <= CountMove::MOVED; ++from) {
+            for (int to = from; to <= CountMove::MOVED; ++to) {
+                check_moves(from, to, [](std::ptrdiff_t total) {
+                    CHECK(attrib_live_total() <= total);
+                });
+                // Until its free, the second block is in the pool.
+                if (move == Move::Replace) continue;
+                check_moves(from, to, [&](std::ptrdiff_t) {
+                    CHECK(pool->live() <= SIZE);
+                });
+                check_moves(from, to, [&](std::ptrdiff_t) {
+                    CHECK(pool->blocks() >= 1);
+                });
+                check_moves(from, to, [&](std::ptrdiff_t) {
+                    CHECK(PoolAccess::own_bytes(*pool) <=
+                          static_cast<std::ptrdiff_t>(SIZE));
+                });
+            }
+        }
+    }
+    round.store(STOP, std::memory_order_release);
+    worker.join();
+    CHECK(pool->live() == 0);
+    CHECK(pool->blocks() == 0);
+}
+
+enum class Moving { NewBlock, LastFree, FreeBesideBlock };
+
+/// Runs @p close at each step of a flush or a scope switch in a pool of
+/// @p kind. The count that moves is a new block, the free of the last block,
+/// or the free of a large block while a small one stays live.
+template <class Close>
+void close_during_moves(PoolKind kind, Moving moving, Close close) {
+    constexpr std::size_t SIZE = 448 * KIB;
+    constexpr std::size_t SMALL_SIZE = 128;
+    const bool is_free = moving != Moving::NewBlock;
+    for (const bool is_flush : {false, true}) {
+        for (int step = 0; step <= CountMove::MOVED; ++step) {
+            CAPTURE(is_flush);
+            CAPTURE(step);
+            const CountMove steps;
+            PoolHandle pool = root().child("closed", kind);
+            const std::uint16_t id = PoolAccess::id(*pool);
+            std::atomic<bool> is_ready{false};
+            std::thread worker([&] {
+                AttribCache& cache = attrib_local();
+                flush_all(cache);
+                attrib_set_scope(cache, id);
+                void* const block = allocate(SIZE, 16);
+                void* const small = moving == Moving::FreeBesideBlock
+                                        ? allocate(SMALL_SIZE, 16)
+                                        : nullptr;
+                if (is_free) {
+                    attrib_set_scope(cache, GENERAL_POOL_ID);
+                    attrib_set_scope(cache, id);
+                    deallocate(block, SIZE);
+                }
+                is_ready.store(true, std::memory_order_release);
+                CountMove::run([&] {
+                    if (is_flush)
+                        attrib_flush(cache.hot);
+                    else
+                        attrib_set_scope(cache, GENERAL_POOL_ID);
+                });
+                CountMove::wait_for(CountMove::allowed, CountMove::MOVED + 1);
+                attrib_set_scope(cache, GENERAL_POOL_ID);
+                if (!is_free) deallocate(block, SIZE);
+                if (small != nullptr) deallocate(small, SMALL_SIZE);
+            });
+            while (!is_ready.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            CountMove::go_to(step);
+            close(pool, step);
+            CountMove::go_to(CountMove::MOVED);
+            CountMove::allowed.store(CountMove::MOVED + 1);
+            worker.join();
+        }
+    }
+}
+
+TEST_CASE("pools closed while a count moves" * doctest::skip()) {
+    fresh_process::announce();
+    // The leaks are planned. The first use of the manager reads the setting
+    // from the environment, so it comes before.
+    static_cast<void>(Manager::get());
+    set_exit_check(false);
+    const Reporter previous =
+        set_reporter([](auto) noexcept { ++g_report_count; });
+    close_during_moves(PoolKind::Results, Moving::NewBlock,
+                       [](PoolHandle& pool, int) {
+                           const std::uint16_t id = PoolAccess::id(*pool);
+                           pool.close();
+                           const PoolHandle later = root().child("later");
+                           CHECK(PoolAccess::id(*later) != id);
+                       });
+    for (const Moving moving : {Moving::NewBlock, Moving::FreeBesideBlock}) {
+        CAPTURE(static_cast<int>(moving));
+        close_during_moves(PoolKind::Scratch, moving,
+                           [](PoolHandle& pool, int) {
+                               g_report_count = 0;
+                               pool.close();
+                               CHECK(g_report_count == 1);
+                           });
+    }
+    close_during_moves(PoolKind::Scratch, Moving::LastFree,
+                       [](PoolHandle& pool, int step) {
+                           g_report_count = 0;
+                           pool.close();
+                           // Inside the move of its free, a block can look
+                           // live.
+                           if (step == 0 || step == CountMove::MOVED)
+                               CHECK(g_report_count == 0);
+                       });
+    PoolHandle pool = root().child("empty block");
+    void* block = nullptr;
+    {
+        const Scope scope{*pool};
+        block = allocate(0, 16);
+    }
+    g_report_count = 0;
+    pool.close();
+    CHECK(g_report_count == 1);
+    deallocate(block);
+    set_reporter(previous);
+}
+
+TEST_CASE("a pool closed while a count moves keeps and reports a live block") {
+    CHECK(fresh_process::run("pools closed while a count moves", 120000).ok());
+}
+#endif
 
 // Blocks freed on another thread leave a charge in the cache of each thread.
 // The owners flush those charges while the pool closes, and the close must not

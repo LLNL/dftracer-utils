@@ -39,7 +39,8 @@ constexpr std::int64_t attrib_blocks(std::int64_t word) noexcept {
 }
 
 /// Bytes and blocks one thread has charged to a pool and not yet added to the
-/// pool's counters. Only the owning thread writes it, with relaxed stores.
+/// pool's counters. Only the owning thread writes it. Each store is a release,
+/// so a reader that sees a count also sees where the counts before it went.
 struct alignas(16) AttribEntry {
     std::atomic<std::uint32_t> id{0};
     std::atomic<std::int64_t> word{0};
@@ -137,7 +138,7 @@ void attrib_direct(std::uint16_t id, std::ptrdiff_t bytes,
 inline void attrib_charge(AttribCache& cache, std::int64_t delta) noexcept {
     AttribEntry& e = cache.hot;
     std::int64_t word = e.word.load(std::memory_order_relaxed) + delta;
-    e.word.store(word, std::memory_order_relaxed);
+    e.word.store(word, std::memory_order_release);
     if (attrib_bytes(word) >= ATTRIB_FLUSH_BYTES) [[unlikely]]
         attrib_flush(e);
 }
@@ -159,7 +160,7 @@ inline void attrib_credit(AttribCache& cache, std::uint16_t id,
                           std::int64_t delta) noexcept {
     AttribEntry& e = attrib_entry_for(cache, id);
     std::int64_t word = e.word.load(std::memory_order_relaxed) - delta;
-    e.word.store(word, std::memory_order_relaxed);
+    e.word.store(word, std::memory_order_release);
     if (attrib_bytes(word) <= -ATTRIB_FLUSH_BYTES) [[unlikely]] {
         attrib_flush(e);
     }
@@ -171,7 +172,7 @@ inline void attrib_charge_to(AttribCache& cache, std::uint16_t id,
                              std::int64_t delta) noexcept {
     AttribEntry& e = attrib_entry_for(cache, id);
     std::int64_t word = e.word.load(std::memory_order_relaxed) + delta;
-    e.word.store(word, std::memory_order_relaxed);
+    e.word.store(word, std::memory_order_release);
     if (attrib_bytes(word) >= ATTRIB_FLUSH_BYTES) [[unlikely]] {
         attrib_flush(e);
     }
