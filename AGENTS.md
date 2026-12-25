@@ -184,15 +184,28 @@ Public behavior spans four surfaces, and a change updates every one it affects: 
 - For memory ownership, serialization, concurrency or compiler-sensitive code, use a sanitizer preset, Valgrind, or the GCC 12 container.
 - A performance-sensitive change includes a benchmark or a measured comparison against the previous path.
 
-## Docs and release notes
+## Docs
 
-- Add user-visible behavior to the `Unreleased` section of `CHANGELOG.md`. Update guides, examples and the API reference when a public workflow changes; examples use the current API and run.
+- Update guides, examples and the API reference when a public workflow changes; examples use the current API and run.
 - `docs/source/guides/index.rst` lists only the three start-here guides and seven category pages (`query-traces`, `analyze-traces`, `dataframes`, `extend-the-engine`, `runtime-and-performance`, `scale-and-serve`, `standalone-tools`). A new guide gets a card and a toctree entry on its category page, not on the index.
 - `docs/source/_ext_stub.py` stands in for the extension when the docs build without it, as `.venv_docs` and Read the Docs do. Declare every new module constant in `python/dftracer/utils/dftracer_utils_ext.pyi` and regenerate the stub with `python scripts/gen_ext_stub.py` (a test fails on drift), and build the docs once with `.venv_docs/bin/sphinx-build` and no `PYTHONPATH`, because a build that imports the real extension never runs the stub.
 
 ## Commits
 
 - Conventional Commits for each commit subject and pull request title: `type(scope): description`, one lowercase imperative line, `!` after the scope for a breaking change. Types in use: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `bench`, `release`. The commit-msg hook rejects only empty and `WIP` subjects; review rejects the rest.
+- A pull request does not change `CHANGELOG.md`. When a user can see the change, its description has a line that starts with `Changelog:` and says what the user sees.
+
+## Releasing
+
+Each step is the maintainer's to start. An agent prepares it and gives the command.
+
+1. Get a green full CI run on the newest code of `develop`, because the publish job refuses a commit without one.
+   - Nightly run: the full CI runs on `develop` every night. When it was green and no code was merged after it, there is no command to run.
+   - Manual run, when code was merged after that night or the release cannot wait for the next one: `gh workflow run full.yml --ref develop`.
+
+   A later commit that changes only `.md` files or the `.rst` files in `docs/` keeps the run valid.
+2. Open a pull request that changes only `CHANGELOG.md`, with the title `docs: cut the X.Y.Z changelog`. Collect the `Changelog:` lines of the pull requests merged since the last tag, and read the title and the diff of each one that has none. Put them under a new `## [X.Y.Z] - YYYY-MM-DD` heading, group them as in the earlier sections, join lines on one feature, leave out fixes of unreleased code, and update the links at the end of the file.
+3. After the merge, publish a GitHub release with the new tag `vX.Y.Z` on that commit and the new changelog section as its text. The tag sets the version, and `.github/workflows/python-publish.yaml` then builds and publishes the packages.
 
 ## Boundaries
 
