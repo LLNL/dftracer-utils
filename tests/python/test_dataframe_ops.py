@@ -516,6 +516,25 @@ def test_lazy_interval_under_a_budget_matches_eager(outer, by):
     assert sum(1 for _ in plan.stream(1_000_000)) > 1
 
 
+def test_lazy_interval_with_a_large_overlap_streams_pieces_of_its_budget():
+    # Each point is in every span, so the pairs of one point pass the budget.
+    n = 20_000
+    pts = _df({"p": [100, 200, 300]})
+    spans = _df(
+        {
+            "lo": [i * 7919 % 50 for i in range(n)],
+            "hi": [1000 + i * 31 % 97 for i in range(n)],
+            "id": list(range(n)),
+            "text": [chr(97 + i % 26) * 100 for i in range(n)],
+        }
+    )
+    budget = 1 << 20
+    plan = pts.lazy().memory_budget(budget).interval(spans.lazy(), "p", "lo", "hi", None, False)
+    pieces = [batch.to_arrow() for batch in plan.stream(1_000_000)]
+    assert max(piece.nbytes for piece in pieces) < budget
+    assert pa.concat_tables(pieces).to_pydict() == _dict(pts.interval(spans, "p", "lo", "hi"))
+
+
 def test_lazy_asof_and_interval_errors():
     left, right = _random_frames(1, 10, 10)
     with pytest.raises(ValueError, match="tolerance"):

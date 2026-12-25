@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_LAZY_CURSORS_H
 #define DFTRACER_UTILS_DATAFRAME_LAZY_CURSORS_H
 
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dataframe/lazy/frame_op.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -9,7 +10,20 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#if DFTRACER_UTILS_TEST_PROBES
+#include <atomic>
+#include <cstdint>
+#endif
+
 namespace dftracer::utils::dataframe::lazy_internal {
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// Pages of active rows that interval joins wrote to disk and read back, and
+/// the times one dropped the dead rows of its run. For tests.
+inline std::atomic<std::uint64_t> g_interval_pages_written{0};
+inline std::atomic<std::uint64_t> g_interval_pages_read{0};
+inline std::atomic<std::uint64_t> g_interval_compactions{0};
+#endif
 
 /// The typed key arrays for a decoded run morsel.
 std::size_t merge_key_bytes(dstd::Span<const Series> columns,
