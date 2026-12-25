@@ -10,6 +10,11 @@
 
 namespace dftracer::utils::trace::index::schemas::dft::agg {
 
+/// Names the rules that turn the records of a trace into metrics. It is part of
+/// the identity of an index aggregation and of a saved rollup, so an answer
+/// that other rules made is not read.
+inline constexpr dstd::StringView METRIC_RULES = "aggregated_totals";
+
 struct AggregationConfig {
     std::uint64_t time_interval_us = 1000000;
     bool use_relative_time = false;

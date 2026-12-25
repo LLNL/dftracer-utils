@@ -103,9 +103,9 @@ void extra_values(const Acc& acc, const AggregationConfig& cfg,
     for (const auto& k : cfg.extra_group_keys) {
         if (!first) out += '\x1f';
         first = false;
-        const auto v = acc.arg_string(k);
-        if (!v.empty()) any = true;
-        out.append(v);
+        const std::size_t at = out.size();
+        acc.append_arg(k, out);
+        any = any || out.size() != at;
     }
     if (!any) out.clear();
 }

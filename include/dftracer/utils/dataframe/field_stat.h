@@ -201,6 +201,9 @@ struct FieldStat {
     /// F64. A merge or a patch sets it (@ref merge_sum); an add into a wide
     /// stat could pass the largest double again, so the caller avoids one.
     bool wide = false;
+    /// Some values are known only by their totals (@ref lose_spread). Every
+    /// later add and merge keeps it, also one that changes `domain`.
+    bool no_spread = false;
     /// Exact integer sum/min/max, valid only when domain != F64. Stored as
     /// int64 bit patterns; reinterpreted as uint64 when domain == U64. While
     /// `wide` holds, `esum` has the bits of `hi()`.
@@ -235,6 +238,31 @@ struct FieldStat {
     }
     /// The float sum as one double: inf where it passes the largest double.
     double total() const { return wide ? join_wide(sum, hi()) : sum; }
+
+    /// The state of `count` unsigned values of which only the totals are known.
+    static FieldStat totals(std::uint64_t count, std::uint64_t total,
+                            std::uint64_t least, std::uint64_t most) {
+        FieldStat s;
+        s.n = count;
+        s.sum = static_cast<double>(total);
+        s.min = static_cast<double>(least);
+        s.max = static_cast<double>(most);
+        s.domain = FieldStatDomain::U64;
+        s.esum = std::bit_cast<std::int64_t>(total);
+        s.emin = std::bit_cast<std::int64_t>(least);
+        s.emax = std::bit_cast<std::int64_t>(most);
+        s.lose_spread();
+        return s;
+    }
+    /// Marks the central moments as unknown. The count, sum, mean, minimum and
+    /// maximum stay exact.
+    void lose_spread() {
+        no_spread = true;
+        cm2 = cm3 = cm4 = std::numeric_limits<double>::quiet_NaN();
+    }
+    /// Whether some values are known only by their totals, so a statistic that
+    /// needs each value has no answer.
+    bool spread_lost() const { return no_spread; }
 
     /// The exact integer sum when it fits, so it does not depend on the order
     /// of adds and merges. Otherwise `sum`.
@@ -345,6 +373,7 @@ struct FieldStat {
         fold_max(max, o.max);
         merge_moments(o);  // reads the pre-merge n and sum of both sides
         n += o.n;
+        no_spread = no_spread || o.no_spread;
 
         // Exact path: only when both sides share the same integer domain.
         if (domain != o.domain || domain == FieldStatDomain::F64) {

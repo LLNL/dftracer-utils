@@ -665,6 +665,20 @@ static DataFrame finalize_columns(const AggState& st_in,
         const FieldStatDomain dom =
             fi >= 0 ? st.field_domain[static_cast<std::size_t>(fi)]
                     : FieldStatDomain::I64;
+        // The validity of a column that needs every value of its field, empty
+        // when no group lost its spread.
+        auto spread_validity = [&]() -> dstd::Vector<std::uint8_t> {
+            dstd::Vector<std::uint8_t> valid;
+            if (fi < 0 || st.light_on) return valid;
+            for (std::int64_t g = 0; g < ng; ++g) {
+                if (!fs_at(g).spread_lost()) continue;
+                if (valid.empty())
+                    valid.assign(static_cast<std::size_t>((ng + 7) / 8), 0xFF);
+                valid[static_cast<std::size_t>(g >> 3)] &=
+                    static_cast<std::uint8_t>(~(1u << (g & 7)));
+            }
+            return valid;
+        };
 
         if (sp.op == AggOp::Udaf) {
             out.columns.push_back(st.udaf_column(s));
@@ -679,7 +693,9 @@ static DataFrame finalize_columns(const AggState& st_in,
                                           static_cast<std::size_t>(sk)]
                                   .quantile(sp.param)
                             : 0.0;
-            out.columns.push_back(Series::flat_f64(v.data(), ng));
+            const auto valid = spread_validity();
+            out.columns.push_back(Series::flat_f64(
+                v.data(), ng, valid.empty() ? nullptr : valid.data()));
         } else if (sp.op == AggOp::Hist) {
             // One list<struct{lo,hi,count}> row per group, from the shared
             // sketch's occupied bins (same shape the View emits).
@@ -706,9 +722,16 @@ static DataFrame finalize_columns(const AggState& st_in,
             fields.push_back(Series::flat(TypeId::Float64, lo.data(), nb));
             fields.push_back(Series::flat(TypeId::Float64, hi.data(), nb));
             fields.push_back(Series::flat(TypeId::Uint64, cnt.data(), nb));
-            out.columns.push_back(Series::list(
-                off,
-                Series::structs({"lo", "hi", "count"}, std::move(fields))));
+            Series bins = Series::list(
+                off, Series::structs({"lo", "hi", "count"}, std::move(fields)));
+            if (const auto valid = spread_validity(); !valid.empty()) {
+                bins.handle()->validity = new_buffer(valid.size());
+                std::memcpy(writable(bins.handle()->validity), valid.data(),
+                            valid.size());
+                for (std::int64_t g = 0; g < ng; ++g)
+                    bins.handle()->null_count += fs_at(g).spread_lost() ? 1 : 0;
+            }
+            out.columns.push_back(std::move(bins));
         } else if (sp.op == AggOp::First || sp.op == AggOp::Last) {
             const bool first = sp.op == AggOp::First;
             const dstd::Vector<std::uint64_t>& bits =
@@ -779,7 +802,9 @@ static DataFrame finalize_columns(const AggState& st_in,
             dstd::Vector<double> v(static_cast<std::size_t>(ng));
             for (std::int64_t g = 0; g < ng; ++g)
                 v[static_cast<std::size_t>(g)] = fs_at(g).sumsq();
-            out.columns.push_back(Series::flat_f64(v.data(), ng));
+            const auto valid = spread_validity();
+            out.columns.push_back(Series::flat_f64(
+                v.data(), ng, valid.empty() ? nullptr : valid.data()));
         } else if (sp.op == AggOp::ArgMaxPos || sp.op == AggOp::ArgMinPos) {
             const int slot = st.spec_apos[s];
             dstd::Vector<std::int64_t> v(static_cast<std::size_t>(ng), 0);
@@ -1135,6 +1160,7 @@ static DataFrame finalize_columns(const AggState& st_in,
             for (std::int64_t g = 0; g < ng; ++g) {
                 double r = 0.0;
                 std::uint64_t held = 0;
+                bool lost = false;
                 if (light_mean) {
                     const auto slot = static_cast<std::size_t>(g);
                     held = st.light_count(slot, static_cast<std::size_t>(fi));
@@ -1146,6 +1172,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                 } else {
                     const FieldStat f = fs_at(g);
                     held = f.n;
+                    if (sp.op != AggOp::Mean && f.spread_lost()) lost = true;
                     switch (sp.op) {
                         case AggOp::Mean:
                             r = f.mean();
@@ -1170,7 +1197,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                     }
                 }
                 v[static_cast<std::size_t>(g)] = r;
-                if (held >= needed)
+                if (held >= needed && !lost)
                     valid[static_cast<std::size_t>(g >> 3)] |=
                         static_cast<std::uint8_t>(1u << (g & 7));
                 else

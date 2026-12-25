@@ -59,6 +59,8 @@ dstd::Vector<MetricComparison> build_metadata_metrics(
 double compute_cohens_d(const dataframe::FieldStat& base, std::uint64_t n_base,
                         const dataframe::FieldStat& var, std::uint64_t n_var) {
     if (n_base < 2 || n_var < 2) return 0.0;
+    // Pre-aggregated calls have no variance to measure an effect by.
+    if (base.spread_lost() || var.spread_lost()) return 0.0;
     // `m2` is the central second moment, sum (x - mean)^2.
     // Population variance: Var = m2 / n.
     auto pop_var = [](const dataframe::FieldStat& ms, std::uint64_t n) {

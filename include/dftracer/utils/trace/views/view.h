@@ -309,14 +309,16 @@ class ExportSink {
     virtual void flush() {}
 };
 
-/// The three record families of one aggregation index, read in a single pass:
-/// `regular` (ph=1 events), `aggregated` (aggregated records carrying
-/// arbitrary extra-key dims), and `counters` (ph=2 counters incl. system).
+/// The three record families read in a single pass. Index rollups combine
+/// complete calls and producer aggregates in `regular` and put non-system
+/// counters in `aggregated`. Raw scans put producer aggregates in
+/// `aggregated`. `counters` holds ph=2 records, including system counters.
 /// Returned by @ref View::collect_index_records.
 struct IndexRecords {
     dftracer::utils::dataframe::DataFrame regular;
     dftracer::utils::dataframe::DataFrame aggregated;
     dftracer::utils::dataframe::DataFrame counters;
+    bool has_producer_aggregates = false;
 };
 
 /// Progress callback for a shard-range read: called with (done, total) shard

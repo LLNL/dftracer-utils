@@ -112,6 +112,61 @@ struct MetricArgs {
 
 static_assert(METRIC_ARG_COUNT <= 32);
 
+/// Applies the rules of a producer aggregate (ph 3), which stands for `dft_cnt`
+/// calls. DFTracer writes a metric that one call had under its plain name,
+/// which is a value, and any other as its sum, minimum and maximum. Such a
+/// total has no spread (see @ref
+/// dftracer::utils::dataframe::FieldStat::lose_spread).
+template <class Acc, class Sink>
+void accumulate_producer_aggregate(const Acc& acc, const MetricArgs& args,
+                                   Sink& sink) {
+    using dftracer::utils::dataframe::FieldStat;
+    std::uint64_t calls = args.has(MetricArg::DftCnt)
+                              ? args.get(MetricArg::DftCnt)
+                              : args.get(MetricArg::DftuCnt);
+    if (calls == 0) calls = 1;
+
+    const auto total = [&](MetricArg sum_arg, MetricArg min_arg,
+                           MetricArg max_arg) {
+        const std::uint64_t sum = args.get(sum_arg);
+        const auto bound = [&](MetricArg a) {
+            return args.has(a) ? args.get(a) : sum;
+        };
+        return FieldStat::totals(calls, sum, bound(min_arg), bound(max_arg));
+    };
+
+    if (args.has(MetricArg::DurSum)) {
+        sink.add_count(calls);
+        sink.merge_duration(
+            total(MetricArg::DurSum, MetricArg::DurMin, MetricArg::DurMax));
+    } else if (args.has(MetricArg::Dur) || acc.has_dur()) {
+        sink.add_count(calls - 1);
+        sink.duration(args.has(MetricArg::Dur) ? args.get(MetricArg::Dur)
+                                               : acc.dur());
+    } else {
+        sink.add_count(calls);
+    }
+
+    const bool ret_sum = args.has(MetricArg::RetSum);
+    if ((ret_sum || args.has(MetricArg::Ret)) &&
+        trace::internal::is_data_transfer_op(acc.cat(), acc.name())) {
+        if (ret_sum)
+            sink.merge_size(
+                total(MetricArg::RetSum, MetricArg::RetMin, MetricArg::RetMax));
+        else
+            sink.size(args.get(MetricArg::Ret));
+    }
+
+    if (args.has(MetricArg::OffsetSum))
+        sink.merge_offset(total(MetricArg::OffsetSum, MetricArg::OffsetMin,
+                                MetricArg::OffsetMax));
+    else if (args.has(MetricArg::Offset))
+        sink.offset(args.get(MetricArg::Offset));
+
+    // The record has the start of its interval and no end of a call.
+    sink.span(acc.ts(), acc.dur());
+}
+
 /// Applies one event's metric rules to `sink`. A Sink provides add_count(n),
 /// span(ts, len), duration(dur), size(v), offset(v) and merge_duration,
 /// merge_size and merge_offset(FieldStat). add_count counts events with no
@@ -122,7 +177,9 @@ void accumulate_event_metrics(const Acc& acc, const AggregationConfig& cfg,
     using dftracer::utils::dataframe::FieldStat;
     MetricArgs args;
     acc.metric_args(args);
-    if (acc.is_counter()) {
+    if (acc.is_aggregated()) {
+        accumulate_producer_aggregate(acc, args, sink);
+    } else if (acc.is_counter()) {
         const std::uint64_t ev_count =
             args.has(MetricArg::DftuCnt)  ? args.get(MetricArg::DftuCnt)
             : args.has(MetricArg::DftCnt) ? args.get(MetricArg::DftCnt)

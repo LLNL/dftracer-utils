@@ -301,9 +301,14 @@ one scan:
 .. code-block:: python
 
    records = TraceViewer(files).group_by("name").agg("count", "sum:dur").collect_index_records()
-   regular    = records.regular      # ph=1 events
-   aggregated = records.aggregated   # aggregated records (incl. extra-key dims)
+   regular    = records.regular      # complete calls and producer aggregates
+   aggregated = records.aggregated   # non-system profile counters
    counters   = records.counters     # ph=2 counters (incl. system)
+
+Index rollups use the counts and totals stored in producer aggregates. For a
+raw scan, producer aggregate rows appear in ``aggregated``. In either case,
+``has_producer_aggregates`` reports whether the result includes producer
+aggregates.
 
 ``collect_index_records`` runs now; ``index_records(...)`` is its lazy form, a
 :class:`~dftracer.utils.LazyResult`.

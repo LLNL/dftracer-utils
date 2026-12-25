@@ -24,6 +24,7 @@
 #include <dftracer/utils/trace/views/aggfold.h>
 #include <dftracer/utils/trace/views/batch_bridge.h>
 #include <dftracer/utils/trace/views/fold.h>
+#include <dftracer/utils/trace/views/index_rule_fold.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
 #include <dftracer/utils/trace/views/view_agg_partials.h>
@@ -35,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <iterator>
 #include <limits>
@@ -1275,13 +1277,70 @@ void persist_rollup(const ViewPlan& plan, const dataframe::AggState& state) {
                                 persisted.error().message());
 }
 
+// Whether the scan of `plan` met a record of several calls that no index told
+// of, so its frames hold one row where the record stands for more.
+bool saw_call_totals(const ViewPlan& plan) {
+    return plan.saw_call_totals &&
+           plan.saw_call_totals->load(std::memory_order_relaxed);
+}
+
+// The rules for a scan of `plan`, which then notes a record of several calls
+// when the rules are undecided.
+dstd::Result<ScanRules> watched_scan_rules(ViewPlan& plan) {
+    auto rules = scan_rules(plan);
+    if (rules && rules->undecided)
+        plan.saw_call_totals = dstd::make_shared<std::atomic<bool>>(false);
+    return rules;
+}
+
+// Folds the events of `plan` as frames. The frame is not the answer when @ref
+// saw_call_totals is true afterwards.
+coro::CoroTask<dstd::Result<dataframe::DataFrame>> collect_frames(
+    const ViewPlan& plan) {
+    auto prepared = co_await prepare_engine_group(plan);
+    if (!prepared) co_return prepared.error();
+    EnginePrep& ep = *prepared;
+
+    // materialize() persists the AggState partials as a rollup (opt-in).
+    if (plan.materialize && !plan.limit && !plan.offset) {
+        auto state = co_await ep.lf->collect_group_state(
+            ep.group_key_names, ep.gaggs, ep.dyn_specs, ep.dyn_prefix);
+        if (!state) co_return state.error();
+        if (saw_call_totals(plan)) co_return dataframe::DataFrame();
+        persist_rollup(plan, **state);
+        co_return finalize_engine_result(**state, plan);
+    }
+
+    // A global aggregation (no group_by, no time_bucket) is one group, which
+    // the streaming group_by cannot key, and clipped occupancy needs the whole
+    // state; both fold into a single AggState and finalize that.
+    if ((plan.group_by.empty() && plan.time_bucket_us == 0) ||
+        clips_occupancy(plan)) {
+        auto state = co_await ep.lf->collect_group_state(
+            ep.group_key_names, ep.gaggs, ep.dyn_specs, ep.dyn_prefix);
+        if (!state) co_return state.error();
+        if (saw_call_totals(plan)) co_return dataframe::DataFrame();
+        co_return finalize_engine_result(**state, plan);
+    }
+
+    auto grouped = co_await ep.lf
+                       ->group_by(ep.group_key_names, ep.gaggs, ep.dyn_specs,
+                                  ep.dyn_prefix)
+                       .collect();
+    if (!grouped) co_return grouped.error();
+    if (saw_call_totals(plan)) co_return dataframe::DataFrame();
+    auto joined = co_await dataframe::join_chunks(std::move(*grouped));
+    if (!joined) co_return joined.error();
+    co_return finalize_engine_frame(std::move(*joined), plan, ep.dyn_specs);
+}
+
 }  // namespace
 
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_via_engine(
     const ViewPlan& plan_in) {
     if (auto resolved = resolve_record_schema(plan_in); !resolved)
         co_return resolved.error();
-    const ViewPlan plan = resolve_bucket_origin(plan_in);
+    ViewPlan plan = resolve_bucket_origin(plan_in);
     ensure_schema(plan);
 
     // The rollup carries occupancy delta-maps (bootstrap/tier do not), so it is
@@ -1297,51 +1356,28 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_via_engine(
     dataframe::AggStatePtr scanned;
     const auto folded = co_await partials_scan_collect(plan, scanned);
     if (!folded.has_value()) co_return folded.error();
-    if (*folded) {
-        if (plan.materialize && !plan.limit && !plan.offset)
-            persist_rollup(plan, *scanned);
-        co_return finalize_engine_result(*scanned, plan);
+    if (!*folded) {
+        auto rules = watched_scan_rules(plan);
+        if (!rules) co_return rules.error();
+        if (!rules->query || rules->undecided) {
+            auto framed = co_await collect_frames(plan);
+            if (!framed) co_return framed.error();
+            if (!saw_call_totals(plan)) co_return std::move(*framed);
+        }
+        auto ruled = co_await rule_scan_collect(plan, std::move(*rules->query));
+        if (!ruled) co_return ruled.error();
+        scanned = std::move(*ruled);
     }
-
-    auto prepared = co_await prepare_engine_group(plan);
-    if (!prepared) co_return prepared.error();
-    EnginePrep& ep = *prepared;
-
-    // materialize() persists the AggState partials as a rollup (opt-in).
-    if (plan.materialize && !plan.limit && !plan.offset) {
-        auto state = co_await ep.lf->collect_group_state(
-            ep.group_key_names, ep.gaggs, ep.dyn_specs, ep.dyn_prefix);
-        if (!state) co_return state.error();
-        persist_rollup(plan, **state);
-        co_return finalize_engine_result(**state, plan);
-    }
-
-    // A global aggregation (no group_by, no time_bucket) is one group, which
-    // the streaming group_by cannot key, and clipped occupancy needs the whole
-    // state; both fold into a single AggState and finalize that.
-    if ((plan.group_by.empty() && plan.time_bucket_us == 0) ||
-        clips_occupancy(plan)) {
-        auto state = co_await ep.lf->collect_group_state(
-            ep.group_key_names, ep.gaggs, ep.dyn_specs, ep.dyn_prefix);
-        if (!state) co_return state.error();
-        co_return finalize_engine_result(**state, plan);
-    }
-
-    auto grouped = co_await ep.lf
-                       ->group_by(ep.group_key_names, ep.gaggs, ep.dyn_specs,
-                                  ep.dyn_prefix)
-                       .collect();
-    if (!grouped) co_return grouped.error();
-    auto joined = co_await dataframe::join_chunks(std::move(*grouped));
-    if (!joined) co_return joined.error();
-    co_return finalize_engine_frame(std::move(*joined), plan, ep.dyn_specs);
+    if (plan.materialize && !plan.limit && !plan.offset)
+        persist_rollup(plan, *scanned);
+    co_return finalize_engine_result(*scanned, plan);
 }
 
 coro::CoroTask<dstd::Result<dataframe::AggStatePtr>> build_engine_agg_state(
     const ViewPlan& plan_in) {
     if (auto resolved = resolve_record_schema(plan_in); !resolved)
         co_return resolved.error();
-    const ViewPlan plan = resolve_bucket_origin(plan_in);
+    ViewPlan plan = resolve_bucket_origin(plan_in);
     ensure_schema(plan);
     dataframe::AggStatePtr scanned;
     // Named, not awaited in the condition: GCC 12.1 miscompiles a co_await in
@@ -1349,11 +1385,17 @@ coro::CoroTask<dstd::Result<dataframe::AggStatePtr>> build_engine_agg_state(
     const auto folded = co_await partials_scan_collect(plan, scanned);
     if (!folded.has_value()) co_return folded.error();
     if (*folded) co_return std::move(scanned);
-    auto prepared = co_await prepare_engine_group(plan);
-    if (!prepared) co_return prepared.error();
-    EnginePrep& ep = *prepared;
-    co_return co_await ep.lf->collect_group_state(ep.group_key_names, ep.gaggs,
-                                                  ep.dyn_specs, ep.dyn_prefix);
+    auto rules = watched_scan_rules(plan);
+    if (!rules) co_return rules.error();
+    if (!rules->query || rules->undecided) {
+        auto prepared = co_await prepare_engine_group(plan);
+        if (!prepared) co_return prepared.error();
+        EnginePrep& ep = *prepared;
+        auto state = co_await ep.lf->collect_group_state(
+            ep.group_key_names, ep.gaggs, ep.dyn_specs, ep.dyn_prefix);
+        if (!state || !saw_call_totals(plan)) co_return state;
+    }
+    co_return co_await rule_scan_collect(plan, std::move(*rules->query));
 }
 
 }  // namespace dftracer::utils::trace::views::detail

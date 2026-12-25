@@ -102,6 +102,15 @@ TEST_SUITE("ComputeCohensd") {
         CHECK(d == doctest::Approx(0.0).epsilon(1e-10));
     }
 
+    TEST_CASE("compute_cohens_d - pre-aggregated calls have no variance") {
+        dftracer::utils::dataframe::FieldStat values;
+        for (std::uint64_t v : {1, 2, 3, 4}) values.add(v);
+        const auto totals =
+            dftracer::utils::dataframe::FieldStat::totals(4, 400, 90, 110);
+        CHECK(compute_cohens_d(values, 4, totals, 4) == 0.0);
+        CHECK(compute_cohens_d(totals, 4, values, 4) == 0.0);
+    }
+
     TEST_CASE("compute_cohens_d - large difference") {
         // baseline: mean=10, m2=10 (small variance)
         // variant:  mean=100, m2=10

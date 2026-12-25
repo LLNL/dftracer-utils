@@ -35,6 +35,7 @@
 #include <dftracer/utils/trace/views/view_scan.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <type_traits>
 #include <utility>
@@ -392,11 +393,17 @@ void log_declined(dstd::StringView why) {
 
 using Preparation = dstd::Result<dstd::Optional<Prepared>>;
 
-enum class PrepSource { Partials, Trace };
+enum class PrepSource {
+    Partials,
+    Trace,
+    /// A scan that applies the filter and the time range of the plan before the
+    /// fold sees an event.
+    Scan,
+};
 
-// An empty result when the partials cannot answer `plan`. With Trace a file
-// the index does not hold, a stale tier and an unreadable index leave the file
-// to be read whole instead of declining the plan.
+// An empty result when the partials cannot answer `plan`. Unless from Partials,
+// a file the index does not hold, a stale tier and an unreadable index leave
+// the file to be read whole instead of declining the plan.
 // `why_out`, when given, gets the reason of a decline.
 Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
                     dstd::String* why_out = nullptr) {
@@ -405,13 +412,14 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
         if (why_out) *why_out = dstd::String(why);
         return dstd::Optional<Prepared>();
     };
-    const bool trace = from == PrepSource::Trace;
+    const bool trace = from != PrepSource::Partials;
+    const bool scan = from == PrepSource::Scan;
     if (plan.files.empty()) return declined("no files");
     const auto past_pin = is_past_pin(plan);
     if (!past_pin.has_value()) return past_pin.error();
     if (*past_pin) return declined("an index past the view's pin");
     if (!plan.computed.empty()) return declined("computed columns");
-    if (plan.time_range) return declined("a time range");
+    if (plan.time_range && !scan) return declined("a time range");
     if (plan.all_records) return declined("every record is asked for");
     if (plan.auto_numeric_metrics || !plan.numeric_arg_aggs.empty())
         return declined("aggregates over numeric args");
@@ -419,7 +427,7 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
         (index_records || plan.phase != Phase::Events))
         return declined("a phase filter");
     const AggSchema& sch = ensure_schema(plan);
-    if (plan.query && !query_answerable(plan))
+    if (plan.query && !scan && !query_answerable(plan))
         return declined("a filter the partials cannot evaluate");
     auto keys = partial_keys(plan);
     if (!keys) return declined("a group key the partials do not hold");
@@ -429,7 +437,8 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
     Prepared p;
     p.by_path = plan_by_path(plan);
     p.keys = std::move(*keys);
-    if (index_records && plan.time_bucket_us > 0) {
+    const bool buckets = index_records || scan;
+    if (buckets && plan.time_bucket_us > 0) {
         if (plan.bucket_origin_us != 0 || plan.bucket_origin_min ||
             plan.time_scale != 1.0)
             return declined("a shifted or scaled time bucket");
@@ -447,7 +456,7 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
     // The engine's quantile sketch moves with the order and size of the chunks
     // the values arrive in, so a fold would answer another quantile than the
     // frame path.
-    if (trace && wants_quantiles(plan))
+    if (trace && !scan && wants_quantiles(plan))
         return declined("a quantile aggregate of a scanned trace");
     if (p.by_path) {
         const auto complete = roles_complete(plan);
@@ -485,6 +494,12 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
                     src.index_path = f.index_path;
                     if (*config) {
                         src.params_hash = (*config)->params_hash;
+                        if (!trace && trace::index::schemas::dft::agg::tier::
+                                              aggregation_config_of(**config)
+                                                  .params_hash() !=
+                                          (*config)->params_hash)
+                            return "an index built with other aggregation "
+                                   "rules";
                         if (!config_seen) {
                             config_seen = true;
                             interval_us = (*config)->time_interval_us;
@@ -597,9 +612,9 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
     // The dftracer line parser does not read a path-decoded file.
     q.reread = !p.by_path;
     q.from_trace = trace;
-    if (index_records) q.window_us = plan.time_bucket_us;
+    if (buckets) q.window_us = plan.time_bucket_us;
 
-    if (plan.query) {
+    if (plan.query && !scan) {
         FilterSets sets;
         if (extract_sets(plan, duql::detail::QueryAccess::root(*plan.query),
                          sets)) {
@@ -851,12 +866,82 @@ dataframe::AggStatePtr seed_all(const ViewPlan& plan, AggInputSpec spec,
 
 }  // namespace
 
-dstd::Result<dstd::Optional<AggQuery>> trace_fold_query(const ViewPlan& plan) {
-    auto prep = prepare(plan, /*index_records=*/false, PrepSource::Trace);
+namespace {
+
+enum class CallTotals { None, Some, Unknown };
+
+// Whether file `f` holds a record of several calls, by the args that the index
+// lists for it. `snapshots` keeps the index roots that are open.
+CallTotals call_totals(
+    const ViewPlan& plan, const ViewFile& f,
+    dstd::Map<dstd::Path, trace::index::Snapshot>& snapshots) {
+    constexpr std::array<dstd::StringView, 5> TOTAL_PATHS = {
+        "args.dft_cnt", "args.dftu_cnt", "args.dur_sum", "args.offset_sum",
+        "args.ret_sum"};
+    if (f.index_path.empty()) return CallTotals::Unknown;
+    auto it = snapshots.find(f.index_path);
+    if (it == snapshots.end()) {
+        auto snapshot = snapshot_of(plan, f.index_path);
+        if (!snapshot) return CallTotals::Unknown;
+        it = snapshots.emplace(f.index_path, std::move(*snapshot)).first;
+    }
+    const auto file = it->second.file(get_logical_path(f.file_path));
+    if (!file ||
+        !trace::index::extension_current(
+            it->second, *file, trace::index::store::IndexExtension::Catalog))
+        return CallTotals::Unknown;
+    const auto listed = trace::index::catalog(it->second, *file);
+    if (!listed) return CallTotals::Unknown;
+    for (const dstd::StringView path : TOTAL_PATHS) {
+        const auto at =
+            std::lower_bound(listed->begin(), listed->end(), path,
+                             [](const auto& entry, dstd::StringView p) {
+                                 return dstd::StringView(entry.first) < p;
+                             });
+        if (at != listed->end() && dstd::StringView(at->first) == path)
+            return CallTotals::Some;
+    }
+    return CallTotals::None;
+}
+
+// The same for all the files of `plan`: Some when one holds such a record.
+CallTotals call_totals(const ViewPlan& plan) {
+    dstd::Map<dstd::Path, trace::index::Snapshot> snapshots;
+    CallTotals all = CallTotals::None;
+    for (const auto& f : plan.files) {
+        const CallTotals one = call_totals(plan, f, snapshots);
+        if (one == CallTotals::Some) return one;
+        if (one == CallTotals::Unknown) all = one;
+    }
+    return all;
+}
+
+dstd::Result<dstd::Optional<AggQuery>> fold_query(const ViewPlan& plan,
+                                                  PrepSource from) {
+    auto prep = prepare(plan, /*index_records=*/false, from);
     if (!prep) return prep.error();
     if (!*prep) return dstd::Optional<AggQuery>();
     (*prep)->query.cancelled = plan.cancelled;
     return dstd::Optional<AggQuery>(std::move((*prep)->query));
+}
+
+}  // namespace
+
+dstd::Result<ScanRules> scan_rules(const ViewPlan& plan) {
+    auto query = trace_fold_query(plan);
+    if (!query) return query.error();
+    if (*query) return ScanRules{std::move(*query), false};
+    if (plan.phase == Phase::Events) return ScanRules{};
+    const CallTotals totals = call_totals(plan);
+    if (totals == CallTotals::None) return ScanRules{};
+    query = fold_query(plan, PrepSource::Scan);
+    if (!query) return query.error();
+    const bool undecided = *query && totals == CallTotals::Unknown;
+    return ScanRules{std::move(*query), undecided};
+}
+
+dstd::Result<dstd::Optional<AggQuery>> trace_fold_query(const ViewPlan& plan) {
+    return fold_query(plan, PrepSource::Trace);
 }
 
 dataframe::AggStatePtr seed_rows(const ViewPlan& plan, AggInputSpec spec,
@@ -916,8 +1001,7 @@ coro::CoroTask<dstd::Result<bool>> partials_scan_collect(
 }
 
 coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
-    const ViewPlan& plan, dataframe::DataFrame& out_regular,
-    dataframe::DataFrame& out_aggregated, int shard_begin, int shard_end,
+    const ViewPlan& plan, IndexRecords& out, int shard_begin, int shard_end,
     const ProgressFn* progress, dstd::String* why) {
     auto prepared =
         prepare(plan, /*index_records=*/true, PrepSource::Partials, why);
@@ -955,6 +1039,7 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
     dstd::Vector<dstd::String> keys;
     dstd::Vector<std::uint8_t> nulls;
     dstd::String joined;
+    bool has_producer_aggregates = false;
     for (const auto& [key, partial] : result.rows) {
         if (key.kind == AggKind::System) continue;
         seeder.keys_of(key, keys, nulls);
@@ -969,7 +1054,8 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
                                  static_cast<std::uint64_t>(shards));
             if (shard < shard_begin || shard >= shard_end) continue;
         }
-        seeder.seed(key.kind == AggKind::Event ? *events : *profiles, keys,
+        has_producer_aggregates |= key.kind == AggKind::Aggregated;
+        seeder.seed(key.kind == AggKind::Profile ? *profiles : *events, keys,
                     nulls, partial);
     }
     dataframe::agg_seed_finalize(*events);
@@ -978,8 +1064,9 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
     if (!regular) co_return regular.error();
     auto aggregated = finalize_engine_result(*profiles, plan);
     if (!aggregated) co_return aggregated.error();
-    out_regular = std::move(*regular);
-    out_aggregated = std::move(*aggregated);
+    out.regular = std::move(*regular);
+    out.aggregated = std::move(*aggregated);
+    out.has_producer_aggregates = has_producer_aggregates;
     if (progress && *progress) (*progress)(total, total);
     co_return true;
 }

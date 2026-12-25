@@ -20,6 +20,8 @@ namespace {
 constexpr std::uint8_t HAS_ECARRY = 0x80;
 // Set when the float sum is wide: its scaled part is the bits of esum.
 constexpr std::uint8_t HAS_WIDE = 0x40;
+// Set when some values of the stat are known only by their totals.
+constexpr std::uint8_t NO_SPREAD = 0x20;
 
 template <class T>
 void put(dstd::String& s, T v) {
@@ -74,7 +76,8 @@ void stat_from_words(const std::uint64_t (&w)[STAT_WORDS], FieldStat& f) {
 void put_head(dstd::String& s, const FieldStat& f) {
     put(s, static_cast<std::uint8_t>(static_cast<std::uint8_t>(f.domain) |
                                      (f.ecarry ? HAS_ECARRY : 0) |
-                                     (f.wide ? HAS_WIDE : 0)));
+                                     (f.wide ? HAS_WIDE : 0) |
+                                     (f.no_spread ? NO_SPREAD : 0)));
     if (f.ecarry) put(s, f.ecarry);
 }
 
@@ -178,10 +181,11 @@ struct Reader {
     void get_head(FieldStat& f) {
         const std::uint8_t b = get<std::uint8_t>();
         const std::uint8_t d =
-            b & static_cast<std::uint8_t>(~(HAS_ECARRY | HAS_WIDE));
+            b & static_cast<std::uint8_t>(~(HAS_ECARRY | HAS_WIDE | NO_SPREAD));
         if (d > static_cast<std::uint8_t>(FieldStatDomain::F64)) fail();
         f.domain = static_cast<FieldStatDomain>(d);
         f.wide = (b & HAS_WIDE) != 0;
+        f.no_spread = (b & NO_SPREAD) != 0;
         if (b & HAS_ECARRY) f.ecarry = get<std::int64_t>();
     }
     FieldStat get_stat(bool compact) {

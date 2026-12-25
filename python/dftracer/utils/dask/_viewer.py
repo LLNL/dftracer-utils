@@ -233,6 +233,7 @@ def _dv_collect_index_records_task(
         records.regular.to_arrow(),
         records.aggregated.to_arrow(),
         records.counters.to_arrow(),
+        records.has_producer_aggregates,
     )
     return tables if map_fn is None else map_fn(tables)
 
@@ -521,6 +522,7 @@ class DaskTraceViewer:
             cat([p.regular for p in parts]),
             cat([p.aggregated for p in parts]),
             cat([p.counters for p in parts]),
+            any(p.has_producer_aggregates for p in parts),
         )
 
     def _coordinator(self) -> TraceViewer:

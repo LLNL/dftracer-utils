@@ -24,9 +24,10 @@ std::uint64_t AggregationConfig::params_hash() const {
         h.update_value(percentiles.size());
         for (double p : percentiles) h.update_value(p);
     }
-    // An aggregation built without one of these parts, or that held records
-    // of an unknown phase, is stale.
+    // An aggregation built with different tier contents or metric rules is
+    // stale.
     text("partials+bins+columns+file+phase+file_partials+xxh3");
+    text(METRIC_RULES);
     return h.finish();
 }
 

@@ -3,7 +3,9 @@
 #include <dftracer/utils/trace/views/event_source.h>
 #include <dftracer/utils/trace/views/index_rule_fold.h>
 #include <dftracer/utils/trace/views/view_agg_partials.h>
+#include <dftracer/utils/trace/views/view_scan.h>
 
+#include <array>
 #include <utility>
 
 namespace dftracer::utils::trace::views::detail {
@@ -20,15 +22,6 @@ IndexRuleFold::Rules::Rules(const ViewPlan& p, AggInputSpec s, AggQuery q,
 
 IndexRuleFold::IndexRuleFold(Key, dstd::SharedPtr<Rules> rules)
     : rules_(std::move(rules)), folder_(rules_->events, rows_, stats_) {}
-
-dstd::Result<dstd::UniquePtr<IndexRuleFold>> IndexRuleFold::make(
-    const ViewPlan& plan, dftracer::utils::dstd::StringIntern& scan_intern,
-    bool apply_query) {
-    auto query = trace_fold_query(plan);
-    if (!query) return query.error();
-    if (!*query) return dstd::UniquePtr<IndexRuleFold>();
-    return make(plan, std::move(**query), scan_intern, apply_query);
-}
 
 dstd::Result<dstd::UniquePtr<IndexRuleFold>> IndexRuleFold::make(
     const ViewPlan& plan, AggQuery query,
@@ -75,6 +68,20 @@ coro::CoroTask<dstd::Result<bool>> IndexRuleFold::finalize(const CoverageSet&) {
                        rules_->texts, rows_);
     rows_ = AggQueryResult::Rows();
     co_return true;
+}
+
+coro::CoroTask<dstd::Result<dataframe::AggStatePtr>> rule_scan_collect(
+    const ViewPlan& plan, AggQuery query) {
+    dstd::StringIntern intern;
+    auto made = IndexRuleFold::make(plan, std::move(query), intern,
+                                    /*apply_query=*/false);
+    if (!made) co_return made.error();
+    auto vdef = make_vdef(plan, /*for_aggregation=*/true);
+    if (!vdef) co_return vdef.error();
+    std::array<Fold*, 1> folds{made->get()};
+    auto fused = co_await fuse(plan, *vdef, folds, intern);
+    if (!fused) co_return fused.error();
+    co_return (*made)->take_state();
 }
 
 }  // namespace dftracer::utils::trace::views::detail

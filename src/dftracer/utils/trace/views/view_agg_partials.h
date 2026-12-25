@@ -29,14 +29,14 @@ coro::CoroTask<dstd::Result<bool>> partials_collect(
 coro::CoroTask<dstd::Result<bool>> partials_scan_collect(
     const ViewPlan& plan, dftracer::utils::dataframe::AggStatePtr& out);
 
-/// Event groups go to `out_regular`, non-sys counter groups to
-/// `out_aggregated`. False leaves both untouched. Keeps keys hashing into
-/// [shard_begin, shard_end) of AGG_KEY_NUM_SHARDS, all when shard_end <= 0.
+/// Complete calls and producer aggregates go to `out.regular` and non-system
+/// counter groups to `out.aggregated`. False leaves `out` untouched. Keeps keys
+/// hashing into [shard_begin, shard_end) of AGG_KEY_NUM_SHARDS, all when
+/// shard_end <= 0.
 /// `progress` gets (0, shards) then (shards, shards). Requires plan.schema.
 /// `why`, when given, gets the reason of a false return.
 coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
-    const ViewPlan& plan, dftracer::utils::dataframe::DataFrame& out_regular,
-    dftracer::utils::dataframe::DataFrame& out_aggregated, int shard_begin = 0,
+    const ViewPlan& plan, IndexRecords& out, int shard_begin = 0,
     int shard_end = 0, const ProgressFn* progress = nullptr,
     dstd::String* why = nullptr);
 
@@ -44,6 +44,21 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
 /// when the plan stays on the frame path. Reads no trace; the error is that of
 /// an index that cannot be read.
 dstd::Result<dstd::Optional<AggQuery>> trace_fold_query(const ViewPlan& plan);
+
+/// How a scan that applies the filter and the time range of a plan itself folds
+/// the events.
+struct ScanRules {
+    /// The query of the index rules. Empty when the plan stays on the frame
+    /// path, which reads a record of several calls as one row.
+    dstd::Optional<AggQuery> query;
+    /// No index tells whether a file holds a record of several calls. The frame
+    /// path then answers, unless its scan sets ViewPlan::saw_call_totals.
+    bool undecided = false;
+};
+
+/// The rules for a scan of `plan`: those of @ref trace_fold_query, and the
+/// index rules for a file with a record of several calls that the plan reads.
+dstd::Result<ScanRules> scan_rules(const ViewPlan& plan);
 
 /// The engine state of `rows`. `texts` holds the key texts the rows name by id.
 dftracer::utils::dataframe::AggStatePtr seed_rows(

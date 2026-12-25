@@ -20,6 +20,7 @@
 #include <trace/index/schemas/dft/agg/aggregation_oracle.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -400,6 +401,100 @@ TEST_SUITE("AggPartial") {
         CHECK(p.duration.n == 5);
         CHECK(p.size.n == 5);
         CHECK(p.offset.n == 5);
+    }
+
+    TEST_CASE("a producer aggregate gives the partial its calls and totals") {
+        const auto cfg = make_config(true);
+        Ev totals;
+        totals.cat = "POSIX";
+        totals.name = "read";
+        totals.pid = 1;
+        totals.tid = 2;
+        totals.ts = 1000;
+        totals.has_dur = false;
+        totals.aggregated = true;
+        totals.args = {{"dft_cnt", 4},        {"dur_sum", 400},
+                       {"dur_min", 90},       {"dur_max", 110},
+                       {"ret_sum", 8192},     {"ret_min", 2048},
+                       {"ret_max", 4096},     {"offset_sum", 65536},
+                       {"offset_min", 16384}, {"offset_max", 32768}};
+        AggPartial p;
+        REQUIRE(update_partial(p, Acc(totals), cfg));
+        check_totals(p, {4, 400.0, 90.0, 110.0, 8192.0, 2048.0, 4096.0, 65536.0,
+                         16384.0, 32768.0});
+        CHECK(p.duration_values == 0);
+        CHECK(p.duration.spread_lost());
+        CHECK(p.size.spread_lost());
+
+        // The mark stays on a field of floats and through the wire.
+        AggPartial floats;
+        REQUIRE(update_partial(floats, Acc(totals), cfg));
+        dataframe::FieldStat half;
+        half.add(0.5);
+        floats.duration.merge(half);
+        dstd::Vector<std::uint8_t> wire;
+        floats.serialize_into(wire);
+        const auto read =
+            AggPartial::deserialize(dstd::Span<const std::uint8_t>(wire));
+        REQUIRE(read.has_value());
+        CHECK(read->duration.domain == dataframe::FieldStatDomain::F64);
+        CHECK(read->duration.spread_lost());
+
+        // One call of the four had a size and an offset, so those are values.
+        // 2^53 + 1 has no double.
+        constexpr std::uint64_t WIDE = 9007199254740993;
+        Ev once = totals;
+        once.args = {{"dft_cnt", 4},
+                     {"dur_sum", 9},
+                     {"ret", 8},
+                     {"offset", WIDE},
+                     {"count", 99}};
+        AggPartial q;
+        REQUIRE(update_partial(q, Acc(once), cfg));
+        CHECK(q.count == 4);
+        CHECK(q.duration.n == 4);
+        CHECK(q.size.n == 1);
+        CHECK(q.size.mean() == 8.0);
+        CHECK(q.size_values == 1);
+        CHECK_FALSE(q.size.spread_lost());
+        CHECK(q.offset.n == 1);
+        CHECK(std::bit_cast<std::uint64_t>(q.offset.emax) == WIDE);
+
+        // A single call is known in full.
+        Ev single = totals;
+        single.args = {{"dft_cnt", 1}, {"dur", 7}, {"ret", 4}};
+        AggPartial r;
+        REQUIRE(update_partial(r, Acc(single), cfg));
+        CHECK(r.count == 1);
+        CHECK(r.duration_values == 1);
+        CHECK_FALSE(r.duration.spread_lost());
+
+        // The lost spread outlives a merge in either order and the wire.
+        for (const bool first : {true, false}) {
+            AggPartial a;
+            AggPartial b;
+            REQUIRE(update_partial(a, Acc(first ? totals : single), cfg));
+            REQUIRE(update_partial(b, Acc(first ? single : totals), cfg));
+            a.merge(b);
+            CHECK(a.duration.n == 5);
+            CHECK(a.duration.exact_sum() == 407.0);
+            CHECK(a.duration.spread_lost());
+            a.normalize_bins();
+            dstd::Vector<std::uint8_t> bytes;
+            a.serialize_into(bytes);
+            const auto back = AggPartial::deserialize(
+                dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));
+            REQUIRE(back);
+            CHECK(back->duration.spread_lost());
+        }
+
+        // A descriptor that open returned is no size.
+        Ev open = totals;
+        open.name = "open";
+        AggPartial o;
+        REQUIRE(update_partial(o, Acc(open), cfg));
+        CHECK(o.count == 4);
+        CHECK(o.size.n == 0);
     }
 
     TEST_CASE("an event without a duration counts but adds no duration") {

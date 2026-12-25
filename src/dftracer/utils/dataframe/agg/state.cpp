@@ -2017,6 +2017,42 @@ void key_to_json(AggState& st, std::size_t k) {
     rekey(st);
 }
 
+// Whether key k is text of a seeded state on one side and numbers on the
+// other. A seeded key keeps a placeholder type, so the types do not tell.
+bool seeded_key_differs(const AggState& a, const AggState& b, std::size_t k) {
+    return (a.key_is_bytes[k] != 0) != (b.key_is_bytes[k] != 0) &&
+           (!key_typed(a, k) || !key_typed(b, k));
+}
+
+// Key k of `st` as the plain text a seeded state holds. The type stays a
+// placeholder, as in a seeded state, so a later merge still reads plain text.
+void key_to_text(AggState& st, std::size_t k) {
+    if (st.key_is_bytes[k] != 0) return;
+    const auto ng = static_cast<std::size_t>(st.ngroups());
+    dstd::Vector<dstd::String> out(ng);
+    for (std::size_t g = 0; g < ng; ++g) {
+        if (st.nkey_cols[k][g] != 0) continue;
+        const std::int64_t bits = st.ikey_cols[k][g];
+        switch (st.key_domain[k]) {
+            case FieldStatDomain::I64:
+                out[g] = dstd::to_string(bits);
+                break;
+            case FieldStatDomain::U64:
+                out[g] = dstd::to_string(std::bit_cast<std::uint64_t>(bits));
+                break;
+            case FieldStatDomain::F64:
+                out[g] = dstd::double_text(std::bit_cast<double>(bits));
+                break;
+        }
+    }
+    st.skey_cols[k] = std::move(out);
+    st.ikey_cols[k].clear();
+    st.key_is_bytes[k] = 1;
+    st.key_domain[k] = FieldStatDomain::I64;
+    st.key_type[k] = TypeId::Int64;
+    rekey(st);
+}
+
 // Field fj of `st` as floats: each group's double sum, min and max stand,
 // and a first or last value turns into its double.
 void field_to_f64(AggState& st, std::size_t fj) {
@@ -2421,7 +2457,9 @@ RawForm raw_meet(RawForm a, RawForm b) {
 // two changes nothing.
 bool same_forms(const AggState& a, const AggState& b) {
     for (std::size_t k = 0; k < std::min(a.nkeys, b.nkeys); ++k)
-        if (!same_key_form(a, k, b.key_type[k], json_key(b, k))) return false;
+        if (seeded_key_differs(a, b, k) ||
+            !same_key_form(a, k, b.key_type[k], json_key(b, k)))
+            return false;
     for (std::size_t vc = 0;
          vc < std::min(a.raw_form.size(), b.raw_form.size()); ++vc) {
         const RawForm w = raw_meet(a.raw_form[vc], b.raw_form[vc]);
@@ -2828,6 +2866,11 @@ dstd::Result<void> widen_to_batch(AggState& st,
 // that holds no value takes the other's form.
 dstd::Result<void> widen_pair(AggState& a, AggState& b) {
     for (std::size_t k = 0; k < std::min(a.nkeys, b.nkeys); ++k) {
+        if (seeded_key_differs(a, b, k)) {
+            key_to_text(a, k);
+            key_to_text(b, k);
+            continue;
+        }
         if (same_key_form(a, k, b.key_type[k], json_key(b, k))) continue;
         const bool a_blank = key_blank(a, k);
         const bool b_blank = key_blank(b, k);
@@ -4077,6 +4120,18 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
     return base;
 }
 
+// The bucket text `text` cut to a multiple of `width`. A seeded bucket is an
+// unsigned time, a scanned one a signed value. A text that is neither stays.
+static dstd::String recut_bucket(dstd::StringView text, std::int64_t width) {
+    if (const auto time = dstd::from_chars<std::uint64_t>(text)) {
+        const auto w = static_cast<std::uint64_t>(width);
+        return dstd::to_string(*time / w * w);
+    }
+    if (const auto time = dstd::from_chars<std::int64_t>(text))
+        return dstd::to_string(*time / width * width);
+    return dstd::String(text);
+}
+
 AggStatePtr agg_regroup(const AggState& src_in,
                         dstd::Span<const std::int32_t> keep,
                         std::int64_t bucket_recut) {
@@ -4113,7 +4168,18 @@ AggStatePtr agg_regroup(const AggState& src_in,
 
     const std::int64_t ng = src.ngroups();
     dstd::Vector<std::int64_t> udaf_into;
+    // A seeded state holds its bucket as text.
+    const bool recut_text =
+        bucket_recut > 0 && !keep.empty() &&
+        src.key_is_bytes[static_cast<std::size_t>(keep[0])] != 0;
+    dstd::String recut;
     for (std::int64_t j = 0; j < ng; ++j) {
+        if (recut_text) {
+            const dstd::StringView text =
+                src.skey_cols[static_cast<std::size_t>(keep[0])]
+                             [static_cast<std::size_t>(j)];
+            recut = recut_bucket(text, bucket_recut);
+        }
         const std::int64_t g = dst->find_or_add_group(
             [&](std::size_t k) -> std::int64_t {
                 std::int64_t v =
@@ -4124,6 +4190,7 @@ AggStatePtr agg_regroup(const AggState& src_in,
                 return v;
             },
             [&](std::size_t k) -> dstd::StringView {
+                if (k == 0 && recut_text) return recut;
                 return src.skey_cols[static_cast<std::size_t>(keep[k])]
                                     [static_cast<std::size_t>(j)];
             },

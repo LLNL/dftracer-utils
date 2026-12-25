@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -1941,6 +1942,180 @@ TEST_CASE("an Int64 and a UInt64 key column meet as integers") {
                 CHECK(r.column("s").data<std::int64_t>()[1 - at_i] == 2);
             }
         }
+}
+
+TEST_CASE("a seeded text key meets an integer key as text") {
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Sum, 0, "s"}};
+    const auto seeded = [&] {
+        auto st = dataframe::agg_new(specs);
+        dataframe::agg_seed_begin(*st, 1);
+        FieldStat f;
+        f.add(std::uint64_t{10});
+        const dstd::Vector<dataframe::AggSeedValue> values{
+            dataframe::AggSeedValue{0, f, nullptr}};
+        for (const char* key : {"7", "8"})
+            dataframe::agg_seed_group(
+                *st, dftu_utils_test::span_of<dstd::String>({key}), {}, 1,
+                values);
+        dataframe::agg_seed_finalize(*st);
+        return st;
+    };
+    const auto rows = [&](TypeId type) {
+        const std::int64_t k[3] = {7, 9, 0};
+        const std::uint64_t v[3] = {1, 2, 3};
+        const std::uint8_t valid = 0b011;
+        const Series key = Series::flat(type, k, 3, &valid);
+        const Series value = Series::flat(TypeId::Uint64, v, 3);
+        auto st = dataframe::agg_new(specs);
+        dftu_utils_test::ok(dataframe::agg_accumulate(
+            *st, dftu_utils_test::span_of<const Series*>({&key}),
+            dftu_utils_test::span_of<const Series*>({&value}), 0, 3));
+        return st;
+    };
+    for (const TypeId type : {TypeId::Int64, TypeId::Uint64})
+        for (const bool seeded_first : {true, false})
+            for (const bool many : {false, true}) {
+                CAPTURE(seeded_first);
+                CAPTURE(many);
+                auto a = seeded_first ? seeded() : rows(type);
+                auto b = seeded_first ? rows(type) : seeded();
+                if (many) {
+                    dstd::Vector<dataframe::AggStatePtr> parts;
+                    parts.push_back(std::move(a));
+                    parts.push_back(std::move(b));
+                    a = dataframe::agg_merge_many(parts);
+                } else {
+                    dataframe::agg_merge(*a, *b);
+                }
+                dftu_utils_test::ok(dataframe::agg_check(*a));
+                const DataFrame r = dataframe::agg_finalize(*a, "k");
+                REQUIRE(r.num_rows() == 4);
+                dstd::Map<dstd::String, double> sums;
+                const Series total = r.columns[1].cast(TypeId::Float64);
+                for (std::int64_t i = 0; i < 4; ++i)
+                    sums[r.columns[0].is_null(i)
+                             ? dstd::String("null")
+                             : dstd::String(r.columns[0].string_at(i))] =
+                        total.data<double>()[i];
+                CHECK(sums == dstd::Map<dstd::String, double>{
+                                  {"7", 11}, {"8", 10}, {"9", 2}, {"null", 3}});
+            }
+}
+
+TEST_CASE("three partials with seeded and integer keys merge in any order") {
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Sum, 0, "s"}};
+    const auto seeded = [&] {
+        auto st = dataframe::agg_new(specs);
+        dataframe::agg_seed_begin(*st, 1);
+        FieldStat f;
+        f.add(std::uint64_t{10});
+        const dstd::Vector<dataframe::AggSeedValue> values{
+            dataframe::AggSeedValue{0, f, nullptr}};
+        dataframe::agg_seed_group(
+            *st, dftu_utils_test::span_of<dstd::String>({"7"}), {}, 1, values);
+        dataframe::agg_seed_finalize(*st);
+        return st;
+    };
+    const auto rows = [&] {
+        const std::int64_t k[1] = {7};
+        const std::uint64_t v[1] = {1};
+        const Series key = Series::flat(TypeId::Int64, k, 1);
+        const Series value = Series::flat(TypeId::Uint64, v, 1);
+        auto st = dataframe::agg_new(specs);
+        dftu_utils_test::ok(dataframe::agg_accumulate(
+            *st, dftu_utils_test::span_of<const Series*>({&key}),
+            dftu_utils_test::span_of<const Series*>({&value}), 0, 1));
+        return st;
+    };
+    // Bit i of `kinds` tells whether partial i is a seeded one.
+    for (int kinds = 1; kinds < 7; ++kinds)
+        for (const bool many : {false, true})
+            for (const bool wire : {false, true}) {
+                CAPTURE(kinds);
+                CAPTURE(many);
+                CAPTURE(wire);
+                dstd::Vector<dataframe::AggStatePtr> parts;
+                double want = 0;
+                for (int i = 0; i < 3; ++i) {
+                    const bool seed = ((kinds >> i) & 1) != 0;
+                    parts.push_back(seed ? seeded() : rows());
+                    want += seed ? 10 : 1;
+                }
+                dataframe::AggStatePtr all;
+                if (many) {
+                    all = dataframe::agg_merge_many(parts);
+                } else {
+                    all = std::move(parts[0]);
+                    dataframe::agg_merge(*all, *parts[1]);
+                    if (wire)
+                        all = dftu_utils_test::ok(dataframe::agg_deserialize(
+                            dataframe::agg_serialize(*all)));
+                    dataframe::agg_merge(*all, *parts[2]);
+                }
+                dftu_utils_test::ok(dataframe::agg_check(*all));
+                const DataFrame r = dataframe::agg_finalize(*all, "k");
+                REQUIRE(r.num_rows() == 1);
+                CHECK(r.columns[0].string_at(0) == "7");
+                CHECK(r.columns[1].cast(TypeId::Float64).data<double>()[0] ==
+                      want);
+            }
+}
+
+TEST_CASE("agg_regroup cuts a seeded bucket past int64") {
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Sum, 0, "s"}};
+    auto st = dataframe::agg_new(specs);
+    dataframe::agg_seed_begin(*st, 1);
+    FieldStat f;
+    f.add(std::uint64_t{1});
+    const dstd::Vector<dataframe::AggSeedValue> values{
+        dataframe::AggSeedValue{0, f, nullptr}};
+    for (const char* key : {"9223372036854776500", "9223372036854776900",
+                            "18446744073709551000", "1500", "-1500"})
+        dataframe::agg_seed_group(
+            *st, dftu_utils_test::span_of<dstd::String>({key}), {}, 1, values);
+    dataframe::agg_seed_finalize(*st);
+    const std::int32_t keep = 0;
+    const auto coarse = dataframe::agg_regroup(
+        *st, dstd::Span<const std::int32_t>(&keep, 1), 1000);
+    const DataFrame r = dataframe::agg_finalize(*coarse, "k");
+    dstd::Map<dstd::String, double> sums;
+    const Series total = r.columns[1].cast(TypeId::Float64);
+    for (std::int64_t i = 0; i < r.num_rows(); ++i)
+        sums[dstd::String(r.columns[0].string_at(i))] = total.data<double>()[i];
+    CHECK(sums == dstd::Map<dstd::String, double>{{"9223372036854776000", 2},
+                                                  {"18446744073709551000", 1},
+                                                  {"1000", 1},
+                                                  {"-1000", 1}});
+}
+
+TEST_CASE("a lost spread stays lost when the values turn into floats") {
+    const FieldStat totals = FieldStat::totals(2, 14, 6, 8);
+    FieldStat one;
+    one.add(8.0);
+    for (const bool totals_first : {true, false}) {
+        CAPTURE(totals_first);
+        FieldStat s = totals_first ? totals : one;
+        s.merge(totals_first ? one : totals);
+        CHECK(s.domain == dataframe::FieldStatDomain::F64);
+        CHECK(s.spread_lost());
+        CHECK(s.n == 3);
+        CHECK(s.total() == 22.0);
+
+        const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Std, 0, "sd"},
+                                          AggSpec{AggOp::Mean, 0, "m"}};
+        auto st = dataframe::agg_new(specs);
+        dataframe::agg_seed_begin(*st, 1);
+        const dstd::Vector<dataframe::AggSeedValue> values{
+            dataframe::AggSeedValue{0, s, nullptr}};
+        dataframe::agg_seed_group(
+            *st, dftu_utils_test::span_of<dstd::String>({"k"}), {}, 3, values);
+        dataframe::agg_seed_finalize(*st);
+        const auto read = dftu_utils_test::ok(
+            dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
+        const DataFrame r = dataframe::agg_finalize(*read, "k");
+        CHECK(r.column("sd").is_null(0));
+        CHECK(r.column("m").data<double>()[0] == 22.0 / 3);
+    }
 }
 
 TEST_CASE("seeded Int64 and UInt64 partials meet as integers") {

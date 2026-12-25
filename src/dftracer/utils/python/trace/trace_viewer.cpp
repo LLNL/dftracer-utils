@@ -970,7 +970,7 @@ PyObject* tv_index_records(PyObject* self, PyObject* args, PyObject* kwds) {
         Py_XDECREF(counters);
         return nullptr;
     }
-    PyObject* out = PyTuple_New(3);
+    PyObject* out = PyTuple_New(4);
     if (!out) {
         Py_DECREF(regular);
         Py_DECREF(aggregated);
@@ -980,6 +980,7 @@ PyObject* tv_index_records(PyObject* self, PyObject* args, PyObject* kwds) {
     PyTuple_SET_ITEM(out, 0, regular);
     PyTuple_SET_ITEM(out, 1, aggregated);
     PyTuple_SET_ITEM(out, 2, counters);
+    PyTuple_SET_ITEM(out, 3, PyBool_FromLong(records.has_producer_aggregates));
     return out;
 }
 

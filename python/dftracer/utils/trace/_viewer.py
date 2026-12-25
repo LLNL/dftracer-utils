@@ -662,8 +662,7 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
 
         def finish(_: list[DataFrame]) -> IndexRecords[DataFrame]:
             raw = _ext.TraceViewer._index_records(tv, shard_begin, shard_end, progress, runtime)
-            regular, aggregated, counters = cast("tuple[DataFrame, DataFrame, DataFrame]", raw)
-            return IndexRecords(regular, aggregated, counters)
+            return IndexRecords(*cast("tuple[DataFrame, DataFrame, DataFrame, bool]", raw))
 
         return LazyResult([], finish)
 
