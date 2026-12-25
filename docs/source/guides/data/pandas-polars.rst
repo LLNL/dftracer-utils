@@ -408,6 +408,8 @@ The text is parsed with ``ast``.
      - A Series.
    * - ``df.eval("m = a / b")``
      - A new frame with ``m`` added or replaced.
+   * - ``df.eval("a.sum() / a.count()")`` or ``df.eval("math.sqrt(4)")``
+     - One Python value, or None when the aggregate has no value (NaN on a numpy column of ``from_pandas``).
    * - Several lines
      - Run in order, each seeing the columns the lines before it made (with their types).
        Every line but the last is an assignment, and a last expression line returns its value.
@@ -428,9 +430,18 @@ These forms are supported.
 - ``+ - * /`` with a number on either side.
 - ``//`` and ``%``.
   Integer columns give integers, as Python does.
-- ``**`` with a constant exponent from 0 to 8 or 0.5.
+- ``**`` of columns and numbers on either side, such as ``a ** b`` or ``2 ** a``.
+  Two integers give an integer that wraps around past 64 bits, and a negative exponent on an integer raises ``ValueError``, as pandas does.
+  ``x ** 0`` and ``1 ** x`` are 1 on a null row too, and a Bool column raises ``TypeError``.
 - Unary ``- +``.
   ``-`` of an unsigned column wraps around and keeps the type, as pandas does.
+  ``-`` of a Bool is its logical not, as on the pandas ``boolean`` type.
+- The aggregates ``sum``, ``mean``, ``median``, ``count``, ``min``, ``max``, ``prod``, ``nunique``, ``any``, ``all``, ``std(ddof=1)``, ``var(ddof=1)`` and ``quantile(q)`` of a column or a computed value, such as ``a / a.sum()`` or ``(a > 1).sum()``.
+  Each one runs as an engine reduction before the line and skips nulls and NaN.
+  A text column takes only ``count``, ``nunique``, ``min`` and ``max``.
+  ``ddof`` is 0 or 1.
+  An aggregate with no value, such as ``a.max()`` of an empty column, makes arithmetic with it null, where pandas raises ``TypeError`` for some operators.
+- ``rank(method=, ascending=)``, ``cumsum``, ``cumprod``, ``cummax``, ``cummin``, ``diff(n)`` and ``shift(n)``, each over the rows in order.
 - ``< <= > >= == !=``, chains too.
 - ``and``, ``or``, ``not`` and ``x if c else y``.
   As in pandas, ``not`` and ``~`` of a signed integer are its bitwise not, so ``not 1`` is -2.
@@ -451,7 +462,9 @@ These forms are supported.
 - ``True`` and ``False`` in a comparison, as a Bool value or as 1 and 0 against a number.
 - ``x is None``.
 - ``abs``, ``min``, ``max``, ``int``, ``float``, ``round`` (whole numbers) and ``len``.
-- The one-argument ``math`` functions, such as ``math.sqrt``, ``log1p``, ``sin`` and ``floor``.
+- The ``math`` constants, such as ``math.pi`` and ``math.inf``, and any ``math`` function of constants, such as ``math.log(8, 2)`` or ``math.sqrt(a.sum())``, with no keyword arguments.
+  ``@math.pi`` is the same when ``local_dict`` or the caller has ``math``.
+- The one-argument ``math`` functions of a column, such as ``math.sqrt``, ``log1p``, ``sin`` and ``floor``.
   Outside the domain they give NaN or an infinity, as numpy.
 - The string methods ``lower``, ``upper``, ``strip``, ``lstrip``, ``rstrip``, ``startswith``, ``endswith``, ``replace`` and ``contains``.
 - ``x.str.split(sep).str[i]`` and ``rsplit`` for one part, null past the end, each with ``n``.
@@ -504,11 +517,15 @@ These forms are not supported, each with an error that names it.
 
 - ``@`` matrix products and backtick column names.
 - ``inplace``.
+- ``skipna=``, ``rank(pct=)`` and ``pct_change``.
 - Bitwise ``&`` ``|`` ``~`` on integer columns.
 - Attribute access.
 - Subscripts other than a split part.
 - Lambdas and comprehensions.
 - String methods beyond the list.
+
+A ``LazyFrame`` has no ``eval``, because an aggregate needs a whole pass over the rows before the line runs.
+Call ``collect()`` first, or write the formula with ``col("a")`` expressions.
 
 .. code-block:: python
 
@@ -517,6 +534,10 @@ These forms are not supported, each with an error that names it.
    df.eval("(x.isna() | x == 0) & (y.isna() | y == 0)")
    df.eval('host = proc_name.str.split("#").str[1]')
    df.query("time_range in @keys", local_dict={"keys": [1, 3]})
+   df.eval("share = a / a.sum()\nabove = a > a.mean()\nstep = a.diff()")
+   df.eval("(a - a.mean()) / a.std()")
+   df.eval("math.pi * a ** b")
+   df.eval("a.sum() / a.count()")                # one number
 
 Left out, and why
 ------------------

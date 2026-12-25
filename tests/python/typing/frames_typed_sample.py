@@ -95,5 +95,5 @@ def _clip01(x: "Series[Scalar]") -> "Series[Scalar]":
 
 assert_type(
     df.eval("clip01(a) + math.log1p(b)", local_dict={"clip01": _clip01, "math": math, "k": 1}),
-    Union[Series, DataFrame],
+    Union[Series, DataFrame, int, float, str, None],
 )

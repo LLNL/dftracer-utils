@@ -62,9 +62,8 @@ def test_unary_operators():
     assert _l(d.eval("not (a > 1)")) == [True, False, False]
 
 
-def test_a_power_with_a_column_exponent_is_an_error():
-    with pytest.raises(DFTUtilsTranspileError, match="constant exponent"):
-        _frame().eval("a ** b")
+def test_a_power_with_a_column_exponent():
+    _close(_l(_frame().eval("a ** b")), [1.0, 2.0**20, 3.0**30])
 
 
 def test_comparisons_and_connectives():
