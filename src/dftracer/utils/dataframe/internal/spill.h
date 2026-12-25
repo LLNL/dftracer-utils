@@ -174,13 +174,12 @@ class Writer {
     std::size_t max_compressed_bytes() const noexcept {
         return max_compressed_;
     }
-    /// Frees each write buffer that holds more than `most` bytes.
+    /// Frees the write buffer when it holds more than `most` bytes.
     void drop_scratch(std::size_t most);
     /// The bytes written so far: where the next morsel starts.
     std::uint64_t bytes() const noexcept { return written_; }
 
    private:
-    struct Codec;
     Writer(dstd::File file, dstd::Path path);
     dstd::File file_;
     dstd::Path path_;
@@ -189,8 +188,12 @@ class Writer {
     std::size_t max_raw_ = 0;
     std::size_t max_compressed_ = 0;
     dstd::String blob_;
-    dstd::UniquePtr<Codec> codec_;
+    bool is_compressed_ = false;
 };
+
+/// What reading a morsel of `stored` compressed bytes holds until its columns
+/// are made: those bytes and the decompressor.
+std::size_t decompress_bytes(std::size_t stored);
 
 /// The size of the largest morsel a run holds, in its bytes and in the child
 /// index bytes a take of it builds.
@@ -258,15 +261,11 @@ class Reader : public Cursor {
     dstd::Result<void> seek(std::uint64_t pos);
 
    private:
-    struct Codec;
     dstd::File file_;
     common::RunFile run_;
     std::uint64_t pos_ = 0;
     dstd::UniquePtr<char[]> raw_;
     std::size_t raw_cap_ = 0;
-    dstd::UniquePtr<char[]> stored_;
-    std::size_t stored_cap_ = 0;
-    dstd::UniquePtr<Codec> codec_;
 };
 
 /// One aggregation run file: the groups of an AggState sorted by composite

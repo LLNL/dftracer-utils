@@ -7,19 +7,40 @@
 
 #include <cstddef>
 
+// Sets the memory configuration until the guard ends, then puts back the one
+// before it.
+struct ConfigGuard {
+    explicit ConfigGuard(const dftracer::utils::memory::Config& config)
+        : before_(dftracer::utils::memory::config()) {
+        dftracer::utils::memory::configure(config);
+    }
+    ~ConfigGuard() { dftracer::utils::memory::configure(before_); }
+    ConfigGuard(const ConfigGuard&) = delete;
+    ConfigGuard& operator=(const ConfigGuard&) = delete;
+
+   private:
+    dftracer::utils::memory::Config before_;
+};
+
 // Sets the hard cap and the budget to `cap` until the guard ends.
-struct CapGuard {
-    explicit CapGuard(std::size_t cap) {
-        dftracer::utils::memory::Config capped;
-        capped.hard_cap = cap;
-        capped.budget = cap;
-        dftracer::utils::memory::configure(capped);
+struct CapGuard : ConfigGuard {
+    explicit CapGuard(std::size_t cap) : ConfigGuard(with(cap, cap)) {}
+
+    static dftracer::utils::memory::Config with(std::size_t hard_cap,
+                                                std::size_t budget) {
+        dftracer::utils::memory::Config config;
+        config.hard_cap = hard_cap;
+        config.budget = budget;
+        return config;
     }
-    ~CapGuard() {
-        dftracer::utils::memory::configure(dftracer::utils::memory::Config{});
+};
+
+// Sets the cap that holds when no hard cap is configured until the guard ends.
+struct DefaultCapGuard : ConfigGuard {
+    explicit DefaultCapGuard(std::size_t cap)
+        : ConfigGuard(dftracer::utils::memory::Config{}) {
+        dftracer::utils::memory::detail::set_default_hard_cap(cap);
     }
-    CapGuard(const CapGuard&) = delete;
-    CapGuard& operator=(const CapGuard&) = delete;
 };
 
 // The hard cap of which data can take `bytes`. The heap keeps the rest back,

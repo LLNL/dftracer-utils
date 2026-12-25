@@ -13,6 +13,14 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/resource.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 
@@ -410,6 +418,60 @@ class RunMerger {
     dstd::Vector<std::int64_t> pos_;
 };
 
+// The files that merges are about to open, over all sorts of the process.
+std::atomic<std::size_t> g_files_to_open{0};
+
+// The merges of the parent do not go on in a forked child.
+[[maybe_unused]] const bool FORK_HANDLER_REGISTERED =
+    ::pthread_atfork(nullptr, nullptr, [] {
+        g_files_to_open.store(0, std::memory_order_relaxed);
+    }) == 0;
+
+// The part of `want` files that a merge can open now. It says how many it wants
+// before it counts the free ones, so a merge that starts later sees them here
+// or as open files. It stays until the files are open.
+class FileClaim {
+   public:
+    // With `can_use_spare` the claim takes most of the spare files too when
+    // that gives it all it wants.
+    FileClaim(std::size_t want, bool can_use_spare) : count_(want) {
+        // For the rest of the process, and the run that the merge writes.
+        constexpr std::size_t SPARE_FILES = 32;
+        // Enough for a merge of MIN_FILES runs beside it.
+        constexpr std::size_t LEAST_SPARE_FILES = 8;
+        // A merge of two runs at a time would take too many passes.
+        constexpr std::size_t MIN_FILES = 4;
+        const std::size_t others =
+            g_files_to_open.fetch_add(want, std::memory_order_acq_rel);
+        const std::size_t kept = others + SPARE_FILES;
+        const std::size_t free = free_files(want + kept);
+        if (can_use_spare && free >= want + others + LEAST_SPARE_FILES) return;
+        count_ =
+            std::min(want, std::max(MIN_FILES, free > kept ? free - kept : 0));
+        g_files_to_open.fetch_sub(want - count_, std::memory_order_acq_rel);
+    }
+    ~FileClaim() {
+        g_files_to_open.fetch_sub(count_, std::memory_order_acq_rel);
+    }
+    FileClaim(const FileClaim&) = delete;
+    FileClaim& operator=(const FileClaim&) = delete;
+
+    std::size_t count() const { return count_; }
+
+   private:
+    // The files this process can still open, counted up to `enough`.
+    static std::size_t free_files(std::size_t enough) {
+        rlimit limit{};
+        if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) return enough;
+        std::size_t free = 0;
+        for (rlim_t fd = 0; fd < limit.rlim_cur && free < enough; ++fd)
+            if (::fcntl(static_cast<int>(fd), F_GETFD) == -1) ++free;
+        return free;
+    }
+
+    std::size_t count_;
+};
+
 // External merge sort by one or several keys (lexicographic, each ascending or
 // descending). Generates sorted runs bounded by `budget` bytes (spilled to
 // disk; budget 0 keeps one in-memory run), then k-way range-merges them into a
@@ -649,6 +711,20 @@ class SortMergeCursor : public EndingCursor {
             {dir_->run_path(id), run_bytes_[static_cast<std::size_t>(id)]});
     }
 
+    // Opens the first of `ids`, as many as this process can open now.
+    dstd::Result<dstd::Vector<dstd::UniquePtr<Cursor>>> open_runs(
+        dstd::Span<const int> ids, bool can_use_spare) const {
+        const FileClaim files(ids.size(), can_use_spare);
+        dstd::Vector<dstd::UniquePtr<Cursor>> runs;
+        runs.reserve(files.count());
+        for (int id : ids.first(files.count())) {
+            auto reader = open_run(id);
+            if (!reader) return reader.error();
+            runs.push_back(std::move(*reader));
+        }
+        return runs;
+    }
+
     // A merge holds one morsel per run it reads (several times
     // the morsel with its keys and read buffers), so when there are
     // more runs than fit the budget, consecutive groups of runs are merged
@@ -676,18 +752,23 @@ class SortMergeCursor : public EndingCursor {
 
     std::size_t reader_bytes() const {
         using dstd::bits::add_sat;
-        return add_sat(add_sat(max_raw_, max_compressed_),
+        return add_sat(max_raw_,
                        add_sat(static_cast<std::size_t>(run_morsel_bytes_),
                                add_sat(max_key_cache_, max_validity_)));
     }
 
-    std::size_t merge_fan_in(std::int64_t out_rows) const {
+    // How many of `runs` runs fit in memory when a merge reads them at once.
+    std::size_t merge_fan_in(std::size_t runs, std::int64_t out_rows) const {
+        constexpr std::size_t MIN_FAN_IN = 4;
+        // A merge of one run would write it again and end no round.
+        constexpr std::size_t MIN_MERGE = 2;
         const auto per_run = std::max<std::size_t>(reader_bytes(), 1);
         auto fan = static_cast<std::size_t>(
-            std::max<std::uint64_t>(4, budget_ / per_run));
-        if (memory::explicit_hard_cap() == 0) return fan;
-        while (fan > 2 && !admit_runs(fan, out_rows)) fan /= 2;
-        return fan;
+            std::max<std::uint64_t>(MIN_FAN_IN, budget_ / per_run));
+        if (memory::explicit_hard_cap() != 0)
+            while (fan > MIN_MERGE && !admit_runs(fan, out_rows))
+                fan = std::max(MIN_MERGE, fan / 2);
+        return std::min(fan, runs);
     }
 
     // Fan-in and output rows must fit together. The room is a probe only.
@@ -705,20 +786,31 @@ class SortMergeCursor : public EndingCursor {
             ROW_PICK_BYTES * VECTOR_GROWTH + SEGMENT_BYTES;
         using dstd::bits::add_sat;
         using dstd::bits::mul_sat;
-        // An output row is copied by its segment take, the join of the
-        // segments and the take in merge order.
-        constexpr std::size_t OUTPUT_COPIES = 3;
+        // An output row is copied by its segment take while the runs are read,
+        // then by the join of the segments and the take in merge order.
+        constexpr std::size_t LATE_COPIES = 2;
         const std::size_t row_bytes =
             run_rows_ > 0 ? static_cast<std::size_t>(run_morsel_bytes_) /
                                 static_cast<std::size_t>(run_rows_)
                           : 0;
-        std::size_t need = mul_sat(runs, reader_bytes());
-        if (runs > 1)
+        // One run is read at a time, and it frees its rows and keys first. The
+        // late copies start after the last read, beside the rows of every run.
+        const std::size_t loaded = reader_bytes();
+        std::size_t need = mul_sat(runs > 0 ? runs - 1 : 0, loaded);
+        std::size_t late = 0;
+        if (runs > 1) {
+            const auto rows =
+                static_cast<std::size_t>(std::max<std::int64_t>(out_rows, 0));
             need = add_sat(need,
-                           mul_sat(static_cast<std::size_t>(
-                                       std::max<std::int64_t>(out_rows, 0)),
-                                   add_sat(MERGE_ROW_BYTES,
-                                           mul_sat(row_bytes, OUTPUT_COPIES))));
+                           mul_sat(rows, add_sat(MERGE_ROW_BYTES, row_bytes)));
+            late = mul_sat(rows, mul_sat(row_bytes, LATE_COPIES));
+        }
+        std::size_t last = add_sat(loaded, late);
+        if (max_compressed_ > 0)
+            last = std::max(
+                last,
+                add_sat(max_raw_, spill::decompress_bytes(max_compressed_)));
+        need = add_sat(need, last);
         memory::Reservation room =
             memory::detail::current_pool().try_reserve(need);
         if (room) return room;
@@ -728,30 +820,43 @@ class SortMergeCursor : public EndingCursor {
                                                runs, need));
     }
 
-    coro::CoroTask<dstd::Result<int>> merge_runs(dstd::Vector<int> ids,
-                                                 int out_id,
-                                                 std::int64_t max_rows) {
+    // The rows a merge of `runs` runs can give at a time, at most `out_rows`.
+    // Fewer rows need less room, so a refusal halves them.
+    dstd::Result<std::int64_t> admitted_rows(std::size_t runs,
+                                             std::int64_t out_rows) const {
+        auto admitted = admit_runs(runs, out_rows);
+        while (!admitted && out_rows > 1) {
+            out_rows /= 2;
+            admitted = admit_runs(runs, out_rows);
+        }
+        if (!admitted) return admitted.error();
+        return out_rows;
+    }
+
+    // Merges the first of `ids`, as many as can be open, into run `out_id`.
+    // Gives their count.
+    coro::CoroTask<dstd::Result<std::size_t>> merge_runs(
+        dstd::Vector<int> ids, int out_id, std::int64_t max_rows) {
         {
-            auto admitted = admit_runs(ids.size(), merge_rows(max_rows));
-            if (!admitted) co_return admitted.error();
-            admitted->release();
+            // The merged run keeps the morsel size of the runs it replaces when
+            // there is room, so the fan-in chosen for the first pass holds for
+            // every later one.
+            const auto rows = admitted_rows(ids.size(), merge_rows(max_rows));
+            if (!rows) co_return rows.error();
             RunMerger merger(key_idx_, descending_, nulls_last_);
-            for (int id : ids) {
-                auto reader = open_run(id);
-                if (!reader) co_return reader.error();
-                merger.add_run(std::move(*reader));
-            }
+            auto runs = open_runs(ids, /*can_use_spare=*/false);
+            if (!runs) co_return runs.error();
+            ids.resize(runs->size());
+            for (dstd::UniquePtr<Cursor>& run : *runs)
+                merger.add_run(std::move(run));
             auto opening = merger.open(max_rows);
             auto opened = co_await std::move(opening);
             if (!opened) co_return opened.error();
             auto writer = spill::Writer::open(dir_->run_path(out_id));
             if (!writer) co_return writer.error();
             spill::Writer w = std::move(*writer);
-            // The merged run keeps the morsel size of the runs it replaces, so
-            // the fan-in chosen for the first pass holds for every later one.
-            const std::int64_t rows = merge_rows(max_rows);
             for (;;) {
-                auto task = merger.next(rows);
+                auto task = merger.next(*rows);
                 auto m = co_await std::move(task).or_fail();
                 if (!m) break;
                 run_morsel_bytes_ = std::max<std::uint64_t>(
@@ -764,7 +869,7 @@ class SortMergeCursor : public EndingCursor {
             if (!closed) co_return closed.error();
         }
         for (int id : ids) dir_->remove_run(dir_->run_path(id));
-        co_return out_id;
+        co_return ids.size();
     }
 
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
@@ -848,51 +953,55 @@ class SortMergeCursor : public EndingCursor {
                 auto run_ok = flush(pending, run_id++, max_rows);
                 if (!run_ok) co_return run_ok;
             }
+            const int spilled_runs = run_id;
             dstd::Vector<int> ids(static_cast<std::size_t>(run_id));
             std::iota(ids.begin(), ids.end(), 0);
             // The probe asks the room of a merged run's morsel, so every merge
-            // it admits fits. The final merge halves its output rows down to
-            // that size when its room is short.
+            // it admits fits. A merge halves its output rows when its room is
+            // short.
             const std::int64_t final_rows = std::min(max_rows, spilled_rows_);
             const std::int64_t probe_rows = merge_rows(max_rows);
-            while (ids.size() > merge_fan_in(probe_rows)) {
-                dstd::Vector<int> next_ids;
-                for (std::size_t at = 0; at < ids.size();) {
-                    // A merged run can raise the morsel size, so each group
-                    // asks the fan-in again.
-                    const std::size_t fan_in = merge_fan_in(probe_rows);
-                    const std::size_t end = std::min(ids.size(), at + fan_in);
-                    const std::size_t begin = at;
-                    at = end;
-                    if (end - begin == 1) {
-                        next_ids.push_back(ids[begin]);
-                        continue;
+            // Each round goes over the runs once, from `at` on, and `merged`
+            // holds those it is done with.
+            dstd::Vector<int> merged;
+            std::size_t at = 0;
+            for (;;) {
+                const std::size_t count = merged.size() + ids.size() - at;
+                std::size_t fan_in = merge_fan_in(count, probe_rows);
+                if (count <= fan_in) {
+                    dstd::Vector<int> last = merged;
+                    last.insert(last.end(), ids.begin() + at, ids.end());
+                    // An output morsel holds at most the rows the runs hold.
+                    const auto out_rows = admitted_rows(
+                        count, std::max<std::int64_t>(final_rows, 1));
+                    if (!out_rows) co_return out_rows.error();
+                    // A sort that has merged no run goes on as it is when it
+                    // can open them all. One that merges leaves the spare files
+                    // to the steps that read it.
+                    auto opened = open_runs(
+                        last, /*can_use_spare=*/run_id == spilled_runs);
+                    if (!opened) co_return opened.error();
+                    if (opened->size() == count) {
+                        final_rows_ = *out_rows;
+                        runs = std::move(*opened);
+                        break;
                     }
-                    dstd::Vector<int> group(ids.begin() + begin,
-                                            ids.begin() + end);
-                    auto merging =
-                        merge_runs(std::move(group), run_id++, max_rows);
-                    auto merged_id = co_await std::move(merging);
-                    if (!merged_id) co_return merged_id.error();
-                    next_ids.push_back(*merged_id);
+                    fan_in = opened->size();
                 }
-                ids = std::move(next_ids);
-            }
-            // An output morsel holds at most the rows the runs hold. Fewer
-            // rows a pull need less room, so a refusal halves them.
-            std::int64_t out_rows = std::max<std::int64_t>(final_rows, 1);
-            auto admitted = admit_runs(ids.size(), out_rows);
-            while (!admitted && out_rows > 1) {
-                out_rows /= 2;
-                admitted = admit_runs(ids.size(), out_rows);
-            }
-            if (!admitted) co_return admitted.error();
-            admitted->release();
-            final_rows_ = out_rows;
-            for (int id : ids) {
-                auto reader = open_run(id);
-                if (!reader) co_return reader.error();
-                runs.push_back(std::move(*reader));
+                if (ids.size() - at < 2) {
+                    merged.insert(merged.end(), ids.begin() + at, ids.end());
+                    ids = std::exchange(merged, {});
+                    at = 0;
+                }
+                // Only the runs that are too many are merged.
+                const std::size_t end = std::min(
+                    ids.size(), at + std::min(fan_in, count - fan_in + 1));
+                dstd::Vector<int> group(ids.begin() + at, ids.begin() + end);
+                auto merging = merge_runs(std::move(group), run_id, max_rows);
+                const auto taken = co_await std::move(merging);
+                if (!taken) co_return taken.error();
+                at += *taken;
+                merged.push_back(run_id++);
             }
             run_bytes_ = dstd::Vector<std::uint64_t>();
         }

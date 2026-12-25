@@ -170,7 +170,8 @@ Memory and kernels
    * - ``DFTRACER_UTILS_SPILL_COMPRESS``
      - ``auto``
      - ``on``, ``1`` or ``zstd`` compresses every spilled morsel with zstd
-       level 1 (a morsel that does not shrink is stored raw); ``off`` or ``0``
+       level 1 (a morsel that does not shrink, or one whose compressor does not
+       fit in the hard memory cap, is stored raw); ``off`` or ``0``
        stores them raw. ``auto``, unset or any other value compresses only
        when the spill file is on a network file system, where the bytes
        written cost more than the compression.

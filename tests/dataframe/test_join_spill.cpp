@@ -8,6 +8,7 @@
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
+#include <dataframe/peak_sampler.h>
 #include <dataframe/series_reprs.h>
 #include <dataframe/spill_slot.h>
 #include <dftracer/utils/coro/task.h>
@@ -33,11 +34,9 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
-#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <instrumentation.h>
@@ -729,26 +728,6 @@ dstd::Result<NestCount> drained(GraceJoin& join) {
     return default_runtime().submit(run(join)).get();
 }
 
-std::size_t live_bytes() {
-    return memory::detail::Manager::get().root().live();
-}
-
-// The most live bytes beyond those at the start that `work` holds.
-template <class Work>
-std::size_t peak_of(Work work) {
-    const std::size_t before = live_bytes();
-    std::atomic<bool> stop{false};
-    std::size_t high = before;
-    dstd::Thread sampler([&] {
-        while (!stop.load(std::memory_order_acquire))
-            high = std::max(high, live_bytes());
-    });
-    work();
-    stop.store(true, std::memory_order_release);
-    sampler.join();
-    return high - before;
-}
-
 #if DFTRACER_UTILS_TEST_PROBES
 // The hard cap that leaves a reservation `room` beside the bytes held now.
 std::size_t asked_cap(std::size_t room) {
@@ -1056,8 +1035,8 @@ TEST_SUITE("join spill") {
         const std::uint64_t read = g_grace_rows_read.load();
 #endif
         NestCount seen;
-        const std::size_t peak =
-            peak_of([&] { seen = dftu_utils_test::ok(drained(*join)); });
+        const std::size_t peak = dftu_utils_test::peak_of(
+            [&] { seen = dftu_utils_test::ok(drained(*join)); });
         CHECK(seen.rows == lefts);
         CHECK(seen.listed == KEYS / 10);
         CHECK(grace_join_blocks() - blocks > 8);
@@ -1101,8 +1080,8 @@ TEST_SUITE("join spill") {
         auto join = spilled_nest(left, right, BUDGET, 4096);
         const std::uint64_t blocks = grace_join_blocks();
         NestCount seen;
-        const std::size_t peak =
-            peak_of([&] { seen = dftu_utils_test::ok(drained(*join)); });
+        const std::size_t peak = dftu_utils_test::peak_of(
+            [&] { seen = dftu_utils_test::ok(drained(*join)); });
         CHECK(seen.rows == WIDE_KEYS + 1);
         CHECK(seen.listed == ROWS);
         CHECK(grace_join_blocks() - blocks == WIDE_KEYS + 1);
@@ -1120,8 +1099,8 @@ TEST_SUITE("join spill") {
             test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
         auto join = spilled_nest(left, right, BUDGET, 16'000);
         NestCount seen;
-        const std::size_t peak =
-            peak_of([&] { seen = dftu_utils_test::ok(drained(*join)); });
+        const std::size_t peak = dftu_utils_test::peak_of(
+            [&] { seen = dftu_utils_test::ok(drained(*join)); });
         CHECK(seen.rows == KEYS);
         CHECK(seen.listed == right.num_rows());
         CAPTURE(peak);
@@ -1411,7 +1390,7 @@ TEST_SUITE("join spill") {
         const DataFrame first = right.slice(0, 10);
         DataFrame out;
         const std::size_t peak =
-            peak_of([&] { out = collected(plan, 1 << 14); });
+            dftu_utils_test::peak_of([&] { out = collected(plan, 1 << 14); });
         CHECK(texts_of({&out, 1}) == texts_of({&first, 1}));
         CAPTURE(peak);
         CHECK(peak < 3 * BUDGET);

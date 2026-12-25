@@ -116,14 +116,52 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     set(slow_cases "views folded by window equal a flat copy*"
                    "a cap that refuses the flat copy still*")
   endif()
+  # The cases that check how much memory is live run serially, since the thread
+  # that polls it gets too little CPU under a parallel run. Temp files are
+  # compressed on a network file system, so they hold with those too.
+  set(peak_cases)
+  if(bin_exec STREQUAL "test_spill")
+    set(peak_cases "partitions keep no buffer*" "an open compressed file*")
+  elseif(bin_exec STREQUAL "test_join_spill")
+    set(peak_cases "a nest over very many keys*" "a nest sizes the rows*"
+                   "a nest holds a list*" "a spilled join in order shares*")
+  elseif(bin_exec STREQUAL "test_frame_window")
+    set(peak_cases "window - one large partition*" "window - a stream dropped*"
+                   "window - a wide value that*" "window - hundreds of results*")
+  elseif(bin_exec STREQUAL "test_governor")
+    set(peak_cases "the rows a refused unique spools*")
+  elseif(bin_exec STREQUAL "test_lazy_finished_steps")
+    set(peak_cases "unique and head_by drop their keys*")
+  endif()
   if(NOT bin_exec IN_LIST cap_sweeps)
-    list(JOIN slow_cases "," other_than)
-    if(slow_cases)
-      set(other_than "--test-case-exclude=${other_than}")
+    set(not_here ${slow_cases} ${peak_cases})
+    list(JOIN not_here "," not_here)
+    if(not_here)
+      set(not_here "--test-case-exclude=${not_here}")
     endif()
-    add_test(NAME dataframe/${bin_exec} COMMAND ${target_name} ${other_than})
+    add_test(NAME dataframe/${bin_exec} COMMAND ${target_name} ${not_here})
     set_tests_properties(dataframe/${bin_exec} PROPERTIES
                          WORKING_DIRECTORY "${test_working_directory}")
+  endif()
+  if(peak_cases)
+    list(JOIN peak_cases "," peak_filter)
+    set(compressed_filter "${peak_filter}")
+    if(bin_exec STREQUAL "test_spill")
+      set(compressed_filter "*")
+    endif()
+    foreach(mode IN ITEMS peak compressed)
+      set(mode_name dataframe/${bin_exec}_${mode})
+      add_test(NAME ${mode_name} COMMAND ${target_name}
+                                         "--test-case=${${mode}_filter}")
+      set(mode_dir "${test_working_directory}/${mode}")
+      file(MAKE_DIRECTORY "${mode_dir}")
+      set_tests_properties(${mode_name} PROPERTIES WORKING_DIRECTORY
+                                                   "${mode_dir}" RUN_SERIAL TRUE)
+    endforeach()
+    set_tests_properties(dataframe/${bin_exec}_peak PROPERTIES
+                         ENVIRONMENT "DFTRACER_UTILS_SPILL_COMPRESS=off")
+    set_tests_properties(dataframe/${bin_exec}_compressed PROPERTIES
+                         ENVIRONMENT "DFTRACER_UTILS_SPILL_COMPRESS=on")
   endif()
   set(part 0)
   foreach(slow_case IN LISTS slow_cases)

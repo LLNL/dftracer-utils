@@ -3,9 +3,9 @@
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
+#include <dataframe/peak_sampler.h>
 #include <dataframe/quantile_reference.h>
 #include <dataframe/series_reprs.h>
-#include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
@@ -22,21 +22,18 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
-#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <few_files.h>
 #include <instrumentation.h>
 #include <span_list.h>
-#include <sys/resource.h>
 #include <task_result.h>
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -3000,30 +2997,6 @@ TEST_CASE("window - errors of a large partition are those of the kernel") {
 
 namespace {
 
-std::size_t live_bytes() {
-    return memory::detail::Manager::get().root().live();
-}
-
-// The most bytes live beyond those live now while `work` runs.
-template <class Work>
-std::size_t peak_of(Work&& work) {
-    const std::size_t base = live_bytes();
-    std::atomic<bool> stop{false};
-    std::atomic<std::size_t> high{base};
-    dstd::Thread watch([&] {
-        while (!stop.load(std::memory_order_acquire)) {
-            const std::size_t now = live_bytes();
-            if (now > high.load(std::memory_order_relaxed))
-                high.store(now, std::memory_order_relaxed);
-            DFTRACER_UTILS_CPU_PAUSE();
-        }
-    });
-    work();
-    stop.store(true, std::memory_order_release);
-    watch.join();
-    return high.load() - base;
-}
-
 // Reads `take` morsels of the plan, all when negative, and drops them.
 coro::CoroTask<dstd::Result<std::int64_t>> read_rows(LazyFrame plan,
                                                      std::int64_t take) {
@@ -3075,7 +3048,7 @@ TEST_CASE("window - one large partition stays within the budget") {
         CAPTURE(static_cast<int>(s.func));
         const std::uint64_t before = window_spills();
         std::int64_t rows = 0;
-        const std::size_t peak = peak_of([&] {
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
             rows = dftu_utils_test::ok(
                 default_runtime()
                     .submit(read_rows(
@@ -3106,7 +3079,7 @@ TEST_CASE("window - a stream dropped inside a large partition frees it") {
                     .get()) > 0);
         CHECK(window_spills() - before == 1);
         default_runtime().wait_all();
-        return live_bytes();
+        return dftu_utils_test::live();
     };
     read();
     const std::size_t first = read();
@@ -3166,7 +3139,7 @@ TEST_CASE("window - a wide value that all rows share is written once") {
     specs[1].out = "q";
     const std::uint64_t before = window_spills();
     std::int64_t rows = 0;
-    const std::size_t peak = peak_of([&] {
+    const std::size_t peak = dftu_utils_test::peak_of([&] {
         rows = dftu_utils_test::ok(
             default_runtime()
                 .submit(read_rows(
@@ -3258,23 +3231,6 @@ TEST_CASE("window - a collect of a few rows lets its partition go to disk") {
 
 namespace {
 
-// No more than 256 files can be open while this lives.
-class FewFiles {
-   public:
-    FewFiles() {
-        REQUIRE(getrlimit(RLIMIT_NOFILE, &old_) == 0);
-        rlimit low = old_;
-        low.rlim_cur = std::min<rlim_t>(old_.rlim_cur, 256);
-        REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
-    }
-    ~FewFiles() { setrlimit(RLIMIT_NOFILE, &old_); }
-    FewFiles(const FewFiles&) = delete;
-    FewFiles& operator=(const FewFiles&) = delete;
-
-   private:
-    rlimit old_{};
-};
-
 // `count` functions, each copied from one of `kinds` in turn with a name of its
 // own, and a median that no chunk can cut.
 struct ManyResults {
@@ -3306,7 +3262,7 @@ TEST_CASE("window - small results of a large partition open no file") {
     specs.push_back(lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, ALL));
     const std::uint64_t before = window_spills();
     dstd::Result<DataFrame> got = [&] {
-        const FewFiles few;
+        const dftu_utils_test::FewFiles few;
         return default_runtime()
             .submit(lazy_window(df, "o", specs).memory_budget(4096).collect())
             .get();
@@ -3443,7 +3399,7 @@ TEST_CASE("window - hundreds of results on disk open a few files") {
     const DataFrame df =
         test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(o));
     const auto check = [&](const DataFrame& in, const ManyResults& many) {
-        const FewFiles few;
+        const dftu_utils_test::FewFiles few;
         check_lazy(in, "o", many.specs, 64 << 10, 1);
     };
     const dftu_window_spec tiles = lazy_spec(DFTU_WINDOW_NTILE, "", 100);
@@ -3491,7 +3447,7 @@ TEST_CASE("window - hundreds of results share one allowance of memory") {
             const ManyResults many({&kind, 1}, results);
             const std::uint64_t before = window_spills();
             std::int64_t rows = 0;
-            const std::size_t peak = peak_of([&] {
+            const std::size_t peak = dftu_utils_test::peak_of([&] {
                 rows = dftu_utils_test::ok(
                     default_runtime()
                         .submit(read_rows(lazy_window(df, "o", many.specs)
