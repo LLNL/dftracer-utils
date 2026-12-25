@@ -320,11 +320,8 @@ void fill_null_mask(const dftu_series& c, std::uint8_t* dst) {
         }
         if (c.encoding != dataframe::Encoding::Dictionary || !c.rowwise_nulls())
             return;
-        const auto* codes =
-            reinterpret_cast<const std::int32_t*>(c.data.data());
         for (std::int64_t i = 0; i < n; ++i)
-            if (!dst[i] && dftu_series_is_null(c.child().get(), codes[i]))
-                dst[i] = 1;
+            if (!dst[i] && dftu_series_is_null(&c, i)) dst[i] = 1;
         return;
     }
     for (std::int64_t i = 0; i < n; ++i)

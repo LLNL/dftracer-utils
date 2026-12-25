@@ -527,12 +527,15 @@ std::int32_t dftu_series_is_null(const dftu_series* col, std::int64_t i) {
     if (col->validity.block() &&
         !((col->validity.data()[i >> 3] >> (i & 7)) & 1))
         return 1;
-    // A dictionary entry may itself be null (an Arrow import can carry one).
+    // A dictionary entry may itself be null, and a code may have no entry (an
+    // Arrow import can carry both).
     if (col->encoding == dftracer::utils::dataframe::Encoding::Dictionary &&
-        col->rowwise_nulls())
-        return dftu_series_is_null(
-            col->child().get(),
-            reinterpret_cast<const std::int32_t*>(col->data.data())[i]);
+        col->rowwise_nulls()) {
+        const std::int32_t code =
+            reinterpret_cast<const std::int32_t*>(col->data.data())[i];
+        return code < 0 || code >= col->child()->length ||
+               dftu_series_is_null(col->child().get(), code);
+    }
     return 0;
 }
 

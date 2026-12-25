@@ -25,6 +25,7 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -491,9 +492,13 @@ struct PlainKey {
     const std::int64_t* off64 = nullptr;
     const char* text = nullptr;
     std::int64_t text_size = 0;
+    // The code of row i is codes[i - first]. `dvals` holds the values of the
+    // dictionary, or of the used entries alone when `row_codes` numbers them.
     const std::int32_t* codes = nullptr;
+    std::int64_t first = 0;
+    dstd::Vector<std::int32_t> row_codes;
     dstd::Vector<dstd::StringView> dvals;
-    // One byte per dictionary entry, 1 for a null entry; empty when none is.
+    // One byte per value of `dvals`, 1 for a null one; empty when none is.
     dstd::Vector<std::uint8_t> null_entry;
     const std::uint8_t* views = nullptr;
     dstd::Vector<const char*> blob_data;
@@ -502,14 +507,14 @@ struct PlainKey {
     bool is_null(std::int64_t i) const {
         return fixed.is_null(i) ||
                (!null_entry.empty() &&
-                null_entry[static_cast<std::size_t>(codes[i])]);
+                null_entry[static_cast<std::size_t>(codes[i - first])]);
     }
     bool by_ref() const { return codes || views; }
     std::int64_t offset(std::int64_t i) const {
         return off64 ? off64[i] : off32[i];
     }
     dstd::StringView str(std::int64_t i) const {
-        if (codes) return dvals[static_cast<std::size_t>(codes[i])];
+        if (codes) return dvals[static_cast<std::size_t>(codes[i - first])];
         if (views) {
             const std::uint8_t* v = views + static_cast<std::size_t>(i) * 16;
             const auto decoded = decode_view(v);
@@ -534,7 +539,9 @@ struct PlainKey {
     }
 };
 
-bool plain_key(const Series& c, PlainKey& out) {
+// The caller reads the rows [begin, end) of `out`.
+bool plain_key(const Series& c, std::int64_t begin, std::int64_t end,
+               PlainKey& out) {
     if (plain8(c, out.fixed)) return true;
     const dftu_series& h = *c.handle();
     const TypeId narrow = narrow_varwidth_type(h.type);
@@ -544,28 +551,27 @@ bool plain_key(const Series& c, PlainKey& out) {
     if (h.encoding == Encoding::Dictionary) {
         const dftu_series* child = h.child().get();
         if (!child) return false;
-        out.codes = reinterpret_cast<const std::int32_t*>(h.data.data());
-        out.dvals.resize(static_cast<std::size_t>(child->length));
-        for (std::size_t j = 0; j < out.dvals.size(); ++j) {
-            std::int64_t n = 0;
-            const char* p =
-                dftu_series_string_at(child, static_cast<std::int64_t>(j), &n);
-            if (p)
-                out.dvals[j] = dstd::StringView(p, static_cast<std::size_t>(n));
-        }
-        if (h.rowwise_nulls()) {
-            out.null_entry.assign(out.dvals.size(), 0);
-            bool any = false;
-            for (std::size_t j = 0; j < out.dvals.size(); ++j) {
-                const bool null =
-                    dftu_series_is_null(child, static_cast<std::int64_t>(j));
-                out.null_entry[j] = null;
-                any |= null;
-            }
-            if (!any) out.null_entry.clear();
-        }
         out.is_str = true;
         out.fixed.validity = h.validity.block() ? h.validity.data() : nullptr;
+        const bool few = few_dictionary_rows(end - begin, child->length);
+        DictionaryEntries e =
+            few ? used_entries(h, begin, end) : every_entry(h);
+        if (e.missing) dstd::fatal("group key: a dictionary code has no entry");
+        const auto size = static_cast<std::size_t>(e.size);
+        out.dvals.resize(size);
+        if (h.rowwise_nulls()) out.null_entry.assign(size + 1, 1);
+        std::size_t present = 0;
+        e.for_each_text(*child, 0, e.size,
+                        [&](std::size_t j, dstd::StringView s) {
+                            out.dvals[j] = s;
+                            if (!out.null_entry.empty()) out.null_entry[j] = 0;
+                            ++present;
+                        });
+        // Kept for few rows: with none, the column may still hold nulls.
+        if (!few && present == size) out.null_entry.clear();
+        out.codes = e.codes;
+        if (few) out.first = begin;
+        out.row_codes = std::move(e.places);
         return true;
     }
     if (h.encoding == Encoding::View) {
@@ -592,11 +598,12 @@ bool plain_key(const Series& c, PlainKey& out) {
     return true;
 }
 
-// Whether the plain loop can run this state over these columns, and the
-// column views it reads if so.
+// Whether the plain loop can run this state over the rows [begin, end) of these
+// columns, and the column views it reads if so.
 bool plain_shape(const AggState& st, dstd::Span<const Series* const> keys,
-                 dstd::Span<const Series* const> values,
-                 dstd::Vector<PlainKey>& k, dstd::Vector<Plain8>& v) {
+                 dstd::Span<const Series* const> values, std::int64_t begin,
+                 std::int64_t end, dstd::Vector<PlainKey>& k,
+                 dstd::Vector<Plain8>& v) {
     if (st.has_fl || st.has_arg || st.has_apos || st.has_bw || st.has_bitor ||
         st.has_prod || st.has_qv || st.has_msk || st.has_kmv || st.has_lst ||
         st.has_ss || st.has_co || st.has_set || st.has_occ || st.has_dyn ||
@@ -604,7 +611,7 @@ bool plain_shape(const AggState& st, dstd::Span<const Series* const> keys,
         return false;
     k.resize(keys.size());
     for (std::size_t j = 0; j < keys.size(); ++j)
-        if (!plain_key(*keys[j], k[j])) return false;
+        if (!plain_key(*keys[j], begin, end, k[j])) return false;
     v.resize(st.nf);
     for (std::size_t fj = 0; fj < st.nf; ++fj) {
         if (st.field_is_str[fj]) return false;
@@ -1051,12 +1058,14 @@ DFTRACER_UTILS_ALWAYS_INLINE inline void sum_cell(AggState& st,
     }
 }
 
+std::atomic<std::uint64_t> group_lookups{0};
+
 bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                       dstd::Span<const Series* const> values,
                       std::int64_t begin, std::int64_t end) {
     dstd::Vector<PlainKey> k;
     dstd::Vector<Plain8> v;
-    if (!plain_shape(st, keys, values, k, v)) return false;
+    if (!plain_shape(st, keys, values, begin, end, k, v)) return false;
     const std::size_t nf = st.nf;
     // The higher moments are computed only when a reducer reads them; with
     // none, a fresh state takes the light accumulators.
@@ -1364,7 +1373,9 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
             add_row.template operator()<Moments, Nulls>(g, i);
         });
     };
+    std::uint64_t lookups = 0;
     auto slow_group = [&](std::int64_t i) {
+        ++lookups;
         return st.find_or_add_group(
             [&](std::size_t j) {
                 return static_cast<std::int64_t>(k[j].fixed.key_bits(i));
@@ -1737,8 +1748,8 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 if (kk.is_null(i)) {
                     g = slow_group(i);
                 } else {
-                    std::int32_t& cg =
-                        code_group[static_cast<std::size_t>(kk.codes[i])];
+                    std::int32_t& cg = code_group[static_cast<std::size_t>(
+                        kk.codes[i - kk.first])];
                     if (cg < 0) {
                         cg = static_cast<std::int32_t>(slow_group(i));
                         if (fast && static_cast<std::size_t>(cg) ==
@@ -1807,6 +1818,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         else
             dispatch.template operator()<false, false>();
     }
+    group_lookups.fetch_add(lookups, std::memory_order_relaxed);
     return true;
 }
 
@@ -3805,6 +3817,10 @@ void merge_from(AggState& into, const AggState& other,
 
 }  // namespace
 
+std::uint64_t agg_group_lookups() {
+    return group_lookups.load(std::memory_order_relaxed);
+}
+
 void agg_merge(AggState& into, const AggState& other,
                dstd::Span<const std::int64_t> order) {
     merge_from(into, other, order, false);
@@ -3816,7 +3832,8 @@ bool agg_pack_shape(AggState& st, dstd::Span<const Series* const> keys,
     dstd::Vector<PlainKey> k;
     dstd::Vector<Plain8> v;
     if (!st.inited || !light_reducers(st) || st.has_sketch ||
-        !plain_shape(st, keys, values, k, v) || k.empty() || k.size() > 21)
+        !plain_shape(st, keys, values, 0, 0, k, v) || k.empty() ||
+        k.size() > 21)
         return false;
     for (const PlainKey& kk : k)
         if (kk.has_nulls()) return false;
@@ -3837,7 +3854,7 @@ bool agg_pack(const AggState& st, dstd::Span<const Series* const> keys,
               dstd::FunctionRef<void(std::size_t)> full) {
     dstd::Vector<PlainKey> k;
     dstd::Vector<Plain8> v;
-    if (!plain_shape(st, keys, values, k, v)) return false;
+    if (!plain_shape(st, keys, values, begin, end, k, v)) return false;
     // The partition from the hash's top word, scaled to any count.
     const auto parts = static_cast<std::uint64_t>(out.size());
     for (AggPages& p : out)
@@ -3896,7 +3913,7 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
         dstd::fatal("agg_accumulate_packed: the columns were rejected");
     dstd::Vector<PlainKey> k;
     dstd::Vector<Plain8> v;
-    if (!plain_shape(st, keys, values, k, v))
+    if (!plain_shape(st, keys, values, 0, 0, k, v))
         dstd::fatal("agg_accumulate_packed: not a packable shape");
     if (st.ngroups() == 0 && st.fstats.empty()) {
         st.light_on = true;
