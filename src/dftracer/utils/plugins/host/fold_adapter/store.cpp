@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/abi_context.h>
 #include <dftracer/utils/plugins/host/fold_adapter.h>
@@ -15,8 +16,10 @@
 #include <dftracer/utils/store/c_api.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <utility>
 
 namespace dftracer::utils::plugins::host {
 
@@ -114,18 +117,9 @@ dftu_status fold_store(dftu_ctx* ctx, void* h, dftu_store_t** out) {
 // The test-only count of store flushes that fail on purpose.
 std::atomic<int> g_flush_failures_for_test{0};
 
-// A handle the host made for a plugin: the store directory it belongs to and
-// the handle inside it. The plugin sees only the address of this struct.
-// Namespace ids are sequential per writer, so an id alone would reach another
-// store's namespace id; the directory names the store, since every fold over
-// one index root opens the same per-directory state.
-struct Owned : dstd::HeapObject {
-    Owned(dstd::PathView owner, void* handle)
-        : store(owner.str()), inner(handle) {}
-    dstd::Path store;
-    void* inner;
-};
-
+// The plugin sees only the address of an Owned. Its directory names the
+// store, since every fold over one index root opens the same per-directory
+// state.
 template <class T>
 T* own(dstd::PathView store, T* inner) {
     return reinterpret_cast<T*>(new Owned(store, static_cast<void*>(inner)));
@@ -135,9 +129,14 @@ dstd::PathView owner_of(const void* handle) {
     return static_cast<const Owned*>(handle)->store;
 }
 
+void name_namespace(void* handle, dstd::StringView ns) {
+    static_cast<Owned*>(handle)->ns = dstd::String(ns);
+}
+
 template <class T>
 T* inner_of(const void* handle) {
-    return static_cast<T*>(static_cast<const Owned*>(handle)->inner);
+    return static_cast<T*>(static_cast<const Owned*>(handle)->inner.load(
+        std::memory_order_acquire));
 }
 
 void free_owned(void* handle) { delete static_cast<Owned*>(handle); }
@@ -216,16 +215,41 @@ void release_handle(T* handle, Free&& free_inner) {
     free_owned(handle);
 }
 
+// Fails the batch that a refused call without a host belongs to: the one this
+// thread steps and the one of `handle`, a batch handle or NULL.
+void fail_batch_of(const Owned* handle, dftu_status status,
+                   dstd::StringView why) {
+    const dstd::Error error(common::to_condition(status), why);
+    BatchTxn* const here = BatchTxnScope::current();
+    if (here != nullptr) here->fail(error);
+    if (handle != nullptr && handle->txn != nullptr &&
+        handle->txn.get() != here)
+        handle->txn->fail(error);
+}
+
+// Leaves a used handle to its own transaction.
+void retire(dstd::UniquePtr<Owned> handle) {
+    // Freeing the handle can drop the last share of the transaction.
+    const dstd::SharedPtr<BatchTxn> txn = handle->txn;
+    txn->retire(std::move(handle));
+}
+
 // Each on_* forwards `ctx` and the host handles to the store C ABI function
 // `fn` as `fn(inner..., args..., err)`.
 template <class Fn, class... Args>
 dftu_status on_batch(dftu_ctx* ctx, dftu_store_batch_t* batch, Fn fn,
                      Args... args) {
-    dftu_store_batch_t* inner = nullptr;
-    if (const dftu_status st = handle_inner(ctx, batch, "batch", &inner);
-        st < 0)
-        return st;
-    return call(ctx, [&](dftu_error* err) { return fn(inner, args..., err); });
+    // A NULL or a used handle reads as NULL, which the store refuses.
+    dftu_store_batch_t* const inner =
+        batch != nullptr ? inner_of<dftu_store_batch_t>(batch) : nullptr;
+    dftu_error err = DFTU_ERROR_INIT;
+    const dftu_status status = fn(inner, args..., &err);
+    if (status < 0)
+        fail_batch_of(
+            reinterpret_cast<const Owned*>(batch), status,
+            dstd::fmt<"a store write of the batch was refused: {}">(
+                dstd::StringView(err.message != nullptr ? err.message : "")));
+    return reported(ctx, status, err);
 }
 
 template <class Fn, class... Args>
@@ -260,10 +284,13 @@ dftu_status store_ns(dftu_ctx* ctx, void* h, const char* name,
             &full);
         st < 0)
         return st;
-    return hand_out(ctx, h, out, [&](dftu_store_ns_t** made, dftu_error* err) {
-        return ::dftu_store_ns(store, full.c_str(), format_version, fold,
-                               durable, shared, made, err);
-    });
+    const dftu_status made =
+        hand_out(ctx, h, out, [&](dftu_store_ns_t** inner, dftu_error* err) {
+            return ::dftu_store_ns(store, full.c_str(), format_version, fold,
+                                   durable, shared, inner, err);
+        });
+    if (made >= 0) name_namespace(*out, name);
+    return made;
 }
 
 void store_ns_free(::dftu_store_ns_t* ns) {
@@ -280,16 +307,30 @@ dftu_status store_batch(dftu_ctx* ctx, void* h, const dftu_store_ns_t* ns,
     if (const dftu_status st = checked_store(ctx, h, ns, "namespace", &store);
         st < 0)
         return st;
-    return hand_out(
-        ctx, h, out, [&](dftu_store_batch_t** made, dftu_error* err) {
+    const dftu_status made =
+        hand_out(ctx, h, out, [&](dftu_store_batch_t** inner, dftu_error* err) {
             return ::dftu_store_batch(store, inner_of<dftu_store_ns_t>(ns),
                                       scope, params_hash, sources, source_count,
-                                      made, err);
+                                      inner, err);
         });
+    if (made >= 0) {
+        name_namespace(*out, reinterpret_cast<const Owned*>(ns)->ns);
+        reinterpret_cast<Owned*>(*out)->txn = fold_of(h)->shared_txn();
+    }
+    return made;
 }
 
 void store_batch_free(::dftu_store_batch_t* batch) {
-    release_handle(batch, ::dftu_store_batch_free);
+    if (batch == nullptr) return;
+    auto* const handle = reinterpret_cast<Owned*>(batch);
+    void* const inner = handle->take();
+    if (inner == nullptr) {
+        fail_batch_of(handle, DFTU_E_INVALID,
+                      "a batch handle was freed twice or after its commit");
+        return;
+    }
+    ::dftu_store_batch_free(static_cast<dftu_store_batch_t*>(inner));
+    retire(dstd::UniquePtr<Owned>(handle));
 }
 
 dftu_status store_put(dftu_ctx* ctx, dftu_store_batch_t* batch,
@@ -319,25 +360,86 @@ dftu_status store_erase_range(dftu_ctx* ctx, dftu_store_batch_t* batch,
                     begin_size, end, end_size);
 }
 
+// Takes every handle of `batches`, or refuses the group and frees them all.
+dftu_status take_batches(dftu_ctx* ctx, void* h,
+                         dftu_store_batch_t* const* batches,
+                         std::uint64_t count,
+                         dstd::Vector<StagedStoreBatch>* out) {
+    constexpr dstd::StringView WHY =
+        "a store commit of the batch was refused for its handles";
+    const auto refuse = [&](dftu_status status) {
+        if (h != nullptr)
+            fold_of(h)->txn().fail(
+                dstd::Error(common::to_condition(status), WHY));
+        else
+            fail_batch_of(nullptr, status, WHY);
+        return status;
+    };
+    if (batches == nullptr) return refuse(handle_null(ctx, "batch"));
+    dstd::Vector<dstd::UniquePtr<Owned>> handles;
+    if (count > handles.max_size() || count > out->max_size()) {
+        return refuse(host_fail(ctx, DFTU_E_INVALID,
+                                "dftu.svc.store: the batch count is too "
+                                "large"));
+    }
+    // Before the first handle is taken, so a failed allocation loses none.
+    const auto size = static_cast<std::size_t>(count);
+    handles.reserve(size);
+    out->reserve(size);
+    dftu_status status = DFTU_OK;
+    for (std::size_t i = 0; i < size; ++i) {
+        dftu_store_batch_t* const batch = batches[i];
+        dftu_store_t* store = nullptr;
+        if (status >= 0) status = checked_store(ctx, h, batch, "batch", &store);
+        if (batch == nullptr) continue;
+        auto* const handle = reinterpret_cast<Owned*>(batch);
+        void* const inner = handle->take();
+        if (inner == nullptr) {
+            if (status >= 0)
+                status = host_fail(ctx, DFTU_E_INVALID,
+                                   "dftu.svc.store: a batch handle is in the "
+                                   "group twice, or was committed or freed "
+                                   "before");
+            continue;
+        }
+        out->emplace_back(static_cast<dftu_store_batch_t*>(inner),
+                          std::move(handle->ns));
+        handles.emplace_back(handle);
+    }
+    if (status < 0) {
+        refuse(status);
+        // Each handle also names a batch, which loses what it wrote there.
+        for (std::size_t i = 0; i < size; ++i)
+            if (batches[i] != nullptr)
+                fail_batch_of(reinterpret_cast<const Owned*>(batches[i]),
+                              status, WHY);
+    }
+    for (dstd::UniquePtr<Owned>& handle : handles) retire(std::move(handle));
+    return status;
+}
+
 // Commit only. The plugin has no flush of its own, so the host flushes its one
 // writer once, from the fold's finalize, whichever fold of the plugin
 // committed; a reader in another process sees the batch from then on, or
-// earlier once the batch's extent fills. Only a durable namespace is synced, so
-// nothing here promises a machine crash keeps it.
+// earlier once the batch's extent fills. A group is synced when one of its
+// namespaces is durable, so nothing here promises a machine crash keeps
+// another. Inside a batch the group waits for the end of the callback.
+dftu_status store_commit_group(dftu_ctx* ctx, void* h,
+                               dftu_store_batch_t* const* batches,
+                               std::uint64_t count) {
+    if (count == 0) return DFTU_OK;
+    dstd::Vector<StagedStoreBatch> group;
+    if (const dftu_status status = take_batches(ctx, h, batches, count, &group);
+        status < 0)
+        return status;
+    if (fold_of(h)->txn().stage(group)) return DFTU_OK;
+    auto committed = fold_of(h)->commit_store(std::move(group));
+    if (!committed) return host_fail(ctx, committed.error());
+    return DFTU_OK;
+}
+
 dftu_status store_commit(dftu_ctx* ctx, void* h, dftu_store_batch_t* batch) {
-    dftu_store_t* store = nullptr;
-    if (const dftu_status st = checked_store(ctx, h, batch, "batch", &store);
-        st < 0) {
-        // The store C ABI frees a batch on commit whether it commits or fails,
-        // so a refused commit frees it here too.
-        store_batch_free(batch);
-        return st;
-    }
-    dftu_store_batch_t* const inner = inner_of<dftu_store_batch_t>(batch);
-    free_owned(batch);
-    return call(ctx, [&](dftu_error* err) {
-        return ::dftu_store_batch_commit(inner, err);
-    });
+    return store_commit_group(ctx, h, &batch, 1);
 }
 
 dftu_status store_snapshot(dftu_ctx* ctx, void* h,
@@ -434,6 +536,7 @@ const dftu_svc_store STORE_VTABLE = {
     .value_list_count = ::dftu_store_value_list_count,
     .value_list_at = ::dftu_store_value_list_at,
     .value_list_free = ::dftu_store_value_list_free,
+    .commit_group = store_commit_group,
 };
 
 }  // namespace
@@ -452,35 +555,67 @@ dftu_status PluginFold::store_for(::dftu_ctx* ctx, ::dftu_store_t** out) {
             ctx, DFTU_E_INVALID,
             "dftu.svc.store: the scan has named no trace file yet, so there "
             "is no index root; call it from a fold step or later");
+    *out = store_.load(std::memory_order_acquire);
+    if (*out != nullptr) return DFTU_OK;
+    std::lock_guard<std::mutex> lock(store_mutex_);
+    *out = store_.load(std::memory_order_relaxed);
+    if (*out != nullptr) return DFTU_OK;
     // A slice that hands the store out writes to the shared writer of the
     // directory, so the master has to flush it from finalize.
-    store_used_ = true;
-    if (store_ != nullptr) {
-        *out = store_;
-        return DFTU_OK;
-    }
+    store_used_.store(true, std::memory_order_relaxed);
+    ::dftu_store_t* store = nullptr;
     dftu_error err = DFTU_ERROR_INIT;
     const dftu_status opened =
-        ::dftu_store_open(store_dir_.c_str(), &store_, &err);
-    if (const dftu_status st = reported(ctx, opened, err); st < 0) {
-        store_ = nullptr;
-        return st;
-    }
-    *out = store_;
+        ::dftu_store_open(store_dir_.c_str(), &store, &err);
+    if (const dftu_status st = reported(ctx, opened, err); st < 0) return st;
+    store_.store(store, std::memory_order_release);
+    *out = store;
     return DFTU_OK;
+}
+
+dstd::Result<void> PluginFold::commit_store(
+    dstd::Vector<StagedStoreBatch> batches) {
+    dstd::Vector<dftu_store_batch_t*> group;
+    group.reserve(batches.size());
+    for (StagedStoreBatch& staged : batches) group.push_back(staged.release());
+    dftu_error err = DFTU_ERROR_INIT;
+    const dftu_status status = ::dftu_store_batch_commit(
+        group.data(), static_cast<std::uint64_t>(group.size()), &err);
+    if (status >= 0) {
+        dftu_error_release(&err);
+        return {};
+    }
+    dstd::String names;
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        const auto same = [&](const StagedStoreBatch& b) {
+            return b.ns() == batches[i].ns();
+        };
+        if (std::any_of(batches.begin(), batches.begin() + i, same)) continue;
+        if (count++ != 0) names += ", ";
+        names += batches[i].ns();
+    }
+    const dstd::Error error =
+        dstd::Error::from_format<"store{} {}: the commit failed: {}">(
+            common::to_condition(status), count == 1 ? "" : "s", names,
+            err.message != nullptr ? dstd::StringView(err.message)
+                                   : dstd::StringView("the store refused it"));
+    dftu_error_release(&err);
+    return error;
 }
 
 dstd::Result<void> PluginFold::store_flush() {
     // A slice wrote through its own handle, so the master's is still closed; it
     // opens the same per-directory state to flush what the slices committed.
-    if (store_ == nullptr && store_used_ && !store_root_.empty()) {
+    ::dftu_store_t* store = store_.load(std::memory_order_acquire);
+    if (store == nullptr && store_used_.load(std::memory_order_relaxed) &&
+        !store_root_.empty()) {
         AbiContext ctx;
-        ::dftu_store_t* opened = nullptr;
-        if (const ::dftu_status st = store_for(ctx.get(), &opened); st < 0)
+        if (const ::dftu_status st = store_for(ctx.get(), &store); st < 0)
             return callback_error(plugin_label(), "store flush", st,
                                   ctx.message());
     }
-    if (store_ == nullptr) return {};
+    if (store == nullptr) return {};
     if (g_flush_failures_for_test.load(std::memory_order_relaxed) > 0 &&
         g_flush_failures_for_test.fetch_sub(1) > 0) {
         return dstd::Unexpected<dstd::Error>(
@@ -488,7 +623,7 @@ dstd::Result<void> PluginFold::store_flush() {
                            "the store flush failed"));
     }
     dftu_error err = DFTU_ERROR_INIT;
-    const dftu_status flushed = ::dftu_store_flush(store_, &err);
+    const dftu_status flushed = ::dftu_store_flush(store, &err);
     if (flushed >= 0) {
         dftu_error_release(&err);
         return {};

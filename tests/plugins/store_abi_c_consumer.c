@@ -220,7 +220,10 @@ void dftu_test_store_nulls(dftu_ctx* ctx, const dftu_plugin_host* host,
     null_checked(ctx, hn, report, e->fold(ctx, NULL, key, 1, value, 1));
     null_checked(ctx, hn, report, e->erase(ctx, NULL, key, 1));
     null_checked(ctx, hn, report, e->erase_range(ctx, NULL, key, 1, key, 1));
+    dftu_store_batch_t* none = NULL;
     null_checked(ctx, hn, report, e->commit(ctx, host->h, NULL));
+    null_checked(ctx, hn, report, e->commit_group(ctx, host->h, NULL, 1));
+    null_checked(ctx, hn, report, e->commit_group(ctx, host->h, &none, 1));
     null_checked(ctx, hn, report, e->get(ctx, NULL, NULL, &scope, key, 1, &v));
     null_checked(
         ctx, hn, report,
@@ -264,16 +267,16 @@ dftu_status dftu_test_store_make_batch(dftu_ctx* ctx,
     return report->status;
 }
 
-/* Commit a batch the host made; the host consumes it whether it commits or
- * refuses, so the test leaks nothing in either case. */
+/* Commit batches the host made as one group; the host consumes them whether it
+ * commits or refuses, so the test leaks nothing in either case. */
 void dftu_test_store_commit(dftu_ctx* ctx, const dftu_plugin_host* host,
                             const dftu_test_harness* hn,
-                            dftu_store_batch_t* batch,
+                            dftu_store_batch_t* const* batches, uint64_t count,
                             dftu_store_report* report) {
     memset(report, 0, sizeof(*report));
     const dftu_svc_store* e = store_of(ctx, host, report);
     if (e == NULL) return;
-    report->status = e->commit(ctx, host->h, batch);
+    report->status = e->commit_group(ctx, host->h, batches, count);
     if (report->status < 0) {
         take_message(ctx, hn, report);
     } else {

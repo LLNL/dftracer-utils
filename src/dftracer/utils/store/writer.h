@@ -60,6 +60,9 @@ inline std::atomic<void (*)()> g_close_sync_probe{nullptr};
 /// Runs in commit() after a plain batch wrote its big values, while it still
 /// holds their admission, before it appends the rest. For tests.
 inline std::atomic<void (*)()> g_big_placed_probe{nullptr};
+/// Runs in the commit of a group before each member after the first takes its
+/// ordinal. For tests.
+inline std::atomic<void (*)()> g_member_ordinal_probe{nullptr};
 /// Publishes that also hid the older copies of their scope. For tests.
 inline std::atomic<std::uint64_t> g_hiding_publishes{0};
 /// Building copies that builds hold in the live writers. For tests.
@@ -166,15 +169,25 @@ struct CopyChange {
 
 class Writer;
 
-/// The bytes of one batch's segment, built and charged, before the batch
-/// takes its copy.
-struct SegmentBytes {
-    SegmentBuilder builder;
-    std::size_t length = 0;
-    std::uint64_t entry_count = 0;
-    dstd::Vector<std::uint8_t> first_key;
-    dstd::Vector<std::uint8_t> last_key;
-    dstd::Vector<ExtentRef> big_runs;
+/// A fixed count of values that takes no heap block when it holds one.
+template <typename T>
+class OneOrMany {
+   public:
+    explicit OneOrMany(std::size_t size = 0) { resize(size); }
+    void resize(std::size_t size) {
+        size_ = size;
+        if (size > 1) many_.resize(size);
+    }
+    dstd::Span<T> span() {
+        return size_ > 1 ? dstd::Span<T>(many_.data(), size_)
+                         : dstd::Span<T>(&one_, size_);
+    }
+    std::size_t size() const { return size_; }
+
+   private:
+    T one_{};
+    dstd::Vector<T> many_;
+    std::size_t size_ = 0;
 };
 
 /// One data file of one process. Entries become visible at the group commit
@@ -263,22 +276,33 @@ class Writer {
     /// plain batch with no entries and no erases changes nothing.
     dstd::Expected<void, dstd::Error> commit(
         Batch&& batch, PlainCopy mode = PlainCopy::JoinOrStart,
-        std::uint64_t floor = 0);
+        std::uint64_t floor = 0) {
+        return commit_group(dstd::Span<Batch>(&batch, 1), mode,
+                            dstd::Span<const std::uint64_t>(&floor, 1));
+    }
+    /// commit() of every batch of `group` as one: one record shows all of
+    /// them, or a failure shows none and changes no copy. `floors` is empty or
+    /// holds one floor per batch. The batches apply in their order.
+    /// InvalidArgument also when the group mixes building and plain batches, or
+    /// when its segments together pass EXTENT_MAX_RAW_BYTES.
+    dstd::Expected<void, dstd::Error> commit_group(
+        dstd::Span<Batch> group, PlainCopy mode = PlainCopy::JoinOrStart,
+        dstd::Span<const std::uint64_t> floors = {});
 
-    /// The segment of a batch, built before its copy is picked: its keys
-    /// sorted, its big values written and its bytes charged. A destroyed
-    /// segment that no commit took gives its charge back.
-    class PreparedSegment;
-    /// The first part of commit(), which picks no copy and changes no copy
-    /// state. Busy as in commit(): retry after space().
-    dstd::Expected<PreparedSegment, dstd::Error> prepare_segment(
-        const Batch& batch);
-    /// The rest of commit() for `batch` with the segment prepare_segment()
-    /// built from it. A nonzero `tag` puts the segment in an extent of its
-    /// own, tagged for record_fenced().
+    /// The segments of a group, built before its copies are picked: the keys
+    /// sorted, the big values written and the bytes charged. A destroyed group
+    /// that no commit took gives its charge back.
+    class PreparedGroup;
+    /// The first part of commit_group(), which picks no copy and changes no
+    /// copy state. Busy as in commit(): retry after space().
+    dstd::Expected<PreparedGroup, dstd::Error> prepare_group(
+        dstd::Span<const Batch> group);
+    /// The rest of commit_group() for `group` with the segments that
+    /// prepare_group() built from it. A nonzero `tag` puts them in an extent
+    /// of their own, tagged for record_fenced().
     dstd::Expected<void, dstd::Error> commit_prepared(
-        Batch&& batch, PreparedSegment&& prepared, PlainCopy mode,
-        std::uint64_t floor, std::uint64_t tag = 0);
+        dstd::Span<Batch> group, PreparedGroup&& prepared, PlainCopy mode,
+        dstd::Span<const std::uint64_t> floors, std::uint64_t tag = 0);
     /// A copy in state Failed with no entries, under the next generation.
     /// Ends the building copy `build` holds of the scope.
     dstd::Expected<void, dstd::Error> fail(NamespaceId namespace_id,
@@ -487,17 +511,32 @@ class Writer {
         }
     };
 
+    /// The copy a batch starts, by its namespace and scope.
+    struct NewCopyHash {
+        std::size_t operator()(const Batch* batch) const noexcept {
+            return static_cast<std::size_t>(dstd::hash::splitmix64(
+                ScopeKeyHash{}(batch->scope_) ^ batch->namespace_id_));
+        }
+    };
+    struct NewCopyEqual {
+        bool operator()(const Batch* a, const Batch* b) const noexcept {
+            return a->namespace_id_ == b->namespace_id_ &&
+                   a->scope_ == b->scope_;
+        }
+    };
+
     static std::uint64_t copy_key(std::uint32_t namespace_id,
                                   std::uint32_t scope_id) {
         return (static_cast<std::uint64_t>(namespace_id) << 32) |
                static_cast<std::uint64_t>(scope_id);
     }
 
-    /// commit() after the segment is built. `carried` is an admission that
-    /// build_segment() took for big values, which this lands.
-    dstd::Expected<void, dstd::Error> commit_segment(
-        Batch&& batch, SegmentBytes&& built, PlainCopy mode,
-        std::uint64_t floor, std::uint64_t carried = 0, std::uint64_t tag = 0);
+    /// One batch of a group on its way to its extent.
+    struct GroupMember;
+
+    /// The errors of commit_group() that need no lock and no segment.
+    dstd::Expected<void, dstd::Error> group_error(
+        dstd::Span<const Batch> group);
     /// The open extent key of a namespace: building copies fill extents of
     /// their own, so a seal of them leaves the batches of live copies open.
     static std::uint32_t lane(std::uint32_t namespace_id, bool building) {
@@ -551,28 +590,45 @@ class Writer {
         dstd::Vector<NamespaceEntry*>* namespaces,
         dstd::Vector<ScopeEntry*>* scopes, dstd::Vector<CopyEntry*>* copies);
 
-    /// InvalidArgument when the namespace is unknown. Fills the announce items
-    /// and ids of `pending`. Takes the writer lock.
-    dstd::Expected<void, dstd::Error> prepare(const Batch& batch,
-                                              PendingBatch& pending,
-                                              PlainCopy mode,
-                                              std::uint64_t floor);
+    /// The InvalidArgument of the first batch of `group` that cannot join its
+    /// copy, or that differs from the batch before it that starts the copy.
+    /// Finds the entries of each member, and leaves the scope of one that is
+    /// new null. Changes no copy and adds no scope. Under the lock.
+    dstd::Expected<void, dstd::Error> check_group_locked(
+        dstd::Span<const Batch> group, dstd::Span<GroupMember> members);
+    /// Picks the copy of a batch that check_group_locked() passed, and fills
+    /// the PendingBatch that announces it, all but its scope. Under the lock.
+    void prepare_locked(const Batch& batch, GroupMember& member, PlainCopy mode,
+                        std::uint64_t floor);
+    /// commit_group() after build_group(). The caller ends `built`.
+    dstd::Expected<void, dstd::Error> commit_built(
+        dstd::Span<const Batch> group, PreparedGroup& built, PlainCopy mode,
+        dstd::Span<const std::uint64_t> floors, std::uint64_t tag);
     /// The live copy entry of a plain batch's scope, or null. Under the lock.
     CopyEntry* live_entry_locked(std::uint32_t namespace_id,
                                  const ScopeKey& scope);
     /// seal_all() and wait_idle_async() of flush(), latching an error.
     coro::CoroTask<dstd::Expected<void, dstd::Error>> write_extents();
-    /// Sizes the segment, charges its exact length to the extent count and only
-    /// then seals it, so a Busy result (WriterErrc::Busy) comes before any big
-    /// value is written. On every other failure the charge is given back.
-    /// With `carried`, a successful build keeps the admission of its big
-    /// values and puts it there for the caller to land.
-    dstd::Expected<SegmentBytes, dstd::Error> build_segment(
-        const Batch& batch, std::uint64_t* carried = nullptr);
+    /// Sizes every segment, charges their exact length to the extent count and
+    /// only then seals them, so a Busy result (WriterErrc::Busy) comes before
+    /// any big value is written. `out` holds the charge and the admission of
+    /// the big values from then on.
+    dstd::Expected<void, dstd::Error> build_group(dstd::Span<const Batch> group,
+                                                  PreparedGroup& out);
+    /// Sorts the keys of `batch` and sizes its segment.
+    static void size_segment(const Batch& batch, GroupMember& member);
+    /// Writes the big values of `batch` and plans its sized segment.
+    dstd::Expected<void, dstd::Error> plan_segment(const Batch& batch,
+                                                   GroupMember& member);
     /// Seals the open extents, so the bytes a Busy commit waits for are in
     /// flight, then reports WriterErrc::Busy, or the seal error instead.
     dstd::Unexpected<dstd::Error> busy_error();
     void latch(const dstd::Error& error);
+    /// The first error of a write, a record or a commit. Ends the writer when a
+    /// background write failed. Under the lock.
+    dstd::Optional<dstd::Error> failure_locked();
+    /// Ends the writer: every later change reports `error`. Under the lock.
+    void stop_locked(const dstd::Error& error);
     dstd::Optional<dstd::Error> latched() const;
     /// The error of the committer, or WriterErrc::Closed, once the writer
     /// ended.
@@ -629,6 +685,10 @@ class Writer {
                                  const ScopeEntry& scope_entry,
                                  const CopyEntry& built, const ScopeKey& scope,
                                  const CopyChange& change);
+    /// The namespace and the ids that `pending` announces.
+    static void name_pending(PendingBatch& pending,
+                             const NamespaceEntry& namespace_entry,
+                             const ScopeEntry& scope_entry);
     /// A PendingBatch that announces the namespace and the scope.
     static PendingBatch* new_pending(const NamespaceEntry& namespace_entry,
                                      const ScopeEntry& scope_entry,
@@ -710,20 +770,44 @@ class Writer {
     std::atomic<std::uint64_t> floor_visits_{0};
 };
 
-class Writer::PreparedSegment {
+struct Writer::GroupMember {
+    /// The entries of the batch by key, then by call order.
+    dstd::Vector<std::size_t> order;
+    SegmentBuilder builder;
+    /// The bytes of the segment, or 0 for a batch with no entries.
+    std::size_t length = 0;
+    bool has_big = false;
+    dstd::Vector<std::uint8_t> first_key;
+    dstd::Vector<std::uint8_t> last_key;
+    dstd::Vector<ExtentRef> big_runs;
+
+    NamespaceEntry* namespace_entry = nullptr;
+    /// Null for a batch that changes nothing.
+    ScopeEntry* scope_entry = nullptr;
+    /// The copy of the scope before this group, or null.
+    CopyEntry* copy_entry = nullptr;
+    dstd::UniquePtr<PendingBatch> pending;
+};
+
+class Writer::PreparedGroup {
    public:
-    PreparedSegment() = default;
-    PreparedSegment(const PreparedSegment&) = delete;
-    PreparedSegment& operator=(const PreparedSegment&) = delete;
-    PreparedSegment(PreparedSegment&& other) noexcept;
-    PreparedSegment& operator=(PreparedSegment&&) = delete;
-    ~PreparedSegment();
+    PreparedGroup();
+    PreparedGroup(const PreparedGroup&) = delete;
+    PreparedGroup& operator=(const PreparedGroup&) = delete;
+    PreparedGroup(PreparedGroup&& other) noexcept;
+    PreparedGroup& operator=(PreparedGroup&&) = delete;
+    ~PreparedGroup();
 
    private:
     friend class Writer;
+    /// Lands the admission of the big values, when there is one.
+    void land();
+
     Writer* owner_ = nullptr;
     std::uint64_t charged_ = 0;
-    SegmentBytes bytes_;
+    /// The admission that build_group() took for big values, or 0.
+    std::uint64_t admission_ = 0;
+    OneOrMany<GroupMember> members_;
 };
 
 struct WriterTestHook {
@@ -732,6 +816,8 @@ struct WriterTestHook {
     /// True while another thread holds the writer lock. Call it from a
     /// thread that does not hold it.
     static bool locked(const Writer& writer);
+    /// The scopes the writer gave an id.
+    static std::size_t scopes(const Writer& writer);
 
     using SpaceSealedFn = void (*)(Writer& writer);
     /// Runs inside every space() after it sealed the open extents and before it

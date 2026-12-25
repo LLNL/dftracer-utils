@@ -194,6 +194,7 @@ snapshot taken when the batch starts.
 So it sees what earlier runs and earlier
 folds committed and not what this fold's own ``put`` calls wrote.
 Those are committed when the batch ends and read back in the next run.
+The puts of a batch to all the ``Store`` fields of a plugin commit together, so a later run reads all of them or none.
 Keep totals of the
 scan in plain state and use a ``Store`` to carry a value to the next run.
 These fail the run with an error that names the field:

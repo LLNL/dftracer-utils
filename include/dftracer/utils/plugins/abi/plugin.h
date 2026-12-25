@@ -57,7 +57,18 @@ typedef struct dftu_plugin {
     const char* (*plan_duql)(void* self);
     dftu_status (*make_slice)(dftu_ctx* ctx, void* self, void** out_slice);
     /** N rows in scan order = N events, one dftu_dataframe per batch.
-       Synchronous; `df` is owned by the host and valid only for the call. */
+       Synchronous; `df` is owned by the host and valid only for the call.
+
+       A batch is all or nothing. The host applies the store commits, the
+       accumulator folds and the port publishes of the call after it returns
+       DFTU_OK. When the call fails, or the host refuses an accumulate, a
+       write or a commit of a store batch, or has no room for the batch under
+       a hard memory limit, none of them happens and the scan ends with the
+       error, also when the call ignored the refusal. Leave no thread or task
+       behind that uses a store batch after the call returned. What the host
+       cannot take back stays: a channel send, a dftu_svc_ports latest or
+       phase value and the plugin's own slice. transform follows the same
+       rule. */
     dftu_status (*on_batch)(dftu_ctx* ctx, void* slice,
                             const dftu_dataframe* df,
                             const dftu_plugin_host* host);

@@ -128,7 +128,8 @@ class StoreNamespace {
 };
 
 /// A batch of puts, folds and erases for one scope. Move only; frees the
-/// handle, so a batch left uncommitted writes nothing.
+/// handle, so a batch left uncommitted writes nothing. Two threads must not
+/// use one batch at once.
 class StoreBatch {
    public:
     StoreBatch() = default;
@@ -157,11 +158,13 @@ class StoreBatch {
                     bytes(end), size(end));
     }
     /// Commit and consume the batch, whether the commit succeeds or the host
-    /// refuses it. This process reads it from its next snapshot, and another
+    /// refuses it. In on_batch and transform the host commits after the
+    /// callback, so a refusal by the store fails the batch and not this call.
+    /// This process reads it from its next snapshot, and another
     /// process once the host flushes its writer at the end of the fold, or
-    /// earlier if the batch's extent fills. Only a durable namespace is synced
-    /// to disk. A snapshot can be up to a second old, so read a value back in a
-    /// later fold.
+    /// earlier if the batch's extent fills. A group is synced to disk when one
+    /// of its namespaces is durable. A snapshot can be up to a second old, so
+    /// read a value back in a later fold.
     dstd::Result<void> commit() {
         if (!b_)
             return make_error(dstd::Condition::InvalidArgument,
@@ -419,6 +422,22 @@ class Store {
                       raw_sources.data(),
                       static_cast<std::uint64_t>(raw_sources.size()), &out)));
         return StoreBatch{e_, ctx_, h_->h, out};
+    }
+
+    /// Commit and consume every batch of `batches`, of any namespaces, as one
+    /// group: a reader sees all of them or none, and a refused commit writes
+    /// none. A host that lacks commit_group gives Unsupported and leaves the
+    /// batches to the caller. Otherwise as StoreBatch::commit().
+    dstd::Result<void> commit(dstd::Span<StoreBatch> batches) const {
+        if (e_ == nullptr) return detail::store_service_missing();
+        if (e_->struct_size < sizeof(dftu_svc_store))
+            return make_error(dstd::Condition::Unsupported,
+                              "the host cannot commit a group of batches");
+        dstd::Vector<dftu_store_batch_t*> raw;
+        raw.reserve(batches.size());
+        for (StoreBatch& batch : batches) raw.push_back(batch.b_.release());
+        return detail::reported(e_->commit_group(
+            ctx_, h_->h, raw.data(), static_cast<std::uint64_t>(raw.size())));
     }
 
     /// A point-in-time view for reads.

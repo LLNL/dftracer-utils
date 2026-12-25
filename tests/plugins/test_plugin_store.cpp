@@ -124,16 +124,36 @@ struct StoreRun {
                                    &report);
         return made;
     }
-    // Commit `b`; the service frees it either way.
-    dftu_store_report commit(dftu_store_batch_t* b) {
-        return commit_on(host(), b);
-    }
-    dftu_store_report commit_on(const dftu_plugin_host* to,
-                                dftu_store_batch_t* b) {
+    // Commit `group` as one; the service frees every batch either way.
+    dftu_store_report commit(std::initializer_list<dftu_store_batch_t*> group) {
         dftu_store_report report{};
         g_ctx = &ctx;
-        dftu_test_store_commit(ctx.get(), to, &harness, b, &report);
+        dftu_test_store_commit(ctx.get(), host(), &harness, group.begin(),
+                               group.size(), &report);
         return report;
+    }
+    // Commit with a count the array does not hold.
+    dftu_store_report commit_count(dftu_store_batch_t* const* batches,
+                                   std::uint64_t count) {
+        dftu_store_report report{};
+        g_ctx = &ctx;
+        dftu_test_store_commit(ctx.get(), host(), &harness, batches, count,
+                               &report);
+        return report;
+    }
+    dftu_store_report commit(dftu_store_batch_t* b) { return commit({b}); }
+    // A batch of `ns` over `path` that puts `value` at "k".
+    dftu_store_batch_t* filled(dstd::StringView ns, dstd::StringView path,
+                               dstd::StringView value) {
+        dftu_store_batch_t* made = batch(ns, path);
+        REQUIRE(made != nullptr);
+        auto* svc = static_cast<const dftu_svc_store*>(
+            host()->get_service(host()->h, DFTU_SVC_STORE));
+        REQUIRE(svc->put(ctx.get(), made,
+                         reinterpret_cast<const std::uint8_t*>("k"), 1,
+                         reinterpret_cast<const std::uint8_t*>(value.data()),
+                         value.size()) == DFTU_OK);
+        return made;
     }
     dftu_store_report read(dstd::StringView ns, dstd::StringView path) {
         dftu_store_report report{};
@@ -360,6 +380,48 @@ TEST_CASE("store: a scan over two index roots is refused") {
     CHECK_MESSAGE(message.find(root_b) != dstd::StringView::npos, message);
 }
 
+namespace {
+
+// The 0.1.0 table of the store service, which ends before commit_group.
+const void* store_without_groups(void* h, const char* id) {
+    static dftu_svc_store table;
+    static const dftu_plugin_host* host;
+    if (id == nullptr) {
+        host = static_cast<const dftu_plugin_host*>(h);
+        return nullptr;
+    }
+    table = *static_cast<const dftu_svc_store*>(host->get_service(h, id));
+    table.struct_size = offsetof(dftu_svc_store, commit_group);
+    return &table;
+}
+
+}  // namespace
+
+TEST_CASE("store: a host without commit_group commits one batch, no group") {
+    const dstd::String root = StoreRun::text(
+        dftu_utils_test::make_unique_test_path("plugin_store_old_host").str());
+    const dstd::Path trace = dstd::PathView(root) / "a.pfw";
+    StoreRun run("toy_store", root);
+    store_without_groups(const_cast<dftu_plugin_host*>(run.host()), nullptr);
+    dftu_plugin_host old = *run.host();
+    old.get_service = store_without_groups;
+    plugins::Host host = plugins::detail::host_from_raw(&old, run.ctx.get());
+    const plugins::Store store = host.store();
+    const auto ns = store.ns("counters");
+    REQUIRE(ns.has_value());
+    auto batch = store.batch(*ns, plugins::StoreScope::file(trace.str()));
+    REQUIRE(batch.has_value());
+    const auto refused =
+        store.commit(dstd::Span<plugins::StoreBatch>(&*batch, 1));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message().find("group of batches") !=
+          dstd::StringView::npos);
+    REQUIRE(
+        batch->put(dstd::ByteView{"k", 1}, dstd::ByteView{"v", 1}).has_value());
+    CHECK(batch->commit().has_value());
+    REQUIRE(run.finalize().has_value());
+}
+
 TEST_CASE("store: a failed fold-end flush reaches the run's result") {
     const dstd::String root = StoreRun::text(
         dftu_utils_test::make_unique_test_path("plugin_store_flush_fail")
@@ -391,6 +453,21 @@ TEST_CASE("store: the C++ SDK writes and reads through Host::store()") {
         REQUIRE(batch.has_value());
         REQUIRE(batch->put(key, value).has_value());
         REQUIRE(batch->commit().has_value());
+        const auto totals = store.ns("totals");
+        REQUIRE(totals.has_value());
+        dstd::Vector<plugins::StoreBatch> group;
+        for (const auto* target : {&*ns, &*totals}) {
+            auto made =
+                store.batch(*target, plugins::StoreScope::file(trace.str()));
+            REQUIRE(made.has_value());
+            REQUIRE(made->put(dstd::ByteView{"g", 1}, value).has_value());
+            group.push_back(std::move(*made));
+        }
+        REQUIRE(store
+                    .commit(dstd::Span<plugins::StoreBatch>(group.data(),
+                                                            group.size()))
+                    .has_value());
+        CHECK_FALSE(static_cast<bool>(group[0]));
         // The fold's end flush is what another reader sees.
         REQUIRE(writer.finalize().has_value());
     }
@@ -409,8 +486,16 @@ TEST_CASE("store: the C++ SDK writes and reads through Host::store()") {
     REQUIRE(found->has_value());
     const dstd::ByteView read = (*found)->bytes();
     CHECK(text_of(read) == "sdk");
+    const auto totals = store.ns("totals");
+    REQUIRE(totals.has_value());
+    for (const auto* target : {&*ns, &*totals}) {
+        const auto grouped =
+            snapshot->get(*target, scope, dstd::ByteView{"g", 1});
+        REQUIRE(grouped.has_value());
+        CHECK(grouped->has_value());
+    }
 
-    auto cursor = snapshot->scan_prefix(*ns, scope, dstd::ByteView{});
+    auto cursor = snapshot->scan_prefix(*ns, scope, key);
     REQUIRE(cursor.has_value());
     // A moved cursor keeps the ctx of the fold it reads through.
     plugins::StoreCursor moved;
@@ -523,13 +608,78 @@ TEST_CASE("store: a refused commit consumes the batch") {
     }
 }
 
+TEST_CASE("store: a group commits in one call or not at all") {
+    const StoreFile file("plugin_store_group");
+    const dstd::String& root = file.root;
+    const dstd::String path(file.trace.str());
+    {
+        StoreRun run("toy_store", root);
+        REQUIRE(run.commit({run.filled("counters", path, "one"),
+                            run.filled("totals", path, "two")})
+                    .committed == 1);
+        // The second namespace holds a copy with other parameters, so its
+        // batch is refused and the first one goes with it.
+        REQUIRE(run.write("pinned", path, "kept").committed == 1);
+        const auto refused = run.commit({run.filled("counters", path, "half"),
+                                         run.filled("pinned", path, "half")});
+        CHECK(refused.committed == 0);
+        CHECK(refused.status == DFTU_E_INVALID);
+        CHECK_MESSAGE(
+            dstd::StringView(refused.message).find("other parameters") !=
+                dstd::StringView::npos,
+            refused.message);
+        REQUIRE(run.finalize().has_value());
+    }
+    StoreRun again("toy_store", root);
+    CHECK(std::strcmp(again.read("counters", path).value, "one") == 0);
+    CHECK(std::strcmp(again.read("totals", path).value, "two") == 0);
+    CHECK(std::strcmp(again.read("pinned", path).value, "kept") == 0);
+}
+
+TEST_CASE("store: a refused group consumes every batch once") {
+    const StoreFile file("plugin_store_group_refused");
+    const dstd::String& root = file.root;
+    const dstd::String path(file.trace.str());
+    const dstd::String other = StoreRun::text(
+        dftu_utils_test::make_unique_test_path("plugin_store_group_other")
+            .str());
+    StoreRun run("toy_store", root);
+    StoreRun elsewhere("toy_store", other);
+    // The memory exit check of the test preset fails this run when a batch is
+    // still live, and a double free stops it.
+    dftu_store_batch_t* const twice = run.filled("counters", path, "x");
+    const auto repeated = run.commit({twice, twice});
+    CHECK(repeated.status == DFTU_E_INVALID);
+    CHECK(dstd::StringView(repeated.message).find("twice") !=
+          dstd::StringView::npos);
+    CHECK(run.commit({run.filled("counters", path, "x"), nullptr,
+                      run.filled("totals", path, "x")})
+              .status == DFTU_E_INVALID);
+    CHECK(run.commit({run.filled("counters", path, "x"),
+                      elsewhere.filled("counters", path, "x")})
+              .status == DFTU_E_INVALID);
+    CHECK(run.commit(std::initializer_list<dftu_store_batch_t*>{}).status ==
+          DFTU_OK);
+    // A count no array can hold is refused before a handle is read, so the
+    // batch is still the caller's.
+    dftu_store_batch_t* const kept = run.filled("counters", path, "x");
+    const auto too_many = run.commit_count(&kept, UINT64_MAX);
+    CHECK(too_many.status == DFTU_E_INVALID);
+    CHECK(dstd::StringView(too_many.message).find("too large") !=
+          dstd::StringView::npos);
+    CHECK(run.commit({kept, kept}).status == DFTU_E_INVALID);
+    REQUIRE(run.finalize().has_value());
+    CHECK(run.read("counters", path).found == 0);
+    CHECK(run.read("totals", path).found == 0);
+}
+
 TEST_CASE("store: a NULL handle is refused by every call") {
     const dstd::String root = StoreRun::text(
         dftu_utils_test::make_unique_test_path("plugin_store_nulls").str());
     const dstd::Path trace = dstd::PathView(root) / "a.pfw";
     StoreRun run("toy_a", root);
     const auto report = run.nulls("counters", trace.str());
-    CHECK(report.null_refused == 13);
+    CHECK(report.null_refused == 15);
     CHECK(report.status == DFTU_OK);
     CHECK(dstd::StringView(report.message).find("handle is NULL") !=
           dstd::StringView::npos);

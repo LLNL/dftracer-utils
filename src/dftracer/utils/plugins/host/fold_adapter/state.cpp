@@ -64,7 +64,7 @@ StateAccum::StateAccum(const RegisteredState& reg, std::uint64_t budget,
     : reg_(&reg),
       plugin_(plugin),
       budget_(dftracer::utils::memory::resolve_spill_budget(budget)) {
-    if (auto started = init_state(); !started) init_error_ = started.error();
+    if (auto started = init_state(); !started) error_ = started.error();
 }
 
 StateAccum::~StateAccum() {
@@ -87,7 +87,7 @@ dstd::Result<void> StateAccum::init_state() {
 }
 
 dstd::Result<void> StateAccum::update(const ::dftu_dataframe* df) {
-    if (init_error_) return *init_error_;
+    if (error_) return *error_;
     if (!state_ || !df) return {};
     plugins::AbiContext ctx;
     const dftu_status status = reg_->desc.update(ctx.get(), state_, df);
@@ -155,9 +155,16 @@ dstd::Result<void> StateAccum::maybe_spill() {
     return init_state();
 }
 
+void StateAccum::fail(const dstd::Error& cause) {
+    if (error_) return;
+    error_ = dstd::Error::from_format<
+        "plugin '{}' state '{}' refused after a failed batch: {}">(
+        cause.condition(), plugin_, reg_->name, cause.message());
+}
+
 dstd::Result<void> StateAccum::merge(StateAccum& other) {
-    if (init_error_) return *init_error_;
-    if (other.init_error_) return *other.init_error_;
+    if (!error_) error_ = other.error_;
+    if (error_) return *error_;
     if (!state_ || !other.state_) return {};
     plugins::AbiContext ctx;
     const dftu_status status =
@@ -211,7 +218,7 @@ dstd::Result<void> StateAccum::drain_runs() {
 }
 
 dstd::Result<bool> StateAccum::finalize(::dftu_result_value* out) {
-    if (init_error_) return *init_error_;
+    if (error_) return *error_;
     if (!state_ || !out) return false;
     if (auto drained = drain_runs(); !drained) return drained.error();
     plugins::AbiContext ctx;
@@ -228,14 +235,20 @@ dstd::Result<void> PluginFold::states_update(const ::dftu_dataframe* df) {
     return {};
 }
 
+void PluginFold::states_fail(const dstd::Error& error) {
+    for (dstd::UniquePtr<StateAccum>& s : state_accums_) s->fail(error);
+}
+
 dstd::Result<void> PluginFold::states_merge(PluginFold& other) {
     const std::size_t n =
         std::min(state_accums_.size(), other.state_accums_.size());
+    // Past an error too, so each refused state refuses its target.
+    dstd::Result<void> all;
     for (std::size_t i = 0; i < n; ++i) {
         auto merged = state_accums_[i]->merge(*other.state_accums_[i]);
-        if (!merged) return merged.error();
+        if (!merged && all) all = std::move(merged);
     }
-    return {};
+    return all;
 }
 
 dstd::Result<void> PluginFold::states_finalize() {

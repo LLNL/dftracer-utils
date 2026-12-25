@@ -53,6 +53,27 @@ The same in C++, inside a coroutine:
    batch.put(key, value);
    auto committed = co_await store->commit(std::move(batch));
 
+Commit several batches as one
+-----------------------------
+
+To write to several namespaces or scopes at once, give ``commit`` a span of batches.
+A reader sees all of the group or none of it, also after a crash.
+
+.. code-block:: cpp
+
+   dstd::Vector<store::Batch> group;
+   group.push_back(store->batch(*runs, scope));
+   group.push_back(store->batch(*totals, scope));
+   group[0].put(key, value);
+   group[1].put(key, value);
+   auto committed = co_await store->commit(
+       dstd::Span<store::Batch>(group.data(), group.size()));
+
+The batches apply in the order of the span.
+When the store refuses one of them, it writes none.
+A group holds up to 1 GiB, and it cannot mix the batches of a build with others.
+In C, ``dftu_store_batch_commit`` takes an array of batches and its count.
+
 Erase keys
 ----------
 

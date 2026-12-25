@@ -493,6 +493,8 @@ def _emit_store_defs(
     count = len(stores)
     names = ", ".join(_c_str_literal(f.name) for f in stores.values())
     put_flags = ", ".join("1" if f.name in puts else "0" for f in stores.values())
+    written = [f.name for f in stores.values() if f.name in puts]
+    committed = _c_str_literal(("store " if len(written) == 1 else "stores ") + ", ".join(written))
     out = [f"#define DFTU_ST_COUNT {count}", ""]
     out += _STORE_HELPERS
     out += [
@@ -566,7 +568,8 @@ def _emit_store_defs(
         "    s->ctx = ctx;",
         "    s->h = host->h;",
         "    s->e = (const dftu_svc_store*)host->get_service(host->h, DFTU_SVC_STORE);",
-        '    if (!s->e) return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "the host has no store service");',
+        "    if (!s->e || s->e->struct_size < sizeof(*s->e))",
+        '        return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "the host has no store service that commits a group of batches");',
         "    dftu_store_scope sc = {DFTU_STORE_SCOPE_ROOT, NULL, 0};",
         "    for (int i = 0; i < DFTU_ST_COUNT; ++i) {",
         "        dftu_status r = s->e->ns(ctx, host->h, _ST_NAMES[i], 1, DFTU_STORE_FOLD_NONE, 1, 1, &s->ns[i]);",
@@ -585,20 +588,23 @@ def _emit_store_defs(
         "",
         "static void _st_close(DftuStoreEnv* s, int commit) {",
         "    if (s->e) {",
+        "        dftu_store_batch_t* group[DFTU_ST_COUNT];",
+        "        uint64_t n = 0;",
         "        for (int i = 0; i < DFTU_ST_COUNT; ++i) {",
-        "            if (s->batch[i]) {",
-        "                /* After a refused commit the later batches are freed. */",
-        "                if (commit && s->st >= 0) {",
-        "                    dftu_status r = s->e->commit(s->ctx, s->h, s->batch[i]);",
-        "                    if (r < 0) {",
-        "                        char msg[160];",
-        '                        snprintf(msg, sizeof(msg), "store %s: the commit failed (status %d)", _ST_NAMES[i], (int)r);',
-        "                        s->st = dftu_fail(s->ctx, r, msg);",
-        "                    }",
-        "                } else {",
-        "                    s->e->batch_free(s->batch[i]);",
-        "                }",
+        "            if (s->batch[i]) group[n++] = s->batch[i];",
+        "        }",
+        "        if (n && commit && s->st >= 0) {",
+        "            /* One call for every namespace: all of them commit or none. */",
+        "            dftu_status r = s->e->commit_group(s->ctx, s->h, group, n);",
+        "            if (r < 0) {",
+        "                char msg[256];",
+        f'                snprintf(msg, sizeof(msg), "%s: the commit failed (status %d)", {committed}, (int)r);',
+        "                s->st = dftu_fail(s->ctx, r, msg);",
         "            }",
+        "        } else {",
+        "            for (uint64_t i = 0; i < n; ++i) s->e->batch_free(group[i]);",
+        "        }",
+        "        for (int i = 0; i < DFTU_ST_COUNT; ++i) {",
         "            if (s->ns[i]) s->e->ns_free(s->ns[i]);",
         "        }",
         "        if (s->snap) s->e->snapshot_free(s->snap);",

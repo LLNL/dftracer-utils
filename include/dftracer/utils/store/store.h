@@ -408,6 +408,12 @@ class Store {
     /// Waits for writer space when the writer is busy. Readers see the batch
     /// after flush(), publish() or close(), or once its extent fills.
     coro::CoroTask<dstd::Expected<void, dstd::Error>> commit(Batch batch);
+    /// Commits the batches of `group`, of any namespaces and scopes, as one: a
+    /// reader sees all of them or none, and an error writes none. Takes every
+    /// batch when called, and applies them in order. InvalidArgument when the
+    /// group mixes building and plain batches or holds more than 1 GiB.
+    coro::CoroTask<dstd::Expected<void, dstd::Error>> commit(
+        dstd::Span<Batch> group);
     /// Flushes, then applies every change of `targets` in one record: a reader
     /// sees all of them or none. A bad target changes nothing. A Ready target
     /// publishes the copy of the build that it names, and a Failed or Dropped

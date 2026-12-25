@@ -6,9 +6,11 @@
 #include <dftracer/utils/dataframe/agg_spill.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/host/host_status.h>
 #include <dftracer/utils/plugins/host/plugin_library.h>
@@ -27,17 +29,54 @@
 // of those TUs.
 namespace dftracer::utils::plugins::host {
 
+/// The columns of one accumulate call: the keys, then the values. They share
+/// the buffers of the plugin's frame.
+struct AggFrame {
+    dstd::Vector<dataframe::Series> columns;
+    std::int64_t rows = 0;
+    /// A column has another type than the live state, which the fold can widen.
+    bool other_types = false;
+};
+
 // Per-slice engine-backed aggregation accumulator (dft.ext.agg). value_names
 // are the distinct value/by columns the specs reference, ordered so each spec's
 // value_col/by_col indexes into it. `spiller` bounds the live group map to the
 // scan's memory budget, so a high-cardinality key does not grow `state`
 // without limit; it holds the spilled runs and drains them at finalize.
+// `state` holds finished batches only: the open batch is in `staged` or `delta`
+// until it commits.
 struct AggAccum {
     dstd::String name;
     dstd::Vector<dstd::String> key_names;
     dstd::Vector<dstd::String> value_names;
     dataframe::AggStatePtr state;
     dataframe::AggSpiller spiller;
+    /// The resolved budget of `state` and `delta` together, in bytes.
+    std::uint64_t budget = 0;
+    /// The types that the columns of `state` hold, keys first. A batch of the
+    /// same types folds into a `state` with groups and cannot fail. Unset
+    /// before the first batch and after a merge of two accumulators.
+    dstd::Optional<dstd::Vector<dataframe::DataType>> types;
+    /// An aggregate whose fold can fail on a value and not only on a type.
+    bool value_errors = false;
+    /// The value columns that a float sum or mean reads.
+    dstd::Vector<std::int32_t> summed;
+
+    /// Frames whose fold into `state` cannot fail.
+    dstd::Vector<AggFrame> staged;
+    /// Holds the batch instead when a fold can fail.
+    dataframe::AggStatePtr delta;
+    /// What `types` becomes with `delta` or `next`.
+    dstd::Vector<dataframe::DataType> delta_types;
+    /// `state` merged with a `delta` of other column types, which replaces
+    /// `state` when the batch commits.
+    dataframe::AggStatePtr next;
+    /// The `next` states made.
+    std::size_t copies = 0;
+    /// Under a hard cap, what the batch adds to `state` once the store took
+    /// it. Asked before the store commit and given back right before the fold.
+    memory::Reservation room;
+    bool touched = false;
 };
 
 inline dstd::StringView resolve_id(dftracer::utils::dstd::StringIntern& intern,

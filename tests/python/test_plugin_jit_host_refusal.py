@@ -53,8 +53,8 @@ _EFFECTS = (
         "(dftu_test_note(1), _agg)->agg_accumulate(ctx, host->h,",
     ),
     (
-        "s->e->commit(s->ctx, s->h, s->batch[i]);",
-        "(dftu_test_note(2), s->e)->commit(s->ctx, s->h, s->batch[i]);",
+        "s->e->commit_group(s->ctx, s->h, group, n);",
+        "(dftu_test_note(2), s->e)->commit_group(s->ctx, s->h, group, n);",
     ),
 )
 
@@ -228,46 +228,65 @@ class TwoStores:
         self.second.put(e.pid, 2)
 
 
-# The host commit of each namespace batch, and in its place one that refuses
-# the first namespace's batch as a host refusal does (the batch is consumed)
-# and counts the commits that reach the host.
-_COMMIT = "dftu_status r = s->e->commit(s->ctx, s->h, s->batch[i]);"
-_REFUSED_FIRST = (
-    "dftu_status r = i == 0 ? (s->e->batch_free(s->batch[i]), DFTU_E_IO)"
-    " : (dftu_test_commits.fetch_add(1), s->e->commit(s->ctx, s->h, s->batch[i]));"
-)
-_COMMIT_COUNTER = """#include <atomic>
-static std::atomic<unsigned long> dftu_test_commits{0};
-extern "C" unsigned long dftu_test_host_commits(void) { return dftu_test_commits.load(); }
-"""
+# The host commit of the group of a batch, and in its place one that refuses it
+# as a host I/O error does: every batch is consumed.
+_COMMIT = "s->e->commit_group(s->ctx, s->h, group, n)"
+_REFUSED_COMMIT = """[&]() -> dftu_status {
+                for (uint64_t i = 0; i < n; ++i) s->e->batch_free(group[i]);
+                return DFTU_E_IO;
+            }()"""
 
 
-def test_a_refused_namespace_commit_commits_no_later_namespace(tmp_path):
+def _two_stores_name() -> str:
     spec: JitPlugin = TwoStores._jit_plugin  # ty: ignore[unresolved-attribute]
+    return spec.name
+
+
+def _two_stores_hold(store: Store, value: int | None) -> list[bool]:
+    """If each namespace of ``TwoStores`` holds ``value`` at every pid."""
+    snap = store.snapshot()
+    held: list[bool] = []
+    for attr in ("first", "second"):
+        ns = store.namespace(f"plugin.{_two_stores_name()}.{attr}", 1, durable=True, shared=True)
+        held.append([snap.get(ns, None, pid) for pid in STD_PIDS] == [value] * len(STD_PIDS))
+    return held
+
+
+def test_a_failed_commit_names_every_store_of_its_batch(tmp_path):
+    spec: JitPlugin = TwoStores._jit_plugin  # ty: ignore[unresolved-attribute]
+    # One call commits both namespaces.
     assert spec.source.count(_COMMIT) == 1
     clone = JitPlugin(
         spec.name,
-        _COMMIT_COUNTER + spec.source.replace(_COMMIT, _REFUSED_FIRST),
+        spec.source.replace(_COMMIT, _REFUSED_COMMIT),
         spec.renames,
         spec.result_names,
         spec.shippable,
         spec.lowering,
     )
     refusing = type(TwoStores.__name__, (TwoStores,), {"_jit_plugin": clone})
-    _expose_dataframe_abi()
-    lib = ctypes.CDLL(compile_plugin(clone))
-    lib.dftu_test_host_commits.restype = ctypes.c_ulong
     traces = trace_dir(write_trace, 12, STD_PIDS, ["fileA"])
     idx = str(tmp_path / "idx")
-    with pytest.raises(errors.DFTUtilsIOError, match="store first: the commit failed"):
+    with pytest.raises(errors.DFTUtilsIOError, match="stores first, second: the commit failed"):
         Plugins([refusing]).run(traces, index_dir=idx)
-    # The second namespace's batch is freed, not committed.
-    assert lib.dftu_test_host_commits() == 0
     store = Store.open(os.path.join(idx, ".dftindex", "store"))
-    namespaces = [
-        store.namespace(f"plugin.{spec.name}.{attr}", 1, durable=True, shared=True)
-        for attr in ("first", "second")
-    ]
-    snap = store.snapshot()
-    for ns in namespaces:
-        assert [snap.get(ns, None, pid) for pid in STD_PIDS] == [None] * len(STD_PIDS)
+    assert _two_stores_hold(store, None) == [True, True]
+
+
+def test_a_store_that_refuses_the_second_namespace_keeps_the_first_out(tmp_path):
+    traces = trace_dir(write_trace, 12, STD_PIDS, ["fileA"])
+    idx = str(tmp_path / "idx")
+    store = Store.open(os.path.join(idx, ".dftindex", "store"))
+    second = store.namespace(f"plugin.{_two_stores_name()}.second", 1, durable=True, shared=True)
+    # The copy of the scope that this process holds has other parameters than
+    # the plugin's batch, so the store refuses that batch.
+    with store.batch(second, None, params_hash=7) as batch:
+        for pid in STD_PIDS:
+            batch.put(pid, 5)
+    store.flush()
+    with pytest.raises(errors.DFTUtilsError, match="stores first, second: the commit failed"):
+        Plugins([TwoStores]).run(traces, index_dir=idx)
+    store.flush()
+    store.refresh()
+    assert _two_stores_hold(store, None) == [True, False]
+    assert _two_stores_hold(store, 5) == [False, True]
