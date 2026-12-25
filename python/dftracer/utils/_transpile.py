@@ -22,6 +22,7 @@ import ast
 import builtins
 import enum
 import io
+import itertools
 import keyword
 import math
 import operator
@@ -49,7 +50,8 @@ from typing import (
 from ._convert import missing as is_missing_value
 from ._enums import DType, numpy_result_type
 from ._eval import ARITH_SYMBOL, COMPARE_NAME, ENGINE_ARITH_SYMBOL
-from ._expr import Cast, Expr, Select, col, lit
+from ._expr import Cast, Expr, Lit, Select, col, lit
+from ._series import Series
 from .errors import DFTUtilsTranspileError
 
 
@@ -83,6 +85,27 @@ _MATH = {
     **{f"a{name}": f"arc{name}" for name in ("sin", "cos", "tan", "sinh", "cosh", "tanh")},
 }
 _MATH_TESTS = {"isnan": "is_nan", "isinf": "is_infinite", "isfinite": "is_finite"}
+# The pandas Series methods that give one value and the arguments each takes. In
+# eval text each runs as an engine reduction of the frame, and its value is a
+# constant of the line.
+_AGGREGATES: dict[str, tuple[str, ...]] = {
+    **{name: () for name in "sum mean median count min max prod nunique any all".split()},
+    "std": ("ddof",),
+    "var": ("ddof",),
+    "quantile": ("q",),
+}
+# The pandas Series methods that read the rows in order and give a column.
+_ORDER_METHODS: dict[str, tuple[str, ...]] = {
+    "rank": ("method", "ascending"),
+    "cumsum": (),
+    "cumprod": (),
+    "cummax": (),
+    "cummin": (),
+    "diff": ("periods",),
+    "shift": ("periods",),
+}
+# pandas takes another argument first in these, so ours go by keyword only.
+_KEYWORD_ONLY = frozenset({"std", "var", "rank"})
 _NULL_TESTS = {"isna": True, "isnull": True, "notna": False, "notnull": False}  # True: is missing
 _STR_MAP = {
     "lower": "lower",
@@ -181,12 +204,27 @@ class _Lowering:
         nullable_cols: Sequence[str] = (),
         nan_cols: Sequence[str] = (),
         numpy_cols: Sequence[str] = (),
+        str_cols: Sequence[str] = (),
+        evaluate: Callable[[Expr], Series] | None = None,
+        has_values: bool = True,
     ) -> None:
         self.func = func
+        # The value of an expression on the eval frame, which an aggregate reduces.
+        self.evaluate = evaluate
+        self.reduced: dict[int, int | float | str | None] = {}
+        # Whether the text may hold an aggregate, an order method or a value of
+        # `math`; without one, no node needs a test for them.
+        self.has_values = has_values
+        # The ids of the nodes that are or hold an aggregate.
+        self.aggregates: set[int] = set()
+        if func is None and has_values:
+            _note_aggregates(node, self.aggregates)
         # Columns pandas holds as a numpy number dtype, so an integer has no
         # null and a zero divisor makes inf or NaN. A column of a frame made
         # elsewhere is in no set: it keeps the plain integer rules.
         self.numpy_cols = frozenset(numpy_cols)
+        # Text columns of the ``str`` dtype: a test of a missing text is False.
+        self.str_cols = frozenset(str_cols)
         # Columns pandas holds with an NA (a nullable dtype), and numpy float
         # columns that hold a NaN: a comparison reads the first as NA and the
         # second as False.
@@ -298,6 +336,9 @@ class _Lowering:
 
     # -- expressions -----------------------------------------------------------
     def expr(self, n: ast.expr) -> Expr:
+        made = self.call_value(n) if self.has_values else None
+        if made is not None:
+            return self.made_expr(n, made)
         if isinstance(n, ast.Constant):
             if isinstance(n.value, bool) or not isinstance(n.value, (int, float)):
                 raise DFTUtilsTranspileError(f"constant {n.value!r} is not a number")
@@ -319,6 +360,13 @@ class _Lowering:
             v = self.constant(n)
             if v is not None:
                 return lit(_int64(v))
+            if (
+                isinstance(n.op, ast.USub)
+                and self.pandas
+                and self.kind(n.operand) == "bool"
+                and self.bool_value(n.operand) is None
+            ):
+                return ~self.expr(n.operand)  # pandas reads - of a Bool as not
             if isinstance(n.op, ast.USub):
                 inner = self.scalar_or_expr(n.operand)
                 if isinstance(inner, Expr):
@@ -344,6 +392,8 @@ class _Lowering:
         if isinstance(n, ast.BoolOp):
             return self.bool_op(n)
         if isinstance(n, ast.Compare):
+            if self.has_values and self.missing(n) is _Missing.NA:
+                return self._bool_null()
             return self.compare(n)
         if isinstance(n, ast.IfExp):
             return Select(self.expr(n.test), self.expr(n.body), self.expr(n.orelse))
@@ -354,14 +404,16 @@ class _Lowering:
     def bool_op(self, n: ast.BoolOp) -> Expr:
         """``and`` / ``or`` with three-valued logic: ``x and True`` is ``x``,
         ``x and False`` is false on every row, as pandas on a ``boolean`` column. A
-        number or text value next to a constant raises, as pandas raises."""
+        number or text value next to a constant raises, as pandas raises. A test
+        that is a NaN in pandas counts as False, and as the first of two it makes
+        the row False for ``or`` too."""
         is_and = isinstance(n.op, ast.And)
         flags = [self.bool_value(v) for v in n.values]
         if any(f is None and self.constant(v) is not None for v, f in zip(n.values, flags)):
             raise DFTUtilsTranspileError(
                 f"{'and' if is_and else 'or'} with a constant takes only Bool values"
             )
-        parts = [self.expr(v) for v, flag in zip(n.values, flags) if flag is None]
+        parts = [self.bool_part(v) for v, flag in zip(n.values, flags) if flag is None]
         if not parts:
             raise DFTUtilsTranspileError(f"{'and' if is_and else 'or'} of two constants")
         if any(f is not None for f in flags) and any(
@@ -371,12 +423,26 @@ class _Lowering:
                 f"{'and' if is_and else 'or'} with a constant takes only Bool values"
             )
         out = parts[0]
-        for p in parts[1:]:
+        for i, p in enumerate(parts[1:]):
             out = (out & p) if is_and else (out | p)
+            if i == 0 and not is_and and flags[:2] == [None, None]:
+                first, second = n.values[:2]
+                if self.nan_part(first) and not self.na_value(second):
+                    out = out & self.expr(first).is_not_null()
         # The other flag leaves the answer as it is.
         if (not is_and) in flags:
             return _constant_mask(out, not is_and)
         return out
+
+    def bool_part(self, n: ast.expr) -> Expr:
+        """One side of ``and`` / ``or``."""
+        part = self.expr(n)
+        return part.fill_null(False) if self.nan_part(n) else part
+
+    def nan_part(self, n: ast.expr) -> bool:
+        """Whether a null of one side of ``and`` / ``or`` is a NaN in pandas. A
+        comparison or an inner ``and`` has none left."""
+        return self.pandas and not isinstance(n, (ast.Compare, ast.BoolOp)) and self.nan_value(n)
 
     def binop(self, n: ast.BinOp) -> Expr:
         out = self.arith(n)
@@ -389,7 +455,7 @@ class _Lowering:
     def reads_int_column(self, n: ast.expr) -> bool:
         """Whether a subtree reads an integer input column, which pandas
         holds as a nullable integer."""
-        for sub in ast.walk(n):
+        for sub in self.row_nodes(n):
             if isinstance(sub, ast.Name) and sub.id not in self.locals:
                 if self.bound_int.get(sub.id, False):
                     return True
@@ -489,6 +555,8 @@ class _Lowering:
             if isinstance(left, Expr):
                 return left._series_arith(name, right)
             return cast("Expr", right)._series_arith(name, left, True)
+        if isinstance(n.op, ast.Pow) and self.pandas:
+            return self.power(n, left, right)
         if isinstance(n.op, ast.Pow):
             if not isinstance(left, Expr):
                 raise DFTUtilsTranspileError("a constant base has no engine form")
@@ -503,6 +571,45 @@ class _Lowering:
                 return out
             raise DFTUtilsTranspileError("** needs a constant exponent in 0..8 or 0.5")
         raise DFTUtilsTranspileError(f"operator {type(n.op).__name__} has no engine form")
+
+    def power(self, n: ast.BinOp, left: Expr | int | float, right: Expr | int | float) -> Expr:
+        """``left ** right`` in eval text. As in pandas, ``x ** 0`` and ``1 ** x``
+        are 1 where ``x`` is null too, and an integer to a negative integer
+        power raises."""
+        if "bool" in (self.kind(n.left), self.kind(n.right)):
+            raise TypeError("unsupported operand type(s) for **: a Bool column")
+        if isinstance(left, Expr) and isinstance(right, float) and right == 0.5:
+            return left.sqrt()
+        if isinstance(left, Expr) and isinstance(right, int) and 1 <= right <= 8:
+            out = left
+            for _ in range(right - 1):
+                out = out * left
+            return out
+        rows = left if isinstance(left, Expr) else cast(Expr, right)
+        whole = self.int_type(n)
+        if whole is not None and not (isinstance(right, int) and right >= 0):
+            negative = (
+                _cmp(right, "lt", 0).fill_null(False)
+                if isinstance(right, Expr)
+                else _constant_mask(rows, True)
+            )
+            self.checks.append(
+                (negative, ValueError("Integers to negative integer powers are not allowed."))
+            )
+        out = (
+            left._series_arith("pow", right)
+            if isinstance(left, Expr)
+            else rows._series_arith("pow", left, True)
+        )
+        one = lit(1 if whole is not None else 1.0)
+        if whole == DType.UINT64:
+            one = self._null().cast("uint64").fillna(1)
+        for side, value in ((right, 0), (left, 1)):
+            if isinstance(side, Expr):
+                out = Select(_cmp(side, "eq", value).fill_null(False), one, out)
+            elif side == value:
+                out = Select(_constant_mask(rows, True), one, out)
+        return out
 
     def bare_str_accessor(self, owner: ast.expr) -> Exception:
         """The error for ``.str`` with no method after it: pandas' AttributeError
@@ -550,7 +657,9 @@ class _Lowering:
             if name is None or not self.int_inputs.get(name, False):
                 return None
             return self.int_types.get(name, DType.INT64)
-        if isinstance(n, ast.BinOp) and not isinstance(n.op, (ast.Div, ast.Pow)):
+        if isinstance(n, ast.BinOp) and not isinstance(n.op, ast.Div):
+            if isinstance(n.op, ast.Pow) and not self.pandas:
+                return None
             return _int_join(self.int_type(n.left), self.int_type(n.right))
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
             return self.int_type(n.operand)
@@ -564,6 +673,8 @@ class _Lowering:
                 for a in n.args:
                     out = _int_join(out, self.int_type(a))
                 return out
+        if self.has_values and self.pandas and (_is_aggregate(n) or _is_order(n)):
+            return self.made_int_type(cast(ast.Call, n))
         if (
             isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
@@ -670,6 +781,8 @@ class _Lowering:
             and n.func.attr == "fillna"
         ):
             return self.reads_masked(n.func.value)
+        if self.has_values and _is_aggregate(n):
+            return False
         if isinstance(n, ast.expr) and self.field_name(n) in self.masked_ints:
             return True
         return any(self.reads_masked(c) for c in ast.iter_child_nodes(n))
@@ -864,9 +977,9 @@ class _Lowering:
         return made.where(_cmp(right, "eq", 0), whole)
 
     def null_call(self, n: ast.AST) -> bool:
-        """Whether ``n`` makes a null in a numpy integer column: a ``where`` or
-        ``mask`` with no other value (or a missing one) that replaces a row of
-        the frame, or a ``%`` or ``//`` of a constant by a numpy integer column
+        """Whether ``n`` makes a null in a numpy column: a ``shift`` or ``diff``, a
+        ``where`` or ``mask`` with no other value (or a missing one) that
+        replaces a row of the frame, or a ``%`` or ``//`` of a constant by a numpy integer column
         with a zero row. Pandas holds such a result as float64 with a NaN, so
         it is float64 here, in every later step. A frame that cannot be read
         counts as a row."""
@@ -887,6 +1000,15 @@ class _Lowering:
         return made
 
     def makes_null_here(self, n: ast.AST) -> bool:
+        if self.has_values and _is_order(n):
+            call = cast(ast.Call, n)
+            func = cast(ast.Attribute, call.func)
+            return (
+                func.attr in ("shift", "diff")
+                and self.numpy_made(func.value)
+                and self.kind(func.value) == "num"
+                and (func.attr == "diff" or self.periods(call) != 0)
+            )
         if (
             isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
@@ -934,17 +1056,21 @@ class _Lowering:
         return False
 
     @staticmethod
-    def null_nodes(owner: ast.AST) -> Iterator[ast.AST]:
+    def null_nodes(owner: ast.AST, *, splits: bool = True) -> Iterator[ast.AST]:
         """The nodes of ``owner`` whose null can reach its value: a call of
-        ``isna`` or ``notna`` is never null, so what is inside it stays out."""
+        ``isna`` or ``notna`` is never null and an aggregate skips the nulls, so
+        what is inside them stays out. Without ``splits`` a text that is split
+        stays out too."""
         todo = [owner]
         while todo:
             n = todo.pop()
             if (
                 isinstance(n, ast.Call)
                 and isinstance(n.func, ast.Attribute)
-                and n.func.attr in _NULL_TESTS
+                and (n.func.attr in _NULL_TESTS or _is_aggregate(n))
             ):
+                continue
+            if not splits and isinstance(n, ast.Attribute) and n.attr in _SPLITS:
                 continue
             yield n
             if (
@@ -975,40 +1101,74 @@ class _Lowering:
             for n in self.null_nodes(owner)
         )
 
-    def reads_column_of(self, owner: ast.AST, names: frozenset[str]) -> bool:
+    def reads_column_of(
+        self, owner: ast.AST, names: frozenset[str], *, splits: bool = True
+    ) -> bool:
         """Whether ``owner`` reads a column of ``names``, outside an ``isna``
-        or ``notna`` call."""
+        or ``notna`` call, and without ``splits`` outside a split too."""
         return any(
-            isinstance(n, ast.expr) and self.field_name(n) in names for n in self.null_nodes(owner)
+            isinstance(n, ast.expr) and self.field_name(n) in names
+            for n in self.null_nodes(owner, splits=splits)
         )
+
+    def value_reads(self, owner: ast.AST) -> dict[str, bool]:
+        """The columns whose null can reach the value of ``owner``, with whether
+        one read of it is outside a split."""
+
+        def names(*, splits: bool) -> set[str]:
+            return {
+                name
+                for n in self.null_nodes(owner, splits=splits)
+                if isinstance(n, ast.expr) and (name := self.field_name(n)) is not None
+            }
+
+        whole = names(splits=False)
+        return {name: name in whole for name in sorted(names(splits=True))}
+
+    def reads_only(self, owner: ast.AST, names: frozenset[str]) -> bool:
+        """Whether ``owner`` reads a column, and each one is of ``names``."""
+        read = {
+            self.field_name(n)
+            for n in self.row_nodes(owner)
+            if isinstance(n, ast.expr) and self.field_name(n) is not None
+        }
+        return bool(read) and read <= names
+
+    def text_test(self, owner: ast.AST, found: Expr) -> Expr:
+        """``found``, a test of the text ``owner``, as pandas gives it for a
+        missing text: False for the ``str`` dtype. A part of a split text is
+        ``object`` text for each dtype."""
+        split = any(isinstance(n, ast.Attribute) and n.attr in _SPLITS for n in ast.walk(owner))
+        if split or not self.reads_only(owner, self.str_cols):
+            return found
+        return found.fill_null(False)
 
     def numpy_made(self, owner: ast.AST) -> bool:
         """Whether every column ``owner`` reads is one pandas holds as a numpy
         number dtype."""
-        names = {
-            self.field_name(n)
-            for n in ast.walk(owner)
-            if isinstance(n, ast.expr) and self.field_name(n) is not None
-        }
-        return bool(names) and names <= self.numpy_cols
+        return self.reads_only(owner, self.numpy_cols)
 
     def nullable_made(self, owner: ast.AST) -> bool:
         """Whether every column ``owner`` reads is one pandas holds as a
         nullable dtype."""
-        names = {
-            self.field_name(n)
-            for n in ast.walk(owner)
-            if isinstance(n, ast.expr) and self.field_name(n) is not None
-        }
-        return bool(names) and names <= self.nullable_cols
+        return self.reads_only(owner, self.nullable_cols)
+
+    def na_value(self, owner: ast.AST) -> bool:
+        """Whether a null of ``owner`` is an NA in pandas: it reads a nullable
+        column, other than as a part of a split text."""
+        return self.reads_column_of(owner, self.nullable_cols | self.masked_ints, splits=False)
 
     def nan_value(self, owner: ast.AST) -> bool:
         """Whether a null of ``owner`` is a NaN in pandas: it makes one in a
         numpy integer column, reads one made so, or reads a numpy float column
-        that holds one, and reads no nullable column, as that makes an NA."""
-        if self.reads_column_of(owner, self.nullable_cols | self.masked_ints):
+        that holds one or ``str`` or ``object`` text, and reads no nullable
+        column, as that makes an NA. A part of a split text has a NaN for each
+        kind of text."""
+        if self.na_value(owner):
             return False
-        return self.reads_null(owner) or self.reads_column_of(owner, self.nan_cols)
+        return self.reads_null(owner) or self.reads_column_of(
+            owner, self.nan_cols | self.nullable_cols
+        )
 
     def numpy_int(self, owner: ast.expr) -> bool:
         """Whether ``owner`` is a numpy integer column or expression: an
@@ -1093,7 +1253,7 @@ class _Lowering:
         rows it would replace go to ``checks`` with pandas' error."""
         raw: list[int | float | None] = []
         for node, what in ((lower, "clip lower"), (upper, "clip upper")):
-            if node is None or (isinstance(node, ast.Constant) and node.value is None):
+            if node is None or self.missing(node) is not None:
                 raw.append(None)
                 continue
             flag = self.bool_value(node)
@@ -1142,6 +1302,8 @@ class _Lowering:
         """A Python number for a constant subtree, else an Expr."""
         v = self.constant(n)
         if v is not None:
+            if isinstance(n, ast.Call) and isinstance(v, int):
+                return self.int_lit(v) if v >= 2**63 and _is_aggregate(n) else _int64(v)
             return _int64(v) if isinstance(n, (ast.BinOp, ast.UnaryOp)) else v
         return self.expr(n)
 
@@ -1156,14 +1318,21 @@ class _Lowering:
             v = self.consts[n.id]
             if isinstance(v, (int, float, str)) and not isinstance(v, bool):
                 return v
+        made = self.call_value(n) if self.has_values else None
+        if made is not None:
+            return None if isinstance(made, (bool, _Missing)) else made
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
             flag = self.bool_value(n.operand)
+            if flag is not None and self.pandas and self.reads_aggregate(n.operand):
+                raise TypeError("the numpy boolean negative, the `-` operator, is not supported")
             v = int(flag) if flag is not None else self.constant(n.operand)
             if isinstance(v, (int, float)):
                 return -v if isinstance(n.op, ast.USub) else v
         if isinstance(n, ast.BinOp) and type(n.op) in _FOLD:
             a = self.constant(n.left)
             b = self.constant(n.right) if isinstance(a, (int, float)) else None
+            if self.has_values and self.reads_aggregate(n) and isinstance(b, (int, float)):
+                return _numpy_fold(type(n.op), cast("int | float", a), b)
             try:
                 return _fold(_FOLD[type(n.op)], a, b)
             except ZeroDivisionError:
@@ -1172,6 +1341,8 @@ class _Lowering:
                 return None  # a Python function may never run this branch
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Invert):
             flag = self.bool_value(n.operand)
+            if flag is not None and self.pandas and self.reads_aggregate(n.operand):
+                return None  # a NumPy bool, whose ~ is the logical not of bool_value
             if flag is not None and any(isinstance(m, ast.Name) for m in ast.walk(n.operand)):
                 # Python gives ~True as -2 and NumPy as False; a variable's type is lost here.
                 raise DFTUtilsTranspileError("~ of a Bool variable has no single answer")
@@ -1247,7 +1418,10 @@ class _Lowering:
         pairs = list(zip([n.left, *n.comparators[:-1]], n.ops, n.comparators))
         out: Expr | None = None
         for left, op, right in pairs:
-            if isinstance(op, (ast.In, ast.NotIn)):
+            link = self.aggregate_link(left, op, right)
+            if link is not None:
+                part = link
+            elif isinstance(op, (ast.In, ast.NotIn)):
                 part = self.membership(left, right, negate=isinstance(op, ast.NotIn))
             elif isinstance(op, (ast.Is, ast.IsNot)):
                 part = self.null_test(left, right, negate=isinstance(op, ast.IsNot))
@@ -1260,18 +1434,31 @@ class _Lowering:
                 part = self.comparison(left, code, right)
                 # A NaN compares False (True for !=) in pandas, but not to an
                 # NA; a null an earlier step made in a numpy integer column, or
-                # one of a numpy float column, is that NaN. A pair with a
+                # one of a numpy float or a text column, is that NaN. A pair with a
                 # nullable column gives NA.
                 if (
                     self.pandas
                     and (self.nan_value(left) or self.nan_value(right))
-                    and not self.reads_column_of(left, self.nullable_cols | self.masked_ints)
-                    and not self.reads_column_of(right, self.nullable_cols | self.masked_ints)
+                    and not self.na_value(left)
+                    and not self.na_value(right)
                 ):
                     part = part.fill_null(code == "ne")
             out = part if out is None else (out & part)
         assert out is not None
         return out
+
+    def aggregate_link(self, left: ast.expr, op: ast.cmpop, right: ast.expr) -> Expr | None:
+        """One comparison of a line that holds an aggregate and no column, as a
+        column of its answer; None for any other."""
+        if not (self.pandas and (self.reads_aggregate(left) or self.reads_aggregate(right))):
+            return None
+        flag = self.constant_compare(left, op, right)
+        if flag is not None and self.columns:
+            return _constant_mask(self.column(self.columns[0]), flag)
+        if not (self.is_constant(left) and self.is_constant(right)):
+            return None
+        gone = _Missing.NA in (self.missing(left), self.missing(right))
+        return self._bool_null() if gone else None
 
     def bool_value(self, n: ast.expr) -> bool | None:
         """The value of a ``True`` / ``False`` literal or of a bool variable."""
@@ -1279,6 +1466,9 @@ class _Lowering:
         if flag is None and isinstance(n, ast.Name) and n.id not in self.locals:
             v = self.consts.get(n.id)
             flag = v if isinstance(v, bool) else None
+        if flag is None and self.has_values and isinstance(n, ast.Call):
+            made = self.call_value(n)
+            flag = made if isinstance(made, bool) else None
         if (
             flag is None
             and isinstance(n, ast.Compare)
@@ -1288,12 +1478,35 @@ class _Lowering:
             found = self.constant_membership(n.left, n.comparators[0])
             if found is not None:
                 flag = found != isinstance(n.ops[0], ast.NotIn)
-        if flag is None and isinstance(n, ast.Compare) and len(n.ops) == 1:
-            flag = self.constant_compare(n.left, n.ops[0], n.comparators[0])
-        if flag is None and isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+        if (
+            flag is None
+            and isinstance(n, ast.Compare)
+            and (len(n.ops) == 1 or (self.pandas and self.reads_aggregate(n)))
+        ):
+            lefts = [n.left, *n.comparators[:-1]]
+            links = [
+                self.constant_compare(a, op, b) for a, op, b in zip(lefts, n.ops, n.comparators)
+            ]
+            flag = None if None in links else all(links)
+        if (
+            flag is None
+            and isinstance(n, ast.UnaryOp)
+            and (
+                isinstance(n.op, ast.Not)
+                or (
+                    isinstance(n.op, ast.Invert) and self.pandas and self.reads_aggregate(n.operand)
+                )
+            )
+        ):
             inner = self.bool_value(n.operand)
             flag = None if inner is None else not inner
         if flag is None and isinstance(n, ast.BoolOp):
+            if (
+                self.pandas
+                and self.reads_aggregate(n)
+                and all(self.is_constant(v) for v in n.values)
+            ):
+                raise DFTUtilsTranspileError("and / or of single values only has no engine form")
             flags = [self.bool_value(v) for v in n.values]
             if None not in flags:
                 flag = all(flags) if isinstance(n.op, ast.And) else any(flags)
@@ -1302,7 +1515,7 @@ class _Lowering:
     def constant_compare(self, left: ast.expr, op: ast.cmpop, right: ast.expr) -> bool | None:
         """``left op right`` for two number or Bool constants or an order of two
         strings, else None. pandas eval reads ``==`` and ``!=`` of strings as a
-        membership test, so those do not fold."""
+        membership test, so those fold only with an aggregate."""
         code = COMPARE_NAME.get(type(op))
         if code is None:
             return None
@@ -1315,7 +1528,8 @@ class _Lowering:
             return None
         self.refuse_numpy(left, right)
         if isinstance(a, str) and code in ("eq", "ne") and self.pandas:
-            return None
+            if not (self.reads_aggregate(left) or self.reads_aggregate(right)):
+                return None
         return bool(getattr(operator, code)(a, b))
 
     def constant_membership(self, left: ast.expr, right: ast.expr) -> bool | None:
@@ -1473,7 +1687,7 @@ class _Lowering:
             return "bool" if _same([self.kind(v) for v in n.values]) == "bool" else None
         if isinstance(n, ast.UnaryOp):
             inner = self.kind(n.operand)
-            if isinstance(n.op, (ast.Not, ast.Invert)):
+            if isinstance(n.op, (ast.Not, ast.Invert)) or (self.pandas and inner == "bool"):
                 return inner if inner == "bool" else None
             return inner if inner == "num" else None
         if isinstance(n, ast.BinOp):
@@ -1499,6 +1713,10 @@ class _Lowering:
             attr, target = n.func.attr, n.func.value
             if isinstance(target, ast.Name) and self.consts.get(target.id) is math:
                 return "bool" if attr in _MATH_TESTS else "num"
+            if self.pandas and attr in ("min", "max", "cummin", "cummax", "shift", "diff"):
+                return self.kind(target)
+            if self.pandas and (attr in _AGGREGATES or attr in _ORDER_METHODS):
+                return "num"
             if attr in _BOOL_METHODS:
                 return "bool"
             if attr == _STR_PART or attr in _STR_MAP or attr == "replace":
@@ -1628,7 +1846,263 @@ class _Lowering:
             return _Missing.NONE if n.value is None else None
         if isinstance(n, ast.Name) and n.id in self.consts and n.id not in self.locals:
             return _missing_kind(self.consts[n.id])
-        return None
+        if not self.has_values:
+            return None
+        made = self.call_value(n)
+        if made is None and self.reads_aggregate(n):
+            made = self.missing_result(n)
+        if isinstance(made, float) and math.isnan(made):
+            return _Missing.NAN
+        return made if isinstance(made, _Missing) else None
+
+    def missing_result(self, n: ast.expr) -> int | float | str | _Missing | None:
+        """``pd.NA`` for an operator on constants of which one is an aggregate
+        with no value, else the number it gives, if any."""
+        if isinstance(n, ast.BinOp):
+            sides = [n.left, n.right]
+        elif isinstance(n, ast.UnaryOp):
+            sides = [n.operand]
+        elif isinstance(n, ast.Compare) and len(n.ops) == 1:
+            sides = [n.left, n.comparators[0]]
+        else:
+            return None
+        gaps = [self.missing(side) for side in sides]
+        if _Missing.NA not in gaps:
+            return self.constant(n)
+        known = all(
+            gap is not None or self.constant(side) is not None or self.bool_value(side) is not None
+            for gap, side in zip(gaps, sides)
+        )
+        return _Missing.NA if known else None
+
+    def reads_aggregate(self, n: ast.AST) -> bool:
+        return id(n) in self.aggregates
+
+    def row_nodes(self, n: ast.AST) -> Iterator[ast.AST]:
+        """``ast.walk`` without what is inside an aggregate, whose columns give
+        no row of the result."""
+        if not self.reads_aggregate(n):
+            return ast.walk(n)
+        if _is_aggregate(n):
+            return iter(())
+        inner = (self.row_nodes(child) for child in ast.iter_child_nodes(n))
+        return itertools.chain([n], *inner)
+
+    def is_math(self, n: ast.expr) -> bool:
+        """Whether ``n`` names the ``math`` module."""
+        return (
+            isinstance(n, ast.Name)
+            and n.id != self.row_param
+            and n.id not in self.locals
+            and n.id not in self.bound
+            and self.consts.get(n.id) is math
+        )
+
+    def call_value(self, n: ast.expr) -> int | float | str | _Missing | None:
+        """The one value of a ``math`` constant, of a ``math`` call on constants
+        or, in eval text, of an aggregate (``pd.NA`` when it has none); None for
+        any other node."""
+        if not self.has_values or not isinstance(n, (ast.Call, ast.Attribute)):
+            return None
+        if isinstance(n, ast.Attribute) and self.is_math(n.value):
+            v = getattr(math, n.attr, None)
+            return v if isinstance(v, float) else None
+        if not isinstance(n, ast.Call) or not isinstance(n.func, ast.Attribute):
+            return None
+        if self.is_math(n.func.value):
+            return self.math_value(n, n.func.attr)
+        if not self.pandas or not _is_aggregate(n):
+            return None
+        key = id(n)
+        if key not in self.reduced:
+            self.reduced[key] = self.aggregate(n)
+        value = self.reduced[key]
+        return _Missing.NA if value is None else value
+
+    def math_value(self, n: ast.Call, name: str) -> int | float | _Missing | None:
+        """``math.name(...)`` of constants as Python gives it, else None."""
+        func = None if name.startswith("_") or n.keywords else getattr(math, name, None)
+        if not callable(func) or not n.args:
+            return None
+        args: list[object] = []
+        for a in n.args:
+            if self.missing(a) is _Missing.NA and self.reads_aggregate(a):
+                return _Missing.NA
+            flag = self.bool_value(a)
+            v = flag if flag is not None else self.constant(a)
+            if v is None:
+                return None
+            args.append(v)
+        try:
+            out = func(*args)
+        except (ValueError, ArithmeticError, TypeError):
+            if self.pandas:
+                raise
+            return None  # a Python function may never run this branch
+        return out if isinstance(out, (int, float)) else None
+
+    def aggregate(self, n: ast.Call) -> int | float | str | None:
+        """The reduction the aggregate call ``n`` names, over the present values
+        of its owner on the eval frame, None when it has no value. A NaN is a
+        missing value, as pandas skips it."""
+        func = cast(ast.Attribute, n.func)
+        name = func.attr
+        given = self.keywords(name, n, _AGGREGATES[name])
+        if self.evaluate is None:
+            raise DFTUtilsTranspileError(f".{name} needs the rows of a frame")
+        owner = self.expr(func.value)
+        if isinstance(owner, Lit):
+            raise DFTUtilsTranspileError(f".{name} of a constant has no engine form")
+        column = self.evaluate(owner)
+        dtype = column.dtype
+        number = dtype.is_numeric or dtype == DType.BOOL
+        takes = (
+            name in ("count", "nunique")
+            or (number and not (name == "quantile" and dtype == DType.BOOL))
+            or (dtype.is_text and name in ("min", "max"))
+        )
+        if not takes:
+            raise TypeError(f".{name} does not take a {dtype.name} column")
+        if dtype.is_float:
+            column = column.fill_nan(None)
+        elif dtype == DType.BOOL and name in ("std", "var", "prod"):
+            column = column.cast(DType.INT64)  # the engine has no Bool form of these
+        value: int | float | str | None
+        if name in ("any", "all"):
+            test = column if dtype == DType.BOOL else column.ne(0)
+            value = test.any() if name == "any" else not (~test).any()
+        elif name in ("std", "var"):
+            ddof = self.whole(given.get("ddof"), 1, f"{name} ddof")
+            value = column.std(ddof) if name == "std" else column.var(ddof)
+            value = None if value is None or math.isnan(value) else value
+        elif name == "mean" and dtype in (DType.INT64, DType.UINT64):
+            from ._dataframe import DataFrame
+
+            # Series.mean adds in 64 bits, which wraps; the frame's mean is exact.
+            value = cast("float | None", DataFrame.from_dict({"v": column}).mean()["v"][0])
+        elif name == "quantile":
+            q = self.constant(given["q"]) if "q" in given else 0.5
+            if not isinstance(q, (int, float)):
+                raise DFTUtilsTranspileError("quantile needs one number")
+            value = column.quantile(q)
+            # pandas keeps a whole result an integer when the column holds a null.
+            if (
+                dtype.is_integer
+                and value is not None
+                and value == int(value)
+                and column.null_count
+                and not self.numpy_made(func.value)
+            ):
+                value = int(value)
+        else:
+            value = cast("Callable[[], int | float | str | None]", getattr(column, name))()
+            if dtype == DType.BOOL and name in ("min", "max") and value is not None:
+                value = bool(value)
+        if value is None and self.numpy_made(func.value):
+            return math.nan
+        return value
+
+    def order(self, target: Expr, method: str, n: ast.Call) -> Expr:
+        """``rank``, ``shift``, ``diff`` or a running op, as pandas gives it: a
+        numpy integer column becomes float64 where a row has no value, a
+        nullable one keeps its type."""
+        owner = cast(ast.Attribute, n.func).value
+        given = self.keywords(method, n, _ORDER_METHODS[method])
+        kind = self.kind(owner)
+        if method == "rank":
+            how = self.constant(given["method"]) if "method" in given else "average"
+            ways = ("average", "min", "max", "first", "dense")
+            if not isinstance(how, str) or how not in ways:
+                raise DFTUtilsTranspileError(f"rank method {how!r} has no engine form")
+            up = self._flag(given.get("ascending"), True, "rank ascending")
+            out = target.rank(how, descending=not up)
+            return out if self.int_type(n) is None else out.cast("uint64")
+        if method in ("shift", "diff"):
+            periods = self.periods(n)
+            t = self.int_type(owner) if self.null_call(n) else None
+            narrow = method == "diff" and t in (DType.INT8, DType.INT16)
+            if narrow:
+                target = Cast(int(DType.FLOAT32), target)  # pandas subtracts these with no wrap
+            before = target.shift(periods)
+            if method == "shift":
+                out = before
+            elif kind == "bool":
+                out = _cmp(target, "ne", before)
+            else:
+                out = target - before
+            return out if t is None or narrow else Cast(int(DType.FLOAT64), out)
+        if kind == "bool" and method in ("cumsum", "cumprod"):
+            target = target.cast("int64")
+        elif kind == "num" and not self.is_int(owner):
+            target = target.fill_nan(None)  # pandas skips a NaN
+        return cast("Callable[[], Expr]", getattr(target, method))()
+
+    def periods(self, n: ast.Call) -> int:
+        given = self.keywords(cast(ast.Attribute, n.func).attr, n, ("periods",))
+        return self.whole(given.get("periods"), 1, "periods")
+
+    def whole(self, node: ast.expr | None, default: int, what: str) -> int:
+        v = default if node is None else self.constant(node)
+        if not isinstance(v, int):
+            raise DFTUtilsTranspileError(f"{what} needs a whole number")
+        return v
+
+    def keywords(self, method: str, n: ast.Call, params: Sequence[str]) -> dict[str, ast.expr]:
+        if n.args and method in _KEYWORD_ONLY:
+            raise DFTUtilsTranspileError(f".{method} takes its arguments by keyword")
+        return self._bind(method, n, params)
+
+    def made_int_type(self, n: ast.Call) -> _IntType:
+        """The integer type of an order method's column, or of a ``min`` or
+        ``max`` with no value; None when it is not an integer."""
+        func = cast(ast.Attribute, n.func)
+        if func.attr == "rank":
+            average = _argument(n, "method", 1)
+            default = average is None or self.constant(average) == "average"
+            return None if default or self.numpy_made(func.value) else DType.UINT64
+        held = self.int_type(func.value)
+        if func.attr not in ("cumsum", "cumprod"):
+            return held if func.attr in _ORDER_METHODS or func.attr in ("min", "max") else None
+        if self.kind(func.value) == "bool":
+            return DType.INT64
+        if not isinstance(held, DType) or held.int_range is None:
+            return held
+        return DType.UINT64 if held.int_range[0] == 0 else DType.INT64
+
+    def made_expr(self, n: ast.expr, value: int | float | str | _Missing) -> Expr:
+        """The value of ``call_value`` as an expression; a missing one is a null
+        of the type the aggregate gives."""
+        if isinstance(value, bool):
+            if not self.columns:
+                raise DFTUtilsTranspileError(f"constant {value!r} is not a number")
+            return _constant_mask(self.column(self.columns[0]), value)
+        if isinstance(value, _Missing):
+            kind = self.kind(n)
+            if kind == "bool":
+                return self._bool_null()
+            if kind == "text":
+                return self._null().cast("string")
+            t = self.int_type(n)
+            return Cast(int(t), self._null()) if isinstance(t, DType) else self._null()
+        if isinstance(value, int):
+            return self.int_lit(value) if _is_aggregate(n) else lit(_int64(value))
+        if isinstance(value, str):
+            return self._null().cast("string").fillna(value)
+        return lit(value)
+
+    def one_value(self) -> _OneValue | None:
+        """The value of a line that an aggregate or ``math`` makes one constant,
+        as pandas gives a scalar for it; None for any other line."""
+        body = cast(ast.Lambda, self.node).body
+        if not any(
+            isinstance(m, ast.expr) and self.call_value(m) is not None for m in ast.walk(body)
+        ):
+            return None
+        flag = self.bool_value(body)
+        value = flag if flag is not None else self.constant(body)
+        if value is not None:
+            return _OneValue(_int64(value, top=2**64))
+        return _OneValue(None) if self.missing(body) is not None else None
 
     def _known(self, like: Expr, flag: bool, values: list[Expr]) -> Expr:
         """``flag`` on each row where every one of ``values`` is set, else null."""
@@ -1850,7 +2324,7 @@ class _Lowering:
     def _bound(self, node: ast.expr | None, what: str, in_range: bool = True) -> int | float | None:
         """A number, or None for an absent bound (omitted or the literal None);
         an int past the integer range raises unless ``in_range`` is False."""
-        if node is None or (isinstance(node, ast.Constant) and node.value is None):
+        if node is None or self.missing(node) is not None:
             return None
         v = self.constant(node)
         if not isinstance(v, (int, float)):
@@ -1908,6 +2382,8 @@ class _Lowering:
     def method(self, target: Expr, method: str, n: ast.Call) -> Expr | None:
         """The pandas methods with an engine form beyond the string and null
         tests; None when ``method`` is not one of them."""
+        if self.pandas and method in _ORDER_METHODS:
+            return self.order(target, method, n)
         if method == "abs":
             self._bind(method, n, ())
             return target.abs()
@@ -2146,6 +2622,8 @@ class _Lowering:
                 if (op is None and f.attr != "fabs") or len(n.args) != 1:
                     raise DFTUtilsTranspileError(f"math.{f.attr} has no engine form")
                 value = self.expr(n.args[0])
+                if isinstance(value, Lit):
+                    raise DFTUtilsTranspileError(f"math.{f.attr} of this constant has no value")
                 if op is None:
                     return value.cast("float64").abs()
                 return cast("Expr", getattr(value, op)())
@@ -2155,13 +2633,16 @@ class _Lowering:
                 raise DFTUtilsTranspileError(f"method .{_STR_PART} has no engine form")
             target = self.expr(f.value)
             method = f.attr
+            if self.pandas and isinstance(target, Lit):
+                raise DFTUtilsTranspileError(f".{method} of a constant has no engine form")
             if method in _STR_MAP and not n.args:
                 return cast("Expr", getattr(target, _STR_MAP[method])())
             if method in ("startswith", "endswith") and len(n.args) == 1:
                 pat = self.constant(n.args[0])
                 if not isinstance(pat, str):
                     raise DFTUtilsTranspileError(f"{method} needs a literal string")
-                return target.starts_with(pat) if method == "startswith" else target.ends_with(pat)
+                found = target.starts_with(pat) if method == "startswith" else target.ends_with(pat)
+                return self.text_test(f.value, found)
             if method == "replace" and len(n.args) == 2:
                 old, new = self.constant(n.args[0]), self.constant(n.args[1])
                 if not isinstance(old, str) or not isinstance(new, str):
@@ -2177,8 +2658,8 @@ class _Lowering:
                     raise DFTUtilsTranspileError("contains needs a literal string")
                 case = self._flag(a.get("case"), True, "contains case")
                 if self._flag(a.get("regex"), True, "contains regex"):
-                    return target.regex(pat if case else "(?i)" + pat)
-                return target.contains(pat, case=case)
+                    return self.text_test(f.value, target.regex(pat if case else "(?i)" + pat))
+                return self.text_test(f.value, target.contains(pat, case=case))
             if method in _NULL_TESTS and not n.args and not n.keywords:
                 return target.isna() if _NULL_TESTS[method] else target.notna()
             lowered = self.method(target, method, n)
@@ -2198,6 +2679,66 @@ class _Missing(enum.Enum):
 
 
 _Member = Union[str, int, float, bool, _Missing]
+
+
+class _OneValue(NamedTuple):
+    """The scalar a whole line gives, None for a missing one."""
+
+    value: int | float | str | None
+
+
+def _is_method(n: ast.AST, names: Collection[str]) -> bool:
+    """Whether ``n`` calls a method of ``names`` on a value; a call on a bare
+    name is one of a module or a variable."""
+    return (
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr in names
+        and not isinstance(n.func.value, ast.Name)
+    )
+
+
+def _is_aggregate(n: ast.AST) -> bool:
+    if not _is_method(n, _AGGREGATES):
+        return False
+    call = cast(ast.Call, n)
+    # `x.str.count(pat)` arrives here as `x.count(pat)`.
+    return not (cast(ast.Attribute, call.func).attr == "count" and call.args)
+
+
+def _is_order(n: ast.AST) -> bool:
+    return _is_method(n, _ORDER_METHODS)
+
+
+def _note_aggregates(n: ast.AST, found: set[int]) -> bool:
+    """Adds to ``found`` the id of each node of ``n`` that is or holds an
+    aggregate call."""
+    held = [_note_aggregates(child, found) for child in ast.iter_child_nodes(n)]
+    if not any(held) and not _is_aggregate(n):
+        return False
+    found.add(id(n))
+    return True
+
+
+def _numpy_fold(op: type, a: int | float, b: int | float) -> int | float | None:
+    """``a op b`` of two NumPy scalars, as an aggregate is one in pandas: a zero
+    divisor gives inf or NaN, or 0 for an integer ``//`` and ``%``."""
+    whole = isinstance(a, int) and isinstance(b, int)
+    if op is ast.Pow and whole and b < 0:
+        raise ValueError("Integers to negative integer powers are not allowed.")
+    if b == 0 and op in (ast.Div, ast.FloorDiv, ast.Mod):
+        if whole and op is not ast.Div:
+            return 0
+        if op is ast.Mod or a == 0 or math.isnan(a):
+            return math.nan
+        return math.copysign(math.inf, a) * math.copysign(1.0, b)
+    if op is ast.Div:
+        return float(a) / float(b)
+    try:
+        v = _FOLD[op](a, b)
+    except (ZeroDivisionError, OverflowError):  # a float power past the range
+        return -math.inf if a < 0 and b % 2 == 1 else math.inf
+    return math.nan if isinstance(v, complex) else _fold(_FOLD[op], a, b)
 
 
 def _fold(
@@ -2357,6 +2898,7 @@ class _Columns(ast.NodeTransformer):
     def __init__(self, columns: Sequence[str], variables: Sequence[str] = ()) -> None:
         self.columns = set(columns)
         self.variables = set(variables)
+        self.has_values = False  # see _Lowering
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
         if node.id in self.variables:
@@ -2392,6 +2934,13 @@ class _Columns(ast.NodeTransformer):
     def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
         if node.attr == _STR_PART:
             raise DFTUtilsTranspileError(f"attribute .{_STR_PART} is not a row field")
+        owner = node.value
+        if (
+            node.attr in _AGGREGATES
+            or node.attr in _ORDER_METHODS
+            or (isinstance(owner, ast.Name) and owner.id not in self.columns)
+        ):
+            self.has_values = True
         if isinstance(node.value, ast.Name) and node.value.id == "math":  # math.sqrt(...)
             return node
         if isinstance(node.value, ast.Attribute) and node.value.attr == "str":
@@ -2781,7 +3330,10 @@ def transpile_expr(
     nullable_cols: Sequence[str] = (),
     nan_cols: Sequence[str] = (),
     numpy_cols: Sequence[str] = (),
-    value_reads: list[str] | None = None,
+    str_cols: Sequence[str] = (),
+    value_reads: dict[str, bool] | None = None,
+    evaluate: Callable[[Expr], Series] | None = None,
+    one_value: list[int | float | str | None] | None = None,
 ) -> tuple[str | None, Expr]:
     """``(target, expr)`` for ``DataFrame.eval``: a Python expression over column names
     (``"a / b"``) or one assignment (``"m = a / b"``, target ``"m"``) lowered by the same
@@ -2803,12 +3355,18 @@ def transpile_expr(
     numpy integer column, or reads a column of ``null_cols``, which an earlier line
     made so: pandas holds that as float64 with a NaN, as the lowering does.
     ``numpy_cols`` names the columns pandas holds as a numpy number dtype: only a
-    zero divisor of those makes inf or NaN. ``nullable_cols`` names the columns
+    zero divisor of those makes inf or NaN. ``str_cols`` names the ones of the
+    ``str`` dtype, whose text tests are never null. ``nullable_cols`` names the columns
     pandas holds with an NA and ``nan_cols`` the
-    numpy float columns that hold a NaN: a comparison of the second is False, and
+    numpy float and Bool columns that hold a NaN and the ``str`` and ``object`` text
+    columns: a comparison of the second is False (True for ``!=``), and
     of the first, or of a pair with one of them, NA. ``value_reads`` receives the
-    columns whose values the result holds: a ``where`` or ``mask`` condition and
-    an ``isna`` call give none."""
+    columns whose values the result holds, with whether one is read other than as
+    a part of a split text: a ``where`` or ``mask`` condition and an ``isna`` call
+    give none. ``evaluate`` gives the value of an expression on the
+    frame, for an aggregate such as ``x.sum()`` to reduce. ``one_value`` receives the
+    scalar of a line with no target that an aggregate or ``math`` makes one constant
+    (None for a missing one)."""
     body = ast.parse(_boolean_precedence(source.strip()), mode="exec").body
     if len(body) != 1:
         raise DFTUtilsTranspileError("expected one expression or one `name = expression`")
@@ -2833,7 +3391,8 @@ def transpile_expr(
         defaults=[],
     )
     found = dict(variables or {})
-    node = ast.Lambda(args=params, body=_Columns(columns, list(found)).visit(value))
+    names = _Columns(columns, list(found))
+    node = ast.Lambda(args=params, body=names.visit(value))
     lowering = _Lowering(
         None,
         node,
@@ -2853,8 +3412,18 @@ def transpile_expr(
         nullable_cols=nullable_cols,
         nan_cols=nan_cols,
         numpy_cols=numpy_cols,
+        str_cols=str_cols,
+        evaluate=evaluate,
+        has_values=names.has_values,
     )
     lowering.whole_line = whole_line
+    wanted = one_value is not None and target is None and names.has_values
+    scalar = lowering.one_value() if wanted else None
+    if one_value is not None and scalar is not None:
+        one_value.append(scalar.value)
+        if checks is not None:
+            checks.extend(lowering.checks)
+        return None, lit(None)
     out = lowering.lower()
     if null_made is not None and target is not None:
         before = len(lowering.checks)
@@ -2862,15 +3431,7 @@ def transpile_expr(
             null_made.append(target)
         del lowering.checks[before:]
     if value_reads is not None:
-        value_reads.extend(
-            sorted(
-                {
-                    name
-                    for n in lowering.null_nodes(node.body)
-                    if isinstance(n, ast.expr) and (name := lowering.field_name(n)) is not None
-                }
-            )
-        )
+        value_reads.update(lowering.value_reads(node.body))
     if checks is not None:
         checks.extend(lowering.checks)
     return target, out

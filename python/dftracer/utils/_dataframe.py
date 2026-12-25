@@ -293,26 +293,32 @@ _T = TypeVar("_T")
 _M = TypeVar("_M", bound=Callable[..., object])
 _NA_DTYPES = ("Int", "UInt", "Float", "boolean", "string")
 _NUMPY_DTYPES = ("int", "uint", "float")
+_NAN_TEXT_DTYPES = ("str", "object")
 
 
 def _marks_of(theirs: pd.DataFrame, frame: DataFrame) -> dict[str, tuple[str, DType]]:
     """The kind pandas holds each column of ``theirs`` with, with the type the
     column has in ``frame``: ``"na"`` for a nullable or Arrow dtype, which reads a
     null as NA, ``"numpy"`` for a numpy number dtype, which reads it as a NaN and
-    has no null in an integer. Another dtype has none."""
+    has no null in an integer, and for ``object`` text, which reads it as a NaN
+    too, and ``"str"`` for ``str`` text, whose tests also give no null. Another
+    dtype has none."""
     marks: dict[str, tuple[str, DType]] = {}
     have = set(frame._names())
     for name, dtype in theirs.dtypes.items():
         text = str(dtype)
         if str(name) not in have:
             continue
+        held = frame[str(name)].dtype
         if "pyarrow" in text or text.startswith(_NA_DTYPES):
             kind = "na"
         elif text.startswith(_NUMPY_DTYPES):
             kind = "numpy"
+        elif held.is_text and text in _NAN_TEXT_DTYPES:
+            kind = "str" if text == "str" else "numpy"
         else:
             continue
-        marks[str(name)] = (kind, frame[str(name)].dtype)
+        marks[str(name)] = (kind, held)
     return marks
 
 
@@ -336,7 +342,7 @@ def _written_marks(
         if kind is None:
             continue
         dtype = frame[name].dtype
-        if dtype.is_numeric:
+        if dtype.is_numeric or (dtype.is_text and name in (kinds or {})):
             out[name] = (kind, dtype)
     return out
 
@@ -437,29 +443,47 @@ def _keeps_marks(method: _M) -> _M:
     return cast("_M", wrapper)
 
 
-def _pandas_columns(frame: DataFrame) -> tuple[set[str], set[str]]:
+def _pandas_columns(frame: DataFrame) -> tuple[set[str], set[str], set[str]]:
     """The columns of ``frame`` that came from pandas as a nullable dtype, which
-    reads a null as NA, and as a numpy number dtype, which reads it as a NaN
-    and has no null in an integer. A frame made elsewhere has neither. The kinds
-    come from the table header a read gave it, or from the marks `from_pandas`
-    set, which the ops that keep a column pass on while it keeps its type."""
+    reads a null as NA, as a numpy number dtype or ``str`` or ``object`` text,
+    which reads it as a NaN, and the ``str`` ones of the second. A frame made
+    elsewhere has none. The kinds come from the table header a read gave it, or
+    from the marks `from_pandas` set, which the ops that keep a column pass on
+    while it keeps its type."""
     header = getattr(frame, "_table_header", None)
-    fields = header["fields"] if header else ()
-    nullable = {f["name"] for f in fields if str(f.get("dtype", "")).startswith(_NA_DTYPES)}
-    numpy_made = {f["name"] for f in fields if str(f.get("dtype", "")).startswith(_NUMPY_DTYPES)}
+    dtypes = {f["name"]: str(f.get("dtype", "")) for f in (header["fields"] if header else ())}
+    text = {
+        n
+        for n, t in dtypes.items()
+        if t in _NAN_TEXT_DTYPES and n in frame and frame[n].dtype.is_text
+    }
+    nullable = {n for n, t in dtypes.items() if t.startswith(_NA_DTYPES)}
+    numpy_made = {n for n, t in dtypes.items() if t.startswith(_NUMPY_DTYPES)} | text
+    strs = {n for n in text if dtypes[n] == "str"}
     for name, (kind, dtype) in (getattr(frame, "_marks", None) or {}).items():
         if name in frame and frame[name].dtype == dtype:
             (nullable if kind == "na" else numpy_made).add(name)
-    return nullable, numpy_made
+            if kind == "str":
+                strs.add(name)
+    return nullable, numpy_made, strs
+
+
+def _kind_marks(
+    frame: DataFrame, nullable: set[str], numpy_made: set[str], strs: set[str]
+) -> dict[str, tuple[str, DType]]:
+    """The sets of :func:`_pandas_columns` as marks on the columns ``frame`` holds."""
+    have = set(frame._names())
+    kinds = {
+        **dict.fromkeys(numpy_made, "numpy"),
+        **dict.fromkeys(strs, "str"),
+        **dict.fromkeys(nullable, "na"),
+    }
+    return {n: (k, frame[n].dtype) for n, k in kinds.items() if n in have}
 
 
 def _pandas_marks(frame: DataFrame) -> dict[str, tuple[str, DType]]:
     """The kinds of :func:`_pandas_columns` as marks on the columns' types."""
-    nullable, numpy_made = _pandas_columns(frame)
-    return {
-        **{n: ("numpy", frame[n].dtype) for n in numpy_made},
-        **{n: ("na", frame[n].dtype) for n in nullable},
-    }
+    return _kind_marks(frame, *_pandas_columns(frame))
 
 
 def _lower_line(
@@ -472,7 +496,9 @@ def _lower_line(
     null_cols: Collection[str] = (),
     na_cols: Collection[str] = (),
     numpy_cols: Collection[str] = (),
-    value_reads: list[str] | None = None,
+    str_cols: Collection[str] = (),
+    value_reads: dict[str, bool] | None = None,
+    one_value: list[int | float | str | None] | None = None,
 ) -> tuple[str | None, Expr, DataFrame]:
     """The target and the column expression of one eval line, or of a call
     argument when not ``whole_line``, and the frame to apply it to: ``frame``
@@ -480,7 +506,8 @@ def _lower_line(
     receives the target when its line makes a null in a numpy integer column
     (a ``where``, ``mask``, ``%`` or ``//``) or reads a column of ``null_cols``,
     which an earlier line made so: pandas holds it as float64, as the lowering
-    does."""
+    does. ``one_value`` receives the scalar of a line that an aggregate or
+    ``math`` makes one constant."""
     from ._transpile import NULL_COLUMN, transpile_expr
 
     names = frame._names()
@@ -502,7 +529,7 @@ def _lower_line(
     }
     # A nullable dtype reads a null as NA; a numpy float column holds it as a
     # NaN, which compares False.
-    from_na, from_numpy = _pandas_columns(frame)
+    from_na, from_numpy, from_str = _pandas_columns(frame)
     na_dtypes = set(na_cols) | from_na
     numpy_made = (set(numpy_cols) | from_numpy) - na_dtypes
     # A numpy integer column that holds a null was made by a write of a
@@ -511,12 +538,18 @@ def _lower_line(
     masked = [
         c for c in int_types if (frame[c].null_count > 0 and c not in held_null) or c in nullable
     ]
+    # A text shift makes a null that no count of the column shows.
     nans = [
-        c for c, t in dtypes.items() if t.is_float and c in numpy_made and frame[c].null_count > 0
+        c
+        for c, t in dtypes.items()
+        if c in numpy_made
+        and (t.is_text or ((t.is_float or t == DType.BOOL) and frame[c].null_count > 0))
     ]
     checks: list[tuple[Expr, Exception]] = []
 
     def with_null(e: Expr) -> Series:
+        if type(e) is Col:
+            return frame[e.name]
         # An expression that reads the all-null column is applied to a frame that has it.
         if NULL_COLUMN not in Columnar(e).columns:
             return e.apply(frame)
@@ -544,7 +577,10 @@ def _lower_line(
         sorted(na_dtypes),
         nans,
         sorted(numpy_made),
+        sorted(set(str_cols) | from_str),
         value_reads,
+        with_null,
+        one_value,
     )
     # `where` / `mask` without a replacement read an all-null column (the
     # expression language has no null literal).
@@ -719,6 +755,16 @@ def _known_anyway(numpy: ModuleType, func: object, args: list[object]) -> npt.ND
     return out
 
 
+def _argument_value(
+    frame: DataFrame, text: str, variables: dict[str, Any], shown: dict[str, str]
+) -> Series | int | float | str | None:
+    """The argument ``text`` of a call: one value when an aggregate or ``math``
+    makes it a constant, else its Series."""
+    value: list[int | float | str | None] = []
+    _, column_expr, work = _lower_line(frame, text, variables, shown, one_value=value)
+    return value[0] if value else column_expr.apply(work)
+
+
 def _lift_calls(
     frame: DataFrame,
     line: str,
@@ -764,8 +810,7 @@ def _lift_calls(
                 inner, with_calls, names, inner_shown = _lift_calls(
                     frame, text, variables, shown, originals
                 )
-                _, column_expr, work = _lower_line(with_calls, inner, names, inner_shown)
-                return column_expr.apply(work)
+                return _argument_value(with_calls, inner, names, inner_shown)
             from .errors import DFTUtilsTranspileError
 
             try:
@@ -787,8 +832,7 @@ def _lift_calls(
                     f"{func.__name__} of a call that is not a NumPy ufunc of a column"
                     " has no single answer"
                 )
-            _, column_expr, work = _lower_line(with_calls, inner, names, inner_shown)
-            return column_expr.apply(work)
+            return _argument_value(with_calls, inner, names, inner_shown)
 
         args = [argument(a) for a in call.args]
         kwargs = {k: argument(v) for k, v in call.keywords.items()}
@@ -2828,25 +2872,36 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         *,
         local_dict: Mapping[str, EvalVariable] | None = None,
         global_dict: Mapping[str, EvalVariable] | None = None,
-    ) -> Series | DataFrame:
+    ) -> Series | DataFrame | int | float | str | None:
         """Evaluate Python expressions over the columns (pandas ``eval``).
         ``df.eval("a / b")`` gives a Series; ``df.eval("m = a / b")`` gives a new
         frame with column ``m`` added or replaced. Several lines run in order, each
         seeing the columns the lines before it made; every line but the last is an
-        assignment, and a last line that is an expression returns its value. The
+        assignment, and a last line that is an expression returns its value. A
+        last line that an aggregate or ``math`` makes one value, such as
+        ``a.sum() / a.count()``, returns that Python value, or None when the
+        aggregate has none (NaN on a numpy column of ``from_pandas``). The
         text is parsed with ``ast`` and each line lowered by the same code as
         :meth:`apply`'s source tier into one column expression; it is never run as
         Python code.
 
         Supported (what that lowering supports): column names; number literals;
         ``+ - * /`` (a number may be on either side); ``//`` and ``%`` (integer
-        columns give integers, as Python does); ``**`` with a constant exponent
-        from 0 to 8 or 0.5; unary ``- +``; ``< <= > >= == !=`` (chains too);
+        columns give integers, as Python does); ``**`` with a column or a number
+        on either side; unary ``- +`` (``-`` of a Bool is its logical not);
+        ``< <= > >= == !=`` (chains too);
         ``and``, ``or``, ``not`` and the mask operators ``& | ~``; ``x if c else
         y``; ``in`` and ``not in`` a list of constants; ``x is None`` and ``x is
         not None``; ``abs``, ``min``, ``max``, ``int``, ``float``, ``round``
         (whole numbers) and ``len``; the one-argument ``math`` functions
-        (``sqrt``, ``log1p``, ``sin``, ...); and the string methods ``lower``, ``upper``, ``strip``,
+        (``sqrt``, ``log1p``, ``sin``, ...), the ``math`` constants and any
+        ``math`` function of constants (``math.log(8, 2)``); the aggregates
+        ``sum``, ``mean``, ``median``, ``count``, ``min``, ``max``, ``prod``,
+        ``nunique``, ``any``, ``all``, ``std``, ``var`` (``ddof``) and
+        ``quantile`` (``q``), which skip nulls and NaN; the order methods
+        ``rank`` (``method``, ``ascending``), ``cumsum``, ``cumprod``,
+        ``cummax``, ``cummin``, ``diff`` and ``shift`` (``periods``); and the
+        string methods ``lower``, ``upper``, ``strip``,
         ``lstrip``, ``rstrip``, ``startswith``, ``endswith`` and ``replace``
         with literal arguments; and the pandas methods ``fillna`` (a number, a
         column, or ``True`` or ``False`` on a Bool column), ``isna``,
@@ -2906,8 +2961,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         ``pd.NA`` matches them on another column. An ``in`` list gives the
         answer of ``isin`` where pandas 3 gives another. A list value of another
         type than the column's matches nothing. ``&``, ``|`` and ``~`` combine
-        and negate masks (comparisons), as ``and``, ``or`` and ``not`` do. One
-        answer differs: a number ``//`` or ``%`` an integer column, such as
+        and negate masks (comparisons), as ``and``, ``or`` and ``not`` do. Two
+        answers differ. A test of a part of a split ``string`` column is null both
+        when the part is missing and when the text is, where pandas has NaN and
+        NA, so ``test | True`` is False on both rows and pandas gives True on the
+        second. A number ``//`` or ``%`` an integer column, such as
         ``7 // y``, is ``Int64`` when no divisor is 0, as pandas gives for an
         integer column, and ``Float64`` with a null where a divisor is 0 on a
         frame made by ``from_dict``, where pandas gives inf or NA (a column from
@@ -2932,7 +2990,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         global_dict: Mapping[str, Any] | None,
         *,
         predicate: bool,
-    ) -> Series | DataFrame:
+    ) -> Series | DataFrame | int | float | str | None:
         """The body of :meth:`eval` and :meth:`query`, which call it directly: a
         dict not given is the locals or globals of their caller, read only when
         the text has an ``@``. With ``predicate`` the text must be one expression
@@ -2961,7 +3019,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         frame = self
         null_cols: set[str] = set()
 
-        na_cols, numpy_cols = _pandas_columns(self)
+        na_cols, numpy_cols, str_cols = _pandas_columns(self)
         for i, line in enumerate(statements):
             if predicate and isinstance(ast.parse(line.strip()).body[0], ast.Assign):
                 raise TypeError("query takes an expression, not an assignment")
@@ -2969,7 +3027,8 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
                 frame, line, variables, shown, originals
             )
             made: list[str] = []
-            reads: list[str] = []
+            reads: dict[str, bool] = {}
+            value: list[int | float | str | None] = []
             target, column_expr, work = _lower_line(
                 with_calls,
                 lifted,
@@ -2980,25 +3039,37 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
                 null_cols=null_cols,
                 na_cols=na_cols,
                 numpy_cols=numpy_cols,
+                str_cols=str_cols,
                 value_reads=reads,
+                one_value=None if predicate else value,
             )
             if target is not None:
                 null_cols.discard(target)
                 null_cols.update(made)
                 # A column made from a nullable one holds an NA. The marks are
                 # read before the line's own column replaces one of its name.
-                read = set(reads)
-                from_na = bool(na_cols & read)
-                from_numpy = bool(read) and read <= numpy_cols
+                # A part of a split text is a NaN for each kind of text.
+                from_na = any(whole and c in na_cols for c, whole in reads.items())
+                from_numpy = bool(reads) and all(
+                    c in numpy_cols or (c in na_cols and not whole) for c, whole in reads.items()
+                )
+                from_str = bool(reads) and all(
+                    whole and c in str_cols for c, whole in reads.items()
+                )
                 na_cols.discard(target)
                 numpy_cols.discard(target)
+                str_cols.discard(target)
                 if from_na:
                     na_cols.add(target)
                 elif from_numpy:
                     numpy_cols.add(target)
+                    if from_str:
+                        str_cols.add(target)
             if target is None:
                 if i != len(statements) - 1:
                     raise DFTUtilsTranspileError("only the last line of eval can be an expression")
+                if value:
+                    return value[0]
                 result = column_expr.apply(work)
                 if predicate and result.dtype != DType.BOOL:
                     raise TypeError(f"query needs a Bool expression, got {result.dtype.name}")
@@ -3007,11 +3078,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             extra = (set(work._names()) - set(frame._names())) - {target}
             frame = out.select(*[c for c in out._names() if c not in extra]) if extra else out
         # The result is a new frame: the lines' kinds are the kinds a second eval reads.
-        have = set(frame._names())
-        frame._marks = {
-            **{n: ("numpy", frame[n].dtype) for n in numpy_cols if n in have},
-            **{n: ("na", frame[n].dtype) for n in na_cols if n in have},
-        }
+        frame._marks = _kind_marks(frame, na_cols, numpy_cols, str_cols)
         return frame
 
     @overload

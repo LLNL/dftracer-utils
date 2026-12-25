@@ -65,8 +65,8 @@ def _nan_eq(a, b):
 def test_transpile_error_is_a_public_library_error():
     assert issubclass(DFTUtilsTranspileError, DFTUtilsValueError)
     assert issubclass(DFTUtilsTranspileError, DFTUtilsError)
-    with pytest.raises(DFTUtilsError, match="constant exponent"):
-        DataFrame({"a": [1]}).eval("a ** a")
+    with pytest.raises(DFTUtilsError, match="no engine form"):
+        DataFrame({"a": [1]}).eval("a.nope()")
 
 
 def test_truth_of_a_series_is_ambiguous_as_pandas():
