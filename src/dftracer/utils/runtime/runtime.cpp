@@ -333,7 +333,7 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void drop_inherited_default() {
 // heap's: the heap registers first, and prepare handlers run last registered
 // first. At load, so no fork meets a half-made registration.
 [[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
-    memory::detail::install_fork_hooks();
+    dstd::install_shutdown_fork_hooks();
     if (::pthread_atfork(lock_default_for_fork, unlock_default_after_fork,
                          drop_inherited_default) != 0) {
         dstd::fatal("runtime: cannot register the fork handler");

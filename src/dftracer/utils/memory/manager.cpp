@@ -111,16 +111,45 @@ EmptyTree g_empty_tree;
 
 // Set by the release of a committed reservation while waiters are listed, so
 // one that came and went between two passes counts as seen.
-std::atomic<bool> g_released{false};
+alignas(64) std::atomic<bool> g_released{false};
 
-// The bytes at the root and under the cap when this process was forked. They
-// belong to threads it does not have, so no release gives them back. Zero in a
-// process that was not forked. The holder of the grant protocol owns it.
-struct Inherited {
-    std::size_t root = 0;
-    std::size_t admitted = 0;
-};
-Inherited g_inherited;
+// The forks between the first process and this one.
+std::atomic<std::uint32_t> g_forks{0};
+
+// The low bits of the pool_ of a reservation name the process that made it, as
+// its padding belongs to old clients. 0 is a process that was never forked, and
+// the others repeat after 7 forks in a chain.
+constexpr std::uintptr_t FORK_TAG = alignof(Pool) - 1;
+std::uintptr_t fork_tag() noexcept {
+    const std::uint32_t n = fork_count();
+    return n == 0 ? 0 : 1 + (n - 1) % FORK_TAG;
+}
+Pool* untagged(Pool* held) noexcept {
+    return reinterpret_cast<Pool*>(reinterpret_cast<std::uintptr_t>(held) &
+                                   ~FORK_TAG);
+}
+Pool* tagged(Pool* held) noexcept {
+    return reinterpret_cast<Pool*>(
+        reinterpret_cast<std::uintptr_t>(untagged(held)) | fork_tag());
+}
+
+// Set in waiters_ in a forked child whose reservations g_own counts, so a
+// release has one word to look at.
+constexpr std::uint32_t FORKED = std::uint32_t{1} << 31;
+
+// In a forked process, the cap bytes from before the fork that no one gave
+// back, and the bytes of the reservations made or grown since. Mostly the
+// first belong to threads it does not have, so no release gives them back.
+std::atomic<std::size_t> g_inherited{0};
+alignas(64) std::atomic<std::size_t> g_own{0};
+
+// Never below 0: a tag that repeats takes inherited bytes for the child's own.
+void sub_own(std::size_t bytes) noexcept {
+    std::size_t own = g_own.load(std::memory_order_relaxed);
+    while (!g_own.compare_exchange_weak(own, own - std::min(own, bytes),
+                                        std::memory_order_relaxed)) {
+    }
+}
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 std::atomic<std::uint64_t> g_cap_stall_ms{constants::CAP_STALL_MS};
@@ -305,7 +334,7 @@ struct ManagerAccess {
     static void exit_check() noexcept;
     static void report_sites(Manager& m, std::uint16_t pool) noexcept;
     static Status push_wait(Manager& m, ReserveWait& w) noexcept;
-    static void wake(Manager& m, bool released = false) noexcept;
+    static void wake(Manager& m) noexcept;
     static Status grant(Manager& m, std::uint64_t self) noexcept;
     static void grant_pass(Manager& m, std::uint64_t self,
                            Status& self_status) noexcept;
@@ -313,6 +342,10 @@ struct ManagerAccess {
                              const Settings& s) noexcept;
     static void refuse(Manager& m, ReserveWait& w, Status why,
                        std::uint64_t self, Status& self_status) noexcept;
+    static bool forked(const Manager& m) noexcept {
+        return (m.waiters_.load(std::memory_order_relaxed) & FORKED) != 0;
+    }
+    static bool reservation_open(const Manager& m) noexcept;
     static bool tree_empty(Manager& m) noexcept;
     static bool cap_stalled(Manager& m, const ReserveWait& w) noexcept;
     static Admit last_try(Manager& m, ReserveWait& w, Settings& s) noexcept;
@@ -384,7 +417,17 @@ struct PoolInternals {
     static std::ptrdiff_t charged(const Pool& p) noexcept {
         return p.charged_.load(std::memory_order_relaxed);
     }
-    static void sub_reserved(Pool& p, std::size_t bytes) noexcept;
+    // The pool_ of a new reservation of @p bytes at @p p.
+    static Pool* claim(Manager& m, Pool* p, std::size_t bytes) noexcept {
+        if (!ManagerAccess::forked(m)) [[likely]]
+            return p;
+        return claim_forked(p, bytes);
+    }
+    static Pool* claim_forked(Pool* p, std::size_t bytes) noexcept;
+    static void own_inherited(Pool*& held, std::size_t bytes) noexcept;
+    static void sub_marked(Manager& m, Pool* held, std::size_t bytes,
+                           std::uint32_t waiters) noexcept;
+    static void sub_reserved(Pool* held, std::size_t bytes) noexcept;
     static void own_totals(Manager& m, std::uint16_t id, std::ptrdiff_t& bytes,
                            std::ptrdiff_t& blocks) noexcept;
     static bool reapable(Manager& m, Pool& p) noexcept;
@@ -730,6 +773,10 @@ void set_exit_report(bool enabled) noexcept {
     if (enabled) register_exit_hook();
 }
 
+std::uint32_t fork_count() noexcept {
+    return g_forks.load(std::memory_order_relaxed);
+}
+
 void add_exit_hook(void (*hook)() noexcept) noexcept {
     std::size_t slot =
         g_exit_hook_count.fetch_add(1, std::memory_order_acq_rel);
@@ -760,6 +807,12 @@ void register_fork_hook() noexcept {
 }
 
 }  // namespace
+
+void install_fork_hooks() noexcept {
+    install_system_fork_hooks();
+    install_page_fork_hooks();
+    ::pthread_once(&g_fork_once, register_fork_hook);
+}
 
 // The fork hook is in place before the manager is published, so no fork can
 // copy a pool lock that the child keeps. With no manager the hook does
@@ -1581,10 +1634,47 @@ void PoolInternals::uncharge(Manager& m, Pool& p, std::size_t bytes) noexcept {
     ManagerAccess::mark_dirty(m);
 }
 
-void PoolInternals::sub_reserved(Pool& p, std::size_t bytes) noexcept {
+[[gnu::noinline]] Pool* PoolInternals::claim_forked(
+    Pool* p, std::size_t bytes) noexcept {
+    g_own.fetch_add(bytes, std::memory_order_relaxed);
+    return tagged(p);
+}
+
+// The holder of a reservation from before a fork is alive in the child when it
+// changes it, so its bytes count as the child's own from then on.
+void PoolInternals::own_inherited(Pool*& held, std::size_t bytes) noexcept {
+    if (held == nullptr || held == tagged(held)) return;
+    held = tagged(held);
+    g_own.fetch_add(bytes, std::memory_order_relaxed);
+    g_inherited.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+// Marks a release before its bytes go: a pass that finds them gone sees the
+// mark. @p waiters is the word the caller read.
+[[gnu::noinline]] void PoolInternals::sub_marked(
+    Manager& m, Pool* held, std::size_t bytes, std::uint32_t waiters) noexcept {
+    const bool forked = (waiters & FORKED) != 0;
+    if (forked) own_inherited(held, bytes);
+    if ((waiters & ~FORKED) != 0) {
+        g_released.store(true, std::memory_order_relaxed);
+        full_fence();
+    }
+    if (forked) sub_own(bytes);
+    uncharge(m, *untagged(held), bytes);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::Released);
+#endif
+    ManagerAccess::wake(m);
+}
+
+void PoolInternals::sub_reserved(Pool* held, std::size_t bytes) noexcept {
     Manager& m = Manager::get();
-    uncharge(m, p, bytes);
-    ManagerAccess::wake(m, true);
+    // Not 0 with waiters listed or in a forked child.
+    const std::uint32_t waiters = m.waiters_.load(std::memory_order_relaxed);
+    if (waiters != 0) [[unlikely]]
+        return sub_marked(m, held, bytes, waiters);
+    uncharge(m, *held, bytes);
+    ManagerAccess::wake(m);
 }
 
 // A thread counts a pool in its hot entry while the pool is its scope and in
@@ -1678,6 +1768,8 @@ void PoolInternals::unlock_after_fork() noexcept {
         g_settings_seq.store(seq + 1, std::memory_order_relaxed);
     Manager* m = g_manager.load(std::memory_order_acquire);
     if (m == nullptr) return;
+    // Counted only where forget_waits() sets FORKED: a tag needs both.
+    g_forks.fetch_add(1, std::memory_order_relaxed);
     const std::size_t n = ManagerAccess::slot_count(*m);
     for (std::size_t i = ROOT_POOL_ID + 1; i < n; ++i) {
         ManagerAccess::slot(*m, i).reserved_.fetch_and(
@@ -1803,7 +1895,7 @@ void ReserveWait::drop() noexcept {
     if (refs_.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     if (state_.load(std::memory_order_relaxed) == WaitState::Granted &&
         !taken_) {
-        PoolInternals::sub_reserved(*pool_, bytes_);
+        PoolInternals::sub_reserved(pool_, bytes_);
     }
     this->~ReserveWait();
     deallocate(this, sizeof(ReserveWait));
@@ -1893,10 +1985,9 @@ Status ManagerAccess::push_wait(Manager& m, ReserveWait& w) noexcept {
     return grant(m, arrival);
 }
 
-void ManagerAccess::wake(Manager& m, bool released) noexcept {
+void ManagerAccess::wake(Manager& m) noexcept {
     full_fence();
-    if (m.waiters_.load(std::memory_order_relaxed) == 0) return;
-    if (released) g_released.store(true, std::memory_order_relaxed);
+    if ((m.waiters_.load(std::memory_order_relaxed) & ~FORKED) == 0) return;
     grant(m, NO_WAITER);
 }
 
@@ -1933,22 +2024,23 @@ void retry_cap_wait() noexcept {
 void ManagerAccess::forget_waits(Manager& m) noexcept {
     m.wait_head_.store(nullptr, std::memory_order_relaxed);
     m.wait_held_ = nullptr;
-    m.waiters_.store(0, std::memory_order_relaxed);
+    m.waiters_.store(FORKED, std::memory_order_relaxed);
     m.granting_.store(false, std::memory_order_relaxed);
     m.again_.store(false, std::memory_order_relaxed);
     g_cap_parked.store(false, std::memory_order_relaxed);
     g_empty_tree = {};
     g_released.store(false, std::memory_order_relaxed);
-    g_inherited = {
-        m.table_[ROOT_POOL_ID].reserved_.load(std::memory_order_relaxed),
-        m.admitted_.load(std::memory_order_relaxed)};
+    g_inherited.store(m.admitted_.load(std::memory_order_relaxed),
+                      std::memory_order_relaxed);
+    g_own.store(0, std::memory_order_relaxed);
 }
 
 // `again` is raised before `granting` is tried and the holder re-reads it after
 // lowering `granting`, so a caller that loses the flag is served by the holder.
 // Every write to `again` is a read-modify-write, so the holder synchronizes
 // with each caller that raised it.
-Status ManagerAccess::grant(Manager& m, std::uint64_t self) noexcept {
+[[gnu::noinline]] Status ManagerAccess::grant(Manager& m,
+                                              std::uint64_t self) noexcept {
     Status self_status = Status::Pending;
     m.again_.exchange(true, std::memory_order_seq_cst);
     while (true) {
@@ -1969,21 +2061,26 @@ Status ManagerAccess::grant(Manager& m, std::uint64_t self) noexcept {
     }
 }
 
-// Whether no reservation is committed that a release can end, noted for the
-// stall rule. Only a growth that passed every level changes the root's bytes,
-// so a try that fails never counts as a reservation here. Bytes inherited at a
-// fork never count, less what the forking thread itself gave back since.
+// Whether a reservation is committed that a release can end. Only a growth that
+// passed every level changes the bytes read here, so a try that fails never
+// counts. Bytes inherited at a fork never count.
+bool ManagerAccess::reservation_open(const Manager& m) noexcept {
+    const auto& bytes = forked(m) ? g_own : m.table_[ROOT_POOL_ID].reserved_;
+    return bytes.load(std::memory_order_acquire) != 0;
+}
+
+// Whether none is open, noted for the stall rule. A release marks before its
+// bytes go, so a mark can show with them still open: hence the second look.
 bool ManagerAccess::tree_empty(Manager& m) noexcept {
-    const std::size_t root =
-        m.table_[ROOT_POOL_ID].reserved_.load(std::memory_order_relaxed);
-    if (root > g_inherited.root) {
+    bool open = reservation_open(m);
+    if (!open && g_released.load(std::memory_order_relaxed)) {
+        g_released.exchange(false, std::memory_order_acq_rel);
+        g_empty_tree.open = false;
+        open = reservation_open(m);
+    }
+    if (open) {
         g_empty_tree.open = false;
         return false;
-    }
-    g_inherited.root = root;
-    if (g_released.load(std::memory_order_relaxed)) {
-        g_released.store(false, std::memory_order_relaxed);
-        g_empty_tree.open = false;
     }
     if (!g_empty_tree.open) g_empty_tree = {true, now_ms()};
     return true;
@@ -2001,7 +2098,8 @@ bool ManagerAccess::cap_stalled(Manager& m, const ReserveWait& w) noexcept {
 // The verdict on a head whose stall window ended, on a new read of the cap and
 // the settings. A refusal is final when the head is still stalled and does not
 // fit beside the backed bytes alone, as cap room another try holds comes back.
-// Inside a settings change it stays a wait, as the change wakes later.
+// A change of the cap or the settings meanwhile keeps the wait, as a later pass
+// sees it.
 Admit ManagerAccess::last_try(Manager& m, ReserveWait& w,
                               Settings& s) noexcept {
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
@@ -2011,9 +2109,11 @@ Admit ManagerAccess::last_try(Manager& m, ReserveWait& w,
     if (!read_settings(m, s)) return {Status::OverCap, 0, true};
     const Admit last = PoolInternals::attempt(m, *w.pool_, w.bytes_, cap, s);
     if (!last.transient || !cap_stalled(m, w)) return last;
-    g_inherited.admitted = std::min(
-        g_inherited.admitted, m.admitted_.load(std::memory_order_relaxed));
-    if (fits_beside_backed(g_inherited.admitted, w.bytes_, cap)) return last;
+    // The cap comes second, so bytes a higher cap let in show that cap.
+    if (fits_beside_backed(g_inherited.load(std::memory_order_relaxed),
+                           w.bytes_, cap) ||
+        reservation_cap() != cap)
+        return last;
     return {Status::OverCap, 0};
 }
 
@@ -2078,6 +2178,7 @@ void ManagerAccess::grant_pass(Manager& m, std::uint64_t self,
             continue;
         }
         m.waiters_.fetch_sub(1, std::memory_order_relaxed);
+        w->pool_ = PoolInternals::claim(m, &p, w->bytes_);
         WaitState expected = WaitState::Waiting;
         if (w->state_.compare_exchange_strong(expected, WaitState::Granted,
                                               std::memory_order_acq_rel)) {
@@ -2089,6 +2190,7 @@ void ManagerAccess::grant_pass(Manager& m, std::uint64_t self,
             }
         } else {
             PoolInternals::uncharge(m, p, w->bytes_);
+            if (forked(m)) sub_own(w->bytes_);
         }
         w->drop();
     }
@@ -2428,7 +2530,7 @@ Status Reservation::grow(std::size_t bytes) noexcept {
     if (pool_ == nullptr) {
         return status_ == Status::Ok ? Status::OverBudget : status_;
     }
-    Reservation extra = pool_->reserve(bytes);
+    Reservation extra = untagged(pool_)->reserve(bytes);
     if (!extra) return extra.status();
     take_from(extra, extra.bytes_);
     return Status::Ok;
@@ -2438,7 +2540,7 @@ Status Reservation::try_grow(std::size_t bytes) noexcept {
     if (pool_ == nullptr) {
         return status_ == Status::Ok ? Status::OverBudget : status_;
     }
-    Reservation extra = pool_->try_reserve(bytes);
+    Reservation extra = untagged(pool_)->try_reserve(bytes);
     if (!extra) return extra.status();
     take_from(extra, extra.bytes_);
     return Status::Ok;
@@ -2446,6 +2548,8 @@ Status Reservation::try_grow(std::size_t bytes) noexcept {
 
 std::size_t Reservation::take_from(Reservation& other,
                                    std::size_t bytes) noexcept {
+    PoolInternals::own_inherited(pool_, bytes_);
+    PoolInternals::own_inherited(other.pool_, other.bytes_);
     const std::size_t moved = std::min(bytes, other.bytes_);
     if (pool_ == nullptr) {
         pool_ = other.pool_;
@@ -2458,7 +2562,7 @@ std::size_t Reservation::take_from(Reservation& other,
 
 void Reservation::release() noexcept {
     if (pool_ != nullptr && bytes_ != 0) {
-        PoolInternals::sub_reserved(*pool_, bytes_);
+        PoolInternals::sub_reserved(pool_, bytes_);
     }
     pool_ = nullptr;
     bytes_ = 0;
@@ -2538,7 +2642,7 @@ Reservation Pool::reserve(std::size_t bytes) noexcept {
                            admit.transient ? Status::Pending : admit.status};
     }
     ManagerAccess::mark_dirty(m);
-    return Reservation{this, bytes, Status::Ok};
+    return Reservation{PoolInternals::claim(m, this, bytes), bytes, Status::Ok};
 }
 
 bool detail::last_reserve_cap_wait() noexcept { return detail::t_cap_wait; }
@@ -2552,7 +2656,7 @@ Reservation Pool::try_reserve(std::size_t bytes) noexcept {
         return Reservation{nullptr, 0, admit.status};
     }
     ManagerAccess::mark_dirty(m);
-    return Reservation{this, bytes, Status::Ok};
+    return Reservation{PoolInternals::claim(m, this, bytes), bytes, Status::Ok};
 }
 
 void Pool::raise_limit(std::size_t bytes) noexcept {

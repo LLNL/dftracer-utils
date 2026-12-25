@@ -248,6 +248,8 @@ std::atomic<bool> g_fail_map{false};
 #endif
 
 // One compare-and-swap, so two threads never pass @p cap with the same bytes.
+// A release, as is each add to g_backed: who reads the bytes with acquire reads
+// no older cap after them than the one that let them in.
 bool add_within(std::atomic<std::size_t>& counter, std::size_t bytes,
                 std::size_t cap) noexcept {
     std::size_t cur = counter.load(std::memory_order_relaxed);
@@ -257,6 +259,7 @@ bool add_within(std::atomic<std::size_t>& counter, std::size_t bytes,
     do {
         if (cur > cap || bytes > cap - cur) return false;
     } while (!counter.compare_exchange_weak(cur, cur + bytes,
+                                            std::memory_order_release,
                                             std::memory_order_relaxed));
     return true;
 }
@@ -295,12 +298,12 @@ std::size_t hard_cap() noexcept {
 void set_hard_cap(std::size_t bytes) noexcept {
     g_hard_cap_set.store(bytes == 0 ? NO_HARD_CAP : bytes,
                          std::memory_order_relaxed);
-    g_hard_cap.store(std::min(bytes, CAP_MAX), std::memory_order_relaxed);
+    g_hard_cap.store(std::min(bytes, CAP_MAX), std::memory_order_release);
 }
 
 void set_default_hard_cap(std::size_t bytes) noexcept {
     g_hard_cap_set.store(0, std::memory_order_relaxed);
-    g_hard_cap.store(std::min(bytes, CAP_MAX), std::memory_order_relaxed);
+    g_hard_cap.store(std::min(bytes, CAP_MAX), std::memory_order_release);
 }
 
 void set_configured_hard_cap(std::size_t value) noexcept {
@@ -373,13 +376,13 @@ std::size_t past_limit(std::size_t bytes, const Limit& limit) noexcept {
 }
 
 std::size_t backed_total() noexcept {
-    return g_backed.load(std::memory_order_relaxed);
+    return g_backed.load(std::memory_order_acquire);
 }
 
 bool charge_backing(std::size_t bytes, const Limit& limit,
                     BackCharge& out) noexcept {
     if (limit.hard == 0) {
-        g_backed.fetch_add(bytes, std::memory_order_relaxed);
+        g_backed.fetch_add(bytes, std::memory_order_release);
     } else if (!add_within(g_backed, bytes,
                            std::min(limit.hard, limit.fallible))) {
         t_refused = Refused::Cap;

@@ -33,7 +33,7 @@ namespace {
 constexpr std::size_t BLOCK = 256;
 // Past the per-thread batching bound, so it reaches the pool counters at once
 // and stands out from anything else the general pool holds.
-constexpr std::size_t BIG_BLOCK = std::size_t{3} << 19;
+constexpr std::size_t BIG_BLOCK = std::size_t{16} << 20;
 constexpr std::size_t ALIGN = 16;
 constexpr int ROUNDS = 16;
 

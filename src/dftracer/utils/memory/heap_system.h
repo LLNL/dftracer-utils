@@ -23,6 +23,9 @@ inline SystemHeader* system_header(void* p) noexcept {
     return static_cast<SystemHeader*>(p) - 1;
 }
 
+/// Registers the fork handlers of this heap, once.
+void install_system_fork_hooks() noexcept;
+
 void* system_allocate(std::size_t size, std::size_t align);
 /// Like system_allocate, but null when the memory is not available. The other
 /// ends the process.

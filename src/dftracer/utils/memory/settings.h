@@ -114,7 +114,8 @@ std::size_t past_limit(std::size_t bytes, const Limit& limit) noexcept;
  * The page heap counts a page until it purges or unmaps it. The system backend
  * counts each block with its header and alignment prefix, and each thread
  * cache page, and the unused credit of each thread, at most two chunks, until
- * the thread gives it back at trim_thread(), trim(Mode::All) or its exit.
+ * the thread gives it back at trim_thread(), trim(Mode::All) or its exit. A cap
+ * read after this call is not older than the cap those bytes were let in by.
  */
 std::size_t backed_total() noexcept;
 
@@ -230,6 +231,8 @@ enum class CapProbe : std::uint8_t {
     GrantPassed,
     /// The head's stall window ended and its last try comes next.
     CapStalled,
+    /// A release gave its bytes back and has not woken the waiters yet.
+    Released,
 };
 using CapProbeHook = void (*)(CapProbe point) noexcept;
 /// Null removes the hook.

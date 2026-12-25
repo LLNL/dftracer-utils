@@ -3454,6 +3454,86 @@ TEST_CASE("room that comes back before the stall verdict grants the head") {
     CHECK(taken);
 }
 
+std::atomic<bool> g_in_verdict{false};
+
+// Between the verdict's read of the cap and its use, a higher cap comes with
+// backing that fits only under it.
+void raise_cap_probe(CapProbe point) noexcept {
+    if (point == CapProbe::CapStalled) {
+        FullOfMapped::give_back();
+        g_in_verdict.store(true);
+    } else if (point == CapProbe::CapRead && g_in_verdict.exchange(false)) {
+        set_hard_cap(hard_cap() + 2 * MAPPED);
+        FullOfMapped::held = try_charge_mapped(MAPPED);
+        CHECK(FullOfMapped::held);
+    }
+}
+
+TEST_CASE("a cap raised during the stall verdict keeps the wait") {
+    PoolHandle c = root().child("cap_at_verdict");
+    REQUIRE(c);
+    REQUIRE(admitted_reservations() == 0);
+    FullOfMapped full;
+    set_cap_stall_ms(20);
+    Waiter w(*c, FullOfBlock::WANT);
+    REQUIRE(w.node->push() == Status::Pending);
+    sleep_ms(30);
+    set_cap_probe(raise_cap_probe);
+    wake_reservations();
+    set_cap_probe(nullptr);
+    CHECK(FullOfMapped::held);
+    CHECK(w.node->state() == WaitState::Waiting);
+    wake_reservations();
+    CHECK(w.node->state() == WaitState::Granted);
+    Reservation taken = w.node->take();
+    CHECK(taken);
+}
+
+TEST_CASE("bytes seen backed show what their thread read before them") {
+    for (const std::size_t cap : {NO_HARD_CAP, backed_total() + 4 * MAPPED}) {
+        const CapSettings settings(cap);
+        const std::size_t before = backed_total();
+        // ThreadSanitizer reports this one when the bytes carry no order.
+        int plain = 0;
+        std::thread backs([&] {
+            plain = 1;
+            CHECK(try_charge_mapped(MAPPED));
+        });
+        while (backed_total() < before + MAPPED / 2) std::this_thread::yield();
+        CHECK(plain == 1);
+        backs.join();
+        uncharge_mapped(MAPPED);
+    }
+}
+
+TEST_CASE("a release the stall verdict overtakes keeps the wait") {
+    PoolHandle c = root().child("release_at_verdict");
+    REQUIRE(c);
+    REQUIRE(admitted_reservations() == 0);
+    FullOfMapped full;
+    set_cap_stall_ms(20);
+    Waiter w(*c, FullOfBlock::WANT);
+    REQUIRE(w.node->push() == Status::Pending);
+    sleep_ms(30);
+    // No pass sees it open.
+    Reservation brief = root().try_reserve(1);
+    REQUIRE(brief);
+    set_cap_probe(actor_probe);
+    {
+        Actor a;
+        a.start(CapProbe::Released, 1, [&] { brief.release(); });
+        CHECK(a.is(Actor::PAUSED));
+        CHECK(root().reserved() == 0);
+        wake_reservations();
+        CHECK(w.node->state() == WaitState::Waiting);
+        a.finish();
+    }
+    set_cap_probe(nullptr);
+    sleep_ms(30);
+    wake_reservations();
+    CHECK(w.node->state() == WaitState::Refused);
+}
+
 TEST_CASE("a reservation seen at the stall verdict keeps the wait") {
     PoolHandle c = root().child("reserved_at_verdict");
     REQUIRE(c);
@@ -3647,6 +3727,82 @@ void dead_bytes_wait_after_fork() {
     ::_exit(0);
 }
 
+Reservation* g_parents = nullptr;
+
+// The child's own bytes keep a wait that they alone hold up, and their release
+// grants it.
+void own_bytes_wait_after_fork(Reservation& own) {
+    FullOfMapped::give_back();
+    ReserveWait* node = push_in_child(22 * MIB, Status::Pending);
+    sleep_ms(CHILD_WINDOW_MS + 20);
+    wake_reservations();
+    sleep_ms(CHILD_WINDOW_MS + 20);
+    wake_reservations();
+    if (node->state() != WaitState::Waiting) ::_exit(12);
+    own.release();
+    take_in_child(node);
+    // None is open now, so a wait that no release can end is refused.
+    if (!try_charge_mapped(MAPPED)) ::_exit(13);
+    node = push_in_child(FullOfBlock::WANT, Status::Pending);
+    sleep_ms(CHILD_WINDOW_MS + 20);
+    wake_reservations();
+    if (node->state() != WaitState::Refused) ::_exit(8);
+    ::_exit(0);
+}
+
+void reserve_then_give_back_after_fork() {
+    Reservation own = root().try_reserve(3 * MIB);
+    if (!own) ::_exit(10);
+    g_parents->release();
+    own_bytes_wait_after_fork(own);
+}
+
+void give_back_then_reserve_after_fork() {
+    g_parents->release();
+    Reservation own = root().try_reserve(3 * MIB);
+    if (!own) ::_exit(10);
+    own_bytes_wait_after_fork(own);
+}
+
+void grow_after_fork() {
+    if (PoolAccess::try_grow(*g_parents, MIB) != Status::Ok) ::_exit(10);
+    own_bytes_wait_after_fork(*g_parents);
+}
+
+// Its rounding hides the child's small one from the root.
+void reserve_in_rounding_after_fork() {
+    const std::size_t before = root().reserved();
+    Reservation own = g_child_waits->try_reserve(MIB / 4);
+    if (!own || root().reserved() != before) ::_exit(10);
+    ReserveWait* node = push_in_child(FullOfBlock::WANT, Status::Pending);
+    sleep_ms(CHILD_WINDOW_MS + 20);
+    wake_reservations();
+    if (node->state() != WaitState::Waiting) ::_exit(12);
+    ::_exit(0);
+}
+
+// Runs @p body in the last child of @p forks more forks in a chain.
+void after_forks(int forks, void (*body)()) {
+    while (forks-- > 0) {
+        const pid_t pid = ::fork();
+        if (pid == 0) continue;
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        ::_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 14);
+    }
+    body();
+}
+
+// 7 forks later the mark of a reservation repeats.
+void repeated_mark_after_forks() {
+    static Reservation first = root().try_reserve(3 * MIB);
+    if (!first) ::_exit(10);
+    after_forks(7, [] {
+        first.release();
+        cap_wait_after_fork_refused();
+    });
+}
+
 bool child_ok(void (*body)()) {
     int status = memory_test::run_in_child(body);
     CHECK(WIFEXITED(status));
@@ -3676,6 +3832,25 @@ TEST_CASE("a forked child's cap wait ignores the parent's waits and bytes") {
     CHECK(listed.node->state() == WaitState::Granted);
     Reservation taken = listed.node->take();
     CHECK(taken);
+}
+
+TEST_CASE("a forked child's own reservations keep its cap wait") {
+    REQUIRE(admitted_reservations() == 0);
+    PoolHandle own = root().child("fork_own_bytes");
+    REQUIRE(own);
+    g_child_waits = own.get();
+    FullOfMapped full;
+    set_cap_stall_ms(CHILD_WINDOW_MS);
+    Reservation live = own->try_reserve(3 * MIB + MIB / 2);
+    REQUIRE(live);
+    g_parents = &live;
+    CHECK(child_ok(reserve_then_give_back_after_fork));
+    CHECK(child_ok(give_back_then_reserve_after_fork));
+    CHECK(child_ok(grow_after_fork));
+    CHECK(child_ok(reserve_in_rounding_after_fork));
+    CHECK(child_ok([] { after_forks(7, reserve_then_give_back_after_fork); }));
+    CHECK(child_ok(repeated_mark_after_forks));
+    g_parents = nullptr;
 }
 
 TEST_CASE("a wait in a forked child is not behind the parent's waiters") {

@@ -11,20 +11,36 @@ namespace dftracer::utils::coro {
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 namespace {
 std::atomic<TimerService::ProbeHook> g_probe{nullptr};
-
-void probe(TimerService::Probe point) noexcept {
-    if (TimerService::ProbeHook hook = g_probe.load(std::memory_order_acquire))
-        hook(point);
-}
 }  // namespace
+
+void TimerService::at_probe(Probe point) noexcept {
+    if (ProbeHook hook = g_probe.load(std::memory_order_acquire)) hook(point);
+}
 
 void TimerService::set_probe(ProbeHook hook) noexcept {
     g_probe.store(hook, std::memory_order_release);
 }
-#define DFTRACER_UTILS_TIMER_PROBE(point) probe(Probe::point)
+#define DFTRACER_UTILS_TIMER_PROBE(point) at_probe(Probe::point)
 #else
 #define DFTRACER_UTILS_TIMER_PROBE(point) static_cast<void>(0)
 #endif
+
+namespace {
+
+// The service whose loop this thread runs, and the fork count at its start: in
+// the child of a fork the loop made, the mark names no service.
+struct LoopMark {
+    const TimerService* service = nullptr;
+    std::uint32_t forks = 0;
+};
+thread_local LoopMark t_loop;
+
+}  // namespace
+
+bool TimerService::on_loop() const noexcept {
+    return t_loop.service == this &&
+           t_loop.forks == memory::detail::fork_count();
+}
 
 TimerService::Timer::Timer(TimerId timer_id, TimePoint when, Callback&& fn,
                            bool again) noexcept
@@ -34,14 +50,13 @@ TimerService::RepeatingTimer::RepeatingTimer(TimerId timer_id, TimePoint when,
                                              RepeatingCallback&& fn) noexcept
     : Timer(timer_id, when, Callback{}, true), next_delay(std::move(fn)) {}
 
-TimerService::~TimerService() {
-    stop();
-    free_all();
-}
+TimerService::~TimerService() { stop(); }
 
 dstd::Result<void> TimerService::start() {
-    if (retired_.load(std::memory_order_acquire)) return {};
     if (started_.load(std::memory_order_acquire)) return {};
+    // The thread runs, and a wait here would hold up a stop that joins it.
+    if (on_loop()) return {};
+    if (retired_.load(std::memory_order_acquire)) return {};
     DFTRACER_UTILS_TIMER_PROBE(Checked);
     StartWait wait;
     bool waits = false;
@@ -94,6 +109,8 @@ dstd::Result<void> TimerService::attempt_start() {
         return dstd::Unexpected(thread.error());
     }
     timer_thread_ = std::move(*thread);
+    DFTRACER_UTILS_TIMER_PROBE(Threaded);
+    std::lock_guard<std::mutex> lock(wake_mutex_);
     started_.store(true, std::memory_order_release);
     return {};
 }
@@ -118,12 +135,11 @@ void TimerService::stop() {
         DFTRACER_UTILS_TIMER_PROBE(StopWaits);
         start_lock.lock();
     }
-    started_.store(false, std::memory_order_relaxed);
-    bool expected = true;
     {
         std::lock_guard<std::mutex> lock(wake_mutex_);
+        started_.store(false, std::memory_order_release);
         stopped_ = true;
-        if (!running_.compare_exchange_strong(expected, false)) return;
+        running_.store(false, std::memory_order_release);
     }
     wake_cv_.notify_all();
 
@@ -187,6 +203,7 @@ TimerService::try_register_at(TimePoint expiry, Callback&& callback) noexcept {
 dstd::Expected<TimerService::TimerId, memory::Status>
 TimerService::try_register_repeating_at(TimePoint expiry,
                                         RepeatingCallback&& callback) noexcept {
+    if (!started_.load(std::memory_order_acquire)) return NO_TIMER;
     return add_in_block<RepeatingTimer>(retired_, [&](void* raw) {
         return add(new (raw)
                        RepeatingTimer(take_id(), expiry, std::move(callback)));
@@ -214,7 +231,8 @@ TimerService::TimerId TimerService::add(Timer* timer) noexcept {
     DFTRACER_UTILS_TIMER_PROBE(Adding);
     {
         std::lock_guard<std::mutex> wake(wake_mutex_);
-        if (!stopped_) {
+        if (!stopped_ &&
+            (!timer->repeats || started_.load(std::memory_order_relaxed))) {
             {
                 std::lock_guard<std::mutex> tokens(tokens_mutex_);
                 Timer*& head = buckets_[id % BUCKETS];
@@ -333,7 +351,8 @@ bool TimerService::keep_repeating(RepeatingTimer* timer, bool wanted) noexcept {
 void TimerService::run_repeating(RepeatingTimer* timer) {
     if (keep_repeating(timer, true)) {
         const auto delay = timer->next_delay();
-        if (keep_repeating(timer, delay.has_value())) {
+        // No bucket of a child that the callback forked holds the timer.
+        if (on_loop() && keep_repeating(timer, delay.has_value())) {
             timer->expiry = dstd::steady_now() + *delay;
             heap_ = meld(heap_, timer);
             return;
@@ -342,7 +361,15 @@ void TimerService::run_repeating(RepeatingTimer* timer) {
     destroy(timer);
 }
 
+void TimerService::run(Timer* timer) {
+    if (timer->repeats)
+        return run_repeating(static_cast<RepeatingTimer*>(timer));
+    if (!unlink_cancelled(timer) && timer->callback) timer->callback();
+    destroy(timer);
+}
+
 void TimerService::timer_loop() {
+    t_loop = {this, memory::detail::fork_count()};
     while (running_.load(std::memory_order_acquire)) {
         process_pending_timers();
 
@@ -361,14 +388,9 @@ void TimerService::timer_loop() {
 
         if (next_timer->expiry <= now) {
             heap_ = pop_root(next_timer);
-            if (next_timer->repeats) {
-                run_repeating(static_cast<RepeatingTimer*>(next_timer));
-                continue;
-            }
-            if (!unlink_cancelled(next_timer) && next_timer->callback) {
-                next_timer->callback();
-            }
-            destroy(next_timer);
+            run(next_timer);
+            // In a forked child the service has, or gets, a thread of its own.
+            if (!on_loop()) return;
         } else {
             std::unique_lock<std::mutex> lock(wake_mutex_);
             wake_cv_.wait_until(lock, next_timer->expiry, [this] {
