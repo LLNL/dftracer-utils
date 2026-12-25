@@ -18,6 +18,7 @@
 
 namespace dftracer::utils::trace::index {
 class Snapshot;
+struct RecordSchema;
 }  // namespace dftracer::utils::trace::index
 
 namespace dftracer::utils::trace::views {
@@ -36,6 +37,8 @@ struct ViewPlannerInput {
     /// Borrowed snapshot of `index_path`, held by the caller across many files.
     /// When null the planner takes its own.
     const trace::index::Snapshot* snapshot = nullptr;
+    /// Borrowed; as PruneRequest::read_as.
+    const trace::index::RecordSchema* read_as = nullptr;
 
     ViewPlannerInput& with_view(const ViewDefinition& v);
     ViewPlannerInput& with_file_path(dstd::Path path);
@@ -45,6 +48,7 @@ struct ViewPlannerInput {
     ViewPlannerInput& with_time_range(double begin, double end);
     ViewPlannerInput& with_scan_all_chunks(bool v);
     ViewPlannerInput& with_snapshot(const trace::index::Snapshot* s);
+    ViewPlannerInput& with_read_as(const trace::index::RecordSchema* s);
 };
 
 struct ViewChunkCandidate {

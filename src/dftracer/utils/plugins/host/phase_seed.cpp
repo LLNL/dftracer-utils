@@ -121,6 +121,7 @@ coro::CoroTask<dstd::Result<InputStats>> scan_input_stats(
     }
     if (whole->error) co_return *whole->error;
     whole->record_schema = plan->record_schema;
+    whole->names_schema = plan->names_schema;
     whole->record_schema_error = plan->record_schema_error;
     whole->scan_counter = plan->scan_counter;
     whole->cancelled = plan->cancelled;

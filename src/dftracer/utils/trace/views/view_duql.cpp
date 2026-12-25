@@ -530,6 +530,7 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
                 auto all = dstd::make_shared<detail::ViewPlan>();
                 all->files = plan_->files;
                 all->record_schema = plan_->record_schema;
+                all->names_schema = plan_->names_schema;
                 all->rollup_root = plan_->rollup_root;
                 all->views_root = plan_->views_root;
                 all->memory_budget = plan_->memory_budget;

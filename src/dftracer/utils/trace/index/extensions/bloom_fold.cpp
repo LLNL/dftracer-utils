@@ -1186,12 +1186,8 @@ dstd::Result<void> BloomFold::merge(trace::views::detail::Fold& slice) {
                 }
             }
         }
-        for (const auto& [path, o] : ofs.paths) {
-            auto& st = fs.paths[path];
-            st.type = trace::index::store::join(st.type, o.type);
-            st.seen |= o.seen;
-            st.count += o.count;
-        }
+        for (const auto& [path, o] : ofs.paths)
+            trace::index::store::merge(fs.paths[path], o);
     }
     return {};
 }
@@ -1217,22 +1213,26 @@ coro::CoroTask<dstd::Result<bool>> BloomFold::finalize(
 
         // A locked or read-only index persists nothing rather than failing the
         // query.
-        auto build = rebuild_from(fs.index_path, logical, *members);
-        if (build && !*build) continue;
+        auto rebuild = rebuild_from(fs.index_path, logical, *members,
+                                    trace::index::store::IndexExtension::Stats,
+                                    schema_, is_own_schema_);
+        if (rebuild && !rebuild->build) continue;
 #if DFTRACER_UTILS_TEST_PROBES
-        if (auto* probe = g_bloom_checked_probe.load(); probe && build)
+        if (auto* probe = g_bloom_checked_probe.load(); probe && rebuild)
             probe(file);
 #endif
         dstd::String failure;
-        if (build) {
+        if (rebuild) {
             const auto written =
-                co_await write_file_on_pool(**build, file, fs, nullptr);
+                co_await write_file_on_pool(*rebuild->build, file, fs, nullptr);
             if (!written) failure = dstd::String(written.error().message());
         } else {
-            failure = dstd::String(build.error().message());
+            failure = dstd::String(rebuild.error().message());
         }
         if (failure.empty()) {
-            auto committed = co_await (*build)->commit();
+            auto committed = co_await rebuild->build->commit();
+            if (!committed && trace::index::is_conflict(committed.error()))
+                continue;
             if (!committed) failure = dstd::String(committed.error().message());
         }
         if (!failure.empty()) {

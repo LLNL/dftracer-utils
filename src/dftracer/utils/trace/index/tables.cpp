@@ -8,12 +8,14 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/index_internal.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/store/internal/index_decoding.h>
 #include <dftracer/utils/trace/index/store/internal/index_encoding.h>
 #include <dftracer/utils/trace/index/store/internal/statistics_codec.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/store/store_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
+#include <dftracer/utils/trace/views/view_duql_internal.h>
 
 #include <algorithm>
 
@@ -533,16 +535,37 @@ dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::PathStat>>> catalog(
     return out;
 }
 
+dstd::Result<dstd::Optional<store::PathStat>> catalog_path(
+    const Snapshot& snapshot, const FileRef& file, dstd::StringView path) {
+    auto body = get_string(snapshot, file, Ext::Catalog,
+                           file_key(store::layout::catalog_kind::PATH, path));
+    if (!body) return body.error();
+    if (!*body) return dstd::Optional<store::PathStat>{};
+    return store::layout::decode_path_stat(**body);
+}
+
+dstd::Result<void> for_each_catalog_path_below(
+    const Snapshot& snapshot, const FileRef& file, dstd::StringView base,
+    dstd::FunctionRef<bool(dstd::StringView path, const store::PathStat& stat)>
+        fn) {
+    dstd::String prefix = file_key(store::layout::catalog_kind::PATH, base);
+    if (!base.empty()) prefix.push_back('.');
+    return scan_payloads(snapshot, file, read_ns(Ext::Catalog), prefix,
+                         [&](dstd::StringView key, dstd::StringView body) {
+                             const auto stat =
+                                 store::layout::decode_path_stat(body);
+                             return !stat || fn(key.substr(1), *stat);
+                         });
+}
+
 dstd::Result<void> for_each_catalog_path(
     const Snapshot& snapshot, const FileRef& file,
     dstd::FunctionRef<void(dstd::StringView path, const store::PathStat& stat)>
         fn) {
-    return scan_payloads(
-        snapshot, file, read_ns(Ext::Catalog),
-        kind_key(store::layout::catalog_kind::PATH),
-        [&](dstd::StringView key, dstd::StringView body) {
-            if (auto stat = store::layout::decode_path_stat(body))
-                fn(key.substr(1), *stat);
+    return for_each_catalog_path_below(
+        snapshot, file, "",
+        [&](dstd::StringView path, const store::PathStat& stat) {
+            fn(path, stat);
             return true;
         });
 }
@@ -553,6 +576,149 @@ dstd::Result<dstd::Optional<dstd::String>> schema(const Snapshot& snapshot,
         return dstd::Optional<dstd::String>{};
     return get_string(snapshot, file, Ext::Profile,
                       file_key(store::layout::profile_kind::ID));
+}
+
+dstd::Result<bool> made_with(const Snapshot& snapshot, const FileRef& file,
+                             const RecordSchema& wanted) {
+    const auto state = extension_state(snapshot, file, Ext::Profile);
+    if (!state || state->params_hash != wanted.params_hash()) return false;
+    const auto id = schema(snapshot, file);
+    if (!id) return id.error();
+    return !*id || dstd::StringView(**id) == dstd::StringView(wanted.id);
+}
+
+dstd::Result<const RecordSchema*> made_schema(const Snapshot& snapshot,
+                                              const FileRef& file) {
+    // Only the schema that the index names can match.
+    const auto id = schema(snapshot, file);
+    if (!id) return id.error();
+    dstd::Vector<const RecordSchema*> known;
+    if (*id) {
+        const auto named = find_schema(**id);
+        if (!named) return named.error();
+        if (*named) known.push_back(*named);
+    } else {
+        auto all = registered_schemas();
+        if (!all) return all.error();
+        known = std::move(*all);
+    }
+    for (const RecordSchema* one : known) {
+        const auto same = made_with(snapshot, file, *one);
+        if (!same.has_value()) return same.error();
+        if (*same) return one;
+    }
+    return nullptr;
+}
+
+dstd::Result<bool> shares_metadata(const Snapshot& snapshot,
+                                   const FileRef& file,
+                                   const RecordSchema& wanted) {
+    if (wanted.decoder != Decoder::Dftracer) return false;
+    const auto made = made_schema(snapshot, file);
+    if (!made.has_value()) return made.error();
+    return *made && (*made)->decoder == Decoder::Dftracer;
+}
+
+dstd::Result<bool> shares_fields(const Snapshot& snapshot, const FileRef& file,
+                                 const RecordSchema& wanted,
+                                 const dstd::StringViewSet& fields) {
+    const auto made = made_schema(snapshot, file);
+    if (!made.has_value()) return made.error();
+    if (!*made) return false;
+    const RecordSchema& own = **made;
+    if (own.decoder != wanted.decoder || own.data != wanted.data ||
+        own.args_fallback != wanted.args_fallback)
+        return false;
+    dstd::Vector<dstd::String> read;
+    for (const dstd::String& field : fields) {
+        read.push_back(common::decode_column_key(field, true));
+        read.push_back(dstd::fmt<"args.{}">(read.back()));
+    }
+    const auto is_at_or_below = [](dstd::StringView path,
+                                   dstd::StringView base) {
+        return path.starts_with(base) &&
+               (path.size() == base.size() || path[base.size()] == '.');
+    };
+    // Whether no field that only `one` declares this way changes the read.
+    const auto keeps = [&](const RecordSchema& one, const RecordSchema& other) {
+        for (const auto& [path, at] : one.fields_by_path) {
+            const FieldSpec& a = one.fields[at];
+            const FieldSpec* b = other.field_at(path);
+            if (b && a.type == b->type && a.role == b->role &&
+                a.unit == b->unit)
+                continue;
+            // The dftracer decoder reads the roles of every schema alike.
+            if (own.decoder == Decoder::Path && a.role != Role::None)
+                return false;
+            for (const dstd::String& key : read)
+                if (is_at_or_below(key, path) || is_at_or_below(path, key))
+                    return false;
+        }
+        return true;
+    };
+    return keeps(own, wanted) && keeps(wanted, own);
+}
+
+dstd::Result<bool> shares_times(const Snapshot& snapshot, const FileRef& file,
+                                const RecordSchema& wanted) {
+    const auto made = made_schema(snapshot, file);
+    if (!made.has_value()) return made.error();
+    if (!*made) return false;
+    const RecordSchema& own = **made;
+    if (own.decoder != wanted.decoder) return false;
+    // The dftracer decoder reads the times of every schema alike.
+    if (own.decoder == Decoder::Dftracer) return true;
+    const auto is_same = [&](dstd::StringView path, dstd::StringView other) {
+        const FieldSpec* a = own.field_at(path);
+        const FieldSpec* b = wanted.field_at(other);
+        return path == other && (a ? a->type : FieldType::Json) ==
+                                    (b ? b->type : FieldType::Json);
+    };
+    return own.data == wanted.data &&
+           own.roles.time_unit == wanted.roles.time_unit &&
+           own.roles.duration_unit == wanted.roles.duration_unit &&
+           is_same(own.roles.time, wanted.roles.time) &&
+           is_same(own.roles.duration, wanted.roles.duration);
+}
+
+namespace {
+
+// Whether the index says which schema the evidence of the file is made with.
+// The mark of a scan that read other contents of the file says nothing. An id
+// is of the file itself, whatever it holds.
+dstd::Result<bool> has_evidence_schema(const Snapshot& snapshot,
+                                       const FileRef& file) {
+    if (extension_current(snapshot, file, Ext::Profile)) return true;
+    const auto id = schema(snapshot, file);
+    if (!id.has_value()) return id.error();
+    return id->has_value();
+}
+
+}  // namespace
+
+bool lacks_scan_copy(const Snapshot& snapshot, const FileRef& file,
+                     store::IndexExtension ext) {
+    if (!extension_current(snapshot, file, ext)) return true;
+    if (ext != Ext::Stats) return false;
+    const auto has = has_evidence_schema(snapshot, file);
+    return has.has_value() && !*has;
+}
+
+dstd::Result<ScanEvidence> scan_evidence(
+    const Snapshot& snapshot, const FileRef& file, store::IndexExtension ext,
+    const RecordSchema& schema, dstd::FunctionRef<bool()> is_own_schema) {
+    const auto has = has_evidence_schema(snapshot, file);
+    if (!has.has_value()) return has.error();
+    if (*has) {
+        const auto same = made_with(snapshot, file, schema);
+        if (!same.has_value()) return same.error();
+        return *same ? ScanEvidence::Same : ScanEvidence::Refused;
+    }
+    if (!is_own_schema()) return ScanEvidence::Refused;
+    // A catalog alone does not vouch for the evidence next to it.
+    return ext == Ext::Stats || !extension_current(snapshot, file, Ext::Stats)
+               ? ScanEvidence::First
+               : ScanEvidence::Same;
 }
 
 dstd::Result<dstd::Optional<dstd::String>> rowset(const Snapshot& snapshot,
@@ -1208,6 +1374,10 @@ void put_file_pid_tid_counts(FileBuild& build,
 void put_profile(FileBuild& build, dstd::StringView profile_id) {
     put_value(build, Ext::Profile, file_key(store::layout::profile_kind::ID),
               profile_id);
+}
+
+void put_evidence_schema(FileBuild& build, const RecordSchema& schema) {
+    build.finish(Ext::Profile, schema.params_hash());
 }
 
 void put_catalog_path(FileBuild& build, dstd::StringView path,

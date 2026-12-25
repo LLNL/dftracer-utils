@@ -121,6 +121,19 @@ struct SchemaSpec {
     dstd::String source;
 };
 
+/// The hash of a definition that cannot change any more. A copy can change, so
+/// it starts with none.
+struct FixedHash {
+    dstd::Optional<std::uint64_t> value;
+
+    FixedHash() = default;
+    FixedHash(const FixedHash&) {}
+    FixedHash& operator=(const FixedHash&) {
+        value.reset();
+        return *this;
+    }
+};
+
 /// A record format: how to detect it, decode it and read its roles.
 struct RecordSchema {
     dstd::String id;
@@ -158,6 +171,8 @@ struct RecordSchema {
     bool has_json = false;
     /// (path, index into `fields`), sorted by path, for field_at.
     dstd::Vector<dstd::Pair<dstd::String, std::size_t>> fields_by_path;
+    /// Set by the registry, so a scan of many files hashes a schema once.
+    FixedHash registered_hash;
 
     /// The field at `path`, or null.
     const FieldSpec* field_at(dstd::StringView path) const;

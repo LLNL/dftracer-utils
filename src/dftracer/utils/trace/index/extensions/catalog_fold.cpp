@@ -41,28 +41,45 @@ dstd::Optional<trace::index::SourceStat> ScanMembers::stat() const {
     return read_;
 }
 
-dstd::Expected<dstd::Optional<trace::index::FileBuild>, dstd::Error>
-rebuild_from(dstd::PathView index_path, dstd::StringView logical,
-             const trace::index::SourceStat& members) {
+dstd::Expected<Rebuild, dstd::Error> rebuild_from(
+    dstd::PathView index_path, dstd::StringView logical,
+    const trace::index::SourceStat& members,
+    trace::index::store::IndexExtension ext, const RecordSchema* schema,
+    dstd::FunctionRef<bool()> is_own_schema) {
     auto opened = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
     if (!opened) return dstd::Unexpected<dstd::Error>(opened.error());
     auto snapshot = opened->snapshot();
     if (!snapshot) return dstd::Unexpected<dstd::Error>(snapshot.error());
     if (!snapshot->holds_members(logical, members))
-        return dstd::Optional<trace::index::FileBuild>();
+        return Rebuild{dstd::nullopt, false};
+    using trace::index::ScanEvidence;
+    ScanEvidence evidence = ScanEvidence::Same;
+    if (const auto file = snapshot->file(logical); file && schema) {
+        const auto asked = trace::index::scan_evidence(*snapshot, *file, ext,
+                                                       *schema, is_own_schema);
+        if (!asked.has_value())
+            return dstd::Unexpected<dstd::Error>(asked.error());
+        evidence = *asked;
+    }
+    if (evidence == ScanEvidence::Refused) return Rebuild{};
     auto build = opened->build(logical, members);
     if (!build) return dstd::Unexpected<dstd::Error>(build.error());
-    return dstd::Optional<trace::index::FileBuild>(std::move(*build));
+    if (schema) build->refuse_changed(*snapshot);
+    if (evidence == ScanEvidence::First)
+        trace::index::put_evidence_schema(*build, *schema);
+    return Rebuild{std::move(*build)};
 }
 
 void observe_catalog_path(trace::index::store::PathStat& stat,
                           std::uint8_t tag) {
-    const auto t = static_cast<trace::index::store::PathType>(tag);
-    stat.type = trace::index::store::join(stat.type, t);
-    if (t <= trace::index::store::PathType::Mixed)
-        stat.seen |= static_cast<std::uint8_t>(1U << tag);
-    if (t != trace::index::store::PathType::NullValue) ++stat.count;
+    using trace::index::store::LISTED_WHOLE;
+    using trace::index::store::PathType;
+    const auto type = static_cast<PathType>(tag & (LISTED_WHOLE - 1));
+    std::uint8_t seen = tag & LISTED_WHOLE;
+    if (type <= PathType::Mixed)
+        seen |= static_cast<std::uint8_t>(1U << static_cast<unsigned>(type));
+    trace::index::store::merge(stat, {type, seen, type != PathType::NullValue});
 }
 
 void add_path_stat(
@@ -70,9 +87,7 @@ void add_path_stat(
     dstd::StringView path, const trace::index::store::PathStat& stat) {
     auto [pos, inserted] = paths.try_emplace(dstd::String(path), stat);
     if (inserted) return;
-    pos->second.type = trace::index::store::join(pos->second.type, stat.type);
-    pos->second.seen |= stat.seen;
-    pos->second.count += stat.count;
+    trace::index::store::merge(pos->second, stat);
 }
 
 dstd::Result<void> join_catalog_paths(
@@ -83,10 +98,7 @@ dstd::Result<void> join_catalog_paths(
         [&](dstd::StringView path, const trace::index::store::PathStat& old) {
             const auto known = paths.find(intern.find(path));
             if (known == paths.end()) return;
-            auto& stat = known->second;
-            stat.count += old.count;
-            stat.seen |= old.seen;
-            stat.type = trace::index::store::join(stat.type, old.type);
+            trace::index::store::merge(known->second, old);
         });
 }
 
@@ -185,12 +197,8 @@ dstd::Result<void> CatalogFold::merge(trace::views::detail::Fold& slice) {
         FileState& fs = files_[file];
         if (fs.index_path.empty()) fs.index_path = ofs.index_path;
         fs.members.merge(ofs.members);
-        for (const auto& [path, o] : ofs.paths) {
-            auto& st = fs.paths[path];
-            st.type = trace::index::store::join(st.type, o.type);
-            st.seen |= o.seen;
-            st.count += o.count;
-        }
+        for (const auto& [path, o] : ofs.paths)
+            trace::index::store::merge(fs.paths[path], o);
     }
     return {};
 }
@@ -292,19 +300,22 @@ coro::CoroTask<dstd::Result<bool>> CatalogFold::finalize(
         if (!pending) continue;
         const dstd::String& logical = *pending;
 
-        auto build = rebuild_from(fs.index_path, logical, *members);
-        if (build && !*build) {
-            // The index holds other members than the scan read.
-            fs.whole = false;
+        auto rebuild =
+            rebuild_from(fs.index_path, logical, *members,
+                         IndexExtension::Catalog, schema_, is_own_schema_);
+        if (rebuild && !rebuild->build) {
+            fs.whole = rebuild->holds_members;
             continue;
         }
         dstd::String failure;
-        if (build) {
-            put_file(**build, fs);
-            auto committed = co_await (*build)->commit();
+        if (rebuild) {
+            put_file(*rebuild->build, fs);
+            auto committed = co_await rebuild->build->commit();
+            if (!committed && trace::index::is_conflict(committed.error()))
+                continue;
             if (!committed) failure = dstd::String(committed.error().message());
         } else {
-            failure = dstd::String(build.error().message());
+            failure = dstd::String(rebuild.error().message());
         }
         if (!failure.empty()) {
             DFTRACER_UTILS_LOG_WARN("catalog write skipped for {}: {}",

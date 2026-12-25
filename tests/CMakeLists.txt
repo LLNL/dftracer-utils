@@ -735,6 +735,7 @@ set(TEST_CPP_SOURCES
     trace/index/test_counters_columns.cpp
     trace/index/test_chunk_columns.cpp
     trace/index/test_prune_oracle.cpp
+    trace/index/test_prune_proof.cpp
     trace/index/test_layout.cpp
     trace/index/test_kinds.cpp
     trace/index/test_value_hash.cpp

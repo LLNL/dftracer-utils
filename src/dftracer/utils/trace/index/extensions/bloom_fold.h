@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -81,11 +82,14 @@ class BloomFold : public trace::views::detail::Fold {
     BloomFold(const BloomFold&) = delete;
     BloomFold& operator=(const BloomFold&) = delete;
 
-    /// A filtered read would build a pruner index that later reads cannot tell
-    /// from a complete one.
+    /// A filtered or windowed read would build a pruner index that later reads
+    /// cannot tell from a complete one.
     /// Every record, metadata included, so the chunk metadata is whole.
+    static bool fits(const trace::views::detail::ScanShape& shape) {
+        return !shape.filtered && !shape.windowed && shape.include_metadata;
+    }
     bool accepts(const trace::views::detail::ScanShape& shape) const override {
-        return !shape.filtered && shape.include_metadata;
+        return fits(shape);
     }
     bool needs_args() const override { return true; }
     /// The nested extra dimensions, under their args.-prefixed path.
@@ -94,6 +98,14 @@ class BloomFold : public trace::views::detail::Fold {
     /// set is schemaless: a nested-object arg surfaces as dotted leaf columns.
     bool wants_schema() const override { return true; }
     bool reads_never_indexed() const override { return false; }
+    /// The schema the scan reads the records with, which @ref finalize checks
+    /// against the index. @p is_own says whether it is the schema of the
+    /// files themselves, so an index with no evidence yet may take it; asked by
+    /// @ref finalize, only for such an index. Borrows @p schema.
+    void read_with(const RecordSchema& schema, dstd::Function<bool()> is_own) {
+        schema_ = &schema;
+        is_own_schema_ = std::move(is_own);
+    }
 
     dstd::UniquePtr<trace::views::detail::Fold> slice() const override {
         return dstd::make_unique<BloomFold>(*intern_, config_);
@@ -340,6 +352,8 @@ class BloomFold : public trace::views::detail::Fold {
     trace::index::schemas::dft::BloomCore::ChunkIndexerConfig config_;
     JsonFeeder feeder_;
     dstd::Optional<std::uint64_t> file_bytes_;
+    const RecordSchema* schema_ = nullptr;
+    dstd::Function<bool()> is_own_schema_;
 
     // One chunk on its way into the build: taken from the file, encoded into
     // `records` on any thread, then put and folded in checkpoint order.

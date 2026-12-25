@@ -16,7 +16,8 @@
 
 namespace dftracer::utils::trace::index {
 class Snapshot;
-}
+struct RecordSchema;
+}  // namespace dftracer::utils::trace::index
 
 namespace dftracer::utils::trace::index::plan {
 
@@ -52,6 +53,16 @@ struct PruneRequest {
     /// against [begin, end], for events that overlap the window.
     bool by_start = false;
     MetadataUse metadata = MetadataUse::None;
+    /// Borrowed; the schema the records are read with. An index made with
+    /// another one prunes nothing. Null trusts the index.
+    const trace::index::RecordSchema* read_as = nullptr;
+    /// As @ref ChunkPrunerInput::reads_raw.
+    bool reads_raw = false;
+    /// As @ref ChunkPrunerInput::reads_args.
+    bool reads_args = false;
+    /// Borrowed; the conditions of `query` on the time field alone, which hold
+    /// for an index of another schema that reads the same times.
+    const duql::Query* time_query = nullptr;
 };
 
 struct PruneResult {

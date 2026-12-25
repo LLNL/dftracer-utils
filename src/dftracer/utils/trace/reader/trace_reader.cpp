@@ -163,7 +163,9 @@ coro::CoroTask<dstd::Result<PrunedFile>> prune_with_index(dstd::Path index_path,
         .file_path = std::move(file_path),
         .query = &query,
         .snapshot = &snapshot,
-        .metadata = trace::index::plan::MetadataUse::All};
+        .metadata = trace::index::plan::MetadataUse::All,
+        .reads_raw = true,
+        .reads_args = true};
     auto pruning = trace::index::plan::prune_file(std::move(prune_req));
     auto pruned = co_await pruning;
     if (!pruned.has_value()) co_return pruned.error();

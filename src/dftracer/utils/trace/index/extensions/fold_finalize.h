@@ -43,9 +43,9 @@ inline const trace::index::Snapshot* held_snapshot(
                 .first->second;
 }
 
-/// Whether the index at @p index_path holds @p logical without a current
-/// @p extension. False too when the index cannot be read, with a warning that
-/// names @p what.
+/// Whether the index at @p index_path holds @p logical and a scan is to write
+/// its @p extension, as @ref lacks_scan_copy. False too when the index cannot
+/// be read, with a warning that names @p what.
 inline bool lacks_extension(
     dstd::HashMap<dstd::String, trace::index::Snapshot>& snapshots,
     dstd::PathView index_path, dstd::StringView what, dstd::StringView logical,
@@ -54,7 +54,7 @@ inline bool lacks_extension(
         held_snapshot(snapshots, index_path, what);
     if (!held) return false;
     const auto ref = held->file(logical);
-    return ref && !trace::index::extension_current(*held, *ref, extension);
+    return ref && trace::index::lacks_scan_copy(*held, *ref, extension);
 }
 
 /// The logical path of @p file when its @p extension is to be written: the

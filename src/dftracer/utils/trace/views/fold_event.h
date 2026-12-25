@@ -304,7 +304,8 @@ struct FoldEvent {
     ArenaVec<SpecialValue> specials;
 
     /// Every scalar or null leaf of the record, arbitrarily nested, as
-    /// (interned exact path id -> trace::index::store::PathType):
+    /// (interned exact path id -> trace::index::store::PathType, with
+    /// trace::index::store::LISTED_WHOLE for an empty object or array):
     /// "args.io.off", "args.hosts.1", a top-level "type". Filled only when the
     /// scan captures schema (the index build); empty otherwise.
     using SchemaLeaf = dstd::Pair<std::uint32_t, std::uint8_t>;

@@ -53,10 +53,15 @@ enum {
 
 /** One filter leaf: `path op value`. Borrowed for the compile call only. */
 typedef struct dftu_index_leaf {
-    const char* path; /**< the dotted JSON path, `path_len` bytes, NUL-ended */
+    /** The dotted JSON path, `path_len` bytes, NUL-ended. For an extension with
+       `columns`, a bare name whose values this file holds only under args,
+       where the record schema looks too, is given as the column's
+       `args.<name>`. When an extension that names that column compiles nothing
+       for it, it gets the bare name next. */
+    const char* path;
     uint32_t path_len;
-    int32_t any;      /**< nonzero for `any(path)`: any element of the array */
-    int32_t op;       /**< a dftu_index_op */
+    int32_t any; /**< nonzero for `any(path)`: any element of the array */
+    int32_t op;  /**< a dftu_index_op */
     /** A scalar (BOOL, I64, F64 or STR); an ARRAY of scalars for IN and
        NOT_IN; the pattern as STR for LIKE through ICONTAINS. */
     const dftu_value* value;

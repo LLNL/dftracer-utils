@@ -346,6 +346,7 @@ const FieldSpec* RecordSchema::field_at(dstd::StringView path) const {
 }
 
 std::uint64_t RecordSchema::params_hash() const {
+    if (registered_hash.value) return *registered_hash.value;
     fileio::hash::HasherUtility hasher;
     auto text = [&](dstd::StringView s) {
         hasher.update(s);
@@ -567,6 +568,12 @@ dstd::Vector<RecordSchema> builtins() {
 }
 
 struct Entry {
+    Entry(RecordSchema s, dstd::String from)
+        : schema(dstd::make_unique<RecordSchema>(std::move(s))),
+          source(std::move(from)) {
+        schema->registered_hash.value = schema->params_hash();
+    }
+
     dstd::UniquePtr<RecordSchema> schema;
     dstd::String source;
 };
@@ -581,8 +588,7 @@ class Registry {
    public:
     Registry() {
         for (auto& s : builtins())
-            entries_.push_back(
-                {dstd::make_unique<RecordSchema>(std::move(s)), "built-in"});
+            entries_.emplace_back(std::move(s), "built-in");
     }
 
     const RecordSchema* find(dstd::StringView id) const {
@@ -813,8 +819,7 @@ dstd::Result<const RecordSchema*> Registry::add(const SchemaSpec& spec,
             source, dstd::fmt<"schema {} is already registered from {} with "
                               "another definition">(s.id, e->source));
     }
-    entries_.push_back(
-        {dstd::make_unique<RecordSchema>(std::move(s)), std::move(source)});
+    entries_.emplace_back(std::move(s), std::move(source));
     ++gen_;
     return entries_.back().schema.get();
 }

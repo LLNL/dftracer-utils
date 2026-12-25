@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/extensions/bloom_fold.h>
+#include <dftracer/utils/trace/index/extensions/catalog_fold.h>
 #include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/extensions/scalable_bloom_filter.h>
 #include <dftracer/utils/trace/index/indexer.h>
@@ -238,6 +239,53 @@ TEST_SUITE("PathCatalog") {
                               trace::index::store::join(a, b), c) ==
                           trace::index::store::join(
                               a, trace::index::store::join(b, c)));
+            }
+    }
+
+    TEST_CASE("a merged entry says whether it hides paths") {
+        using P = trace::index::store::PathType;
+        using trace::index::store::LISTED_WHOLE;
+        using trace::index::store::PathStat;
+        auto of = [](std::initializer_list<int> tags) {
+            PathStat stat;
+            for (int tag : tags)
+                trace::index::extensions::observe_catalog_path(
+                    stat, static_cast<std::uint8_t>(tag));
+            return stat;
+        };
+        const int text = static_cast<int>(P::String);
+        const int number = static_cast<int>(P::Int);
+        const int whole = static_cast<int>(P::Object);
+        const int empty = whole | LISTED_WHOLE;
+        CHECK_FALSE(PathStat{}.may_hide_paths());
+        CHECK_FALSE(of({empty}).may_hide_paths());
+        CHECK_FALSE(of({text, number, empty}).may_hide_paths());
+        CHECK(of({whole}).may_hide_paths());
+        CHECK(of({text, whole, empty}).may_hide_paths());
+        // An older build marks no empty object.
+        CHECK(PathStat{P::Object, 0, 1}.may_hide_paths());
+        const PathStat all[] = {PathStat{},
+                                of({static_cast<int>(P::NullValue)}),
+                                of({text}),
+                                of({number}),
+                                of({empty}),
+                                of({whole}),
+                                of({static_cast<int>(P::Array) | LISTED_WHOLE}),
+                                of({text, number})};
+        auto sum = [](PathStat a, const PathStat& b) {
+            trace::index::store::merge(a, b);
+            return a;
+        };
+        auto same = [](const PathStat& a, const PathStat& b) {
+            return a.type == b.type && a.seen == b.seen && a.count == b.count;
+        };
+        for (const PathStat& a : all)
+            for (const PathStat& b : all) {
+                CHECK(same(sum(a, b), sum(b, a)));
+                CHECK(sum(a, b).may_hide_paths() ==
+                      (a.may_hide_paths() || b.may_hide_paths()));
+                for (const PathStat& c : all)
+                    CHECK(same(sum(sum(a, b), c), sum(a, sum(b, c))));
             }
     }
 

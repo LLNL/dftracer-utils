@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/ascii.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -23,16 +24,6 @@ namespace dftracer::utils::trace::index::plan {
 using fileio::get_logical_path;
 
 namespace {
-
-dstd::Result<bool> indexed_by_path(const Snapshot& snapshot,
-                                   const FileRef& file) {
-    const auto id = trace::index::schema(snapshot, file);
-    if (!id) return id.error();
-    if (!*id) return false;
-    const auto schema = find_schema(**id);
-    if (!schema) return schema.error();
-    return *schema && (*schema)->decoder == Decoder::Path;
-}
 
 // Chunk i is gzip member i; every member is a candidate until a Condition
 // rules it out, whether or not the index holds data for it.
@@ -63,32 +54,36 @@ bool is_position(dstd::StringView digits) {
 using Positions = dstd::HashMap<dstd::String, dstd::Vector<dstd::String>>;
 
 // For each any() path, the catalog paths `<path>.<k>` in position order
-// (`args.<path>.<k>` for a dftracer arg written without the prefix).
-dstd::Result<Positions> any_positions(const Snapshot& snapshot,
-                                      const FileRef& file, const Query& query) {
+// (`args.<path>.<k>` for a dftracer arg written without the prefix). A path
+// that a record may hold elsewhere or as one text has no entry.
+Positions any_positions(FileIndexData& ctx, const Query& query) {
     Positions out;
     dstd::Vector<dstd::Pair<std::uint64_t, dstd::String>> found;
-    const auto listed = trace::index::catalog(snapshot, file);
-    if (!listed) return listed.error();
+    using trace::index::store::PathType;
     for (const dstd::String& path : query.any_paths()) {
+        const bool bare = !path.starts_with("args.");
+        // A type declared for the list is not that of its positions.
+        const auto name =
+            ctx.by_path ? ctx.written_name(path) : ctx.evidence_name(path);
+        if (bare && (ctx.fixed_field(path) || !name)) continue;
         found.clear();
-        const dstd::String key = common::decode_column_key(path, true);
-        for (const dstd::String& base : {key, "args." + key}) {
-            for (const auto& [p, stat] : *listed) {
-                if (p.size() <= base.size() + 1 || !p.starts_with(base) ||
-                    p[base.size()] != '.')
-                    continue;
-                const dstd::StringView k =
-                    dstd::StringView(p).substr(base.size() + 1);
-                if (!is_position(k)) continue;
-                if (const auto position = dstd::from_chars<std::uint64_t>(k)) {
-                    dstd::String name;
-                    common::append_column_key(name, p);
-                    found.emplace_back(*position, std::move(name));
-                }
+        const dstd::String base = !bare ? common::decode_column_key(path, true)
+                                  : ctx.by_path ? *name
+                                                : dstd::fmt<"args.{}">(*name);
+        // A long list can be stored as one value, with no path per position.
+        const auto& stat = ctx.path_stat(base);
+        if (stat && stat->type != PathType::Object && stat->may_hide_paths())
+            continue;
+        ctx.for_each_below(base, [&](dstd::StringView p, const auto&) {
+            const dstd::StringView k = p.substr(base.size() + 1);
+            if (!is_position(k)) return true;
+            if (const auto position = dstd::from_chars<std::uint64_t>(k)) {
+                dstd::String key;
+                common::append_column_key(key, p);
+                found.emplace_back(*position, std::move(key));
             }
-            if (!found.empty() || path.starts_with("args.")) break;
-        }
+            return true;
+        });
         std::sort(found.begin(), found.end());
         auto& paths = out[path];
         for (auto& [k, p] : found) paths.push_back(std::move(p));
@@ -100,9 +95,10 @@ template <class Leaf>
 duql::detail::QueryNodePtr expand_field_leaf(const Leaf& leaf,
                                              const Positions& positions) {
     if (!leaf.field.any) return duql::detail::make_node(Leaf(leaf));
-    const auto& paths = positions.at(leaf.field.path);
-    if (paths.size() > MAX_ANY_POSITIONS)
+    const auto known = positions.find(leaf.field.path);
+    if (known == positions.end() || known->second.size() > MAX_ANY_POSITIONS)
         return duql::detail::make_node(Leaf(leaf));
+    const auto& paths = known->second;
     auto at = [&](dstd::StringView path) {
         Leaf copy(leaf);
         copy.field = duql::detail::FieldNode{dstd::String(path)};
@@ -150,48 +146,60 @@ duql::detail::QueryNodePtr expand(const duql::detail::QueryNode& node,
 // array position the file's catalog holds, which matches exactly the same
 // records; nullopt when the query has no any() leaf or the file has no
 // current catalog, whose positions may miss some the members hold.
-dstd::Result<dstd::Optional<Query>> expand_any(const Snapshot& snapshot,
-                                               const FileRef& file,
-                                               const Query& query) {
-    if (query.any_paths().empty() ||
-        !trace::index::extension_current(
-            snapshot, file, trace::index::store::IndexExtension::Catalog))
-        return dstd::Optional<Query>();
-    const auto positions = any_positions(snapshot, file, query);
-    if (!positions) return positions.error();
-    duql::detail::QueryNodePtr root =
-        expand(duql::detail::QueryAccess::root(query), *positions);
-    return dstd::Optional<Query>(
-        duql::detail::QueryAccess::from_node(std::move(root)));
+dstd::Optional<Query> expand_any(FileIndexData& ctx, const Query& query) {
+    if (query.any_paths().empty() || !ctx.has_catalog()) return dstd::nullopt;
+    duql::detail::QueryNodePtr root = expand(
+        duql::detail::QueryAccess::root(query), any_positions(ctx, query));
+    return duql::detail::QueryAccess::from_node(std::move(root));
 }
 
-// Points `ctx` at `file` and reads whether its fields are indexed by path.
-dstd::Result<void> bind_file(FileIndexData& ctx, const Snapshot& snapshot,
+// Points `ctx` at `file` and at how its fields are indexed and named.
+void bind_file(FileIndexData& ctx, const Snapshot& snapshot,
+               const FileRef& file, const RecordSchema& schema) {
+    ctx.snapshot = &snapshot;
+    ctx.file = &file;
+    ctx.by_path = schema.decoder == Decoder::Path;
+    ctx.args_fallback = schema.args_fallback;
+    ctx.converted_by = ctx.by_path ? &schema : nullptr;
+}
+
+// As above, with the schema that the evidence of the file is made with. False
+// when this process does not know it, so the evidence answers nothing.
+dstd::Result<bool> bind_file(FileIndexData& ctx, const Snapshot& snapshot,
                              const FileRef& file) {
     ctx.snapshot = &snapshot;
     ctx.file = &file;
-    const auto by_path = indexed_by_path(snapshot, file);
-    if (!by_path.has_value()) return by_path.error();
-    ctx.by_path = *by_path;
-    return {};
+    if (!trace::index::extension_state(snapshot, file, IndexExtension::Profile))
+        return true;
+    const auto made = trace::index::made_schema(snapshot, file);
+    if (!made.has_value()) return made.error();
+    if (!*made) return false;
+    bind_file(ctx, snapshot, file, **made);
+    return true;
 }
 
-dstd::Result<ChunkPrunerOutput> prune_file_chunks(const Snapshot& snapshot,
-                                                  dstd::PathView file_path,
-                                                  const Query& query_in) {
+dstd::Result<ChunkPrunerOutput> prune_file_chunks(
+    const Snapshot& snapshot, dstd::PathView file_path, const Query& query_in,
+    const RecordSchema* schema = nullptr, bool reads_raw = false,
+    bool reads_args = false) {
     ChunkPrunerOutput out;
     const auto file = snapshot.file(get_logical_path(file_path));
     out.success = true;
     out.file_may_match = true;
     if (!file) return out;
 
-    const auto expanded = expand_any(snapshot, *file, query_in);
-    if (!expanded) return expanded.error();
-    const Query& query = *expanded ? **expanded : query_in;
-
     FileIndexData ctx;
-    if (auto bound = bind_file(ctx, snapshot, *file); !bound)
-        return bound.error();
+    if (schema) {
+        bind_file(ctx, snapshot, *file, *schema);
+    } else {
+        const auto bound = bind_file(ctx, snapshot, *file);
+        if (!bound.has_value()) return bound.error();
+        if (!*bound) return out;
+    }
+    if (reads_args) ctx.args_fallback = true;
+    if (!reads_raw) ctx.converted_by = nullptr;
+    const auto expanded = expand_any(ctx, query_in);
+    const Query& query = expanded ? *expanded : query_in;
     auto conds = make_query_conditions(ctx);
     if (!file_may_match(duql::detail::QueryAccess::root(query), conds)) {
         if (ctx.error) return std::move(*ctx.error);
@@ -243,16 +251,18 @@ dstd::Result<ChunkExplanation> explain_file_chunks(const Snapshot& snapshot,
     const auto file = snapshot.file(get_logical_path(file_path));
     if (!file) return out;
     out.indexed = true;
-    const auto expanded = expand_any(snapshot, *file, query_in);
-    if (!expanded) return expanded.error();
-    const Query& query = *expanded ? **expanded : query_in;
-
     FileIndexData ctx;
-    if (auto bound = bind_file(ctx, snapshot, *file); !bound)
-        return bound.error();
+    const auto bound = bind_file(ctx, snapshot, *file);
+    if (!bound.has_value()) return bound.error();
+    const auto expanded = expand_any(ctx, query_in);
+    const Query& query = expanded ? *expanded : query_in;
     auto conds = make_query_conditions(ctx);
     if (auto loaded = load_chunks(ctx); !loaded) return loaded.error();
     out.total_chunks = ctx.total_chunks;
+    if (!*bound) {
+        out.read.assign(ctx.all_chunks.begin(), ctx.all_chunks.end());
+        return out;
+    }
 
     out.file_may_match =
         file_may_match(duql::detail::QueryAccess::root(query), conds);
@@ -301,7 +311,9 @@ coro::CoroTask<dstd::Result<ChunkPrunerOutput>> ChunkPruner::operator()(
         owned.emplace(std::move(*opened));
         snapshot = &*owned;
     }
-    co_return prune_file_chunks(*snapshot, input.file_path, input.query);
+    co_return prune_file_chunks(*snapshot, input.file_path, input.query,
+                                input.schema, input.reads_raw,
+                                input.reads_args);
 }
 
 dstd::Result<ChunkPrunerBatchOutput> ChunkPruner::process_batch(

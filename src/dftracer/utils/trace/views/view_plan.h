@@ -283,6 +283,9 @@ struct ViewPlan {
     /// The files' record_schema, memoized by plan_record_schema.
     mutable LockedSharedPtr<const dftracer::utils::trace::index::RecordSchema>
         record_schema;
+    /// Whether the caller named record_schema, which can differ from the one of
+    /// the files.
+    bool names_schema = false;
     /// Why the files have no one record_schema, when plan_record_schema fell
     /// back to dftracer's.
     mutable LockedSharedPtr<const dstd::Error> record_schema_error;

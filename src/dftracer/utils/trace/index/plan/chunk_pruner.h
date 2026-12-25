@@ -15,7 +15,8 @@
 
 namespace dftracer::utils::trace::index {
 class Snapshot;
-}
+struct RecordSchema;
+}  // namespace dftracer::utils::trace::index
 
 namespace dftracer::utils::trace::index::plan {
 
@@ -31,6 +32,14 @@ struct ChunkPrunerInput {
     dstd::Path file_path;   ///< Path to trace file.
     Query query;            ///< Query to evaluate for pruning.
     const trace::index::Snapshot* snapshot = nullptr;  ///< Borrowed.
+    /// Borrowed; the schema the index of the file is made with. Null reads it
+    /// from the index.
+    const trace::index::RecordSchema* schema = nullptr;
+    /// The query compares the values as the records write them, not as the
+    /// types that the schema declares.
+    bool reads_raw = false;
+    /// The query looks a bare name up under args too, whatever the schema says.
+    bool reads_args = false;
 };
 
 /// Result of chunk pruning.

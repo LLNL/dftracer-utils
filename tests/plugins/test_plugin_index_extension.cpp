@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
@@ -473,4 +474,130 @@ TEST_CASE("untidy args.v is never pruned wrongly") {
         }
         CHECK(with[0] == 9);
     }
+}
+
+// A column holds the record's own text name only, and leaves out an empty one.
+TEST_CASE("a column of a fixed field keeps a value it was not passed") {
+    dftu_utils_test::TestEnvironment env(10);
+    const auto check = [&](dstd::CStringView file, dstd::StringView special,
+                           dstd::StringView query, dstd::Optional<bool> prunes,
+                           dstd::StringView by = "index_columns.name") {
+        CAPTURE(query);
+        dstd::String out;
+        for (int i = 0; i < RECORDS; ++i)
+            dstd::fmt_append<
+                "{\"pid\":1,\"tid\":1,\"ts\":{},\"dur\":1,\"ph\":1,{}}\n">(
+                out, i,
+                i == RECORDS / 2 ? special
+                                 : dstd::StringView("\"name\":\"read\""));
+        const dstd::Path plain =
+            env.dir() / (dstd::String(file.c_str()) + ".ndjson");
+        dstd::fs::write_file(plain, out).discard();
+        const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
+        REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, gz,
+                                                                   8 * 1024));
+        dstd::fs::remove(plain).discard();
+        auto ix = open(gz);
+        dftu_utils_test::ok(ix.build());
+        const auto ex =
+            dftu_utils_test::ok(ix.explain(dstd::String(query))).at(0);
+        CHECK(ex.may_match);
+        const auto* p = prune_of(ex, by);
+        if (prunes && *prunes) {
+            REQUIRE(p);
+            CHECK(p->removed.size() + 1 == ex.chunks);
+        } else if (prunes) {
+            CHECK((p == nullptr || p->removed.empty()));
+        }
+        CHECK(dftu_utils_test::ok(
+                  view_of(gz).duql(dstd::String(query)).collect().get())
+                  .num_rows() == 1);
+    };
+    plugins::host::Plugins set = load_columns();
+    check("write", "\"name\":\"write\"", "name == \"write\"", true);
+    check("empty", "\"name\":\"\"", "name == \"\"", dstd::nullopt);
+    check("arg", "\"args\":{\"name\":\"AN\"}", "name == \"AN\"", false);
+    check("own arg", "\"name\":\"read\",\"args\":{\"name\":\"AN\"}",
+          "args.name == \"AN\"", true, "index_columns.arg_name");
+    check("arg hash", "\"name\":\"read\",\"args\":{\"fhash\":\"F\"}",
+          "args.fhash == \"F\"", true, STAR);
+    check("two hashes",
+          "\"name\":\"read\",\"fhash\":\"R\",\"args\":{\"fhash\":\"F\"}",
+          "args.fhash == \"F\"", true, STAR);
+    check("empty hash", "\"name\":\"read\",\"args\":{\"fhash\":\"\"}",
+          "args.fhash == \"\"", dstd::nullopt, STAR);
+    // An extension that also reads the lines knows more than its column.
+    constexpr dstd::StringView LINES = "index_columns.lines";
+    check("end", "\"name\":\"mark\",\"te\":7", "te == 7", true, LINES);
+    check("root", "\"name\":\"mark\",\"x\":7", "ph == 1 and x == 7", true,
+          "index_columns.star_lines");
+    check("two names", "\"name\":\"mark\",\"args\":{\"name\":\"AN\"}",
+          "name == \"mark\"", true, LINES);
+    check("a number", "\"name\":\"mark\",\"args\":{\"name\":7}",
+          "name == \"mark\"", false, LINES);
+}
+
+// "index_columns.star" flags a chunk that was passed the column "ts" or
+// "args.tag". This schema reads a bare name under args too.
+TEST_CASE("a column of a bare name does not judge a value under args") {
+    dftu_utils_test::ok(trace::index::register_schema(R"(id: plugin_fallback
+fields:
+  plugin_job: {type: string}
+  begin: {type: int, role: time, unit: us}
+  code: {type: string, optional: true}
+source: |
+  def args_fallback = true
+)",
+                                                      "test"));
+    dftu_utils_test::ok(trace::index::register_schema(R"(id: plugin_no_fallback
+fields:
+  plugin_run: {type: string}
+  begin: {type: int, role: time, unit: us}
+  rank: {type: string, optional: true}
+)",
+                                                      "test"));
+    dftu_utils_test::TestEnvironment env(10);
+    const auto write = [&](dstd::StringView id, dstd::StringView special) {
+        dstd::String out;
+        for (int i = 0; i < RECORDS; ++i)
+            dstd::fmt_append<"{\"{}\":\"j\",\"begin\":{}{}}\n">(
+                out, id, i, i == RECORDS / 2 ? special : dstd::StringView());
+        const dstd::Path plain = env.dir() / (dstd::String(id) + ".ndjson");
+        dstd::fs::write_file(plain, out).discard();
+        const dstd::Path file = dftu_utils_test::with_suffix(plain, ".gz");
+        REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(plain, file,
+                                                                   8 * 1024));
+        dstd::fs::remove(plain).discard();
+        return file;
+    };
+    plugins::host::Plugins set = load_columns();
+    const dstd::Path gz =
+        write("plugin_job",
+              ",\"code\":7,\"args\":{\"ts\":9,\"code\":7,\"tag\":\"mark\"}");
+    auto ix = open(gz);
+    dftu_utils_test::ok(ix.build());
+    CHECK(rows(gz, "ts == 9") == 1);
+    CHECK(rows(gz, "tag == \"mark\"") == 1);
+    const auto keeps_one = [](trace::index::Indexer& of, dstd::StringView query,
+                              dstd::StringView by) {
+        CAPTURE(query);
+        CAPTURE(by);
+        const auto ex =
+            dftu_utils_test::ok(of.explain(dstd::String(query))).at(0);
+        const auto* p = prune_of(ex, by);
+        REQUIRE(p);
+        CHECK(p->removed.size() + 1 == ex.chunks);
+    };
+    keeps_one(ix, "tag == \"mark\"", "index_columns.star");
+    // It knows the column "args.tag" by its bare name.
+    keeps_one(ix, "tag == \"mark\"", "index_columns.bare");
+    // The lines hold a number where the schema declares a text.
+    keeps_one(ix, "code > \"5\"", "index_columns.lines_only");
+
+    // Its column "args.rank" does not hold the root field of this schema.
+    const dstd::Path plain = write("plugin_run", ",\"rank\":5,\"n\":\"mark\"");
+    auto no_fallback = open(plain);
+    dftu_utils_test::ok(no_fallback.build());
+    CHECK(rows(plain, "rank == 5") == 1);
+    keeps_one(no_fallback, "rank == 5", "index_columns.lines");
 }

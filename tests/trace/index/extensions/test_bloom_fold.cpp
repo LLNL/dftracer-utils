@@ -369,6 +369,10 @@ TEST_SUITE("BloomFold") {
             dstd::StringIntern intern;
             auto events = events_of(lines, intern);
             BloomFold fold(intern);
+            fold.read_with(
+                *dftu_utils_test::ok(
+                    dftracer::utils::trace::index::get_schema("dftracer")),
+                [] { return true; });
             FoldBatch batch{dstd::Span<const FoldEvent>(events), unit};
             dftu_utils_test::ok(fold.step(batch));
             fold.seal_unit(unit);

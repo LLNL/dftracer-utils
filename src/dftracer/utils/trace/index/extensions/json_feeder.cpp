@@ -109,6 +109,31 @@ void JsonFeeder::feed_auto(AutoChunk& chunk,
     }
 }
 
+void JsonFeeder::observe_arg_dur(
+    ChunkState& chunk, const trace::views::detail::FoldEvent& e) const {
+    auto& ds = chunk.fixed_dim_stats[BV::FdDur];
+    for (const auto& [k, v] : e.args) {
+        if (k != dur_key_) continue;
+        // The zone holds unsigned integers.
+        constexpr double TOP = 18446744073709551616.0;  // 2^64
+        if (const auto* i = std::get_if<std::int64_t>(&v); i && *i >= 0) {
+            ds.observe_range_only(static_cast<std::uint64_t>(*i));
+        } else if (const auto* u = std::get_if<std::uint64_t>(&v)) {
+            ds.observe_range_only(*u);
+        } else if (const auto* d = std::get_if<double>(&v);
+                   d && *d >= 0 && std::ceil(*d) < TOP) {
+            ds.observe_range_only(static_cast<std::uint64_t>(std::floor(*d)));
+            ds.observe_range_only(static_cast<std::uint64_t>(std::ceil(*d)));
+        } else if (std::holds_alternative<std::uint32_t>(v)) {
+            // A text is in no range, and not every value is in one.
+            if (ds.zoned) ds.zone.bounds().add_nulls(1);
+        } else {
+            ds.opaque = true;
+        }
+        return;
+    }
+}
+
 void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
                       const trace::views::detail::FoldBatch& batch) const {
     // A parse never suspends, so no two feeds share a thread's cache.
@@ -156,22 +181,7 @@ void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
             if (e.loose != 0) BV::observe_loose(chunk, e.loose);
             // A record without a top-level dur (an aggregated one) matches
             // `dur` on args.dur, so the dur zone covers it too.
-            if (!e.has_dur)
-                for (const auto& [k, v] : e.args) {
-                    if (k != dur_key_) continue;
-                    auto& ds = chunk.fixed_dim_stats[BV::FdDur];
-                    // Durations are not negative, so the uint range holds.
-                    if (const auto* i = std::get_if<std::int64_t>(&v);
-                        i && *i >= 0)
-                        ds.observe_range_only(static_cast<std::uint64_t>(*i));
-                    if (const auto* d = std::get_if<double>(&v); d && *d >= 0) {
-                        ds.observe_range_only(
-                            static_cast<std::uint64_t>(std::floor(*d)));
-                        ds.observe_range_only(
-                            static_cast<std::uint64_t>(std::ceil(*d)));
-                    }
-                    break;
-                }
+            if (!e.has_dur) observe_arg_dur(chunk, e);
         } else
             ++chunk.statistics.total_events;
 

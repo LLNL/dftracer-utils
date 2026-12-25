@@ -140,9 +140,11 @@ struct FileBuild::Impl {
     /// A written copy stands for the whole file and hides older ones. False
     /// for new members of a grown file.
     bool replaces_older = true;
-    /// What the written keys add to. Its copies must still be the current ones
-    /// when the build publishes.
+    /// What the written keys add to, or what allowed the build. Its copies must
+    /// still be the current ones when the build publishes.
     dstd::Optional<dftracer::utils::store::Snapshot> base;
+    /// A copy that must not change either, written or not.
+    dstd::Optional<dftracer::utils::store::Namespace> watched;
     /// Set by refuse_shorter().
     dstd::Optional<SourceStat> seen_stat;
     /// The first error of a put or a finish, reported by commit.
@@ -195,7 +197,8 @@ struct FileBuild::Impl {
     /// Whether `fenced` shows a copy that refuse_shorter() keeps.
     bool is_shorter_than_live(
         const dftracer::utils::store::Snapshot& fenced) const;
-    /// The written copies as `base` shows them. Empty with no base.
+    /// The written copies and `watched` as `base` shows them. Empty with no
+    /// base.
     dstd::Expected<dstd::Vector<dftracer::utils::store::internal::ScopeExpect>,
                    dstd::Error>
     expected_copies() const;

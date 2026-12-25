@@ -172,7 +172,8 @@ inline dftracer::utils::trace::index::FileBuild rebuild_test_file(
 }
 
 /// Finishes the pruning extensions the build did not finish, so readers use
-/// the data a test wrote. Members is finished too unless the build did.
+/// the data a test wrote. Members is finished too unless the build did. The
+/// catalog lists the record name, as every build's does.
 inline void mark_built(dftracer::utils::trace::index::FileBuild& build) {
     for (auto ext :
          {dftracer::utils::trace::index::store::IndexExtension::Members,
@@ -180,8 +181,15 @@ inline void mark_built(dftracer::utils::trace::index::FileBuild& build) {
           dftracer::utils::trace::index::store::IndexExtension::Bloom,
           dftracer::utils::trace::index::store::IndexExtension::Counts,
           dftracer::utils::trace::index::store::IndexExtension::Postings,
-          dftracer::utils::trace::index::store::IndexExtension::Stats})
+          dftracer::utils::trace::index::store::IndexExtension::Stats,
+          dftracer::utils::trace::index::store::IndexExtension::Catalog})
         build.finish(ext, 0);
+    dftracer::utils::trace::index::put_catalog_path(
+        build, "name",
+        {dftracer::utils::trace::index::store::PathType::String,
+         1U << static_cast<unsigned>(
+             dftracer::utils::trace::index::store::PathType::String),
+         1});
 }
 
 /// One dimension's statistics as the dftracer schema writes them: a zonemap

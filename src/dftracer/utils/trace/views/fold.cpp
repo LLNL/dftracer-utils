@@ -108,6 +108,13 @@ std::uint32_t intern_leaf_path(dftracer::utils::dstd::StringIntern& intern,
     return intern.get_or_insert(path);
 }
 
+std::uint8_t empty_tag(bool is_array) {
+    using dftracer::utils::trace::index::store::PathType;
+    return static_cast<std::uint8_t>(is_array ? PathType::Array
+                                              : PathType::Object) |
+           dftracer::utils::trace::index::store::LISTED_WHOLE;
+}
+
 std::uint8_t leaf_type_tag(simdjson::dom::element v) {
     using dftracer::utils::trace::index::store::PathType;
     using T = simdjson::dom::element_type;
@@ -129,12 +136,18 @@ std::uint8_t leaf_type_tag(simdjson::dom::element v) {
         case T::BOOL:
             t = PathType::Bool;
             break;
-        case T::ARRAY:
+        case T::ARRAY: {
+            const auto array = v.get_array().value_unsafe();
+            if (array.begin() == array.end()) return empty_tag(true);
             t = PathType::Array;
             break;
-        case T::OBJECT:
+        }
+        case T::OBJECT: {
+            const auto object = v.get_object().value_unsafe();
+            if (object.begin() == object.end()) return empty_tag(false);
             t = PathType::Object;
             break;
+        }
         default:
             break;
     }
@@ -2528,7 +2541,7 @@ class OnDemandReader {
         }
         if (!schema_) return true;
         if (!any)
-            defer_path("args", container_tag(OnDemandType::object), true);
+            defer_path("args", empty_tag(false), true);
         else if (walk_)
             args_walked_ = true;
         return true;
@@ -2675,6 +2688,10 @@ class OnDemandReader {
                 }
             }
             if (any) return true;
+            if (!enum_path_.empty())
+                defer_path(enum_path_, empty_tag(type == OnDemandType::array),
+                           in_args);
+            return true;
         }
         std::uint8_t tag;
         if (!value_tag(v, type, tag)) return false;
@@ -2818,7 +2835,7 @@ class OnDemandReader {
                                           ? FoldEvent::Special::EmptyObject
                                           : FoldEvent::Special::EmptyArray,
                                       false});
-            note_leaf(id, path_, container_tag(type));
+            note_leaf(id, path_, empty_tag(type == OnDemandType::array));
         }
         return true;
     }
@@ -3567,26 +3584,33 @@ bool LeafDecode::below(dstd::StringView path) const {
     return wanted_below(*paths, path);
 }
 
+// What capture_json did: the path is no json field, a repeated key kept the
+// value out, or the text is in the record.
+enum class Captured : std::uint8_t { No, Refused, Held };
+
 // A declared json field at an object or array: its canonical text, keyed by
-// the field's path; the leaves below are decoded as well. True when the path
-// is such a field.
-bool capture_json(dstd::StringView path, simdjson::dom::element v,
-                  LeafDecode& d) {
-    if (!d.json_field(path)) return false;
+// the field's path; the leaves below are decoded as well.
+Captured capture_json(dstd::StringView path, simdjson::dom::element v,
+                      LeafDecode& d) {
+    if (!d.json_field(path)) return Captured::No;
     const std::uint32_t id = d.intern.get_or_insert(path);
-    if (!d.admit(id)) return true;
+    if (!d.admit(id)) return Captured::Refused;
     dstd::String text;
     dftracer::utils::json::append_canonical_json(text, v);
     d.ev.args.emplace_back(id, d.intern.get_or_insert(text));
     d.ev.specials.push_back({id, v.is_array()
                                      ? FoldEvent::Special::JsonArray
                                      : FoldEvent::Special::JsonObject});
-    return true;
+    return Captured::Held;
 }
 
-// An array or object past max_children: one leaf of its canonical text.
-void collapse(dstd::StringView path, simdjson::dom::element v, LeafDecode& d) {
+// An array or object past max_children: one leaf of its canonical text, which
+// a declared json field holds already.
+void collapse(dstd::StringView path, simdjson::dom::element v, LeafDecode& d,
+              Captured captured) {
+    if (captured == Captured::Refused) return;
     const std::uint32_t id = d.intern.get_or_insert(path);
+    if (captured == Captured::Held) return d.leaf(id, v);
     if (!d.admit(id)) return;
     d.leaf(id, v);
     dstd::String text;
@@ -3603,7 +3627,7 @@ void note_empty(dstd::StringView path, simdjson::dom::element v,
     if (path.empty() || (d.paths && !d.listed(path))) return;
     const std::uint32_t id = d.intern.get_or_insert(path);
     if (!d.admit(id)) return;
-    d.leaf(id, v);
+    d.leaf(id, empty_tag(v.is_array()));
     d.ev.specials.push_back({id, v.is_array()
                                      ? FoldEvent::Special::EmptyArray
                                      : FoldEvent::Special::EmptyObject});
@@ -3621,9 +3645,9 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v, LeafDecode& d,
     // and the pass below captures its json text.
     const auto listed =
         d.paths && container ? d.listed(path) : dstd::Optional<std::size_t>{};
-    // A declared json field holds its text already, so a collapse adds none.
-    const bool captured =
-        d.json && container && !listed && capture_json(path, v, d);
+    const Captured captured = d.json && container && !listed
+                                  ? capture_json(path, v, d)
+                                  : Captured::No;
     if (listed) {
         const auto* paths = std::exchange(d.paths, nullptr);
         const auto* fields = std::exchange(d.path_fields, nullptr);
@@ -3638,7 +3662,7 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v, LeafDecode& d,
         if (obj.size() == 0) return root ? void() : note_empty(path, v, d);
         if (d.paths && !root && !d.below(path)) return;
         if (d.max_children && !path.empty() && obj.size() > d.max_children)
-            return captured ? void() : collapse(path, v, d);
+            return collapse(path, v, d, captured);
         NameBits bits;
         [[maybe_unused]] SiblingNames* const siblings =
             GUARDED ? &sibling_names() : nullptr;
@@ -3680,7 +3704,7 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v, LeafDecode& d,
         if (arr.size() == 0) return root ? void() : note_empty(path, v, d);
         if (d.paths && !root && !d.below(path)) return;
         if (d.max_children && !path.empty() && arr.size() > d.max_children)
-            return captured ? void() : collapse(path, v, d);
+            return collapse(path, v, d, captured);
         std::size_t i = 0;
         for (auto el : arr) {
             const std::size_t base = path.size();
@@ -4214,11 +4238,10 @@ class PathReader {
                   : dstd::StringView();
         const auto listed =
             d_.paths ? d_.listed(at_) : dstd::Optional<std::size_t>{};
-        // A declared json field holds its text already, so a collapse adds
-        // none.
-        const bool captured =
-            json_field && !listed && capture_json(start, is_array);
-        d_.reads += captured;
+        const Captured captured = json_field && !listed
+                                      ? capture_json(start, is_array)
+                                      : Captured::No;
+        d_.reads += captured != Captured::No;
         if (listed) {
             ++d_.reads;
             const auto* paths = std::exchange(d_.paths, nullptr);
@@ -4233,10 +4256,9 @@ class PathReader {
         ++d_.reads;
         if (depth_ >= MAX_READ_DEPTH) {
             const char* const at = v.raw_json_token().data();
-            return captured ||
-                   collapse(dstd::StringView(
-                                at, static_cast<std::size_t>(end_ - at)),
-                            is_array, true);
+            return collapse(
+                dstd::StringView(at, static_cast<std::size_t>(end_ - at)),
+                is_array, captured, true);
         }
         const bool counted = d_.max_children && !at_.empty();
         std::size_t count = 0;
@@ -4250,7 +4272,7 @@ class PathReader {
                     return true;
                 }
                 if (count > d_.max_children)
-                    return captured || collapse(start, true);
+                    return collapse(start, true, captured);
             }
             descend();
             const bool ok = elements(array);
@@ -4266,7 +4288,7 @@ class PathReader {
                 return true;
             }
             if (count > d_.max_children)
-                return captured || collapse(start, false);
+                return collapse(start, false, captured);
         }
         descend();
         const bool ok = members(object);
@@ -4279,29 +4301,31 @@ class PathReader {
             json::detail::value_extent(start));
     }
 
-    // A declared json field at an object or array: its canonical text, keyed
-    // by the field's path; the leaves below are decoded as well. True when the
-    // path is such a field.
-    bool capture_json(dstd::StringView start, bool is_array) {
-        if (!d_.json_field(at_)) return false;
+    // As the DOM form's capture_json.
+    Captured capture_json(dstd::StringView start, bool is_array) {
+        if (!d_.json_field(at_)) return Captured::No;
         const std::uint32_t id = ids_.get_or_insert(at_);
-        if (!d_.admit(id)) return true;
+        if (!d_.admit(id)) return Captured::Refused;
         const dstd::String text = canonical_text(start);
         d_.ev.args.emplace_back(id, ids_.get_or_insert(text));
         d_.ev.specials.push_back({id, is_array
                                           ? FoldEvent::Special::JsonArray
                                           : FoldEvent::Special::JsonObject});
-        return true;
+        return Captured::Held;
     }
 
     // An array or object past max_children, or below the depth limit: one
-    // leaf of its canonical text, or of its text as written when `raw`.
-    bool collapse(dstd::StringView start, bool is_array, bool raw = false) {
+    // leaf of its canonical text, or of its text as written when `raw`. A
+    // declared json field holds its text already.
+    bool collapse(dstd::StringView start, bool is_array, Captured captured,
+                  bool raw = false) {
         using dftracer::utils::trace::index::store::PathType;
+        if (captured == Captured::Refused) return true;
         const std::uint32_t id = ids_.get_or_insert(at_);
-        if (!d_.admit(id)) return true;
+        if (captured == Captured::No && !d_.admit(id)) return true;
         d_.leaf(id, static_cast<std::uint8_t>(is_array ? PathType::Array
                                                        : PathType::Object));
+        if (captured == Captured::Held) return true;
         const dstd::String text =
             raw ? dstd::String(json::detail::value_extent(start))
                 : canonical_text(start);
@@ -4314,12 +4338,10 @@ class PathReader {
 
     // An empty array or object at a decoded path, for filters.
     void note_empty(bool is_array) {
-        using dftracer::utils::trace::index::store::PathType;
         if (at_.empty() || (d_.paths && !d_.listed(at_))) return;
         const std::uint32_t id = ids_.get_or_insert(at_);
         if (!d_.admit(id)) return;
-        d_.leaf(id, static_cast<std::uint8_t>(is_array ? PathType::Array
-                                                       : PathType::Object));
+        d_.leaf(id, empty_tag(is_array));
         d_.ev.specials.push_back({id, is_array
                                           ? FoldEvent::Special::EmptyArray
                                           : FoldEvent::Special::EmptyObject});

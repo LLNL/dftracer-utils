@@ -54,7 +54,7 @@ TEST_SUITE("FoldShapes") {
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"o.a.b\"=i1 "
              "\"o.a.c.0\"=i1 \"o.a.c.1\"=i2 \"o.z\"=s\"q\"} top{} sp{\"e\":3 "
-             "\"n\":0} lv{o.a.b:2 o.a.c.0:2 o.a.c.1:2 o.z:5 e:8 n:0} unc=0 "
+             "\"n\":0} lv{o.a.b:2 o.a.c.0:2 o.a.c.1:2 o.z:5 e:136 n:0} unc=0 "
              "bp=1"},
             {R"j([{"k":1},[2],"s"])j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
