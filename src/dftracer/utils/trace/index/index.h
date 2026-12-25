@@ -103,6 +103,11 @@ class FileBuild {
     /// changed an extension that this one writes since `base` was taken.
     void keep_older_copies(const Snapshot& base);
 
+    /// For a build that `base` allowed. The commit fails with a conflict error,
+    /// and changes nothing, when another build changed an extension that this
+    /// one writes, or the schema of the evidence, since `base` was taken.
+    void refuse_changed(const Snapshot& base);
+
     /// For a build that writes the whole file. The commit fails with a
     /// conflict error, and changes nothing, when the file grew and the index
     /// holds a longer part of it than this build, unless the caller saw that

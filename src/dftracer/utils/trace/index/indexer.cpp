@@ -54,8 +54,12 @@ static build::ChunkIndexerConfig make_bloom_config(
     const IndexerOptions& options, const store::ExtensionMask& extensions) {
     const BloomOptions bloom = options.bloom.value_or(BloomOptions{});
     build::ChunkIndexerConfig c;
-    for (const auto& field : bloom.fields)
-        c.extra_dimensions.push_back(build::extra_dimension_name(field));
+    for (const auto& field : bloom.fields) {
+        auto dim = build::extra_dimension_name(field);
+        if (std::find(c.extra_dimensions.begin(), c.extra_dimensions.end(),
+                      dim) == c.extra_dimensions.end())
+            c.extra_dimensions.push_back(std::move(dim));
+    }
     c.false_positive_rate = bloom.false_positive_rate;
     c.path_budget = bloom.path_budget;
     c.stats_share = bloom.stats_share;
@@ -444,17 +448,6 @@ Indexer::Indexer(dstd::SharedPtr<Impl> impl) : impl_(std::move(impl)) {}
 
 namespace {
 
-// Whether index extension `ext` takes the column of `path`, the path as
-// filters name it with or without "args.".
-bool takes_path(const extensions::Extension& ext, dstd::StringView path) {
-    const auto bare = [](dstd::StringView p) {
-        return p.starts_with("args.") ? p.substr(5) : p;
-    };
-    for (const dstd::String& column : ext.columns())
-        if (column == "*" || bare(column) == bare(path)) return true;
-    return false;
-}
-
 // The summaries of a choice must name zonemap, bloom or counts, once each,
 // among the extensions the build makes; a path is listed once.
 dstd::Result<void> validate_summaries(const IndexerOptions& options,
@@ -485,7 +478,7 @@ dstd::Result<void> validate_summaries(const IndexerOptions& options,
                         "Indexer::open: summary {} listed twice for path {}">(
                         common::ErrorCode::InvalidArgument, name, choice.path);
                 plugins.push_back(name);
-                if (!takes_path(*registered, path))
+                if (!extensions::takes_path(*registered, path))
                     return common::make_error<
                         "Indexer::open: summary {} does not take path {}">(
                         common::ErrorCode::InvalidArgument, name, choice.path);
@@ -785,7 +778,9 @@ coro::CoroTask<dstd::Result<dstd::Vector<FileManifest>>> Indexer::manifest(
                                                        (*format)->feeder)
                                   : 0;
                 else if (ext == store::IndexExtension::Profile)
-                    want = rec_schema ? rec_schema->params_hash() : 0;
+                    // With no id it is the schema of what a scan wrote.
+                    want = rec_schema ? rec_schema->params_hash()
+                                      : state->params_hash;
                 else if (ext == store::IndexExtension::Agg)
                     want = agg_params;
                 m.extensions.push_back(

@@ -180,6 +180,10 @@ void unregister_extension(dstd::StringView name);
 dstd::Vector<ExtensionPtr> registered_extensions();
 ExtensionPtr find_extension(dstd::StringView name);
 
+/// Whether `extension` takes the column of `path`, the path as filters name it
+/// with or without `args.`.
+bool takes_path(const Extension& extension, dstd::StringView path);
+
 class PluginColumns;
 
 /// One file's builders, one per extension, fed chunk by chunk.

@@ -58,6 +58,11 @@ ViewPlannerInput& ViewPlannerInput::with_snapshot(
     snapshot = s;
     return *this;
 }
+ViewPlannerInput& ViewPlannerInput::with_read_as(
+    const trace::index::RecordSchema* s) {
+    read_as = s;
+    return *this;
+}
 
 coro::CoroTask<dstd::Result<ViewPlannerOutput>> ViewPlannerUtility::operator()(
     const ViewPlannerInput& input) {
@@ -109,7 +114,11 @@ coro::CoroTask<dstd::Result<ViewPlannerOutput>> ViewPlannerUtility::operator()(
                 input.time_range,
                 total_checkpoints,
                 !input.view.window_overlap,
-                metadata};
+                metadata,
+                input.read_as,
+                /*reads_raw=*/true};
+            if (input.view.time_query)
+                request.time_query = &*input.view.time_query;
             auto pruned =
                 co_await trace::index::plan::prune_file(std::move(request));
             if (!pruned) co_return dstd::Unexpected(std::move(pruned).error());

@@ -43,6 +43,8 @@
 // readers. Only index/ uses this header.
 namespace dftracer::utils::trace::index {
 
+struct RecordSchema;
+
 namespace store {
 
 /// The type a column reports in a schema, derived from the path catalog.
@@ -121,6 +123,15 @@ chunk_meta(const Snapshot& snapshot, const FileRef& file);
 /// @ref extension_current.
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::PathStat>>> catalog(
     const Snapshot& snapshot, const FileRef& file);
+/// The entry of @p path in the file's catalog.
+dstd::Result<dstd::Optional<store::PathStat>> catalog_path(
+    const Snapshot& snapshot, const FileRef& file, dstd::StringView path);
+/// Calls @p fn for each catalog path below @p base, or for each one when it is
+/// empty, in path order, until it returns false.
+dstd::Result<void> for_each_catalog_path_below(
+    const Snapshot& snapshot, const FileRef& file, dstd::StringView base,
+    dstd::FunctionRef<bool(dstd::StringView path, const store::PathStat& stat)>
+        fn);
 /// Calls @p fn for each path of the file's catalog, in path order, holding one
 /// at a time.
 dstd::Result<void> for_each_catalog_path(
@@ -130,6 +141,34 @@ dstd::Result<void> for_each_catalog_path(
 /// The id of the schema the file was indexed with.
 dstd::Result<dstd::Optional<dstd::String>> schema(const Snapshot& snapshot,
                                                   const FileRef& file);
+/// Records @p schema as the one the evidence in @p build is made with. The file
+/// keeps no id, so the next build detects its schema.
+void put_evidence_schema(FileBuild& build, const RecordSchema& schema);
+/// Whether the evidence of the file was made with @p schema, in the form it has
+/// now. False when the index does not say.
+dstd::Result<bool> made_with(const Snapshot& snapshot, const FileRef& file,
+                             const RecordSchema& schema);
+/// The registered schema that made the evidence of the file, or null when the
+/// index does not say or this process does not know it.
+dstd::Result<const RecordSchema*> made_schema(const Snapshot& snapshot,
+                                              const FileRef& file);
+/// Whether the evidence of the metadata records of the file is that of
+/// @p schema too. The dftracer decoder makes it from the records as written, so
+/// the fields of a schema do not matter. False without a made_schema().
+dstd::Result<bool> shares_metadata(const Snapshot& snapshot,
+                                   const FileRef& file,
+                                   const RecordSchema& schema);
+/// Whether the time bounds of the chunks are those of @p schema too: both
+/// schemas read the same records and the same times. False without a
+/// made_schema().
+dstd::Result<bool> shares_times(const Snapshot& snapshot, const FileRef& file,
+                                const RecordSchema& schema);
+/// Whether the evidence of @p fields is that of @p schema too: both schemas
+/// read the same records and times and declare these fields alike. False
+/// without a made_schema().
+dstd::Result<bool> shares_fields(const Snapshot& snapshot, const FileRef& file,
+                                 const RecordSchema& schema,
+                                 const dstd::StringViewSet& fields);
 dstd::Result<dstd::Optional<dstd::String>> rowset(const Snapshot& snapshot,
                                                   const FileRef& file,
                                                   dstd::StringView name);
@@ -264,6 +303,24 @@ dstd::Optional<store::ExtensionState> extension_state(
 /// plugin extension, which is current only for its params hash.
 bool extension_current(const Snapshot& snapshot, const FileRef& file,
                        store::IndexExtension ext);
+/// Whether a scan is to write @p ext of the file: it is not current, or it is
+/// the statistics of evidence that names no schema, which prunes nothing. False
+/// when the schema of the evidence cannot be read.
+bool lacks_scan_copy(const Snapshot& snapshot, const FileRef& file,
+                     store::IndexExtension ext);
+/// How a scan may write evidence of the file.
+enum class ScanEvidence : std::uint8_t {
+    Refused,  ///< The index has evidence of another schema.
+    First,    ///< No evidence names a schema, so the scan records its own.
+    Same      ///< The evidence is of the schema of the scan.
+};
+/// How a scan that read the file with @p schema may write @p ext, where Stats
+/// stands for all evidence. @p is_own_schema gives false for a schema that the
+/// caller of the scan named and the file does not have; it is asked only when
+/// the index names no schema.
+dstd::Result<ScanEvidence> scan_evidence(
+    const Snapshot& snapshot, const FileRef& file, store::IndexExtension ext,
+    const RecordSchema& schema, dstd::FunctionRef<bool()> is_own_schema);
 /// The type of each catalog path, in path order, without the paths whose
 /// observed values have none; empty when the catalog is not current.
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::ColumnType>>>

@@ -419,7 +419,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         dstd::SharedPtr<detail::DynamicPrune> dyn_prune,
         dstd::Vector<ViewFile> files, double time_scale,
         dstd::Vector<dstd::String> fnames, bool metadata_rows,
-        dstd::SharedPtr<coro::AsyncSemaphore> gate)
+        dstd::SharedPtr<coro::AsyncSemaphore> gate,
+        const trace::index::RecordSchema* read_as)
         : channel_(std::move(channel)),
           budget_(std::move(budget)),
           producer_(std::move(producer)),
@@ -429,7 +430,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
           time_scale_(time_scale),
           fnames_(std::move(fnames)),
           metadata_rows_(metadata_rows),
-          gate_(std::move(gate)) {}
+          gate_(std::move(gate)),
+          read_as_(read_as) {}
 
     // Abandoning the cursor must stop the scan behind it: the producer holds
     // its own channel registration, so nothing else ends it, and the byte
@@ -546,7 +548,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
                 .snapshot = snapshot,
                 .metadata = metadata_rows_
                                 ? trace::index::plan::MetadataUse::Records
-                                : trace::index::plan::MetadataUse::None};
+                                : trace::index::plan::MetadataUse::None,
+                .read_as = read_as_};
             auto out =
                 co_await trace::index::plan::prune_file(std::move(prune_req));
             if (!out->file_may_match) {
@@ -639,6 +642,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
     std::uint64_t pending_bytes_ = 0;
     std::int64_t next_index_ = 0;
     dstd::SharedPtr<coro::AsyncSemaphore> gate_;
+    // Of the scan; the index of a file made with another prunes nothing.
+    const trace::index::RecordSchema* read_as_ = nullptr;
     std::size_t head_ = 0;
     dstd::Map<std::size_t, dstd::Deque<Morsel>> held_;
     dstd::HashSet<std::size_t> ended_;
@@ -1233,7 +1238,7 @@ ViewSource::open_batch(
         cursors.push_back(dstd::make_unique<StreamViewCursor>(
             channels[i], budgets[i], producer, dropped[i], nullptr,
             dstd::Vector<ViewFile>{}, 1.0, dstd::Vector<dstd::String>{}, false,
-            nullptr));
+            nullptr, nullptr));
     return cursors;
 }
 
@@ -1651,7 +1656,8 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
     return dstd::make_unique<StreamViewCursor>(
         std::move(channel), std::move(budget), std::move(producer),
         std::move(stop), std::move(dyn_prune), v->files, time_scale,
-        std::move(fnames), detail::metadata_rows(*v), std::move(gate));
+        std::move(fnames), detail::metadata_rows(*v), std::move(gate),
+        &detail::plan_record_schema(*v));
 }
 
 dstd::Result<dftracer::utils::dataframe::ScanResult> ViewSource::scan(

@@ -99,6 +99,19 @@ std::uint64_t unit_reserve_bytes(const ScanUnit& unit,
 const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
     const ViewPlan& plan);
 
+// Whether plan_record_schema is the schema that the files have by themselves,
+// also when a caller named it. It can read the start of each file, so it keeps
+// the answer, and one serves every file of a scan. Holds a reference to `plan`.
+class OwnSchema {
+   public:
+    explicit OwnSchema(const ViewPlan& plan) : plan_(plan) {}
+    bool operator()();
+
+   private:
+    const ViewPlan& plan_;
+    dstd::Optional<bool> known_;
+};
+
 // The error behind plan_record_schema falling back, or success when the files
 // have one record_schema: an InvalidArgument error when the record_schemas of
 // files with records differ.

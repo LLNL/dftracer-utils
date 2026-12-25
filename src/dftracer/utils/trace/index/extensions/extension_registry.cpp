@@ -82,6 +82,15 @@ ExtensionPtr find_extension(dstd::StringView name) {
     return it == r.by_name.end() ? nullptr : it->second;
 }
 
+bool takes_path(const Extension& extension, dstd::StringView path) {
+    const auto bare = [](dstd::StringView p) {
+        return p.starts_with("args.") ? p.substr(5) : p;
+    };
+    for (const dstd::String& column : extension.columns())
+        if (column == "*" || bare(column) == bare(path)) return true;
+    return false;
+}
+
 ExtensionBuilders::ExtensionBuilders(dstd::Vector<ExtensionPtr> extensions) {
     built_.reserve(extensions.size());
     for (auto& ext : extensions) {

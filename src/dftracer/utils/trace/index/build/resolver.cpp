@@ -458,11 +458,11 @@ dstd::Result<bool> can_append(const Snapshot& snapshot, const FileRef& file,
     const auto stale =
         stale_tier(snapshot, file, tiers.bloom_config, tiers.schema);
     if (!stale) return stale.error();
-    return std::none_of(
-        std::begin(trace::index::store::ALL_EXTENSIONS),
-        std::end(trace::index::store::ALL_EXTENSIONS), [&](IndexExtension ext) {
-            return ext != IndexExtension::Catalog && stale->has(ext);
-        });
+    // An append leaves out a catalog the old members lack, and without one the
+    // other evidence prunes nothing.
+    return std::none_of(std::begin(trace::index::store::ALL_EXTENSIONS),
+                        std::end(trace::index::store::ALL_EXTENSIONS),
+                        [&](IndexExtension ext) { return stale->has(ext); });
 }
 
 dstd::Vector<runtime::fs::FoundFile> scanned_entries(

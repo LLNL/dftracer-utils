@@ -11,6 +11,7 @@
 #include <dftracer/utils/trace/index/plan/chunk_pruner.h>
 #include <dftracer/utils/trace/index/plan/condition.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 
@@ -83,8 +84,9 @@ coro::CoroTask<dstd::Result<PruneResult>> prune_data(
         // twice by GCC 12, so the input is a named local.
         const auto snapshot = reads.get();
         if (!snapshot) co_return snapshot.error();
-        const ChunkPrunerInput input{request.index_path, request.file_path,
-                                     *request.query, *snapshot};
+        const ChunkPrunerInput input{
+            request.index_path, request.file_path, *request.query,    *snapshot,
+            request.read_as,    request.reads_raw, request.reads_args};
         auto pruning = pruner(input);
         auto pruned = co_await std::move(pruning);
         if (!pruned) co_return pruned.error();
@@ -242,6 +244,38 @@ void add_line_starts(dstd::Vector<std::uint64_t>& candidates,
 
 coro::CoroTask<dstd::Result<PruneResult>> prune_file(PruneRequest request) {
     Reads reads(request);
+    const bool prunes = request.query || request.time_range ||
+                        request.metadata == MetadataUse::Records;
+    if (request.read_as && prunes && !request.index_path.empty()) {
+        const auto taken = reads.get();
+        if (!taken) co_return read_failed(request.file_path, taken.error());
+        const auto file =
+            (*taken)->file(fileio::get_logical_path(request.file_path));
+        if (!file) co_return PruneResult{};
+        auto same = trace::index::made_with(**taken, *file, *request.read_as);
+        if (same.has_value() && !*same) {
+            if (request.metadata == MetadataUse::Records) {
+                same = trace::index::shares_metadata(**taken, *file,
+                                                     *request.read_as);
+            } else {
+                if (request.query)
+                    same = trace::index::shares_fields(**taken, *file,
+                                                       *request.read_as,
+                                                       request.query->fields());
+                if (same.has_value() && !*same &&
+                    (request.time_range || request.time_query)) {
+                    // The window alone, since the evidence of the query is of
+                    // another schema.
+                    request.query = request.time_query;
+                    same = trace::index::shares_times(**taken, *file,
+                                                      *request.read_as);
+                }
+            }
+        }
+        if (!same.has_value())
+            co_return read_failed(request.file_path, same.error());
+        if (!*same) co_return PruneResult{};
+    }
     auto pruned = co_await prune_chunks(request, reads);
     // Only a later chunk can open on a line that starts in an earlier one.
     if (!pruned || pruned->all_chunks || pruned->candidates.empty() ||

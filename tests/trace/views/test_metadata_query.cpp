@@ -8,6 +8,7 @@
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
@@ -394,10 +395,13 @@ TEST_SUITE("View - metadata under pruning") {
             chunks("dur >= 0", trace::index::plan::MetadataUse::All);
         const auto open =
             chunks(R"(name == "open")", trace::index::plan::MetadataUse::None);
-        // No metadata record is named "open" or has a dur.
+        // No metadata record is named "open" or has an arg `size`. A root field
+        // such as dur is not always listed, so it keeps the chunks.
         CHECK(chunks(R"(name == "open")",
                      trace::index::plan::MetadataUse::All) == open);
-        CHECK(chunks("dur > 5", trace::index::plan::MetadataUse::Records) == 0);
+        CHECK(chunks("args.size > 5",
+                     trace::index::plan::MetadataUse::Records) == 0);
+        CHECK(chunks("dur > 5", trace::index::plan::MetadataUse::Records) > 0);
         const auto named = chunks(R"(name == "thread_name")",
                                   trace::index::plan::MetadataUse::Records);
         CHECK(named > 1);
@@ -408,5 +412,90 @@ TEST_SUITE("View - metadata under pruning") {
                      trace::index::plan::MetadataUse::Records) >= 1);
         CHECK(chunks(R"(args.name == "t37")",
                      trace::index::plan::MetadataUse::All) >= 1);
+
+        // A schema that finds the same metadata records reads no other chunk.
+        const auto wider =
+            dftu_utils_test::ok(trace::index::register_schema(R"(
+id: metadata_wider
+extends: dftracer
+fields:
+  metadata_wider_key: {type: string, path: args.metadata_wider_key}
+)",
+                                                              "test"));
+        const auto scanned = [&](const dstd::Path& path,
+                                 dstd::StringView schema,
+                                 dstd::StringView filter) {
+            const auto counter = dstd::make_shared<ScanCounter>();
+            View v = View::from_file(path, determine_index_path(path))
+                         .phase(Phase::Metadata)
+                         .count_scans(counter);
+            if (!schema.empty()) v = v.record_schema(dstd::String(schema));
+            if (!filter.empty())
+                v = v.filter(dftu_utils_test::ok(
+                    dftracer::utils::duql::Query::from_string(filter)));
+            StringSink sink;
+            dftu_utils_test::ok(v.sink_json(sink).get());
+            return dstd::make_pair(counter->chunks_scanned.load(),
+                                   sink.buffer.size());
+        };
+        // A read with no index keeps the members alone. An export with that
+        // index adds the evidence and names its schema by the hash alone.
+        const dstd::Path read_first = env.dir() / "first" / "threads.pfw.gz";
+        REQUIRE(dstd::fs::create_directories(env.dir() / "first").has_value());
+        REQUIRE(
+            dstd::fs::write_file(read_first, dstd::fs::read_file(gz).value())
+                .has_value());
+        auto bare = dstd::make_shared<views::detail::ViewPlan>(
+            *views::detail::scan::from_file(read_first,
+                                            determine_index_path(read_first)));
+        for (auto& file : bare->files) {
+            file.index_path = dstd::Path();
+            file.uncompressed_size = 1024 * 1024;
+            file.checkpoint_count = 1;
+        }
+        test_view_common::run(views::detail::scan::collect_frame(bare));
+        StringSink every;
+        dftu_utils_test::ok(
+            View::from_file(read_first, determine_index_path(read_first))
+                .phase(Phase::Any)
+                .sink_json(every)
+                .get());
+        const auto snapshot =
+            dftu_utils_test::index_snapshot(determine_index_path(read_first));
+        CHECK_FALSE(dftu_utils_test::ok(
+                        trace::index::schema(
+                            snapshot, dftu_utils_test::require_indexed_file(
+                                          snapshot, read_first)))
+                        .has_value());
+
+        for (const dstd::Path& path : {gz, read_first}) {
+            for (const dstd::StringView filter :
+                 {"", R"(name == "FH")", R"(args.name == "t37")"}) {
+                INFO(path.str(), " ", filter);
+                const auto read = scanned(path, "", filter);
+                CHECK(read.first < total);
+                CHECK(scanned(path, wider->id, filter) == read);
+            }
+        }
+
+        // It reads the same times too, and nothing else of the evidence.
+        for (const Phase phase : {Phase::Events, Phase::Any}) {
+            CAPTURE(static_cast<int>(phase));
+            const auto window = [&](dstd::StringView schema) {
+                const auto counter = dstd::make_shared<ScanCounter>();
+                View v = View::from_file(gz, determine_index_path(gz))
+                             .phase(phase)
+                             .time_range(1, 5)
+                             .count_scans(counter);
+                if (!schema.empty()) v = v.record_schema(dstd::String(schema));
+                StringSink sink;
+                dftu_utils_test::ok(v.sink_json(sink).get());
+                return dstd::make_pair(counter->chunks_scanned.load(),
+                                       sink.buffer.size());
+            };
+            const auto read = window("");
+            CHECK(read.first < total);
+            CHECK(window(wider->id) == read);
+        }
     }
 }

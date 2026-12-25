@@ -149,7 +149,7 @@ struct NamespaceDigest {
 };
 constexpr NamespaceDigest RECORDED[] = {
     {"dftu.idx.bloom", 18245594549580589007ULL},
-    {"dftu.idx.core.catalog", 13277922137834801935ULL},
+    {"dftu.idx.core.catalog", 14392013364416175503ULL},
     {"dftu.idx.core.members", 7697722678485111383ULL},
     {"dftu.idx.core.profile", 12883975498841085017ULL},
     {"dftu.idx.core.rowset", 6585397510590508660ULL},

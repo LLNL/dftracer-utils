@@ -99,6 +99,10 @@ A path is the name a filter uses:
 - ``fhash`` and ``hhash``
 - ``args.<key>``
 
+Some record schemas also look for a bare name under ``args``.
+When a file holds the values of such a name only there, the leaf that ``compile`` gets names the column, ``args.<name>``.
+An extension that lists that column and compiles nothing for it gets the bare name next.
+
 - ``column`` has one row per record of the chunk, null where the record has no
   value for the path. It is ``DFTU_TYPE_INT64``, ``DFTU_TYPE_UINT64``,
   ``DFTU_TYPE_FLOAT64`` or ``DFTU_TYPE_STRING``, and borrowed: it is valid

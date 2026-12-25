@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_EXTENSIONS_CATALOG_FOLD_H
 
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -18,6 +19,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 
 #include <cstdint>
+#include <utility>
 
 namespace dftracer::utils::trace::index {
 class Claim;
@@ -80,14 +82,28 @@ class ScanMembers {
     bool mixed_ = false;
 };
 
+/// What @ref rebuild_from gives. No build when the index holds other members
+/// than the scan read, or evidence of another schema.
+struct Rebuild {
+    dstd::Optional<trace::index::FileBuild> build;
+    bool holds_members = true;
+};
+
 /// A build of @p logical stamped with @p members, the stat of the members a
-/// scan read; nullopt when the index now holds other members, so no write is
-/// wasted. A copy that lands for old members anyway is not current: readers
-/// compare its stamp with the members. A locked or read-only index gives an
-/// error, so the caller can skip the write instead of failing the query.
-dstd::Expected<dstd::Optional<trace::index::FileBuild>, dstd::Error>
-rebuild_from(dstd::PathView index_path, dstd::StringView logical,
-             const trace::index::SourceStat& members);
+/// scan read. A copy that lands for old members anyway is not current: readers
+/// compare its stamp with the members. @p ext is what the caller writes, Stats
+/// for all evidence. @p schema is the one the scan read the records with. An
+/// index with no schema for its evidence takes it when @p is_own_schema, and no
+/// evidence otherwise; the file itself still names none. The commit fails with
+/// a conflict error when another build changes the evidence or its schema
+/// before it. With @p schema null the schema is neither checked nor recorded. A
+/// locked or read-only index gives an error, so the caller can skip the write
+/// instead of failing the query.
+dstd::Expected<Rebuild, dstd::Error> rebuild_from(
+    dstd::PathView index_path, dstd::StringView logical,
+    const trace::index::SourceStat& members,
+    trace::index::store::IndexExtension ext, const RecordSchema* schema,
+    dstd::FunctionRef<bool()> is_own_schema);
 
 /// Writes each file's path catalog from the schema leaves of a full scan, so
 /// the first query on a trace leaves the catalog a full index build would.
@@ -106,12 +122,24 @@ class CatalogFold : public trace::views::detail::UnitlessFold {
 
     /// A filtered or windowed scan misses records, so its catalog would
     /// differ from the build's.
-    bool accepts(const trace::views::detail::ScanShape& shape) const override {
+    static bool fits(const trace::views::detail::ScanShape& shape) {
         return !shape.filtered && !shape.windowed;
+    }
+    bool accepts(const trace::views::detail::ScanShape& shape) const override {
+        return fits(shape);
     }
     bool wants_schema() const override { return true; }
     bool reads_never_indexed() const override { return false; }
     bool wants_metadata() const override { return false; }
+
+    /// The schema the scan reads the records with, which @ref finalize checks
+    /// against the index. @p is_own says whether it is the schema of the
+    /// files themselves, so an index with no evidence yet may take it; asked by
+    /// @ref finalize, only for such an index. Borrows @p schema.
+    void read_with(const RecordSchema& schema, dstd::Function<bool()> is_own) {
+        schema_ = &schema;
+        is_own_schema_ = std::move(is_own);
+    }
 
     dstd::UniquePtr<trace::views::detail::Fold> slice() const override {
         return dstd::make_unique<CatalogFold>(*intern_, params_hash_,
@@ -191,6 +219,8 @@ class CatalogFold : public trace::views::detail::UnitlessFold {
     dftracer::utils::dstd::StringIntern* intern_;
     std::uint64_t params_hash_;
     bool should_write_;
+    const RecordSchema* schema_ = nullptr;
+    dstd::Function<bool()> is_own_schema_;
     const trace::index::Snapshot* continue_snapshot_ = nullptr;
     const trace::index::FileRef* continue_file_ = nullptr;
     dstd::SharedPtr<dstd::Function<bool()>> stop_;

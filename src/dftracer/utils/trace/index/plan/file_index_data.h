@@ -4,10 +4,10 @@
 
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -15,6 +15,7 @@
 #include <dftracer/utils/trace/index/extensions/scalable_bloom_filter.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/store/file.h>
+#include <dftracer/utils/trace/index/tables.h>
 
 #include <cstdint>
 #include <utility>
@@ -36,6 +37,9 @@ struct GranuleCounts {
 /// (pid, tid, ts, dur, ph, id, or below one), which the catalog leaves out.
 bool unrecorded(dstd::StringView path);
 
+/// Whether `path` lies below `base`.
+bool under(dstd::StringView path, dstd::StringView base);
+
 /// One file's index data for pruning, shared by the Conditions built for one
 /// query. Each kind's data for a path is read the first time a leaf needs it,
 /// and only when that kind is current for the file.
@@ -45,6 +49,12 @@ struct FileIndexData {
     const trace::index::FileRef* file = nullptr;
     /// The file was indexed by path, so no field is a dftracer fixed field.
     bool by_path = false;
+    /// Whether a query reads a bare name that a record lacks under args.
+    bool args_fallback = false;
+    /// For a query on the records as they are written: the schema that made the
+    /// evidence, which may have stored a declared field as another value.
+    /// Borrowed.
+    const trace::index::RecordSchema* converted_by = nullptr;
     std::uint64_t total_chunks = 0;
     dstd::Set<std::uint64_t> all_chunks;
     /// Lines per chunk from the member table: a chunk whose lines are not all
@@ -71,19 +81,54 @@ struct FileIndexData {
     bool fixed_field(dstd::StringView path) const;
     /// The name the evidence answering a query on `path` is stored under, or
     /// nullopt when no evidence answers it: `args.<k>` reads the args key
-    /// `k` unless `k` is a fixed dimension, and a bare dftracer path that a
-    /// record may hold at its top level, where the evaluator looks first
-    /// and the args evidence does not, has none. The accessors below take
-    /// query paths and map them through this.
+    /// `k` unless `k` is a fixed dimension, and a bare dftracer path has
+    /// evidence only when the catalog shows that no record holds it where the
+    /// evidence did not look. A bare path of another schema whose source falls
+    /// back to args is answered by `args.<path>` when no record holds it at the
+    /// top, and by nothing when both places may have it. The accessors below
+    /// take query paths and map them through this.
     const dstd::Optional<dstd::String>& evidence_name(dstd::StringView path);
+
+    /// For a file indexed by path, the one key that holds the values of `path`
+    /// as the records write them, or nullopt when there may be two.
+    dstd::Optional<dstd::String> written_name(dstd::StringView path);
 
     const Zones& zones(dstd::StringView path);
     const Counts& counts(dstd::StringView path);
     const Blooms& blooms(dstd::StringView path);
-    using Catalog =
-        dstd::Vector<dstd::Pair<dstd::String, trace::index::store::PathStat>>;
-    /// The file's path catalog; empty when it is not current.
-    const Catalog& catalog();
+
+    using PathStat = trace::index::store::PathStat;
+    /// Whether the file has a current path catalog. The three below find
+    /// nothing without one.
+    bool has_catalog();
+    /// The catalog entry of `path`.
+    const dstd::Optional<PathStat>& path_stat(dstd::StringView path);
+    /// Whether the catalog lists a path below `path`.
+    bool has_below(dstd::StringView path);
+    /// Calls `fn` for each catalog path below `path`, in path order, until it
+    /// returns false.
+    void for_each_below(
+        dstd::StringView path,
+        dstd::FunctionRef<bool(dstd::StringView, const PathStat&)> fn);
+
+    /// Whether `path` is a fixed dimension that the index computes from other
+    /// fields.
+    bool is_computed(dstd::StringView path) const;
+
+    /// Whether an extension that takes `columns` may get one with values of
+    /// `path` from this file, at the top or under args.
+    bool has_column(dstd::StringView path,
+                    dstd::Span<const dstd::String> columns);
+    /// Whether `path` is the hash of a dftracer arg that a fixed dimension
+    /// holds.
+    bool is_hash_arg(dstd::StringView path) const;
+    /// Whether every value of `path` is text or null, and none is below it.
+    bool holds_text(dstd::StringView path);
+    /// Whether `path` is `args.<k>` where `k` is the name of a fixed dimension.
+    /// The kinds store no evidence for it, but the catalog lists it and an
+    /// extension that reads columns gets it. False for a hash, which those
+    /// columns leave out.
+    bool is_shadowed_arg(dstd::StringView path) const;
 
     /// Whether `path` may hold strings, so a number literal on it is also
     /// probed by its text. True when the catalog does not say.
@@ -92,6 +137,8 @@ struct FileIndexData {
     /// The type of the column `path` is in the file's catalog (an integer
     /// path is Int64, one with unsigned values above int64 Uint64), or
     /// Unknown when the catalog does not say or the values have several types.
+    /// A fixed dimension has the type of its column unless the catalog lists a
+    /// value of another one.
     dataframe::TypeId path_type(dstd::StringView path);
 
     /// The file-level bloom of `path`; nullptr when there is none.
@@ -110,19 +157,54 @@ struct FileIndexData {
                                           std::uint64_t value_hash);
 
    private:
+    /// Whether @ref converted_by may have changed a value of the key `name`.
+    bool is_converted(dstd::StringView name);
+    /// Whether the zones of `name` hold all of its @p count values.
+    bool holds_all(dstd::StringView name, std::uint64_t count);
+    /// Whether the zones of `name` show that its @p count numbers are the same
+    /// as doubles.
+    bool holds_exact_doubles(dstd::StringView name, std::uint64_t count);
+    /// Whether each data event of the file has a top-level text in the fixed
+    /// dimension `name`.
+    bool fills_events(dstd::StringView name);
     bool current(IndexExtension ext);
 
-    /// The granules of the evidence of `ext` for `path`, decoded by
-    /// `fill(out, granule, bytes)` into the entry of `cache`. A failed read
-    /// leaves the entry empty and is kept as @ref error.
+    /// Whether a record may hold `key` or a path below it.
+    bool may_hold(dstd::StringView key);
+    /// Whether a record may hold `key` in an object or array that the catalog
+    /// lists as one value.
+    bool is_hidden(dstd::StringView key);
+
+    /// The keys that may hold values of `path`, which is not a fixed
+    /// dimension: under args, at the top, both or none.
+    dstd::Vector<dstd::String> sources(dstd::StringView path);
+
+    /// Whether the evidence of the fixed dimension `path` saw every value the
+    /// evaluator reads for it.
+    bool covers_fixed(dstd::StringView path);
+
+    /// The zones stored under the name `name`.
+    const Zones& zones_of(dstd::StringView name);
+
+    /// The granules of `ext` stored under `name`, decoded by
+    /// `fill(out, granule, bytes)`. A failed read adds none and is kept as
+    /// @ref error.
+    template <class Entry, class Fill>
+    void read_granules(Entry& out, dstd::StringView name, IndexExtension ext,
+                       Fill fill);
+    /// @ref read_granules of the evidence for `path`, into its entry of
+    /// `cache`.
     template <class Cache, class Fill>
     const auto& evidence(Cache& cache, dstd::StringView path,
                          IndexExtension ext, Fill fill);
 
     dstd::HashMap<std::uint16_t, bool> current_;
-    dstd::Optional<Catalog> catalog_;
-    dstd::StringViewMap<dstd::Optional<dstd::String>> evidence_names_;
-    dstd::StringViewMap<Zones> zones_;
+    // Their entries are held while a later look adds others, so they stay put.
+    dstd::Map<dstd::String, dstd::Optional<PathStat>> path_stats_;
+    dstd::Map<dstd::String, dstd::Optional<dstd::String>> evidence_names_;
+    dstd::StringViewMap<bool> has_below_;
+    dstd::StringViewMap<Zones> zones_;  // by stored name
+    const Zones no_zones_;
     dstd::StringViewMap<Counts> counts_;
     dstd::StringViewMap<Blooms> blooms_;
     dstd::StringViewMap<

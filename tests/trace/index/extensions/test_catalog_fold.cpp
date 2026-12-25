@@ -510,6 +510,19 @@ struct AppendAtBloomCheck {
     }
 };
 
+// Builds the index of `gz` with the schema cf_log once, right after the bloom
+// fold checked it.
+struct BuildAtBloomCheck {
+    static inline dstd::Path gz;
+    static inline std::atomic<int> fired{0};
+
+    static void probe(dstd::StringView file) {
+        if (file != gz.str() || fired.fetch_add(1) != 0) return;
+        dstd::Thread builder([] { build_full(gz, "cf_log"); });
+        builder.join();
+    }
+};
+
 // Appends `tail` to `gz` and indexes it once, after the first unit of `gz`
 // that a scan sealed.
 struct AppendAtSeal {
@@ -795,6 +808,21 @@ TEST_SUITE("CatalogFold") {
         REQUIRE(has_catalog(gz));
         // The index holds it: the plan keeps no second copy.
         CHECK(scanned_entries(v) == 0);
+    }
+
+    TEST_CASE("a read with another schema keeps the paths of its scan") {
+        TestEnvironment env(10);
+        register_log_schema();
+        const dstd::Path gz = legacy_gz(env, "as", log_lines());
+        const View other = view_of(gz, "generic");
+        const std::uint64_t chunks = scanned_by(other, [](const View& v) {
+            CHECK(lists(dftu_utils_test::ok(v.columns()), "extra.k"));
+        });
+        CHECK(chunks > 0);
+        // The index is of cf_log, so it takes no catalog of this scan.
+        CHECK_FALSE(has_catalog(gz));
+        CHECK(lists(dftu_utils_test::ok(view_of(gz).columns()), "extra.k"));
+        CHECK(has_catalog(gz));
     }
 
     TEST_CASE("a viewer lists the columns an append added after its scan") {
@@ -1217,7 +1245,7 @@ TEST_SUITE("CatalogFold") {
         CHECK(args_of(view_of(gz)) == want);
     }
 
-    TEST_CASE("a bloom append to an index with no catalog writes none") {
+    TEST_CASE("a bloom append to an index with no catalog builds it once") {
         TestEnvironment env(10);
         // `old` is only in the first members, `b` only in the new ones.
         const dstd::Path gz = write_gz(env, "bl", ab_lines(0, false, true));
@@ -1227,11 +1255,15 @@ TEST_SUITE("CatalogFold") {
         drop_catalog(gz);
         append_members(gz, tail);
         build_full(gz);
-        // The build appended the members: a row set needs a rebuild.
-        CHECK_FALSE(has_rowset(gz));
-        CHECK_FALSE(has_catalog(gz));
+        // Only a build of the whole file writes a row set.
+        CHECK(has_rowset(gz));
+        CHECK(has_catalog(gz));
         const dstd::Vector<dstd::String> want{"args.a", "args.b", "args.old"};
         CHECK(args_of(view_of(gz)) == want);
+
+        append_members(gz, tail);
+        build_full(gz);
+        CHECK_FALSE(has_rowset(gz));
         CHECK(has_catalog(gz));
     }
 
@@ -1533,20 +1565,18 @@ TEST_SUITE("CatalogFold") {
         trace::index::extensions::g_bloom_checked_probe = nullptr;
         dftu_utils_test::ok(exported);
         CHECK(out.lines().size() == RECORDS / 2);
-        // The export ran the bloom fold, and its copy of the old members
-        // landed after the new members.
+        // The export ran the bloom fold, and its copy of the old members came
+        // after the new members, so it is not written.
         REQUIRE(AppendAtBloomCheck::fired.load() == 1);
         {
             const auto snapshot =
                 dftu_utils_test::index_snapshot(determine_index_path(gz));
             const auto file =
                 dftu_utils_test::require_indexed_file(snapshot, gz);
-            const auto state = trace::index::extension_state(
-                snapshot, file, trace::index::store::IndexExtension::Bloom);
-            REQUIRE(state);
-            CHECK(state->ready);
-            CHECK_FALSE(trace::index::extension_current(
-                snapshot, file, trace::index::store::IndexExtension::Bloom));
+            CHECK_FALSE(
+                trace::index::extension_state(
+                    snapshot, file, trace::index::store::IndexExtension::Bloom)
+                    .has_value());
         }
         // A key only the new members hold: the rows of a full scan.
         CHECK(dftu_utils_test::ok(
@@ -1560,6 +1590,33 @@ TEST_SUITE("CatalogFold") {
         CHECK_FALSE(dftu_utils_test::index_take(
                         trace::index::scalar_stats(snapshot, file))
                         .has_value());
+    }
+
+    TEST_CASE("a build after the bloom check of an export keeps its schema") {
+        register_log_schema();
+        TestEnvironment env(10);
+        const dstd::Path gz = legacy_gz(env, "bs", ab_lines(0, false));
+        drop_extension(gz, trace::index::store::IndexExtension::Stats);
+        drop_extension(gz, trace::index::store::IndexExtension::Profile);
+        BuildAtBloomCheck::gz = gz;
+        BuildAtBloomCheck::fired = 0;
+        trace::index::extensions::g_bloom_checked_probe =
+            &BuildAtBloomCheck::probe;
+        StringSink out;
+        const auto exported =
+            view_of(gz).phase(Phase::Any).sink_json(out).get();
+        trace::index::extensions::g_bloom_checked_probe = nullptr;
+        dftu_utils_test::ok(exported);
+        CHECK(out.lines().size() == RECORDS / 2);
+        REQUIRE(BuildAtBloomCheck::fired.load() == 1);
+        const auto snapshot =
+            dftu_utils_test::index_snapshot(determine_index_path(gz));
+        const auto file = dftu_utils_test::require_indexed_file(snapshot, gz);
+        CHECK(dftu_utils_test::ok(trace::index::schema(snapshot, file)) ==
+              "cf_log");
+        CHECK(dftu_utils_test::ok(trace::index::made_with(
+            snapshot, file,
+            *dftu_utils_test::ok(trace::index::get_schema("cf_log")))));
     }
 #endif
 
@@ -1738,6 +1795,34 @@ TEST_SUITE("CatalogFold") {
         CHECK(scanned_by(view_of(gz), [](const View& v) {
                   (void)dftu_utils_test::ok(v.columns());
               }) == 0);
+    }
+
+    TEST_CASE("a scan collects no evidence that the index refuses") {
+        register_log_schema();
+        TestEnvironment env(10);
+        const dstd::Path gz = write_gz(env, "rf", ab_lines(0, false));
+        build_full(gz);
+        drop_extension(gz, trace::index::store::IndexExtension::Stats);
+        drop_catalog(gz);
+        const auto folds = [&](dstd::StringView schema) {
+            const auto plan = trace::views::detail::scan::record_schema(
+                trace::views::detail::scan::from_file(gz,
+                                                      determine_index_path(gz)),
+                schema);
+            dftu_utils_test::ok(
+                trace::views::detail::resolve_record_schema(*plan));
+            const auto vdef =
+                dftu_utils_test::ok(trace::views::detail::make_vdef(
+                    *plan, /*for_aggregation=*/false));
+            dstd::StringIntern intern;
+            const auto bloom = dftu_utils_test::ok(
+                trace::views::detail::select_index_folds(*plan, vdef, intern));
+            const auto catalog = dftu_utils_test::ok(
+                trace::views::detail::select_catalog_fold(*plan, vdef, intern));
+            return bloom.size() + (catalog ? 1 : 0);
+        };
+        CHECK(folds("dftracer") >= 1);
+        CHECK(folds("cf_log") == 0);
     }
 
     TEST_CASE("columns on a fresh genesis trace list its paths") {

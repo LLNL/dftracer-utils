@@ -126,15 +126,37 @@ constexpr PathType join(PathType a, PathType b) {
     return PathType::Uint;
 }
 
+/// Added to the tag of an empty object or array, whose keys the catalog does
+/// not miss, and kept in @ref PathStat::seen.
+inline constexpr std::uint8_t LISTED_WHOLE = 0x80;
+
 /// One path of a file's catalog.
 struct PathStat {
     PathType type = PathType::NullValue;
     /// Bit (1 << PathType) for every scalar type seen, MIXED included; an
-    /// empty object or array sets none.
+    /// empty object or array sets none. LISTED_WHOLE when the type is past
+    /// STRING and no record held an object or array here that the build kept
+    /// as one value.
     std::uint8_t seen = 0;
     /// Records in which the path is present and not null.
     std::uint64_t count = 0;
+
+    /// Whether a record may hold a path below this one that the catalog does
+    /// not list. An older index does not say, so its containers may.
+    constexpr bool may_hide_paths() const {
+        return type >= PathType::Mixed && (seen & LISTED_WHOLE) == 0;
+    }
 };
+
+/// Adds the records of `from` to `into`. Commutative and associative.
+constexpr void merge(PathStat& into, const PathStat& from) {
+    const bool hides = into.may_hide_paths() || from.may_hide_paths();
+    into.type = join(into.type, from.type);
+    into.seen =
+        static_cast<std::uint8_t>((into.seen | from.seen) & (LISTED_WHOLE - 1));
+    if (into.type >= PathType::Mixed && !hides) into.seen |= LISTED_WHOLE;
+    into.count += from.count;
+}
 
 /// One chunk's metadata (`ph=4`) records. Context records are those other
 /// than the FH, HH and SH hash definitions: thread and process names, PR, CM.

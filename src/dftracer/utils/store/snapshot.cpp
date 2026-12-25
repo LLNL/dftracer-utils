@@ -2664,7 +2664,10 @@ dstd::Expected<dstd::Vector<std::uint64_t>, dstd::Error> Snapshot::scope_mark(
     if (!found) return dstd::Unexpected<dstd::Error>(found.error());
     const detail::ScopeGroup* group = *found;
     dstd::Vector<std::uint64_t> words;
-    if (group == nullptr) {
+    // Staged rows alone do not change what a reader sees.
+    if (group == nullptr ||
+        (group->copies.empty() && group->drop_generation == 0 &&
+         group->hidden.empty())) {
         words.push_back(0);
         return words;
     }

@@ -20,6 +20,8 @@ struct ViewDefinition {
     dstd::String name;            ///< View name.
     dstd::String description;     ///< Human-readable description.
     dstd::Optional<Query> query;  ///< Event filter (nullopt = match all).
+    /// The conditions of `query` that bound `time_path`, by themselves.
+    dstd::Optional<Query> time_query;
     /// Return ph=4 metadata records; they bypass `query` unless one of the
     /// two flags below is set.
     bool include_metadata = false;

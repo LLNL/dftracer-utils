@@ -733,12 +733,15 @@ dstd::Expected<dstd::Vector<dftracer::utils::store::internal::ScopeExpect>,
 FileBuild::Impl::expected_copies() const {
     dstd::Vector<dftracer::utils::store::internal::ScopeExpect> expects;
     if (!base) return expects;
-    expects.reserve(copies.size());
-    for (const Copy& copy : copies) {
-        auto seen =
-            dftracer::utils::store::internal::mark(*base, copy.ns, scope);
+    dstd::Vector<const dftracer::utils::store::Namespace*> held;
+    held.reserve(copies.size() + 1);
+    for (const Copy& copy : copies) held.push_back(&copy.ns);
+    if (watched) held.push_back(&*watched);
+    expects.reserve(held.size());
+    for (const dftracer::utils::store::Namespace* ns : held) {
+        auto seen = dftracer::utils::store::internal::mark(*base, *ns, scope);
         if (!seen) return dstd::Unexpected<dstd::Error>(seen.error());
-        expects.push_back({&copy.ns, &scope, std::move(*seen)});
+        expects.push_back({ns, &scope, std::move(*seen)});
     }
     return expects;
 }
@@ -843,6 +846,13 @@ void FileBuild::keep_older_copies(const Snapshot& base) {
     keep_older_copies();
     if (const auto* held = IndexAccess::store_snapshot(base))
         impl_->base = *held;
+}
+
+void FileBuild::refuse_changed(const Snapshot& base) {
+    const auto* held = IndexAccess::store_snapshot(base);
+    if (held == nullptr) return;
+    impl_->base = *held;
+    impl_->watched = read_ns(Ext::Profile);
 }
 
 void FileBuild::refuse_shorter(const SourceStat& seen) {

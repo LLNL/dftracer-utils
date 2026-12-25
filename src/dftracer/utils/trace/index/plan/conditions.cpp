@@ -306,26 +306,14 @@ void collect_equality_paths(const duql::detail::QueryNode& node,
         node.data);
 }
 
-dstd::StringView text_of(dstd::StringView s) { return s; }
-dstd::StringView text_of(
-    const dstd::Pair<dstd::String, trace::index::store::PathStat>& entry) {
-    return entry.first;
-}
-
 // Whether a record carrying the fields `paths` may resolve `path` the way the
 // evaluator does: as written, under "args.", or as an object or dotted flat
 // key along the way.
-template <class Paths>
-bool path_may_exist(const Paths& paths, dstd::StringView path) {
+bool path_may_exist(dstd::Span<const dstd::String> paths,
+                    dstd::StringView path) {
     auto near = [&](dstd::StringView p) {
-        for (const auto& entry : paths) {
-            const dstd::StringView s = text_of(entry);
-            if (s == p ||
-                (s.size() > p.size() && s.starts_with(p) &&
-                 s[p.size()] == '.') ||
-                (p.size() > s.size() && p.starts_with(s) && p[s.size()] == '.'))
-                return true;
-        }
+        for (const dstd::StringView s : paths)
+            if (s == p || under(s, p) || under(p, s)) return true;
         return false;
     };
     return near(path) ||
@@ -403,6 +391,32 @@ const duql::detail::FieldNode* leaf_field(const duql::detail::QueryNode& leaf) {
         leaf.data);
 }
 
+// Whether `leaf` holds on empty text of a field whose empty text the build
+// records nowhere.
+bool takes_empty(const FileIndexData& d, const duql::detail::QueryNode& leaf) {
+    const auto* field = leaf_field(leaf);
+    if (!field || d.by_path) return false;
+    const dstd::StringView path = field->path;
+    const dstd::String empty[1];
+    return (path == "name" || path == "cat" || path == "fhash" ||
+            path == "hhash" || d.is_hash_arg(path)) &&
+           name_may_match(empty, leaf);
+}
+
+// `kept`, and each chunk of `candidates` with a record that carries no text
+// for the field of `leaf` when empty text matches it.
+ChunkSet keep_empty_text(FileIndexData& d, const duql::detail::QueryNode& leaf,
+                         const ChunkSet& candidates, ChunkSet kept) {
+    if (!takes_empty(d, leaf)) return kept;
+    const auto& zones = d.zones(leaf_field(leaf)->path);
+    for (auto c : candidates) {
+        const auto it = zones.find(c);
+        if (it == zones.end() || it->second.present != it->second.observed)
+            kept.insert(c);
+    }
+    return kept;
+}
+
 /// dft.metadata, over metadata records. The evaluator makes every leaf false
 /// on a missing field, so a chunk none of whose records has the field is
 /// ruled out.
@@ -437,7 +451,12 @@ class MetadataRecords final : public Condition {
                          const duql::detail::QueryNode& leaf,
                          dstd::StringView path) {
         if (m.records == 0) return false;
-        if (m.paths && !path_may_exist(*m.paths, path)) return false;
+        // The paths list each arg but the hashes, and no other root field.
+        if (path.starts_with("args.")) {
+            for (const dstd::StringView hash : {"args.fhash", "args.hhash"})
+                if (path == hash || under(path, hash)) return true;
+            return !m.paths || path_may_exist(*m.paths, path);
+        }
         // A record without a top-level name resolves `name` under args.
         if (path == "name" && m.names &&
             !std::binary_search(m.names->begin(), m.names->end(), ""))
@@ -482,6 +501,7 @@ class FileBloom final : public Condition {
    private:
     bool may_contain(const duql::detail::QueryNode& leaf,
                      const duql::detail::FieldNode& field) {
+        if (field.any || takes_empty(d_, leaf)) return true;
         const dstd::String path(field.path);
         const auto* bf = d_.file_bloom(path);
         if (!bf) return true;
@@ -516,8 +536,8 @@ class FileBloom final : public Condition {
     FileIndexData& d_;
 };
 
-// The path of an `exists(path)` leaf in the catalog's form (`a.0`, not
-// `a[0]`), or nullopt for any other leaf.
+// The path of an `exists(path)` leaf as the query spells it, or nullopt for any
+// other leaf.
 dstd::Optional<dstd::String> exists_path(const duql::detail::QueryNode& node) {
     const auto* leaf = std::get_if<duql::detail::ExprLeaf>(&node.data);
     if (!leaf) return dstd::nullopt;
@@ -525,13 +545,7 @@ dstd::Optional<dstd::String> exists_path(const duql::detail::QueryNode& node) {
     if (!call || call->fn != duql::Fn::Exists) return dstd::nullopt;
     const auto* field = std::get_if<duql::TField>(&call->args[0]->node);
     if (!field) return dstd::nullopt;
-    return common::decode_column_key(field->base, true);
-}
-
-// Whether `p` lies below `base`.
-bool under(dstd::StringView p, dstd::StringView base) {
-    return p.size() > base.size() && p.starts_with(base) &&
-           p[base.size()] == '.';
+    return field->base;
 }
 
 /// core.catalog, file level: `exists(p)` rules the file out when no catalog
@@ -552,18 +566,27 @@ class CatalogPresence final : public Condition {
 
    private:
     bool may_match_file(const duql::detail::QueryNode& node) {
-        return combine_leaves(node,
-                              [this](const duql::detail::QueryNode& leaf) {
-                                  const auto path = exists_path(leaf);
-                                  return !path || may_exist(*path);
-                              });
+        return combine_leaves(node, [this](
+                                        const duql::detail::QueryNode& leaf) {
+            const auto path = exists_path(leaf);
+            return !path || may_exist(common::decode_column_key(*path, true));
+        });
     }
 
+    // `path` in the catalog's form (`a.0`, not `a[0]`).
     bool may_exist(dstd::StringView path) {
         if (!d_.by_path && unrecorded(path)) return true;
-        const auto& catalog = d_.catalog();
-        if (catalog.empty()) return true;
-        return path_may_exist(catalog, path);
+        return !d_.has_catalog() || lists_near(path) ||
+               (!path.starts_with("args.") &&
+                lists_near(dstd::fmt<"args.{}">(path)));
+    }
+
+    // As near() of path_may_exist(), over the catalog.
+    bool lists_near(dstd::StringView path) {
+        for (std::size_t dot = path.find('.'); dot != dstd::StringView::npos;
+             dot = path.find('.', dot + 1))
+            if (d_.path_stat(path.substr(0, dot))) return true;
+        return d_.path_stat(path) || d_.has_below(path);
     }
 
     FileIndexData& d_;
@@ -578,7 +601,7 @@ class Postings final : public Condition {
     }
     bool exact() const override { return true; }
     dstd::Optional<ChunkSet> may_match(const duql::detail::QueryNode& leaf,
-                                       const ChunkSet&) override {
+                                       const ChunkSet& candidates) override {
         const bool cmp =
             std::holds_alternative<duql::detail::CompareNode>(leaf.data);
         const bool in = std::holds_alternative<duql::detail::InNode>(leaf.data);
@@ -605,7 +628,7 @@ class Postings final : public Condition {
             out.insert(chunks.begin(), chunks.end());
         }
         if (in && out.empty()) return dstd::nullopt;
-        return out;
+        return keep_empty_text(d_, leaf, candidates, std::move(out));
     }
 
    private:
@@ -633,7 +656,7 @@ class Counts final : public Condition {
             if (vc ? q->may_match_counts(*vc) : q->may_match_missing())
                 out.insert(ckpt);
         }
-        return out;
+        return keep_empty_text(d_, leaf, candidates, std::move(out));
     }
 
     dstd::Optional<ChunkSet> all_match(
@@ -704,7 +727,7 @@ class Zonemap final : public Condition {
             if (ts_val && !histogram_has_events(z, n->op, *ts_val)) continue;
             out.insert(ckpt);
         }
-        return out;
+        return keep_empty_text(d_, leaf, candidates, std::move(out));
     }
 
     dstd::Optional<ChunkSet> all_match(
@@ -771,15 +794,11 @@ class Zonemap final : public Condition {
         const dstd::String leaf = d_.by_path ? *name : "args." + *name;
         constexpr auto NULL_BIT = 1U << static_cast<unsigned>(
                                       trace::index::store::PathType::NullValue);
-        bool scalar = false;
-        for (const auto& [p, stat] : d_.catalog()) {
-            if (under(p, leaf)) return false;
-            if (dstd::StringView(p) != leaf) continue;
-            scalar = (stat.seen & NULL_BIT) == 0 &&
-                     stat.type != trace::index::store::PathType::NullValue &&
-                     stat.type < trace::index::store::PathType::Mixed;
-        }
-        return scalar;
+        const auto& stat = d_.path_stat(leaf);
+        return stat && (stat->seen & NULL_BIT) == 0 &&
+               stat->type != trace::index::store::PathType::NullValue &&
+               stat->type < trace::index::store::PathType::Mixed &&
+               !d_.has_below(leaf);
     }
 
     FileIndexData& d_;
@@ -808,7 +827,7 @@ class ChunkBloom final : public Condition {
                                    : q->may_match_filter(it->second))
                 out.insert(ckpt);
         }
-        return out;
+        return keep_empty_text(d_, leaf, candidates, std::move(out));
     }
 
    private:
@@ -899,6 +918,15 @@ bool too_wide(const duql::detail::QueryNode& node) {
 
 namespace {
 
+// The path a leaf judges: the field of a comparison, `in` or match, or the
+// argument of `exists`.
+dstd::Optional<dstd::String> judged_path(const duql::detail::QueryNode& leaf) {
+    if (const auto path = exists_path(leaf)) return *path;
+    if (const auto* field = leaf_field(leaf))
+        return dstd::String(field->path.data(), field->path.size());
+    return dstd::nullopt;
+}
+
 /// An index extension: it compiles each leaf and judges each chunk's and the
 /// file's payload.
 class PluginCondition final : public Condition {
@@ -946,7 +974,8 @@ class PluginCondition final : public Condition {
                     dstd::StringView(it->second.data(), it->second.size())))
                 out.insert(c);
         }
-        return out;
+        if (!from_columns(leaf)) return out;
+        return keep_empty_text(d_, leaf, candidates, std::move(out));
     }
 
    private:
@@ -955,6 +984,7 @@ class PluginCondition final : public Condition {
             node, [this](const duql::detail::QueryNode& leaf) {
                 if (std::holds_alternative<duql::detail::NotNode>(leaf.data))
                     return true;
+                if (from_columns(leaf) && takes_empty(d_, leaf)) return true;
                 const auto* q = compile(leaf);
                 return !q || q->file_may_match(dstd::StringView(file_->data(),
                                                                 file_->size()));
@@ -975,7 +1005,22 @@ class PluginCondition final : public Condition {
         LeafHolder h;
         if (!h.assign(leaf) || h.has_uint64_above_int64()) return nullptr;
         h.leaf.type = d_.path_type(h.leaf.path);
-        auto compiled = ext_->compile(h.leaf);
+        if (from_columns(leaf)) {
+            const auto column = column_of(h.leaf.path);
+            if (!column) return nullptr;
+            const auto path = h.leaf.path;
+            h.leaf.path = *column;
+            auto compiled = compile_as(h.leaf);
+            // An extension that names the column may know it by the bare name.
+            if (compiled || *column == path || takes_all()) return compiled;
+            h.leaf.path = path;
+        }
+        return compile_as(h.leaf);
+    }
+
+    dstd::UniquePtr<trace::index::extensions::ExtensionQuery> compile_as(
+        const trace::index::extensions::ExtensionLeaf& leaf) {
+        auto compiled = ext_->compile(leaf);
         if (!compiled) {
             DFTRACER_UTILS_LOG_WARN(
                 "Index extension '{}' compile failed with {}; the "
@@ -984,6 +1029,37 @@ class PluginCondition final : public Condition {
             return nullptr;
         }
         return std::move(*compiled);
+    }
+
+    // Whether the extension knows the field of `leaf` from a column. One that
+    // also takes lines reads a field there that has no column.
+    bool from_columns(const duql::detail::QueryNode& leaf) {
+        const auto path = judged_path(leaf);
+        return path && takes_path(*ext_, *path) &&
+               !(ext_->takes_lines() && !d_.has_column(*path, ext_->columns()));
+    }
+
+    bool takes_all() const {
+        const auto columns = ext_->columns();
+        return std::find(columns.begin(), columns.end(), "*") != columns.end();
+    }
+
+    // The column that holds every value of `path`. A column holds a field at
+    // one place, as the evidence of a kind does.
+    dstd::Optional<dstd::StringView> column_of(dstd::StringView path) {
+        if (d_.is_shadowed_arg(path)) return path;
+        if (d_.is_hash_arg(path))
+            return d_.holds_text(path) ? dstd::Optional<dstd::StringView>(path)
+                                       : dstd::nullopt;
+        const auto& name = d_.evidence_name(path);
+        if (!name) return dstd::nullopt;
+        if (!d_.by_path || *name == common::decode_column_key(path, true))
+            return path;
+        const auto columns = ext_->columns();
+        if (takes_all() ||
+            std::find(columns.begin(), columns.end(), *name) != columns.end())
+            return dstd::StringView(*name);
+        return dstd::nullopt;
     }
 
     FileIndexData& d_;
@@ -1028,15 +1104,6 @@ Conditions make_query_conditions(FileIndexData& data) {
 }
 
 namespace {
-
-// The path a leaf judges: the field of a comparison, `in` or match, or the
-// argument of `exists`.
-dstd::Optional<dstd::String> judged_path(const duql::detail::QueryNode& leaf) {
-    if (const auto path = exists_path(leaf)) return *path;
-    if (const auto* field = leaf_field(leaf))
-        return dstd::String(field->path.data(), field->path.size());
-    return dstd::nullopt;
-}
 
 void collect_leaf_paths(const duql::detail::QueryNode& node,
                         dstd::Vector<dstd::String>& out) {

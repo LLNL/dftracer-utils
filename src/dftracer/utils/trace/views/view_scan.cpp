@@ -65,15 +65,25 @@ std::size_t checkpoint_size_or_default(std::size_t s) {
                         DEFAULT_CHECKPOINT_SIZE;
 }
 
-const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
+namespace {
+
+// The schema of the files themselves, whatever the plan reads them with.
+dstd::Result<const trace::index::RecordSchema*> own_schema(
     const ViewPlan& plan) {
-    if (const auto p = plan.record_schema.get()) return *p;
     dstd::Vector<trace::index::plan::RowSetFile> files;
     files.reserve(plan.files.size());
     for (const auto& f : plan.files)
         files.push_back({f.file_path, f.index_path, f.fd.get()});
+    return trace::index::plan::files_schema(files);
+}
+
+}  // namespace
+
+const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
+    const ViewPlan& plan) {
+    if (const auto p = plan.record_schema.get()) return *p;
     const trace::index::RecordSchema* found = nullptr;
-    auto resolved = trace::index::plan::files_schema(files);
+    auto resolved = own_schema(plan);
     if (resolved) {
         found = *resolved;
     } else {
@@ -90,6 +100,16 @@ const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
     plan.record_schema.set(dstd::SharedPtr<const trace::index::RecordSchema>(
         dstd::SharedPtr<void>(), found));
     return *found;
+}
+
+bool OwnSchema::operator()() {
+    if (known_) return *known_;
+    known_ = resolve_record_schema(plan_).has_value();
+    if (*known_ && plan_.names_schema) {
+        const auto own = own_schema(plan_);
+        known_ = own && *own == &plan_record_schema(plan_);
+    }
+    return *known_;
 }
 
 dstd::Result<void> resolve_record_schema(const ViewPlan& plan) {
@@ -294,6 +314,7 @@ dstd::Result<void> add_time_conditions(const ViewPlan& plan,
         return common::make_error(duql::DuqlErrc::Parse,
                                   bounds.error().format());
     vdef.query = vdef.query ? duql::conjoin(*vdef.query, *bounds) : *bounds;
+    vdef.time_query = std::move(*bounds);
     return {};
 }
 
@@ -505,6 +526,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
             snapshots.emplace(f.index_path, std::move(*taken));
     }
 
+    const trace::index::RecordSchema& read_as = plan_record_schema(plan);
     co_await coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
         for (std::size_t fi = 0; fi < plan.files.size(); ++fi) {
             scope.spawn([&, fi]() -> coro::CoroTask<void> {
@@ -523,7 +545,8 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                             ? index_path
                             : dstd::Path())
                     .with_uncompressed_size(uc_sizes[fi])
-                    .with_checkpoint_count(ckpt_counts[fi]);
+                    .with_checkpoint_count(ckpt_counts[fi])
+                    .with_read_as(&read_as);
                 const auto held = snapshots.find(index_path);
                 dstd::Optional<dftracer::utils::store::SourceStat> members =
                     known[fi];
@@ -622,12 +645,14 @@ ScanShape scan_shape(const ViewDefinition& vdef) {
 
 namespace {
 
-// True if any file's index lacks extension `ext` at the current format, or has
-// no index yet. One snapshot serves every file of a root.
+// True if a scan of `plan` is to write `ext` of a file: its index lacks the
+// extension at the current format and holds no evidence of another schema, or
+// the file has no index yet. One snapshot serves every file of a root.
 bool any_file_missing_extension(
     const ViewPlan& plan,
-    dftracer::utils::trace::index::store::IndexExtension ext) {
+    dftracer::utils::trace::index::store::IndexExtension ext, OwnSchema& own) {
     dstd::Map<dstd::Path, trace::index::Snapshot> snapshots;
+    const auto& schema = plan_record_schema(plan);
     for (const auto& f : plan.files) {
         auto at = snapshots.find(f.index_path);
         if (at == snapshots.end()) {
@@ -638,7 +663,12 @@ bool any_file_missing_extension(
         }
         const auto file =
             at->second.file(fileio::get_logical_path(f.file_path));
-        if (!file || !trace::index::extension_current(at->second, *file, ext))
+        if (!file) return true;
+        if (!trace::index::lacks_scan_copy(at->second, *file, ext)) continue;
+        const auto evidence =
+            trace::index::scan_evidence(at->second, *file, ext, schema, own);
+        if (!evidence.has_value() ||
+            *evidence != trace::index::ScanEvidence::Refused)
             return true;
     }
     return false;
@@ -646,14 +676,15 @@ bool any_file_missing_extension(
 
 // Bloom presence means the index was fully built, so once every file has it the
 // ride-along stops attaching and a repeat scan pays no re-parse.
-bool any_file_missing_bloom(const ViewPlan& plan) {
+bool any_file_missing_bloom(const ViewPlan& plan, OwnSchema& own) {
     return any_file_missing_extension(
-        plan, dftracer::utils::trace::index::store::IndexExtension::Stats);
+        plan, dftracer::utils::trace::index::store::IndexExtension::Stats, own);
 }
 
-bool any_file_missing_catalog(const ViewPlan& plan) {
+bool any_file_missing_catalog(const ViewPlan& plan, OwnSchema& own) {
     return any_file_missing_extension(
-        plan, dftracer::utils::trace::index::store::IndexExtension::Catalog);
+        plan, dftracer::utils::trace::index::store::IndexExtension::Catalog,
+        own);
 }
 
 }  // namespace
@@ -662,35 +693,38 @@ dstd::Result<dstd::Vector<dstd::UniquePtr<Fold>>> select_index_folds(
     const ViewPlan& plan, const ViewDefinition& vdef,
     dftracer::utils::dstd::StringIntern& intern) {
     dstd::Vector<dstd::UniquePtr<Fold>> kept;
-    if (plan.files.empty() || !any_file_missing_bloom(plan)) return kept;
+    using dftracer::utils::trace::index::extensions::BloomFold;
+    if (plan.files.empty() || !BloomFold::fits(scan_shape(vdef))) return kept;
+    OwnSchema own(plan);
+    if (!any_file_missing_bloom(plan, own)) return kept;
     const auto past_pin = is_past_pin(plan);
     if (!past_pin.has_value()) return past_pin.error();
     if (*past_pin) return kept;
 
-    const ScanShape shape = scan_shape(vdef);
-    auto bloom =
-        dstd::make_unique<dftracer::utils::trace::index::extensions::BloomFold>(
-            intern, dftracer::utils::trace::index::build::for_schema(
-                        {}, plan_record_schema(plan)));
-    if (bloom->accepts(shape)) kept.push_back(std::move(bloom));
+    auto bloom = dstd::make_unique<BloomFold>(
+        intern, dftracer::utils::trace::index::build::for_schema(
+                    {}, plan_record_schema(plan)));
+    bloom->read_with(plan_record_schema(plan), std::move(own));
+    kept.push_back(std::move(bloom));
     return kept;
 }
 
 dstd::Result<dstd::UniquePtr<Fold>> select_catalog_fold(
     const ViewPlan& plan, const ViewDefinition& vdef,
     dftracer::utils::dstd::StringIntern& intern) {
-    if (plan.files.empty() || !any_file_missing_catalog(plan))
+    using trace::index::extensions::CatalogFold;
+    if (plan.files.empty() || !CatalogFold::fits(scan_shape(vdef)))
         return dstd::UniquePtr<Fold>();
+    OwnSchema own(plan);
+    if (!any_file_missing_catalog(plan, own)) return dstd::UniquePtr<Fold>();
     const auto past_pin = is_past_pin(plan);
     if (!past_pin.has_value()) return past_pin.error();
     if (*past_pin) return dstd::UniquePtr<Fold>();
-    dstd::UniquePtr<Fold> fold =
-        dstd::make_unique<trace::index::extensions::CatalogFold>(
-            intern,
-            trace::index::build::for_schema({}, plan_record_schema(plan))
-                .params_hash(trace::index::store::IndexExtension::Catalog));
-    if (!fold->accepts(scan_shape(vdef))) return dstd::UniquePtr<Fold>();
-    return fold;
+    auto fold = dstd::make_unique<CatalogFold>(
+        intern, trace::index::build::for_schema({}, plan_record_schema(plan))
+                    .params_hash(trace::index::store::IndexExtension::Catalog));
+    fold->read_with(plan_record_schema(plan), std::move(own));
+    return dstd::UniquePtr<Fold>(std::move(fold));
 }
 
 coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(

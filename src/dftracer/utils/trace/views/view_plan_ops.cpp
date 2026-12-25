@@ -968,6 +968,7 @@ namespace {
 dstd::SharedPtr<detail::ViewPlan> catalog_scan_plan(const ScanPlan& plan) {
     auto only = dstd::make_shared<detail::ViewPlan>();
     only->record_schema = plan->record_schema;
+    only->names_schema = plan->names_schema;
     only->all_records = true;
     only->rollup_root = plan->rollup_root;
     only->views_root = plan->views_root;
@@ -1034,6 +1035,7 @@ dstd::Result<void> ensure_catalog(const ScanPlan& plan, CatalogFiles files) {
         intern,
         trace::index::build::for_schema({}, detail::plan_record_schema(*plan))
             .params_hash(trace::index::store::IndexExtension::Catalog));
+    fold.read_with(detail::plan_record_schema(*plan), detail::OwnSchema(*plan));
     for (std::size_t i = 0; i < only->files.size(); ++i)
         if (members[i])
             fold.expect_file(only->files[i].file_path.str(),
@@ -1589,6 +1591,7 @@ ScanPlan record_schema(const ScanPlan& plan, dstd::StringView id) {
     next->record_schema.set(
         dstd::SharedPtr<const dftracer::utils::trace::index::RecordSchema>(
             dstd::SharedPtr<void>(), &p));
+    next->names_schema = true;
     next->record_schema_error.reset();
     next->schema.reset();
     next->resolver.reset();

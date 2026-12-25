@@ -48,6 +48,9 @@ class JsonFeeder {
               const trace::views::detail::FoldBatch& batch) const;
 
    private:
+    /// Widens the dur zone to the args.dur of `e`, which has no top-level dur.
+    void observe_arg_dur(ChunkState& chunk,
+                         const trace::views::detail::FoldEvent& e) const;
     void feed_auto(AutoChunk& chunk,
                    const trace::views::detail::FoldEvent& e) const;
 
