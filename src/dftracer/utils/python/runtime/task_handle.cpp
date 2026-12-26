@@ -7,6 +7,7 @@
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/runtime/task_handle.h>
+#include <pthread.h>
 
 #include <condition_variable>
 #include <mutex>
@@ -63,6 +64,25 @@ CallbackGate &callback_gate() {
     return *gate;
 }
 
+// How often this thread is inside the gate.
+thread_local int t_inside = 0;
+
+// A forked child has only the thread that forked, so no other is inside, and
+// the thread that held the mutex may be gone.
+void renew_gate_in_child() {
+    CallbackGate &gate = callback_gate();
+    const bool closing = gate.closing;
+    ::new (&gate) CallbackGate;
+    gate.closing = closing;
+    gate.active = t_inside;
+}
+
+// The gate is made first: a child cannot wait for a thread that makes it.
+[[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
+    (void)callback_gate();
+    return ::pthread_atfork(nullptr, nullptr, renew_gate_in_child) == 0;
+}();
+
 }  // namespace
 
 AsyncState::~AsyncState() {
@@ -116,6 +136,7 @@ bool enter_python() {
     std::lock_guard<std::mutex> lock(gate.mutex);
     if (gate.closing || python_is_finalizing()) return false;
     ++gate.active;
+    ++t_inside;
     return true;
 }
 
@@ -123,6 +144,7 @@ void leave_python() {
     CallbackGate &gate = callback_gate();
     std::lock_guard<std::mutex> lock(gate.mutex);
     --gate.active;
+    --t_inside;
     gate.idle.notify_all();
 }
 
