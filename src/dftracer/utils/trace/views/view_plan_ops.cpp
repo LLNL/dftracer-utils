@@ -1912,11 +1912,12 @@ dstd::Result<dstd::Vector<dstd::Path>> mv_source(const ScanPlan& plan) {
 }
 
 coro::CoroTask<dstd::Result<IndexRecords>> collect_index_records(
-    ScanPlan plan, int shard_begin, int shard_end, const ProgressFn* progress) {
+    ScanPlan plan, int shard_begin, int shard_end,
+    dstd::SharedPtr<ProgressFn> progress, ProducerAggregates producers) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         co_return resolved.error();
-    co_return co_await detail::run_collect_index_records(*plan, shard_begin,
-                                                         shard_end, progress);
+    co_return co_await detail::run_collect_index_records(
+        *plan, shard_begin, shard_end, progress.get(), producers);
 }
 
 coro::CoroTask<dstd::Result<ExportStats>> export_counters(ScanPlan plan,

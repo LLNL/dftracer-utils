@@ -1455,9 +1455,11 @@ ViewPlan resolve_bucket_origin(const ViewPlan& plan) {
 
 coro::CoroTask<dstd::Result<IndexRecords>> run_collect_index_records(
     const ViewPlan& plan, int shard_begin, int shard_end,
-    const ProgressFn* progress) {
+    const ProgressFn* progress, ProducerAggregates producers) {
     ensure_schema(plan);
     IndexRecords out;
+    if (producers == ProducerAggregates::Split)
+        out.producer_aggregates.emplace();
     dstd::String why;
     const auto from_partials = co_await partials_collect_index_records(
         plan, out, shard_begin, shard_end, progress, &why);
@@ -1479,18 +1481,23 @@ coro::CoroTask<dstd::Result<IndexRecords>> run_collect_index_records(
     }
     // Scan the raw trace, so collect_index_records returns rows rather than
     // silently none.
-    auto made = make_vdef(plan, /*for_aggregation=*/false);
-    if (!made) co_return made.error();
-    ViewDefinition vdef = std::move(*made);
     dftracer::utils::dstd::StringIntern intern;
     IndexRecordsFold fold(intern);
     std::array<Fold*, 1> folds{&fold};
-    auto fused = co_await fuse(plan, vdef, folds, intern);
-    if (!fused) co_return fused.error();
+    // Raw records have no group key. Give a split scan to just one shard.
+    if (producers == ProducerAggregates::Merge || shard_begin <= 0) {
+        auto vdef = make_vdef(plan, /*for_aggregation=*/false);
+        if (!vdef) co_return vdef.error();
+        auto fused = co_await fuse(plan, *vdef, folds, intern);
+        if (!fused) co_return fused.error();
+    }
     out.regular = fold.build_regular();
-    out.aggregated = fold.build_aggregated();
+    auto& totals =
+        out.producer_aggregates ? *out.producer_aggregates : out.aggregated;
+    if (out.producer_aggregates) out.aggregated = {};
+    totals = fold.build_aggregated();
     out.counters = fold.build_counters();
-    out.has_producer_aggregates = out.aggregated.num_rows() != 0;
+    out.has_producer_aggregates = totals.num_rows() != 0;
     co_return out;
 }
 

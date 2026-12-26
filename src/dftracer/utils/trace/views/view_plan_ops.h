@@ -177,7 +177,8 @@ dstd::Result<void> register_materialized(const ScanPlan& plan,
 dstd::Result<dstd::Vector<dstd::Path>> mv_source(const ScanPlan& plan);
 coro::CoroTask<dstd::Result<IndexRecords>> collect_index_records(
     ScanPlan plan, int shard_begin, int shard_end,
-    const ProgressFn* progress = nullptr);
+    dstd::SharedPtr<ProgressFn> progress = nullptr,
+    ProducerAggregates producers = ProducerAggregates::Merge);
 coro::CoroTask<dstd::Result<ExportStats>> export_counters(ScanPlan plan,
                                                           ExportSink& sink);
 coro::CoroTask<dstd::Result<void>> materialize_partials(

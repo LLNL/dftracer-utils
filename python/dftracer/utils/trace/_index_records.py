@@ -14,13 +14,16 @@ class IndexRecords(Generic[T]):
     """The stored records of the aggregation index, one family per field."""
 
     regular: T
-    """Complete events, with producer aggregates included in index rollups."""
+    """Complete events. Index reads include producer aggregates here by default."""
 
     aggregated: T
-    """Producer aggregates in a raw scan or profile counters in an index rollup."""
+    """Profile counters on the index. Raw scans put producer aggregates here by default."""
 
     counters: T
-    """The ``ph=2`` counters, system counters included."""
+    """System counters on the index or all ``ph=2`` counters on a raw scan."""
 
     has_producer_aggregates: bool = False
     """Whether the result includes any producer aggregate records."""
+
+    producer_aggregates: T | None = None
+    """Only ``ph=3`` groups or raw records when split, otherwise ``None``."""

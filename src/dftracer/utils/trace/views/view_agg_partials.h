@@ -29,8 +29,8 @@ coro::CoroTask<dstd::Result<bool>> partials_collect(
 coro::CoroTask<dstd::Result<bool>> partials_scan_collect(
     const ViewPlan& plan, dftracer::utils::dataframe::AggStatePtr& out);
 
-/// Complete calls and producer aggregates go to `out.regular` and non-system
-/// counter groups to `out.aggregated`. False leaves `out` untouched. Keeps keys
+/// Producer totals go to `out.producer_aggregates` when engaged and to
+/// `out.regular` otherwise. False leaves `out` untouched. Keeps keys
 /// hashing into [shard_begin, shard_end) of AGG_KEY_NUM_SHARDS, all when
 /// shard_end <= 0.
 /// `progress` gets (0, shards) then (shards, shards). Requires plan.schema.

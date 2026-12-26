@@ -525,6 +525,10 @@ void agg_seed_group(AggState& state, dstd::Span<const dstd::String> str_keys,
 /// finalize/serialize/merge. Call once after all agg_seed_group calls.
 void agg_seed_finalize(AggState& state);
 
+/// The same for states of one plan: each value column gets one domain, chosen
+/// over the groups of all of them.
+void agg_seed_finalize(dstd::Span<AggState* const> states);
+
 /// Fused group-by: accumulate the whole batch in one pass over all specs (the
 /// sync driver chunks via the parallel_for seam and merges), then finalize.
 /// Errors are those of @ref agg_accumulate. When an explicit hard cap has no

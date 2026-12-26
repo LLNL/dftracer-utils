@@ -659,14 +659,22 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
         shard_begin: int = 0,
         shard_end: int = 0,
         progress: Callable[[int, int], None] | None = None,
+        *,
+        split_producer_aggregates: bool = False,
     ) -> LazyResult[IndexRecords[DataFrame]]:
         """The aggregation index's records over shard range
-        ``[shard_begin, shard_end)`` (0 = all)."""
+        ``[shard_begin, shard_end)`` (0 = all).
+
+        Set ``split_producer_aggregates=True`` to return ``ph=3`` groups in
+        ``producer_aggregates`` and only complete calls in ``regular``.
+        """
         tv, runtime = self, self._runtime
 
         def finish(_: list[DataFrame]) -> IndexRecords[DataFrame]:
-            raw = _ext.TraceViewer._index_records(tv, shard_begin, shard_end, progress, runtime)
-            return IndexRecords(*cast("tuple[DataFrame, DataFrame, DataFrame, bool]", raw))
+            raw = _ext.TraceViewer._index_records(
+                tv, shard_begin, shard_end, progress, runtime, split_producer_aggregates
+            )
+            return IndexRecords(*raw)
 
         return LazyResult([], finish)
 
@@ -676,9 +684,13 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
         shard_begin: int = 0,
         shard_end: int = 0,
         progress: Callable[[int, int], None] | None = None,
+        *,
+        split_producer_aggregates: bool = False,
     ) -> IndexRecords[DataFrame]:
         """:meth:`index_records`, run now."""
-        return self.index_records(shard_begin, shard_end, progress).collect()
+        return self.index_records(
+            shard_begin, shard_end, progress, split_producer_aggregates=split_producer_aggregates
+        ).collect()
 
     @overload
     def materialize(

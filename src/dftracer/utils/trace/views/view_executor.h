@@ -166,12 +166,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
 coro::CoroTask<dstd::Result<void>> run_materialize_partials(
     const ViewPlan& plan, dstd::Vector<dstd::StringView> partials);
 
-// Read the aggregation index's three record families (regular events,
-// aggregated records, counters) from shard range [shard_begin, shard_end).
-// Empty tables when the index has no aggregation tier.
 coro::CoroTask<dstd::Result<IndexRecords>> run_collect_index_records(
-    const ViewPlan& plan, int shard_begin = 0, int shard_end = 4096,
-    const ProgressFn* progress = nullptr);
+    const ViewPlan& plan, int shard_begin, int shard_end,
+    const ProgressFn* progress, ProducerAggregates producers);
 
 // Return a subsuming rollup as a table, or nullopt on a miss, so a distributed
 // caller decides read vs recompute without a scan.
