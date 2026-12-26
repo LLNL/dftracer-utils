@@ -37,6 +37,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_float_keys.cpp
                            test_string_simd.cpp test_string_match.cpp test_expr_string_methods.cpp
                            test_concat_text.cpp test_concat_edge_types.cpp test_struct_concat_by_name.cpp
+                           test_concat_nested_plans.cpp
                            test_rest_column.cpp
                            test_string_view.cpp
                            test_c_api_buffers.cpp
