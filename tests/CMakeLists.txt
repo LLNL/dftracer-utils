@@ -787,18 +787,21 @@ if(DFTRACER_UTILS_TEST_PROBES)
     )
 endif()
 
-# The last part also runs any cases added at the end of the file.
-function(add_serial_test_parts name target ends)
+# The last part also runs any cases added at the end of the file. FILTER is a
+# doctest filter, and the parts then count only the cases that it keeps.
+function(add_test_parts name target ends)
+  cmake_parse_arguments(PARSE_ARGV 3 arg "" "FILTER" "PROPERTIES")
   set(part 0)
   set(first 1)
   foreach(last IN LISTS ends ITEMS 100000)
     set(test ${name}_part${part})
     set(dir "${CMAKE_CURRENT_BINARY_DIR}/workdirs/${test}")
     file(MAKE_DIRECTORY "${dir}")
-    add_test(NAME ${test} COMMAND ${target} --order-by=file --first=${first}
-                                   --last=${last} --duration=true)
+    add_test(NAME ${test} COMMAND ${target} ${arg_FILTER} --order-by=file
+                                   --first=${first} --last=${last}
+                                   --duration=true)
     set_tests_properties(${test} PROPERTIES WORKING_DIRECTORY "${dir}"
-                          RUN_SERIAL TRUE ${ARGN})
+                          ${arg_PROPERTIES})
     math(EXPR first "${last} + 1")
     math(EXPR part "${part} + 1")
   endforeach()
@@ -848,7 +851,8 @@ foreach(test_file ${TEST_CPP_SOURCES})
 
   if(bin_exec STREQUAL "trace/index/test_build_memory"
      AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN))
-    add_serial_test_parts(${bin_exec} ${target_name} "10;18;19;31" TIMEOUT 1800)
+    add_test_parts(${bin_exec} ${target_name} "10;18;19;31"
+                   PROPERTIES RUN_SERIAL TRUE TIMEOUT 1800)
     continue()
   endif()
   add_test(NAME ${bin_exec} COMMAND ${target_name})

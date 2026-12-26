@@ -137,15 +137,27 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   elseif(bin_exec STREQUAL "test_lazy_finished_steps")
     set(peak_cases "unique and head_by drop their keys*")
   endif()
+  # Too slow under a sanitizer for one time limit.
+  set(split_spill OFF)
+  if(bin_exec STREQUAL "test_spill"
+     AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
+          OR DFTRACER_UTILS_ENABLE_UBSAN))
+    set(split_spill ON)
+  endif()
   if(NOT bin_exec IN_LIST cap_sweeps)
     set(not_here ${slow_cases} ${peak_cases})
     list(JOIN not_here "," not_here)
     if(not_here)
       set(not_here "--test-case-exclude=${not_here}")
     endif()
-    add_test(NAME dataframe/${bin_exec} COMMAND ${target_name} ${not_here})
-    set_tests_properties(dataframe/${bin_exec} PROPERTIES
-                         WORKING_DIRECTORY "${test_working_directory}")
+    if(split_spill)
+      add_test_parts(dataframe/${bin_exec} ${target_name} "14;15;17"
+                     FILTER "${not_here}")
+    else()
+      add_test(NAME dataframe/${bin_exec} COMMAND ${target_name} ${not_here})
+      set_tests_properties(dataframe/${bin_exec} PROPERTIES
+                           WORKING_DIRECTORY "${test_working_directory}")
+    endif()
   endif()
   if(peak_cases)
     list(JOIN peak_cases "," peak_filter)
@@ -158,10 +170,9 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     foreach(mode IN ITEMS peak compressed)
       set(mode_name dataframe/${bin_exec}_${mode})
       set(compression "DFTRACER_UTILS_SPILL_COMPRESS=${${mode}_compression}")
-      if(bin_exec STREQUAL "test_spill" AND mode STREQUAL "compressed"
-         AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN))
-        add_serial_test_parts(${mode_name} ${target_name} "16;17;19"
-                              ENVIRONMENT "${compression}")
+      if(split_spill AND mode STREQUAL "compressed")
+        add_test_parts(${mode_name} ${target_name} "16;17;19"
+                       PROPERTIES RUN_SERIAL TRUE ENVIRONMENT "${compression}")
         continue()
       endif()
       add_test(NAME ${mode_name} COMMAND ${target_name}
