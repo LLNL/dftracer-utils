@@ -1021,9 +1021,14 @@ std::size_t columns_child_index_bytes(dstd::Span<const Series> cols) {
     return n;
 }
 
-dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
-                                std::int64_t rows,
-                                std::int64_t rows_per_morsel) {
+namespace {
+
+// With `offsets`, a piece that finds no room is cut in halves, and the start of
+// each piece goes there.
+dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
+                                   std::int64_t rows,
+                                   std::int64_t rows_per_morsel,
+                                   dstd::Vector<std::uint64_t>* offsets) {
     RunSize largest;
     rows_per_morsel = std::max<std::int64_t>(rows_per_morsel, 1);
     // A frame slice gathers the columns a plain slice cannot cut (constant
@@ -1035,9 +1040,10 @@ dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
     DataFrame whole;
     if (has_gathered) {
         whole.names.assign(cols.size(), dstd::SharedString());
-        for (const Series& c : cols) whole.columns.push_back(c.share());
+        for (const Series& c : cols) whole.columns.push_back(c.without_index());
     }
-    for (std::int64_t off = 0; off < rows; off += rows_per_morsel) {
+    std::int64_t off = 0;
+    while (off < rows) {
         const std::int64_t len = std::min(rows_per_morsel, rows - off);
         dstd::Vector<Series> piece;
         piece.reserve(cols.size());
@@ -1082,6 +1088,10 @@ dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
             }
             if (need != 0) {
                 room = memory::detail::current_pool().try_reserve(need);
+                if (!room && offsets && len > 1) {
+                    rows_per_morsel = len / 2;
+                    continue;
+                }
                 if (!room)
                     return dstd::Unexpected(
                         dstd::Error::from_format<"spill: no memory for {} "
@@ -1095,17 +1105,34 @@ dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
                 piece.push_back(c.materialize());
         } else {
             for (const Series& c : cols)
-                piece.push_back(c.slice(off, len).materialize());
+                piece.push_back(
+                    c.without_index().slice(off, len).materialize());
         }
         room.release();
+        const auto start = w.bytes();
+        auto wrote = w.write(piece, len);
+        if (!wrote && offsets && len > 1 &&
+            wrote.error().is(dstd::Condition::OutOfMemory)) {
+            rows_per_morsel = len / 2;
+            continue;
+        }
+        if (!wrote) return wrote.error();
+        if (offsets) offsets->push_back(start);
         largest.bytes =
             std::max<std::uint64_t>(largest.bytes, columns_bytes(piece));
         largest.child_index = std::max<std::uint64_t>(
             largest.child_index, columns_child_index_bytes(piece));
-        auto wrote = w.write(piece, len);
-        if (!wrote) return wrote.error();
+        off += len;
     }
     return largest;
+}
+
+}  // namespace
+
+dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
+                                std::int64_t rows,
+                                std::int64_t rows_per_morsel) {
+    return write_pieces(w, cols, rows, rows_per_morsel, nullptr);
 }
 
 void Writer::drop_scratch(std::size_t most) {
@@ -1310,6 +1337,7 @@ Spool::Spool(std::uint64_t budget, dstd::SharedPtr<RunFiles> files)
 void Spool::drop() noexcept {
     mem_ = dstd::Vector<Morsel>();
     offsets_ = dstd::Vector<std::uint64_t>();
+    splits_ = dstd::Vector<dstd::Pair<std::size_t, std::size_t>>();
     if (files_) files_->held_ -= bytes_;
     files_.reset();
     bytes_ = 0;
@@ -1318,6 +1346,35 @@ void Spool::drop() noexcept {
     if (!run_.path.empty()) dir_->remove_run(run_.path);
     run_ = {};
     dir_.reset();
+}
+
+dstd::Result<void> Spool::write(Writer& writer,
+                                dstd::Span<const Series> columns,
+                                std::int64_t rows) {
+    std::int64_t piece_rows = rows;
+#if DFTRACER_UTILS_TEST_PROBES
+    const auto limit = g_spool_row_limit.load(std::memory_order_relaxed);
+    if (limit > 0) piece_rows = std::min(rows, limit);
+#endif
+    if (piece_rows == rows) {
+        const auto start = writer.bytes();
+        auto wrote = writer.write(columns, rows);
+        if (wrote) {
+            offsets_.push_back(start);
+            return {};
+        }
+        if (rows <= 1 || !wrote.error().is(dstd::Condition::OutOfMemory))
+            return wrote;
+        piece_rows = rows / 2;
+    }
+    const auto first = offsets_.size();
+    auto split = write_pieces(writer, columns, rows, piece_rows, &offsets_);
+    if (!split) return split.error();
+    splits_.emplace_back(first, offsets_.size());
+#if DFTRACER_UTILS_TEST_PROBES
+    ++g_spool_split_count;
+#endif
+    return {};
 }
 
 dstd::Result<void> Spool::add(dstd::Vector<Series> columns, std::int64_t rows) {
@@ -1341,8 +1398,7 @@ dstd::Result<void> Spool::add(dstd::Vector<Series> columns, std::int64_t rows) {
     Writer* const writer =
         files_ ? files_->files_[file_].writer.get() : writer_.get();
     if (!writer) dstd::fatal("spool: a run file was read before its last add");
-    offsets_.push_back(writer->bytes());
-    return writer->write(columns, rows);
+    return write(*writer, columns, rows);
 }
 
 dstd::Result<void> Spool::open_run() {
@@ -1372,8 +1428,7 @@ dstd::Result<std::uint64_t> Spool::spill() {
     auto opened = prefix->open_run();
     if (!opened) return opened.error();
     for (const Morsel& m : mem_) {
-        prefix->offsets_.push_back(prefix->writer_->bytes());
-        auto wrote = prefix->writer_->write(m.columns, m.rows);
+        auto wrote = prefix->write(*prefix->writer_, m.columns, m.rows);
         if (!wrote) return wrote.error();
     }
     if (spilling_) {
@@ -1385,6 +1440,7 @@ dstd::Result<std::uint64_t> Spool::spill() {
         std::swap(run_, prefix->run_);
         writer_ = std::move(prefix->writer_);
         offsets_ = std::move(prefix->offsets_);
+        splits_ = std::move(prefix->splits_);
         spilling_ = true;
     }
     mem_.clear();
@@ -1427,13 +1483,18 @@ dstd::Result<dstd::UniquePtr<Cursor>> Spool::reader() {
         dstd::make_unique<SpoolRunPair>(std::move(*first), std::move(suffix)));
 }
 
-dstd::Result<dstd::UniquePtr<Cursor>> Spool::reverse_reader() {
+dstd::Result<dstd::UniquePtr<Cursor>> Spool::reverse_reader(Reverse order) {
     auto disk = open_disk();
     if (!disk) return disk.error();
+    auto offsets = offsets_;
+    if (order == Reverse::Blocks) {
+        for (const auto& [first, end] : splits_)
+            std::reverse(offsets.begin() + first, offsets.begin() + end);
+    }
     dstd::UniquePtr<Cursor> suffix = dstd::make_unique<SpoolReverseReader>(
-        &mem_, std::move(*disk), offsets_);
+        &mem_, std::move(*disk), std::move(offsets));
     if (!prefix_) return suffix;
-    auto last = prefix_->reverse_reader();
+    auto last = prefix_->reverse_reader(order);
     if (!last) return last.error();
     return dstd::UniquePtr<Cursor>(
         dstd::make_unique<SpoolRunPair>(std::move(suffix), std::move(*last)));

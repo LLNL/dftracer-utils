@@ -356,28 +356,43 @@ class StatsCursor : public Cursor {
     dstd::SharedPtr<PartitionStats> stats_;
 };
 
-// Hands on the rows of one cursor with the columns of another, in the same
-// morsels, appended.
+// Each suffix block comes from one body piece and can split further.
 class AppendCursor : public Cursor {
    public:
     AppendCursor(dstd::UniquePtr<Cursor> rows, dstd::UniquePtr<Cursor> extra)
         : rows_(std::move(rows)), extra_(std::move(extra)) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto rows_task = rows_->next(max_rows);
-        auto m = co_await std::move(rows_task).or_fail();
+        if (!body_) {
+            auto task = rows_->next(max_rows);
+            body_ = co_await std::move(task).or_fail();
+            pos_ = 0;
+        }
         auto extra_task = extra_->next(max_rows);
         auto e = co_await std::move(extra_task).or_fail();
-        if (!m && !e) co_return MorselResult(dstd::nullopt);
-        if (!m || !e || m->rows != e->rows)
+        if (!body_ && !e) co_return MorselResult(dstd::nullopt);
+        if (!body_ || !e || e->rows > body_->rows - pos_)
             dstd::fatal("window: the suffix columns miss the rows");
-        for (Series& c : e->columns) m->columns.push_back(std::move(c));
-        co_return MorselResult(std::move(m));
+        Morsel out;
+        if (e->rows == body_->rows) {
+            out = std::move(*body_);
+            body_.reset();
+        } else {
+            auto part = try_slice_morsel(*body_, pos_, e->rows);
+            if (!part) co_return part.error();
+            out = std::move(*part);
+            pos_ += e->rows;
+            if (pos_ == body_->rows) body_.reset();
+        }
+        for (Series& c : e->columns) out.columns.push_back(std::move(c));
+        co_return MorselResult(std::move(out));
     }
 
    private:
     dstd::UniquePtr<Cursor> rows_;
     dstd::UniquePtr<Cursor> extra_;
+    dstd::Optional<Morsel> body_;
+    std::int64_t pos_ = 0;
 };
 
 dstd::Vector<WindowSpecInfo> window_specs(const OwnedFrameOpArgs& args,
@@ -1647,7 +1662,7 @@ class WindowStreamCursor : public EndingCursor {
         suffix_spool_ = dstd::make_unique<spill::Spool>(budget_ / share::SPOOL);
         dstd::Vector<Back> back(suffix_.size());
         const dstd::Vector<std::int64_t> null_row{-1};
-        auto rev_opened = body_->reverse_reader();
+        auto rev_opened = body_->reverse_reader(spill::Spool::Reverse::Pieces);
         if (!rev_opened) co_return rev_opened.error();
         auto rev = std::move(*rev_opened);
         dstd::String cur_key;

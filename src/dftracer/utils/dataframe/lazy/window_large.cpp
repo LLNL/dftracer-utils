@@ -122,7 +122,7 @@ class Lane {
         return {};
     }
     dstd::Result<void> open_backward(spill::Spool& spool, std::int64_t rows) {
-        auto reader = spool.reverse_reader();
+        auto reader = spool.reverse_reader(spill::Spool::Reverse::Pieces);
         if (!reader) return reader.error();
         open(std::move(*reader));
         first_ = end_ = rows;

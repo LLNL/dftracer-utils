@@ -8,6 +8,7 @@
 #include <dataframe/series_reprs.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
@@ -20,6 +21,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -2695,6 +2697,61 @@ void check_from_disk(dstd::CStringView order,
 }
 
 }  // namespace
+
+TEST_CASE("window - a split suffix column stays with its input rows") {
+    constexpr std::int64_t ROWS = 1024;
+    dstd::Vector<std::int64_t> p(ROWS, 1), o(ROWS);
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    dstd::Vector<dstd::String> text(ROWS, "a");
+    // The last batch fills the spool. The first needs over 18 MiB to
+    // write its repeated maximum in one piece.
+    text[383] = dstd::String(16384, 'z');
+    text[550] = dstd::String(4096, 'b');
+    const auto df = test_types::frame({"p", "o", "v"}, plain(p), plain(o),
+                                      Series::strings(text));
+    const auto spec = lazy_frame(DFTU_WINDOW_FRAME_MAX, "v", 0, ALL);
+    const auto plan = lazy_window(df, "o", {&spec, 1}).memory_budget(256 << 10);
+    const auto want = test_types::run(plan.collect(512));
+    const auto before = window_spills();
+#if DFTRACER_UTILS_TEST_PROBES
+    const auto splits = spill::g_spool_split_count.load();
+#endif
+    const CapGuard cap(cap_with(18 << 20));
+    const auto got = test_types::run(plan.collect(512));
+    REQUIRE(window_spills() == before);
+#if DFTRACER_UTILS_TEST_PROBES
+    CHECK(spill::g_spool_split_count.load() == splits + 1);
+#endif
+    REQUIRE(want.num_rows() == ROWS);
+    REQUIRE(got.num_rows() == ROWS);
+    REQUIRE(want.columns.back().string_at(0) == text[383]);
+    const auto order = got.columns[1].materialize();
+    for (std::int64_t r = 0; r < ROWS; ++r) {
+        REQUIRE(order.data<std::int64_t>()[r] == r);
+        REQUIRE(got.columns[2].string_at(r) == text[r]);
+        REQUIRE(got.columns.back().string_at(r) ==
+                want.columns.back().string_at(r));
+    }
+}
+
+TEST_CASE("window - split extreme blocks return in rising row order") {
+    constexpr std::int64_t ROWS = 6000;
+    dstd::Vector<std::int64_t> p(ROWS, 1), o(ROWS);
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    const auto df =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(o));
+    const auto spec = lazy_frame(DFTU_WINDOW_FRAME_MIN, "v", 0, ALL, true);
+#if DFTRACER_UTILS_TEST_PROBES
+    const auto splits = spill::g_spool_split_count.load();
+    const auto limit = spill::g_spool_row_limit.exchange(128);
+    const auto restore =
+        dstd::defer([limit] { spill::g_spool_row_limit = limit; });
+#endif
+    check_lazy(df, "o", {&spec, 1}, 4096, 1);
+#if DFTRACER_UTILS_TEST_PROBES
+    CHECK(spill::g_spool_split_count.load() > splits);
+#endif
+}
 
 TEST_CASE("window - every frame of a large partition is right from disk") {
     struct Bounds {
