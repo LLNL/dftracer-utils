@@ -940,6 +940,14 @@ dstd::Optional<dstd::String> ViewSource::batch_key() const {
     key += detail::plan_record_schema(p).id;
     key += '\0';
     key += dstd::to_string(view_budget_);
+    // Copies of a live view share each pin until the scan ends.
+    for (const auto& [root, snapshot] : p.index_snapshots) {
+        key += '\0';
+        key += root.str();
+        key += '\0';
+        key +=
+            dstd::to_string(reinterpret_cast<std::uintptr_t>(snapshot.get()));
+    }
     return dstd::String(key);
 }
 
@@ -957,6 +965,7 @@ ViewSession ViewSource::base_session(
     const detail::ViewPlan& p = *members.front()->plan_;
     auto base = dstd::make_shared<detail::ViewPlan>();
     base->files = p.files;
+    base->index_snapshots = p.index_snapshots;
     base->all_records = p.all_records;
     base->time_scale = p.time_scale;
     base->rollup_root = p.rollup_root;
