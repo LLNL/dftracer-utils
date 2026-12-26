@@ -103,6 +103,10 @@ using namespace lazy_internal;
 
 Cursor::~Cursor() = default;
 
+#if DFTRACER_UTILS_TEST_PROBES
+thread_local std::uint64_t t_schema_step_count = 0;
+#endif
+
 namespace {
 
 // An expression over a frame with no column, such as a typed null, takes its
@@ -3940,13 +3944,78 @@ struct SortByMultiOp {
     // Rows with equal keys keep their input order.
     bool keeps_ties = false;
 };
+// A join appends fields. Lookup may also replace fields and a join makes
+// non-nullable inputs nullable. Keep only the changes to the shared input.
+struct JoinSchema {
+    dstd::SharedPtr<const JoinSchema> input;
+    dstd::Vector<Field> fields;
+    dstd::Vector<std::size_t> positions;
+    std::size_t field_count;
+
+    explicit JoinSchema(dstd::Vector<Field> initial)
+        : fields(std::move(initial)), field_count(fields.size()) {}
+
+    JoinSchema(dstd::SharedPtr<const JoinSchema> left,
+               dstd::Span<const Field> before, dstd::Span<Field> after)
+        : input(std::move(left)), field_count(after.size()) {
+        for (std::size_t i = 0; i < after.size(); ++i) {
+            if (i < before.size() && before[i] == after[i]) continue;
+            positions.push_back(i);
+            fields.push_back(std::move(after[i]));
+        }
+    }
+
+    // A long chain is freed link by link, not by recursion: a link that is
+    // freed inside the loop hands its input to the loop.
+    ~JoinSchema() {
+        static thread_local dstd::SharedPtr<const JoinSchema>* t_next = nullptr;
+        if (t_next) {
+            *t_next = std::move(input);
+            return;
+        }
+        dstd::SharedPtr<const JoinSchema> next;
+        t_next = &next;
+        while (input) {
+            input.reset();
+            input = std::move(next);
+        }
+        t_next = nullptr;
+    }
+    JoinSchema(const JoinSchema&) = delete;
+    JoinSchema& operator=(const JoinSchema&) = delete;
+
+    dstd::Vector<Field> materialize() const {
+        if (!input) return fields;
+        dstd::Vector<const JoinSchema*> changes;
+        const JoinSchema* base = this;
+        while (base->input) {
+            changes.push_back(base);
+            base = base->input.get();
+        }
+        dstd::Vector<Field> out;
+        out.reserve(field_count);
+        out.insert(out.end(), base->fields.begin(), base->fields.end());
+        for (auto it = changes.rbegin(); it != changes.rend(); ++it) {
+            const auto& step = **it;
+            for (std::size_t i = 0; i < step.fields.size(); ++i) {
+                const auto at = step.positions[i];
+                if (at == out.size())
+                    out.push_back(step.fields[i]);
+                else
+                    out[at] = step.fields[i];
+            }
+        }
+        return out;
+    }
+};
+
 struct JoinOp {
     LazyFrame other;
     dstd::Vector<dstd::String> left_on;
     dstd::Vector<dstd::String> right_on;
     JoinHow how;
     dstd::String suffix;
-    dstd::Vector<Field> left_fields;
+    dstd::SharedPtr<const JoinSchema> left_fields;
     bool nulls_equal = false;
     // What `other` is, read once when it is set, so that a right-nested chain
     // of joins reads each plan once and not once per level above it: the
@@ -3955,15 +4024,17 @@ struct JoinOp {
     dstd::Vector<Field> right_fields;
     bool right_named = false;
     bool right_rest = false;
+    dstd::SharedPtr<const JoinSchema> output;
 };
 
 // The columns of `join` as its plan declares them, or none when a side learns
 // its columns from the data.
 dstd::Result<dstd::Vector<Field>> join_fields(const JoinOp& join) {
-    if (join.left_fields.empty() || join.right_fields.empty())
+    if (join.output) return join.output->materialize();
+    if (!join.left_fields->field_count || join.right_fields.empty())
         return dstd::Vector<Field>{};
-    return join_out_fields(join.left_fields, join.right_fields, join.left_on,
-                           join.right_on, join.how, join.suffix);
+    return join_out_fields(join.left_fields->materialize(), join.right_fields,
+                           join.left_on, join.right_on, join.how, join.suffix);
 }
 
 // Reads what `join` keeps of its right plan.
@@ -3974,6 +4045,7 @@ void read_right(JoinOp& join) {
 }
 
 void set_right(JoinOp& join, LazyFrame other) {
+    join.output.reset();
     join.other = std::move(other);
     read_right(join);
 }
@@ -4660,6 +4732,9 @@ static DataType column_op_result(const FrameOp& o, const Schema& in,
 // `types` is scratch for the column types an expression reads: a walk over
 // many ops hands one vector to each, so a deep plan allocates it once.
 Schema out_types(const LazyOp& op, Schema in, dstd::Vector<DataType>& types) {
+#if DFTRACER_UTILS_TEST_PROBES
+    ++t_schema_step_count;
+#endif
     return std::visit(
         Overloaded{
             // None of these ops change a field's type. fill_null among them:
@@ -6280,9 +6355,10 @@ CursorResult make_cursor(
                 LazyFrame other = detail::PlanAccess::with_run(
                     within_budget(o.other, budget), counters);
                 return dstd::make_unique<JoinCursor>(
-                    std::move(in), own_sch(), o.left_fields, std::move(other),
-                    o.left_on, o.right_on, o.how, o.suffix, std::move(*fields),
-                    budget, o.nulls_equal, own_rest, left_held, pick);
+                    std::move(in), own_sch(), o.left_fields->materialize(),
+                    std::move(other), o.left_on, o.right_on, o.how, o.suffix,
+                    std::move(*fields), budget, o.nulls_equal, own_rest,
+                    left_held, pick);
             },
             [&](const ConcatOp& o) -> CursorResult {
                 // A concat keeps the columns and the order of its input, so a
@@ -6779,7 +6855,9 @@ LazyFrame::~LazyFrame() {
 
 LazyFrame LazyFrame::with_op(LazyOp op) const {
     const detail::PlanFlags flags = flags_after(flags_, op);
-    auto ops = ops_;
+    dstd::Vector<dstd::SharedPtr<const LazyOp>> ops;
+    ops.reserve(ops_.size() + 1);
+    ops.insert(ops.end(), ops_.begin(), ops_.end());
     ops.push_back(dstd::make_shared<LazyOp>(std::move(op)));
     return LazyFrame(source_, std::move(ops), memory_budget_, error_, index_,
                      flags);
@@ -7114,6 +7192,37 @@ LazyFrame LazyFrame::melt(dstd::Vector<dstd::String> id_vars,
     return unpivot(std::move(id_vars), std::move(value_vars));
 }
 
+namespace {
+
+// Only the builder marks the final join Filled. Rebuilding the ops over a
+// different source folds the flags again and leaves a final join Unknown.
+dstd::SharedPtr<const JoinSchema> joined_schema(const LazyFrame& plan) {
+    using detail::PlanAccess;
+    const auto& ops = PlanAccess::ops(plan);
+    if (ops.empty() ||
+        PlanAccess::flags(plan).schema != detail::SchemaState::Filled)
+        return {};
+    const auto* join = dstd::get_if<JoinOp>(&ops.back()->node);
+    return join ? join->output : nullptr;
+}
+
+// Whether a type in the output of `plan` comes from an aggregate that is looked
+// up by name, so a new registration of the name can change it.
+bool has_named_aggregate(const LazyFrame& plan) {
+    const auto is_named = [](const GroupAgg& a) { return a.op == Agg::Udaf; };
+    for (const auto& op : detail::PlanAccess::ops(plan)) {
+        if (const auto* g = dstd::get_if<GroupByOp>(&op->node);
+            g && std::any_of(g->aggs.begin(), g->aggs.end(), is_named))
+            return true;
+        if (const auto* g = dstd::get_if<GroupByDynamicOp>(&op->node);
+            g && std::any_of(g->aggs.begin(), g->aggs.end(), is_named))
+            return true;
+    }
+    return false;
+}
+
+}  // namespace
+
 LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
                           dstd::Vector<dstd::String> right_on, JoinHow how,
                           dstd::String suffix, bool nulls_equal) const {
@@ -7155,16 +7264,10 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
                                       std::move(suffix), nulls_equal);
         }
     }
-    {
-        const dstd::Vector<dstd::String> left_names = schema();
-        const dstd::Vector<dstd::String> right_names = other.schema();
-        if (!left_names.empty() && !right_names.empty())
-            if (auto names = join_out_names<dstd::String>(
-                    left_names, right_names, left_on, right_on, how, suffix);
-                !names)
-                return failed(names.error());
-    }
-    dstd::Vector<Field> left_fields = output_schema().fields;
+    auto left_fields = joined_schema(*this);
+    const bool can_keep = left_fields || !has_named_aggregate(*this);
+    if (!left_fields)
+        left_fields = dstd::make_shared<JoinSchema>(output_schema().fields);
     JoinOp join{std::move(other),
                 std::move(left_on),
                 std::move(right_on),
@@ -7174,9 +7277,25 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
                 nulls_equal,
                 {},
                 false,
-                false};
+                false,
+                {}};
     read_right(join);
-    return with_op(LazyOp{std::move(join)});
+    if (!join.left_fields->field_count || join.right_fields.empty())
+        return with_op(LazyOp{std::move(join)});
+    dstd::Vector<Field> flat;
+    if (join.left_fields->input) flat = join.left_fields->materialize();
+    const auto& left =
+        join.left_fields->input ? flat : join.left_fields->fields;
+    auto fields = join_out_fields(left, join.right_fields, join.left_on,
+                                  join.right_on, how, join.suffix);
+    if (!fields) return failed(fields.error());
+    if (!can_keep) return with_op(LazyOp{std::move(join)});
+    auto output =
+        dstd::make_shared<JoinSchema>(join.left_fields, left, *fields);
+    join.output = output->fields.empty() ? join.left_fields : std::move(output);
+    LazyFrame result = with_op(LazyOp{std::move(join)});
+    result.flags_.schema = detail::SchemaState::Filled;
+    return result;
 }
 
 LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> on,
@@ -7664,11 +7783,25 @@ LazyFrame LazyFrame::describe() const {
     return without_index_columns(*this, {}).with_op(LazyOp{DescribeOp{}});
 }
 
-Schema LazyFrame::output_schema() const {
-    Schema s = source_->schema();
+namespace {
+
+// The columns the plan gives its output before `ops[at]`, typed.
+dstd::Vector<Field> typed_input(
+    const Source& source, dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
+    std::size_t at) {
+    Schema in = source.schema();
     dstd::Vector<DataType> types;
-    for (const auto& op : ops_) s = out_types(*op, std::move(s), types);
-    return s;
+    for (std::size_t j = 0; j < at; ++j)
+        in = out_types(*ops[j], std::move(in), types);
+    return std::move(in.fields);
+}
+
+}  // namespace
+
+Schema LazyFrame::output_schema() const {
+    if (const auto joined = joined_schema(*this))
+        return Schema{joined->materialize()};
+    return Schema{typed_input(*source_, ops_, ops_.size())};
 }
 
 bool LazyFrame::has_undeclared_columns() const {
@@ -7690,10 +7823,22 @@ bool LazyFrame::holds_untyped_columns() const {
 }
 
 dstd::Vector<dstd::String> LazyFrame::schema() const {
-    Schema s = output_schema();
+    if (!ops_.empty() && dstd::get_if<GroupByOp>(&ops_.back()->node))
+        return out_schema(*ops_.back(), {});
+    std::size_t end = ops_.size();
+    while (end && dstd::get_if<WithColumnOp>(&ops_[end - 1]->node)) --end;
+    const auto fields = end == ops_.size() ? output_schema().fields
+                                           : typed_input(*source_, ops_, end);
     dstd::Vector<dstd::String> names;
-    names.reserve(s.fields.size());
-    for (const Field& f : s.fields) names.push_back(f.name);
+    names.reserve(fields.size());
+    for (const Field& f : fields) names.push_back(f.name);
+    if (end == ops_.size()) return names;
+    dstd::HashSet<dstd::StringView> seen;
+    for (const Field& f : fields) seen.insert(f.name);
+    for (; end < ops_.size(); ++end) {
+        const auto& name = dstd::get_if<WithColumnOp>(&ops_[end]->node)->name;
+        if (seen.insert(name).second) names.push_back(name);
+    }
     return names;
 }
 
@@ -8215,17 +8360,6 @@ dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(
                               detail::PlanAccess::memory_budget(plan)));
     }
     return out;
-}
-
-// The columns the plan gives its output before `ops[at]`, typed.
-dstd::Vector<Field> typed_input(
-    const Source& source, dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
-    std::size_t at) {
-    Schema in = source.schema();
-    dstd::Vector<DataType> types;
-    for (std::size_t j = 0; j < at; ++j)
-        in = out_types(*ops[j], std::move(in), types);
-    return std::move(in.fields);
 }
 
 dstd::Result<CursorChain> lower_cursor_chain(
@@ -8855,7 +8989,9 @@ dstd::Result<dstd::SharedPtr<const LazyOp>> replayed_op(
                    },
                    [&](const JoinOp& o) -> Made {
                        JoinOp next = o;
-                       next.left_fields = now.fields;
+                       next.output.reset();
+                       next.left_fields =
+                           dstd::make_shared<JoinSchema>(now.fields);
                        return made(std::move(next));
                    },
                    [&](const PivotOp& o) -> Made {
@@ -10364,8 +10500,8 @@ void fingerprint_op(Fingerprint& fp, const LazyOp& op) {
             [&](const JoinOp& o) {
                 fp.pod(plan_fingerprint(o.other));
                 feed(fp, o.left_on, o.right_on, o.how, o.suffix, o.nulls_equal);
-                fp.pod(static_cast<std::uint64_t>(o.left_fields.size()));
-                for (const Field& f : o.left_fields) {
+                fp.pod(static_cast<std::uint64_t>(o.left_fields->field_count));
+                for (const Field& f : o.left_fields->materialize()) {
                     fp.str(f.name);
                     fp.pod(f.type.id);
                 }
@@ -10566,11 +10702,11 @@ dstd::Optional<LazyFrame> rebase_wider(
             if (!wider_right) return dstd::nullopt;
             JoinOp next = *j;
             set_right(next, std::move(*wider_right));
-            next.left_fields =
+            next.left_fields = dstd::make_shared<JoinSchema>(
                 PlanAccess::make(source, out, PlanAccess::memory_budget(lf),
                                  PlanAccess::index_decl(lf))
                     .output_schema()
-                    .fields;
+                    .fields);
             out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
         } else if (const auto* c = std::get_if<ConcatOp>(&node)) {
             dstd::Optional<LazyFrame> other = widen_other(

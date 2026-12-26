@@ -340,6 +340,21 @@ TEST_SUITE("concat_nested_plans") {
         });
     }
 
+    TEST_CASE("a long chain of joins is replaced on a small stack") {
+        constexpr int JOIN_COUNT = 1200;
+        const LazyFrame start = leaf(1);
+        const LazyFrame right = leaf(1);
+        LazyFrame plan = start;
+        for (int i = 0; i < JOIN_COUNT; ++i)
+            plan = plan.join(right, {"k"}, {"k"}, JoinHow::Left,
+                             dstd::fmt<"_{}">(i));
+        REQUIRE(plan.status());
+        CHECK(plan.schema().size() == JOIN_COUNT + 2);
+        constexpr std::size_t STACK_SIZE = std::size_t{96} << 10;
+        dstd::Thread([&] { plan = start; }, "small-stack", STACK_SIZE).join();
+        CHECK(plan.schema().size() == 2);
+    }
+
     TEST_CASE("a deep plan whose leaves have columns past their schema") {
         for (const Nesting nesting : NESTINGS) {
             CAPTURE(nesting);

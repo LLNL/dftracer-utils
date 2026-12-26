@@ -7,6 +7,8 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/udaf.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -21,6 +23,12 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 using test_types::frame;
 using test_types::i64s;
+
+#if DFTRACER_UTILS_TEST_PROBES
+namespace dftracer::utils::dataframe {
+extern thread_local std::uint64_t t_schema_step_count;
+}
+#endif
 
 namespace {
 
@@ -73,9 +81,126 @@ dstd::Vector<LazyFrame> sample_plans(const LazyFrame& base) {
     };
 }
 
+// Two aggregates of one name that differ in the type of their result.
+template <TypeId RESULT>
+struct NamedAgg {
+    static constexpr const char* NAME = "lazy_plan_named";
+    static constexpr UdafFlag FLAGS = UdafFlag::None;
+    struct State {
+        std::int64_t count = 0;
+    };
+    static dstd::Result<dstd::UniquePtr<NamedAgg>> bind(UdfBind& bind) {
+        bind.result(RESULT);
+        return dstd::make_unique<NamedAgg>();
+    }
+    dstd::Result<void> update(UdafStateSet<State>&, const UdfBatch&) const {
+        return {};
+    }
+    dstd::Result<void> combine(State&, const State&) const { return {}; }
+    dstd::Result<Column> finalize(UdafStateSet<State>&) const {
+        return common::make_error(common::ErrorCode::Internal, "not run");
+    }
+};
+
 }  // namespace
 
 TEST_SUITE("lazy_plan") {
+    TEST_CASE("a join after an aggregate follows a new registration") {
+        const auto base = make_df().lazy();
+        GroupAgg named{Agg::Udaf, "b", "m"};
+        named.fn = NamedAgg<TypeId::String>::NAME;
+        dstd::Vector<LazyFrame> plans;
+        {
+            const auto reg = make_udaf<NamedAgg<TypeId::String>>();
+            REQUIRE(reg);
+            for (const auto& grouped :
+                 {base.group_by("a", {named}),
+                  base.group_by_dynamic("a", 1, 1, {named})}) {
+                plans.push_back(
+                    grouped.join(base.select({"a"}), {"a"})
+                        .join(base.select({"a"}), {"a"}, JoinHow::Semi));
+                REQUIRE(plans.back().status());
+                CHECK(plans.back().output_schema().fields[1].type.id ==
+                      TypeId::String);
+            }
+        }
+        const auto reg = make_udaf<NamedAgg<TypeId::Int64>>();
+        REQUIRE(reg);
+        for (const auto& plan : plans)
+            CHECK(plan.output_schema().fields[1].type.id == TypeId::Int64);
+    }
+
+    TEST_CASE("group keys and aggregate names need no source schema") {
+        std::int64_t calls = 0;
+        const auto base =
+            LazyFrame::scan(dstd::make_shared<SchemaCountingSource>(&calls));
+        const auto grouped = base.group_by("a", {{Agg::Sum, "b", "total"}});
+        CHECK(grouped.schema() == dstd::Vector<dstd::String>{"a", "total"});
+        CHECK(calls == 0);
+        CHECK(grouped.output_schema().fields.back().type.id == TypeId::Int64);
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("resolving new names does not infer all previous column types") {
+        LazyFrame plan = make_df().lazy();
+        const auto before = t_schema_step_count;
+        constexpr int COLUMN_COUNT = 64;
+        for (int i = 0; i < COLUMN_COUNT; ++i) {
+            const auto name = dstd::fmt<"v{}">(i);
+            plan = plan.with_column(name, col(0) + col(1));
+            const auto names = plan.schema();
+            REQUIRE(names.size() == static_cast<std::size_t>(i + 4));
+            CHECK(names.back() == name);
+        }
+        CHECK(t_schema_step_count - before <= COLUMN_COUNT);
+        CHECK(plan.with_column("a", col(1)).schema() == plan.schema());
+    }
+#endif
+
+    TEST_CASE("a growing join plan reads each schema step at most once") {
+        std::int64_t calls = 0;
+        LazyFrame plan =
+            LazyFrame::scan(dstd::make_shared<SchemaCountingSource>(&calls));
+        constexpr int JOIN_COUNT = 64;
+#if DFTRACER_UTILS_TEST_PROBES
+        const auto before = t_schema_step_count;
+#endif
+        for (int i = 0; i < JOIN_COUNT; ++i) {
+            const auto right =
+                frame({"a", dstd::fmt<"v{}">(i)}, i64s({1}), i64s({i}));
+            plan = plan.join(right.lazy(), {"a"});
+            REQUIRE(plan.status());
+        }
+        const Schema result = plan.output_schema();
+        REQUIRE(result.fields.size() == JOIN_COUNT + 2);
+        CHECK(result.fields.back().name == "v63");
+        CHECK(result.fields.back().type.id == TypeId::Int64);
+        CHECK(calls == 1);
+#if DFTRACER_UTILS_TEST_PROBES
+        CHECK(t_schema_step_count - before <= JOIN_COUNT);
+#endif
+        CHECK_FALSE(plan.join(make_df().lazy(), {"missing"}, {"a"}).status());
+        CHECK(plan.join(make_df().lazy(), {"v63"}, {"a"}).status());
+    }
+
+    TEST_CASE("a join keeps its input schema when a branch replaces a type") {
+        const auto base = make_df().lazy();
+        const auto joined = base.join(base.select({"a", "b"}), {"a"});
+        const auto right =
+            frame({"a", "b"}, i64s({1}), Series::nulls(TypeId::String, 1));
+        const auto lookup = joined.join(right.lazy(), {"a"}, JoinHow::Lookup);
+        REQUIRE(lookup.status());
+        const auto fields = lookup.output_schema().fields;
+        REQUIRE(fields.size() == 4);
+        CHECK(fields[1].type.id == TypeId::String);
+        CHECK(fields[3].name == "b_right");
+        CHECK(joined.output_schema().fields[1].type.id == TypeId::Int64);
+        const auto rebased = dataframe::detail::rebase(
+            joined, dstd::make_shared<InMemorySource>(
+                        frame({"a", "x"}, i64s({1}), i64s({2}))));
+        CHECK(rebased.schema() == dstd::Vector<dstd::String>{"a", "x", "b"});
+    }
+
     TEST_CASE("a plan with no ops does not read its source schema") {
         std::int64_t calls = 0;
         LazyFrame lf =
