@@ -62,6 +62,14 @@ class StreamConfig {
         return *this;
     }
 
+    /// Stream members past 1 MiB and keep them out of the shared member cache.
+    /// Only a Bytes stream reads this.
+    bool small_window() const { return small_window_; }
+    StreamConfig& small_window(bool v) {
+        small_window_ = v;
+        return *this;
+    }
+
     static constexpr std::size_t DEFAULT_BUFFER_SIZE = 4 * 1024 * 1024;  // 4MB
     // ========================================================================
     // Fluent API - Basic Setters
@@ -158,6 +166,7 @@ class StreamConfig {
     std::size_t buffer_size_ = 4 * 1024 * 1024;  // 4MB default
 
     bool extend_to_line_boundary_ = false;
+    bool small_window_ = false;
 };
 
 }  // namespace dftracer::utils::trace::reader::internal

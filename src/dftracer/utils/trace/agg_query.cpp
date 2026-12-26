@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
@@ -8,6 +9,7 @@
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dstd/hash/hex64.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -20,6 +22,7 @@
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/json/record_parser.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/trace/agg_event_fold.h>
 #include <dftracer/utils/trace/agg_query.h>
 #include <dftracer/utils/trace/index/gzip/member.h>
@@ -52,8 +55,10 @@ namespace {
 
 using views::detail::FoldEvent;
 
-constexpr std::size_t STREAM_BUFFER_BYTES = 4u << 20;
-constexpr std::size_t PARSE_LINES = 8192;
+constexpr std::size_t STREAM_BUFFER_BYTES =
+    common::constants::reader::FILE_IO_BUFFER_SIZE;
+// Compressed input, inflated window, padded parse buffer and fold scratch.
+constexpr std::size_t REREAD_BYTES = 8u << 20;
 
 enum class PidFit { All, None, Mixed };
 
@@ -139,6 +144,8 @@ class Runner {
     bool reread_only = false;
 
     dstd::UniquePtr<coro::AsyncSemaphore> permits;
+    dstd::UniquePtr<coro::AsyncSemaphore> rereads;
+    std::uint64_t charge = REREAD_BYTES;
     dstd::Vector<dstd::UniquePtr<Source>> sources;
 
    private:
@@ -196,14 +203,6 @@ class Runner {
     std::array<Stripe, MERGE_STRIPES> stripes_;
     dstd::Optional<dstd::Error> error_;
     std::atomic<bool> failed_{false};
-};
-
-struct Permit {
-    explicit Permit(coro::AsyncSemaphore& s) : sem(s) {}
-    Permit(const Permit&) = delete;
-    Permit& operator=(const Permit&) = delete;
-    ~Permit() { sem.release(1); }
-    coro::AsyncSemaphore& sem;
 };
 
 class Task {
@@ -304,15 +303,12 @@ class Task {
     // The head of a line that a member boundary cut: the bytes before `chunk`
     // that follow the last newline.
     coro::CoroTask<dstd::Result<dstd::String>> tail_before(
-        dstd::Path path, std::uint32_t chunk,
+        reader::internal::Reader& reader, const ChunkJob& job,
         const trace::index::gzip::ChunkSpan* spans);
 
     coro::CoroTask<
         dstd::Result<dstd::SharedPtr<trace::reader::internal::Reader>>>
     open_reader(dstd::Path path);
-
-    void parse_lines_of(dstd::String& pending, std::uint32_t chunk,
-                        const dstd::HashSet<AggGroup, AggGroupHash>* wanted);
 
     Runner& r_;
     Source& src_;
@@ -323,10 +319,6 @@ class Task {
     dstd::HashMap<std::uint32_t, AggKey> file_keys_;
     dstd::HashMap<std::uint32_t, dstd::String> texts_;
     dstd::Vector<Reread> rereads_;
-    views::detail::FoldEventBuffer buffer_;
-    views::detail::DecodeHints hints_;
-    json::RecordParser parser_;
-    dstd::SharedPtr<dstd::String> buf_ = dstd::make_shared<dstd::String>();
 };
 
 void trim_row(trace::index::schemas::dft::agg::AggPartial& p,
@@ -470,6 +462,11 @@ coro::CoroTask<dstd::Result<void>> Runner::run() {
             ex != nullptr ? std::max<std::size_t>(1, ex->concurrency()) : 1;
     }
     permits = dstd::make_unique<coro::AsyncSemaphore>(workers);
+    auto budget = memory::detail::Manager::get().budget();
+    if (rules.q.memory_budget && rules.q.memory_budget < budget)
+        budget = rules.q.memory_budget;
+    rereads = dstd::make_unique<coro::AsyncSemaphore>(budget);
+    if (charge > budget) charge = budget;
     for (const auto& s : rules.q.sources) {
         auto source = dstd::make_unique<Source>(s, rules.q.config);
         auto opened = source->open(s, rules.q.config);
@@ -555,8 +552,7 @@ coro::CoroTask<void> Runner::file_task(std::size_t source, std::size_t file,
     dstd::Vector<ChunkJob> jobs;
     dstd::Vector<trace::index::gzip::ChunkSpan> spans;
     {
-        co_await permits->acquire(1);
-        Permit permit(*permits);
+        auto permit = co_await permits->permit();
         if (!is_failed()) {
             Task task(*this, src);
             dstd::Result<void> scanned;
@@ -592,8 +588,18 @@ coro::CoroTask<void> Runner::chunk_task(
     Source* source, const dstd::Path* path,
     const trace::index::gzip::ChunkSpan* spans, const ChunkJob* job,
     std::size_t seq, std::size_t sub, std::atomic<std::size_t>* dropped) {
-    co_await permits->acquire(1);
-    Permit permit(*permits);
+    auto permit = co_await permits->permit();
+    dstd::Optional<coro::AsyncSemaphore::Permit> room;
+    room.emplace(co_await rereads->permit(charge));
+    auto& pool = memory::detail::current_pool();
+    auto held = pool.try_reserve(charge);
+    if (!held) {
+        // An outer query may hold the rest of the pool until we finish.
+        // In that case let one chunk run alone.
+        room.reset();
+        room.emplace(co_await rereads->permit(UINT64_MAX));
+        held = pool.try_reserve(charge);
+    }
     if (is_failed() || cancelled()) co_return;
     Task task(*this, *source);
     const trace::index::gzip::ChunkSpan whole_file;
@@ -950,26 +956,31 @@ Task::open_reader(dstd::Path path) {
     co_return opened;
 }
 
+auto make_reread_stream(reader::internal::Reader& reader, std::size_t from,
+                        std::size_t to) {
+    return reader.stream(reader::internal::StreamConfig()
+                             .stream_type(reader::internal::StreamType::Bytes)
+                             .range_type(reader::internal::RangeType::ByteRange)
+                             .buffer_size(STREAM_BUFFER_BYTES)
+                             .small_window(true)
+                             .from(from)
+                             .to(to));
+}
+
 coro::CoroTask<dstd::Result<dstd::String>> Task::tail_before(
-    dstd::Path path, std::uint32_t chunk,
+    reader::internal::Reader& reader, const ChunkJob& job,
     const trace::index::gzip::ChunkSpan* spans) {
-    auto opened = co_await open_reader(std::move(path));
-    if (!opened) co_return opened.error();
-    auto reader = std::move(*opened);
     dstd::String tail;
-    for (std::uint32_t k = chunk; k-- > 0;) {
-        auto streamed = reader->stream(
-            trace::reader::internal::StreamConfig()
-                .stream_type(trace::reader::internal::StreamType::Bytes)
-                .range_type(trace::reader::internal::RangeType::ByteRange)
-                .buffer_size(STREAM_BUFFER_BYTES)
-                .from(spans[k].uc_offset)
-                .to(spans[k].uc_offset + spans[k].uc_size));
+    for (auto k = job.chunk; k-- > 0;) {
+        if (spans[k].uc_size == 0) continue;
+        auto streamed = make_reread_stream(
+            reader, spans[k].uc_offset, spans[k].uc_offset + spans[k].uc_size);
         if (!streamed) co_return streamed.error();
         auto stream = std::move(*streamed);
         dstd::String after;  // bytes after the last newline seen in chunk k
         bool found = false;
         while (!stream->done()) {
+            if (r_.cancelled()) co_return dstd::String();
             auto read = co_await stream->read_async();
             if (!read) co_return read.error();
             const auto piece = *read;
@@ -989,47 +1000,6 @@ coro::CoroTask<dstd::Result<dstd::String>> Task::tail_before(
     co_return tail;
 }
 
-// Parses the complete lines of `pending` as the events of `chunk` and leaves
-// the rest. A line belongs to the chunk that holds its newline.
-void Task::parse_lines_of(dstd::String& pending, std::uint32_t chunk,
-                          const dstd::HashSet<AggGroup, AggGroupHash>* wanted) {
-    const std::size_t nl = pending.rfind('\n');
-    if (nl == dstd::String::npos) return;
-    const std::size_t whole = nl + 1;
-    std::size_t off = 0;
-    while (off < whole) {
-        std::size_t end = off;
-        for (std::size_t lines = 0; end < whole && lines < PARSE_LINES; ++lines)
-            end = pending.find('\n', end) + 1;
-        buf_->assign(pending, off, end - off);
-        off = end;
-        std::size_t total = buf_->size();
-        trace::strip_array_delimiters(buf_->data(), total);
-        buf_->resize(total + simdjson::SIMDJSON_PADDING, '\0');
-        std::size_t line_number = 0;
-        trace::parse_buffer(
-            parser_, buf_, total, chunk, line_number,
-            [&](const trace::EventRecord& rec) {
-                if (r_.rules.q.filter &&
-                    !duql::evaluate(
-                        duql::detail::QueryAccess::root(*r_.rules.q.filter),
-                        rec.json))
-                    return;
-                FoldEvent& ev = buffer_.append();
-                views::detail::build_fold_event_into(
-                    ev, rec.ev, rec.args_dom, rec.has_args, r_.rules.read, true,
-                    nullptr, nullptr, &hints_);
-            },
-            &stats.dropped_lines);
-        stats.max_batch_events =
-            std::max(stats.max_batch_events, buffer_.size());
-        for (const FoldEvent& ev : buffer_.events())
-            folder_.add_event(ev, wanted);
-        buffer_.clear();
-    }
-    pending.erase(0, whole);
-}
-
 coro::CoroTask<dstd::Result<void>> Task::read_chunk(
     dstd::Path path, const trace::index::gzip::ChunkSpan& span,
     const ChunkJob& job, const trace::index::gzip::ChunkSpan* spans) {
@@ -1045,42 +1015,61 @@ coro::CoroTask<dstd::Result<void>> Task::read_chunk(
     const std::uint64_t from = job.whole_file ? 0 : span.uc_offset;
     const std::uint64_t to =
         job.whole_file ? reader->max_bytes() : span.uc_offset + span.uc_size;
-    if (from >= to) co_return dstd::Result<void>{};
-    auto streamed = reader->stream(
-        trace::reader::internal::StreamConfig()
-            .stream_type(trace::reader::internal::StreamType::Bytes)
-            .range_type(trace::reader::internal::RangeType::ByteRange)
-            .buffer_size(STREAM_BUFFER_BYTES)
-            .from(from)
-            .to(to));
+    if (from >= to || span.first_line_num > span.last_line_num)
+        co_return dstd::Result<void>{};
+    auto buf = dstd::make_shared<dstd::String>();
+    // The flag of a line left open is on the first of the empty members after
+    // it, not on this one.
+    auto first = job.chunk;
+    while (first > 0 && spans[first - 1].uc_size == 0) --first;
+    if (!job.whole_file && spans[first].opens_mid_line) {
+        auto tail = co_await tail_before(*reader, job, spans);
+        if (!tail) co_return tail.error();
+        buf->swap(*tail);
+    }
+    auto streamed = make_reread_stream(*reader, from, to);
     if (!streamed) co_return streamed.error();
     auto stream = std::move(*streamed);
-    dstd::String pending;
-    bool decided = job.chunk == 0;
+    json::RecordParser parser;
+    dstd::InternCache cache(r_.rules.read);
+    views::detail::DecodeHints hints;
+    FoldEvent event;
+    std::size_t line_number = 0;
+    auto used = buf->size();
     while (!stream->done()) {
         if (r_.cancelled()) co_return dstd::Result<void>{};
-        auto read = co_await stream->read_async();
+        const auto occupied = used + simdjson::SIMDJSON_PADDING;
+        if (buf->size() <= occupied)
+            buf->resize(occupied + STREAM_BUFFER_BYTES);
+        auto read = co_await stream->read_async(buf->data() + used,
+                                                buf->size() - occupied);
         if (!read) co_return read.error();
-        const auto piece = *read;
-        if (piece.empty()) break;
-        pending.append(piece.data(), piece.size());
-        if (!decided) {
-            const std::size_t nl = pending.find('\n');
-            if (nl == dstd::String::npos) continue;
-            decided = true;
-            // The head is a whole line only when it parses as one object. The
-            // tail of a line cut by the member boundary has a brace the head
-            // does not close, and an empty head continues a line before.
-            auto head = parser_.parse(pending.data(), nl);
-            const bool whole =
-                nl > 0 && !head.error() && head.value_unsafe().is_object();
-            if (!whole) {
-                auto tail = co_await tail_before(path, job.chunk, spans);
-                if (!tail) co_return tail.error();
-                pending.insert(0, *tail);
-            }
-        }
-        parse_lines_of(pending, job.chunk, filter);
+        if (*read == 0) break;
+        const auto nl = dstd::StringView(buf->data() + used, *read).rfind('\n');
+        used += *read;
+        if (nl == dstd::StringView::npos) continue;
+
+        // A line belongs to the chunk that holds its newline. Only the
+        // unfinished suffix moves when the next part arrives.
+        const auto whole = used - *read + nl + 1;
+        trace::strip_array_delimiters(buf->data(), whole);
+        trace::parse_buffer(
+            parser, buf, whole, job.chunk, line_number,
+            [&](const trace::EventRecord& rec) {
+                if (r_.rules.q.filter &&
+                    !duql::evaluate(
+                        duql::detail::QueryAccess::root(*r_.rules.q.filter),
+                        rec.json))
+                    return;
+                views::detail::build_fold_event_into(
+                    event, rec.ev, rec.args_dom, rec.has_args, r_.rules.read,
+                    true, nullptr, &cache, &hints);
+                folder_.add_event(event, filter);
+                stats.max_batch_events = 1;
+            },
+            &stats.dropped_lines);
+        used -= whole;
+        dstd::String::traits_type::move(buf->data(), buf->data() + whole, used);
     }
     co_return dstd::Result<void>{};
 }

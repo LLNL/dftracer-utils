@@ -443,6 +443,7 @@ dstd::Result<dstd::UniquePtr<ReaderStream>> GzipReader::stream(
     switch (stream_type) {
         case StreamType::Bytes: {
             auto byte_stream = dstd::make_unique<GzipByteStream>(buffer_size);
+            byte_stream->set_small_window(config.small_window());
             byte_stream->initialize(gz_path_, start_bytes, end_bytes,
                                     *indexer_);
             return dstd::UniquePtr<ReaderStream>(std::move(byte_stream));

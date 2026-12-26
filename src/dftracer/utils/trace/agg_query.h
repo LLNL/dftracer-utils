@@ -106,6 +106,9 @@ struct AggQuery {
     /// query runs on.
     std::size_t workers = 0;
 
+    /// Bytes for concurrent rereads. Zero uses the process budget.
+    std::size_t memory_budget = 0;
+
     /// Polled before a chunk is read and before a parsed batch is folded. True
     /// stops the query, which answers with the rows it folded so far.
     dstd::SharedPtr<dstd::Function<bool()>> cancelled;

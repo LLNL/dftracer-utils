@@ -186,8 +186,18 @@ foreach(threads 1 2 8)
     ENVIRONMENT "DFTRACER_UTILS_THREADS=${threads}")
 endforeach()
 
+add_test(NAME trace/views/test_view_partials_budget
+         COMMAND trace_views_test_view_partials
+                 "--test-case=indexed rereads bound*")
+set_tests_properties(trace/views/test_view_partials_budget PROPERTIES
+  WORKING_DIRECTORY
+    "${CMAKE_CURRENT_BINARY_DIR}/workdirs/trace_views_test_view_partials"
+  ENVIRONMENT "DFTRACER_UTILS_MEM_BUDGET=8MiB;DFTRACER_UTILS_THREADS=8")
 set_tests_properties(trace/views/test_agg_transform_memory
-                     trace/views/test_view_stream_rows PROPERTIES RUN_SERIAL TRUE)
+                     trace/views/test_view_stream_rows
+                     trace/views/test_view_partials
+                     trace/views/test_view_partials_budget
+                     PROPERTIES RUN_SERIAL TRUE)
 
 # With more workers than units, every unit is claimed before narrow() lands.
 add_test(NAME trace/views/test_dynamic_prune_t224

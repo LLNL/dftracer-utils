@@ -613,6 +613,7 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
     // The dftracer line parser does not read a path-decoded file.
     q.reread = !p.by_path;
     q.from_trace = trace;
+    q.memory_budget = plan.memory_budget;
     if (buckets) q.window_us = plan.time_bucket_us;
 
     if (plan.query && !scan) {

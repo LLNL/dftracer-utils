@@ -307,6 +307,57 @@ void for_each_seeded_trace(std::uint32_t seed_base, dstd::StringView tag,
 }  // namespace
 
 TEST_SUITE("BigMemberReads") {
+    TEST_CASE("an indexed stream reads and checks exactly one member") {
+        const auto dir = dftu_utils_test::make_temp_dir("dftu_member_range_");
+        const auto path = dir.path() / "data.pfw.gz";
+        dstd::String text(2 * CKPT, 'x');
+        for (std::size_t i = 1023; i < text.size(); i += 1024) text[i] = '\n';
+        bool is_cut = false;
+        auto bytes = gzip_member(text);
+        SUBCASE("a second member follows") {
+            append(bytes, gzip_member_helpers::hex_lines(SMALL_BYTES, 9));
+        }
+        SUBCASE("the index recovered whole lines from a cut file") {
+            is_cut = true;
+            bytes = gzip_member(text + dstd::String(10000, 'p'));
+            bytes.resize(bytes.size() - 8);
+        }
+        write_file(path, bytes);
+        Indexed ix(path, dir.path() / "index", BOUND_BYTES);
+        const auto members = ix.indexer->members();
+        REQUIRE(members.size() >= (is_cut ? 1 : 2));
+        const auto& member = members.front();
+        REQUIRE(member.kind == trace::index::gzip::GzipRecordKind::Member);
+        REQUIRE(member.uc_size == text.size());
+        REQUIRE(member.c_size < CKPT / 8);
+        for (const bool is_corrupt : {false, true}) {
+            if (is_corrupt) {
+                bytes[member.c_size - 8] ^= 1;
+                write_file(path, bytes);
+            }
+            auto file = dstd::File::open(path, {});
+            REQUIRE(file);
+            const int fd = file->native_handle();
+            trace::reader::internal::ReaderInflater inf;
+            inf.set_member_bound(CKPT);
+            off_t offset = 0;
+            REQUIRE(dftu_utils_test::ok(
+                inf.seek_to_member(fd, offset, member, "").get()));
+            dstd::Vector<unsigned char> out(text.size());
+            std::size_t got = 0;
+            const auto before = bytes_read_by_process();
+            const bool is_ok = dftu_utils_test::ok(
+                inf.read(fd, offset, out.data(), out.size(), got).get());
+            const auto used = bytes_read_by_process() - before;
+            if (before) CHECK(used < member.c_size + 4096);
+            CHECK(is_ok == !is_corrupt);
+            if (is_corrupt) continue;
+            REQUIRE(got == text.size());
+            CHECK(std::memcmp(out.data(), text.data(), got) == 0);
+            if (is_cut) break;
+        }
+    }
+
     TEST_CASE(
         "a member after a small one inflates with the memory of a small") {
         Files small(SMALL_BYTES, 1, "a");

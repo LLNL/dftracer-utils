@@ -66,7 +66,7 @@ class ReaderInflater {
     }
 
     /// Members larger than `bytes` (at least 1 MiB) are streamed. Set once
-    /// before reads. The default is the checkpoint size of the indexer.
+    /// before reads.
     void set_member_bound(std::size_t bytes) {
         bound_ = std::max<std::size_t>(bytes, INIT_OUT);
     }
@@ -114,6 +114,11 @@ class ReaderInflater {
             co_return false;
         }
         if (whole) {
+            if (member.uc_size > bound_) {
+                stream_end_ = member.c_offset + member.c_size;
+                stream_left_ = member.uc_size;
+                co_return start_stream(31);
+            }
             first_read_ = std::min<std::uint64_t>(member.c_size, bound_);
             co_return true;
         }
@@ -256,6 +261,8 @@ class ReaderInflater {
     void end_stream() {
         zs_.end();
         stream_open_ = false;
+        stream_end_ = 0;
+        stream_left_ = 0;
     }
 
     /// Inflate the next run of whole lines of the open zlib stream into
@@ -269,34 +276,50 @@ class ReaderInflater {
         member_shared_.reset();
 
         std::size_t filled = tail_.size();
-        if (member_owned_.size() < filled + INIT_OUT) {
-            member_owned_.resize(filled + INIT_OUT);
-        }
-        std::memcpy(member_owned_.data(), tail_.data(), filled);
+        if (member_owned_.size() < INIT_OUT) member_owned_.resize(INIT_OUT);
+        if (filled != 0)
+            std::memcpy(member_owned_.data(), tail_.data(), filled);
         tail_.clear();
 
+        const std::uint64_t end =
+            stream_end_ != 0 ? std::min(stream_end_, file_size_) : file_size_;
         bool ended = false;
         bool cut = false;
         bool broken = false;
         while (true) {
-            if (zs_.avail_in() == 0 && next_read_ < file_size_) {
-                if (comp_.size() < READ_CHUNK) comp_.resize(READ_CHUNK);
-                const std::size_t want =
-                    static_cast<std::size_t>(std::min<std::uint64_t>(
-                        READ_CHUNK, file_size_ - next_read_));
+            if (zs_.avail_in() == 0 && next_read_ < end) {
+                const std::size_t want = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(READ_CHUNK, end - next_read_));
+                if (comp_.size() < want) comp_.resize(want);
                 const ssize_t n = co_await dftracer::utils::runtime::io::pread(
                     fd, comp_.data(), want, next_read_);
                 if (n <= 0) co_return false;
                 zs_.set_input(comp_.data(), static_cast<std::size_t>(n));
                 next_read_ += static_cast<std::uint64_t>(n);
             }
-            if (member_owned_.size() - filled < INIT_OUT) {
-                member_owned_.resize(filled + INIT_OUT);
+            // Past the indexed text come the trailer, or the partial line the
+            // index left out of a member cut at the end of the file.
+            const bool is_past_text = stream_end_ != 0 && stream_left_ == 0;
+            std::size_t space = MIN_OUT;
+            if (is_past_text) {
+                tail_.resize(space);
+                zs_.set_output(tail_.data(), space);
+            } else {
+                // Only a line longer than the window needs more space.
+                if (member_owned_.size() == filled) {
+                    member_owned_.resize(filled + INIT_OUT);
+                }
+                space = member_owned_.size() - filled;
+                if (stream_end_ != 0)
+                    space = std::min<std::uint64_t>(space, stream_left_);
+                zs_.set_output(member_owned_.data() + filled, space);
             }
-            const std::size_t space = member_owned_.size() - filled;
-            zs_.set_output(member_owned_.data() + filled, space);
             const fileio::compress::InflateStatus rc = zs_.inflate();
-            filled += space - zs_.avail_out();
+            if (!is_past_text) {
+                const std::size_t produced = space - zs_.avail_out();
+                filled += produced;
+                if (stream_end_ != 0) stream_left_ -= produced;
+            }
             if (rc == fileio::compress::InflateStatus::StreamEnd) {
                 ended = true;
                 break;
@@ -309,11 +332,12 @@ class ReaderInflater {
                 broken = true;
                 break;
             }
-            if (zs_.avail_in() == 0 && next_read_ >= file_size_ &&
+            if (zs_.avail_in() == 0 && next_read_ >= end &&
                 zs_.avail_out() != 0) {
                 cut = true;
                 break;
             }
+            if (stream_end_ != 0 && stream_left_ == 0) continue;
             if (filled >= INIT_OUT) {
                 std::size_t keep = filled;
                 while (keep > 0 && member_owned_[keep - 1] != '\n') --keep;
@@ -326,6 +350,13 @@ class ReaderInflater {
             }
         }
 
+        if (stream_end_ != 0) {
+            const bool is_complete = stream_left_ == 0;
+            if (is_complete) tail_.clear();
+            if (is_complete ? broken || (cut && end < file_size_)
+                            : ended || cut)
+                co_return false;
+        }
         if (broken) {
             if (filled == 0) co_return false;
             failed_ = true;
@@ -566,6 +597,10 @@ class ReaderInflater {
     fileio::compress::GzipStreamInflater zs_;
     dstd::Vector<unsigned char> tail_;
     std::uint64_t stream_base_ = 0;
+    /// Compressed end of a streamed member the index gives whole, else 0, and
+    /// its indexed bytes not inflated yet.
+    std::uint64_t stream_end_ = 0;
+    std::uint64_t stream_left_ = 0;
     bool stream_open_ = false;
     bool stream_raw_ = false;
 
