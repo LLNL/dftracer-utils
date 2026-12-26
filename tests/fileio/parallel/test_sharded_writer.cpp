@@ -4,8 +4,10 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
+#include <dftracer/utils/fileio/parallel/merge.h>
 #include <doctest/doctest.h>
 #include <fileio/parallel/writer_support.h>
+#include <small_files.h>
 
 #include <cstdio>
 
@@ -94,4 +96,42 @@ TEST_CASE("ShardedWriter - out-of-range worker_idx fails") {
     const dstd::Path leftover[] = {
         dftu_utils_test::with_suffix(base, ".shard_0")};
     cleanup(leftover);
+}
+
+TEST_CASE("ShardedWriter - a chunk that fits in part is an error") {
+    dstd::Path base = tmp_path("test_sharded_short");
+    const Write writes[] = {chunk(0, sv("0123456789"))};
+    {
+        const dftu_utils_test::SmallFiles guard(4);
+        CHECK(run_writes(make_sharded_writer, base, {}, writes,
+                         "sharded_short") == 2);
+    }
+    const dstd::Path shards[] = {
+        dftu_utils_test::with_suffix(base, ".shard_0")};
+    CHECK(dftu_utils_test::read_text(shards[0]) == "0123");
+    cleanup(shards);
+}
+
+TEST_CASE("merge_shards - joins the shards in order") {
+    dstd::Path base = tmp_path("test_merge");
+    const Write writes[] = {chunk(0, sv("one")), chunk(1, sv("two")),
+                            chunk(2, sv("three"))};
+    dstd::Vector<dstd::Path> paths;
+    REQUIRE(run_writes(make_sharded_writer, base,
+                       {.workers = 3, .paths = &paths}, writes, "merge") == 0);
+    const auto merge = [&] {
+        Runtime rt(2);
+        return dftu_utils_test::ok(
+            rt.submit(merge_shards(base.c_str(), paths)).get());
+    };
+    SUBCASE("all bytes fit") {
+        CHECK(merge() == 0);
+        CHECK(dftu_utils_test::read_text(base) == "onetwothree");
+    }
+    SUBCASE("a target that takes a part is an error") {
+        const dftu_utils_test::SmallFiles guard(8);
+        CHECK(merge() != 0);
+    }
+    cleanup(paths);
+    std::remove(base.c_str());
 }

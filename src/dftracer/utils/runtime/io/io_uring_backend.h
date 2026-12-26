@@ -26,7 +26,10 @@ namespace dftracer::utils::runtime::io {
  * healthy disk. So a worker drains its ring before it exits, and everything
  * that may never end or comes from any other thread goes to one owner thread's
  * ring: those threads push to a stack and wake the owner when it sleeps. An
- * operation with no ring opcode runs on the thread pool.
+ * operation with no ring opcode runs on the thread pool. A write at the file
+ * position of a regular file runs on a pool of its own, which starts at the
+ * first one, so it never waits behind an operation that holds a thread until a
+ * peer acts.
  *
  * A worker reaps its own ring. A worker that runs long or blocks leaves
  * completions behind, so idle workers and the sysmon reap them through poll().
@@ -78,6 +81,8 @@ class IoUringBackend : public ThreadPoolFileOps {
 
     std::size_t in_flight() const override;
 
+    bool grow_threads(std::size_t threads, bool eager) override;
+
     /// Cancels the reads, accepts and sends on the ring, on every kernel, and
     /// fails those submitted afterwards with -ECANCELED.
     void cancel_pending() override;
@@ -102,6 +107,7 @@ class IoUringBackend : public ThreadPoolFileOps {
     void unlink_waiting(IoOp& op) noexcept;
     void cancel_waiting() noexcept;
 
+    IoThreadPool file_writes_;
     const unsigned masked_features_;
     const std::uint64_t masked_kinds_;
     const unsigned sq_poll_idle_ms_;

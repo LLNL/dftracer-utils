@@ -6,15 +6,21 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread_probe.h>
+#include <dftracer/utils/runtime/io/io.h>
+#include <dftracer/utils/runtime/io/io_thread_pool.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <doctest/doctest.h>
 #include <runtime/scheduler/gated_tasks.h>
+#include <task_result.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 
 using namespace dftracer::utils;
@@ -119,5 +125,35 @@ TEST_SUITE("thread_start_failure") {
         CHECK_FALSE(timers.start().has_value());
         CHECK(timers.start().has_value());
         timers.stop();
+    }
+
+    TEST_CASE("a write at the file position needs no new thread") {
+        ProbeOff off;
+        std::FILE* const file = std::tmpfile();
+        REQUIRE(file != nullptr);
+        ssize_t written = 0;
+        const auto write_text = [&]() -> coro::CoroTask<void> {
+            written = co_await runtime::io::write(::fileno(file), "0123", 4);
+        };
+        {
+            Runtime rt(1);
+            dstd::detail::fail_thread_creates(1000000);
+            dftu_utils_test::ok(rt.submit(write_text()).get());
+        }
+        CHECK(written == 4);
+        char text[8] = {};
+        CHECK(::pread(::fileno(file), text, sizeof(text), 0) == 4);
+        CHECK(dstd::StringView(text) == "0123");
+        std::fclose(file);
+    }
+
+    TEST_CASE("an I/O pool whose thread could not start can start later") {
+        ProbeOff off;
+        runtime::io::IoThreadPool pool(2, 0, {.eager = false});
+        dstd::detail::fail_thread_creates(1);
+        CHECK_FALSE(pool.start().has_value());
+        CHECK(pool.start().has_value());
+        CHECK(pool.live_threads() == 1);
+        pool.stop();
     }
 }

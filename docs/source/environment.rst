@@ -35,6 +35,8 @@ Runtime and scheduler
      - one per compute worker
      - Fixes the I/O backend (io_uring/kqueue) thread-pool size independently
        of the compute pool. Same parsing rule as ``DFTRACER_UTILS_THREADS``.
+       While files are written, the io_uring backend can add as many threads for
+       those writes.
    * - ``DFTRACER_UTILS_IO_URING_SQPOLL_IDLE_MS``
      - ``0``
      - Above 0, asks the io_uring backend for SQPOLL: one ring, and a kernel
