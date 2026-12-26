@@ -9,8 +9,10 @@
 #include <dftracer/utils/trace/index/build/index_write_lock.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
+#include <memory/fresh_process.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <task_result.h>
@@ -95,8 +97,16 @@ bool build_directory(Runtime& rt, dstd::PathView directory) {
 }  // namespace
 
 TEST_SUITE("trace/index/concurrent_build") {
-    TEST_CASE("a child frees the index locks that no one held at the fork") {
+    // A store that an earlier case left open stays in a child on purpose.
+    TEST_CASE("idle tables at a fork" * doctest::skip()) {
+        fresh_process::announce();
         build::index_write_mutex("free");
+        SUBCASE("after idle schema detection") {
+            dftu_utils_test::TestEnvironment env;
+            REQUIRE(
+                detect_file_schema(env.create_dft_test_file(1)).has_value());
+        }
+        SUBCASE("without schema detection") {}
         const pid_t child = ::fork();
         if (child == 0) {
             memory::detail::set_exit_check(true);
@@ -107,6 +117,10 @@ TEST_SUITE("trace/index/concurrent_build") {
         REQUIRE(::waitpid(child, &status, 0) == child);
         REQUIRE_MESSAGE(WIFEXITED(status), "child wait status ", status);
         CHECK(WEXITSTATUS(status) == 0);
+    }
+
+    TEST_CASE("a child frees the index locks that no one held at the fork") {
+        CHECK(fresh_process::run("idle tables at a fork").ok());
     }
 
     TEST_CASE("a child builds an index while a parent thread holds its lock") {

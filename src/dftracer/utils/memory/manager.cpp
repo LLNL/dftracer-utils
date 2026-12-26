@@ -178,7 +178,7 @@ std::atomic<bool> g_exit_ran{false};
 constexpr std::size_t EXIT_HOOK_SLOTS = 8;
 std::atomic<void (*)() noexcept> g_exit_hooks[EXIT_HOOK_SLOTS];
 std::atomic<std::size_t> g_exit_hook_count{0};
-constexpr std::size_t FORK_HOOK_SLOTS = 8;
+constexpr std::size_t FORK_HOOK_SLOTS = 16;
 std::atomic<void (*)() noexcept> g_fork_hooks[FORK_HOOK_SLOTS];
 std::atomic<std::size_t> g_fork_hook_count{0};
 
@@ -1876,11 +1876,12 @@ void PoolInternals::unlock_after_fork() noexcept {
     if ((seq & 1) != 0)
         g_settings_seq.store(seq + 1, std::memory_order_relaxed);
     Manager* m = g_manager.load(std::memory_order_acquire);
-    if (m == nullptr) return;
-    // Counted only where forget_waits() sets FORKED: a tag needs both.
-    g_forks.fetch_add(1, std::memory_order_relaxed);
-    ManagerAccess::repair_slots(*m);
-    ManagerAccess::forget_waits(*m);
+    if (m != nullptr) {
+        // Counted only where forget_waits() sets FORKED: a tag needs both.
+        g_forks.fetch_add(1, std::memory_order_relaxed);
+        ManagerAccess::repair_slots(*m);
+        ManagerAccess::forget_waits(*m);
+    }
     for (auto& slot : g_fork_hooks) {
         void (*hook)() noexcept = slot.load(std::memory_order_acquire);
         if (hook != nullptr) hook();

@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/scratch.h>
 #include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/common/str_format.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
@@ -15,6 +16,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <new>
 #include <utility>
 
 namespace dftracer::utils::common {
@@ -152,15 +155,22 @@ dstd::Path compute_local_spill_root() {
 }
 
 struct Roots {
-    dstd::Path scratch;
-    dstd::Path local_spill;
+    dstd::Optional<dstd::Path> scratch, local_spill;
+    std::once_flag scratch_once, spill_once;
+    void renew_in_child() noexcept {
+        new (&scratch_once) std::once_flag();
+        new (&spill_once) std::once_flag();
+    }
 };
 
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_registry_in_child<Roots>();
+
 void drop_roots(Roots& dropped) {
-    // Swapped out so the old buffers are destroyed, since assigning an empty
-    // value keeps the heap buffer in libstdc++.
-    (void)std::exchange(dropped.scratch, dstd::Path());
-    (void)std::exchange(dropped.local_spill, dstd::Path());
+    std::lock_guard write(dstd::registry_write<Roots>());
+    // A caller after shutdown gets an empty path.
+    if (dropped.scratch) dropped.scratch.emplace();
+    if (dropped.local_spill) dropped.local_spill.emplace();
 }
 
 Roots& roots() {
@@ -181,19 +191,27 @@ dstd::Path pick_spill_base(dstd::Span<const SpillBase> bases) {
 }  // namespace detail
 
 const dstd::Path& scratch_root() noexcept {
-    [[maybe_unused]] static const bool computed = [] {
-        roots().scratch = compute_scratch_root(0);
-        return true;
-    }();
-    return roots().scratch;
+    auto& r = roots();
+    std::call_once(r.scratch_once, [&] {
+        if (r.scratch) return;
+        DFTRACER_UTILS_TABLE_PROBE("scratch");
+        auto path = compute_scratch_root(0);
+        std::lock_guard write(dstd::registry_write<Roots>());
+        r.scratch.emplace(std::move(path));
+    });
+    return *r.scratch;
 }
 
 const dstd::Path& local_spill_root() noexcept {
-    [[maybe_unused]] static const bool computed = [] {
-        roots().local_spill = compute_local_spill_root();
-        return true;
-    }();
-    return roots().local_spill;
+    auto& r = roots();
+    std::call_once(r.spill_once, [&] {
+        if (r.local_spill) return;
+        DFTRACER_UTILS_TABLE_PROBE("spill");
+        auto path = compute_local_spill_root();
+        std::lock_guard write(dstd::registry_write<Roots>());
+        r.local_spill.emplace(std::move(path));
+    });
+    return *r.local_spill;
 }
 
 bool should_stage(dstd::CStringView dest) noexcept {

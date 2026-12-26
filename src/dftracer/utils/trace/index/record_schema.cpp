@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/dir.h>
@@ -17,8 +18,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -47,6 +47,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <string>
 
@@ -586,9 +587,26 @@ dstd::Unexpected<dstd::Error> spec_error(dstd::StringView source,
 
 class Registry {
    public:
-    Registry() {
+    std::mutex env_mu;
+    bool env_loaded = false;
+
+    void ensure_builtins() {
+        std::unique_lock lock(mu_);
+        if (!entries_.empty()) return;
+        dstd::Vector<Entry> entries;
         for (auto& s : builtins())
-            entries_.emplace_back(std::move(s), "built-in");
+            entries.emplace_back(std::move(s), "built-in");
+        std::lock_guard write(dstd::registry_write<Registry>());
+        entries_.swap(entries);
+    }
+
+    void renew_in_child() noexcept {
+        new (&env_mu) std::mutex();
+        new (&mu_) std::shared_mutex();
+        if (!dstd::is_idle_in_child(loaded_mu_)) {
+            new (&loaded_mu_) std::mutex();
+            new (&loaded_) dstd::Set<dstd::String>();
+        }
     }
 
     const RecordSchema* find(dstd::StringView id) const {
@@ -621,7 +639,10 @@ class Registry {
             dstd::Vector<const RecordSchema*> candidates;
             candidates.reserve(entries_.size());
             for (const auto& e : entries_) candidates.push_back(e.schema.get());
-            plan_ = build_plan(std::move(candidates), find_locked("generic"));
+            auto plan =
+                build_plan(std::move(candidates), find_locked("generic"));
+            std::lock_guard write(dstd::registry_write<Registry>());
+            plan_.swap(plan);
             plan_gen_ = gen_;
         }
         return plan_;
@@ -630,16 +651,7 @@ class Registry {
     dstd::Result<const RecordSchema*> add(const SchemaSpec& spec,
                                           dstd::String source);
 
-    // Whether `path` was loaded before; marks it loaded.
-    bool first_load(dstd::StringView path) {
-        std::lock_guard lock(loaded_mu_);
-        return loaded_.emplace(path).second;
-    }
-    void forget_load(dstd::StringView path) {
-        std::lock_guard lock(loaded_mu_);
-        const auto found = loaded_.find(path);
-        if (found != loaded_.end()) loaded_.erase(found);
-    }
+    dstd::Result<void> load(const dstd::Path& path);
     // Frees every schema so pool memory is not alive at exit.
     void release() {
         {
@@ -648,6 +660,7 @@ class Registry {
         }
         std::unique_lock lock(mu_);
         dstd::Vector<Entry> released;
+        std::lock_guard write(dstd::registry_write<Registry>());
         entries_.swap(released);
         plan_.reset();
         ++gen_;
@@ -695,6 +708,7 @@ dstd::Result<const RecordSchema*> Registry::add(const SchemaSpec& spec,
                                                 dstd::String source) {
     if (spec.id.empty()) return spec_error(source, "missing id");
     std::unique_lock lock(mu_);
+    DFTRACER_UTILS_TABLE_PROBE("schemas");
     if (const Entry* e = entry_locked(spec.id); e && e->source == "built-in")
         return spec_error(
             source,
@@ -819,6 +833,7 @@ dstd::Result<const RecordSchema*> Registry::add(const SchemaSpec& spec,
             source, dstd::fmt<"schema {} is already registered from {} with "
                               "another definition">(s.id, e->source));
     }
+    std::lock_guard write(dstd::registry_write<Registry>());
     entries_.emplace_back(std::move(s), std::move(source));
     ++gen_;
     return entries_.back().schema.get();
@@ -871,36 +886,41 @@ dstd::Result<void> load_files(Registry& reg, const dstd::Path& p) {
     return {};
 }
 
-dstd::Result<void> load_into(Registry& reg, dstd::StringView path) {
-    const auto canonical = dstd::fs::weakly_canonical(dstd::PathView(path));
-    const dstd::Path p = canonical ? *canonical : dstd::Path(path);
-    const dstd::StringView key = p.str();
-    if (!reg.first_load(key)) return {};
-    auto loaded = load_files(reg, p);
-    if (!loaded) reg.forget_load(key);
-    return loaded;
+dstd::Result<void> Registry::load(const dstd::Path& path) {
+    {
+        std::lock_guard lock(loaded_mu_);
+        DFTRACER_UTILS_TABLE_PROBE("paths");
+        if (loaded_.contains(path.str())) return {};
+    }
+    // Without the lock, so a slow file holds up only its own readers. Two
+    // threads can read one path, and add() keeps the first of equal schemas.
+    DFTRACER_UTILS_TRY_VOID(load_files(*this, path));
+    std::lock_guard lock(loaded_mu_);
+    loaded_.emplace(path.str());
+    return {};
 }
 
-struct RegistryState {
-    std::mutex mu;
-    bool env_loaded = false;
-};
+dstd::Result<void> load_into(Registry& reg, dstd::StringView path) {
+    const auto canonical = dstd::fs::weakly_canonical(dstd::PathView(path));
+    return reg.load(canonical ? *canonical : dstd::Path(path));
+}
+
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_registry_in_child<Registry>();
+
+void clear_registry(Registry& held) {
+    // A plan holds its schema by pointer, and a thread can still open one.
+    if (memory::detail::exit_check_enabled()) held.release();
+}
 
 // Loads $DFTRACER_UTILS_SCHEMA_PATH on first use. A failed load is returned
 // and the next access retries.
 dstd::Result<Registry*> try_registry() {
-    Registry& r = dstd::Singleton<Registry>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        // A plan holds its schema by pointer, and a thread can still open one.
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            if (memory::detail::exit_check_enabled())
-                dstd::Singleton<Registry>::get().release();
-        });
-        return true;
-    }();
-    static RegistryState state;
-    std::lock_guard lock(state.mu);
-    if (state.env_loaded) return &r;
+    auto& r = dstd::singleton_cleared_at_shutdown<Registry, clear_registry>();
+    std::lock_guard lock(r.env_mu);
+    DFTRACER_UTILS_TABLE_PROBE("environment");
+    if (r.env_loaded) return &r;
+    r.ensure_builtins();
     if (const auto paths = common::Env::get("DFTRACER_UTILS_SCHEMA_PATH")) {
         dstd::StringView rest = *paths;
         while (!rest.empty()) {
@@ -913,7 +933,8 @@ dstd::Result<Registry*> try_registry() {
                 return loaded.error();
         }
     }
-    state.env_loaded = true;
+    std::lock_guard write(dstd::registry_write<Registry>());
+    r.env_loaded = true;
     return &r;
 }
 
@@ -1073,19 +1094,22 @@ using DetectionMap = dstd::HashMap<dstd::String, CachedDetection>;
 struct DetectionCache {
     std::mutex mu;
     dstd::UniquePtr<DetectionMap> map;
+    void renew_in_child() noexcept {
+        if (!dstd::is_idle_in_child(mu)) new (this) DetectionCache();
+    }
 };
 
+[[maybe_unused]] const bool DETECTION_FORK_HOOKED =
+    dstd::renew_singleton_in_child<DetectionCache>();
+
+void clear_detection(DetectionCache& cache) {
+    std::lock_guard lock(cache.mu);
+    cache.map.reset();
+}
+
 DetectionCache& detection_cache() {
-    // Pool memory alive at exit would fail the memory exit check.
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            auto& cache = dstd::Singleton<DetectionCache>::get();
-            std::lock_guard lock(cache.mu);
-            cache.map.reset();
-        });
-        return true;
-    }();
-    return dstd::Singleton<DetectionCache>::get();
+    return dstd::singleton_cleared_at_shutdown<DetectionCache,
+                                               clear_detection>();
 }
 
 dstd::Optional<SchemaDetection> cached_detection(Registry& registry,
@@ -1094,6 +1118,7 @@ dstd::Optional<SchemaDetection> cached_detection(Registry& registry,
                                                  std::int64_t mtime_ns) {
     const std::size_t schemas = registry.size();
     std::lock_guard lock(detection_cache().mu);
+    DFTRACER_UTILS_TABLE_PROBE("detection");
     const auto& map = detection_cache().map;
     if (!map) return dstd::nullopt;
     const auto it = map->find(file_path);

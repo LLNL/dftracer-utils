@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/build/chunk_indexer.h>
@@ -19,11 +20,19 @@
 #include <dftracer/utils/trace/index/source.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
 #include <generator_ok.h>
 #include <memory/fresh_process.h>
+#include <sys/stat.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/index/trace_index_helpers.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 using namespace dftracer::utils;
 using trace_index_helpers::count_rows;
@@ -433,6 +442,45 @@ TEST_SUITE("SchemaRegistry") {
             error_of([&] { return trace::index::load_schemas(bad.str()); });
         CHECK(mentions(what, "c.yaml"));
         CHECK(mentions(what, "bogus"));
+    }
+
+    TEST_CASE("a schema file that is slow to read holds up no other load") {
+        dftu_utils_test::TestEnvironment env(1);
+        const auto slow = env.dir() / "slow.yaml";
+        const auto fast = env.dir() / "fast.yaml";
+        REQUIRE(::mkfifo(slow.c_str(), 0600) == 0);
+        dstd::fs::write_file(dstd::PathView(fast), "id: load_fast\n").discard();
+        // A reader that no writer meets would wait for ever.
+        ::alarm(dftu_utils_test::SLOW_BUILD ? 240 : 90);
+        std::atomic<bool> is_slow_loaded{false}, is_fast_loaded{false};
+        dstd::Thread slow_reader([&] {
+            is_slow_loaded = trace::index::load_schemas(slow.str()).has_value();
+        });
+        const auto wait = [](auto&& is_done) {
+            for (int i = 0; i < 3000 && !is_done(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return is_done();
+        };
+        int fd = -1;
+        // Opens only when the other thread has the pipe open for its read.
+        REQUIRE(wait([&] {
+            if (fd < 0) fd = ::open(slow.c_str(), O_WRONLY | O_NONBLOCK);
+            return fd >= 0;
+        }));
+        dstd::Thread fast_reader([&] {
+            is_fast_loaded = trace::index::load_schemas(fast.str()).has_value();
+        });
+        CHECK(wait([&] { return is_fast_loaded.load(); }));
+        const dstd::StringView text = "id: load_slow\n";
+        CHECK(::write(fd, text.data(), text.size()) ==
+              static_cast<ssize_t>(text.size()));
+        ::close(fd);
+        slow_reader.join();
+        fast_reader.join();
+        ::alarm(0);
+        CHECK(is_slow_loaded);
+        CHECK(dftu_utils_test::ok(trace::index::find_schema("load_slow")) !=
+              nullptr);
     }
 
     TEST_CASE("detection picks a user schema and never one requiring nothing") {

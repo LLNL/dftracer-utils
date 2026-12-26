@@ -2,9 +2,14 @@
 #ifndef DFTRACER_UTILS_DSTD_SHUTDOWN_SINGLETON_H
 #define DFTRACER_UTILS_DSTD_SHUTDOWN_SINGLETON_H
 
+#include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <pthread.h>
+
+#include <mutex>
 
 namespace dftracer::utils::dstd {
 
@@ -46,6 +51,39 @@ bool renew_singleton_in_child() {
         []() noexcept { Singleton<T>::get().renew_in_child(); });
     return true;
 }
+
+// Only the thread that forked survives, so a free lock stays free.
+inline bool is_idle_in_child(std::mutex& mutex) noexcept {
+    if (!mutex.try_lock()) return false;
+    mutex.unlock();
+    return true;
+}
+
+// A fork waits only for writes to the entries the child keeps. A writer
+// takes this last, never while calling an extension or another registry.
+template <class T>
+std::mutex& registry_write() {
+    static NoDestructor<std::mutex> mutex;
+    return *mutex;
+}
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wthread-safety-analysis"
+#endif
+template <class T>
+bool renew_registry_in_child() {
+    install_shutdown_fork_hooks();
+    registry_write<T>();
+    const auto unlock = [] { registry_write<T>().unlock(); };
+    if (::pthread_atfork([] { registry_write<T>().lock(); }, unlock, unlock) !=
+        0)
+        fatal("registry: cannot register the fork handler");
+    return renew_singleton_in_child<T>();
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 }  // namespace dftracer::utils::dstd
 
