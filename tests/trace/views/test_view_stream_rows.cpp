@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/peak_sampler.h>
+#include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -7,6 +9,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/tuple.h>
@@ -22,6 +25,7 @@
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <fstream>
@@ -217,6 +221,18 @@ dstd::Pair<std::size_t, std::int64_t> stream_counts(
             .get());
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+views::detail::scan::ScanPlan wide_plan(TestEnvironment& env) {
+    const auto gz = create_mixed_trace(env, 8192, 0);
+    const auto idx = determine_index_path(gz);
+    StringSink sink;
+    ok(View::from_file(gz, idx).sink_json(sink).get());
+    return views::detail::scan::from_files(
+        dstd::Vector<ViewFile>(16, ViewFile{gz, idx}));
+}
+
+#endif
+
 views::detail::scan::ScanPlan shared_plan() {
     const auto& s = shared_trace();
     return views::detail::scan::from_file(dstd::Path(s.gz), s.idx);
@@ -234,6 +250,64 @@ int column_index(const ViewSource& src, dstd::StringView name) {
 }  // namespace
 
 TEST_SUITE("trace scan - streaming row query") {
+    TEST_CASE("an unrestricted pull returns the rest of a sliced batch") {
+        ViewSource source(shared_plan());
+        dataframe::ScanRequest req;
+        req.ordered = true;
+        req.projection = {"pid"};
+        req.memory_budget = 1;
+        auto scan = ok(source.scan(req));
+        auto first = run(scan.cursor->next(1));
+        REQUIRE(first);
+        CHECK(first->rows == 1);
+        auto rest = run(scan.cursor->next(0));
+        REQUIRE(rest);
+        CHECK(rest->rows == 49);
+        CHECK(rest->batch_index == 1);
+        CHECK(rest->ordering == dataframe::Ordering::Sequence);
+        CHECK_FALSE(run(scan.cursor->next(0)));
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a slow first unit bounds the live bytes of late rows") {
+        TestEnvironment env(200);
+        ViewSource source(wide_plan(env));
+        dataframe::ScanRequest req;
+        req.ordered = true;
+        req.memory_budget = 48ULL << 20;
+        // Each unit expands to 16 MiB of numeric columns.
+        req.projection.assign(256, "pid");
+        static coro::AsyncEvent paused;
+        paused.reset();
+        views::detail::g_scan_unit_probe = [](const views::detail::ScanUnit& u,
+                                              bool sealed) {
+            if (u.seq == 0 && !sealed) {
+                paused.set();
+                ::usleep(800000);
+            }
+        };
+        auto reset =
+            dstd::defer([] { views::detail::g_scan_unit_probe = nullptr; });
+        auto start =
+            [&]() -> coro::CoroTask<dstd::Result<dataframe::ScanResult>> {
+            co_return source.scan(req);
+        };
+        const auto peak = peak_of([&] {
+            auto scan = run(start());
+            int parts = 0;
+            while (auto part = run(scan.cursor->next(0))) {
+                CHECK(part->batch_index == parts++);
+                CHECK(part->rows == 8192);
+                CHECK(part->columns.size() == 256);
+            }
+            CHECK(parts == 16);
+        });
+        REQUIRE(paused.is_set());
+        MESSAGE("ordered scan peak bytes ", peak);
+        CHECK(peak < (128ULL << 20));
+    }
+#endif
+
     TEST_CASE("a select-all frame holds only its own trace's args columns") {
         TestEnvironment env(200);
         const dstd::Path gz_a = create_args_trace(env, "trace_a", {"a", "b"});

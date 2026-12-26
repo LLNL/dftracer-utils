@@ -186,8 +186,8 @@ foreach(threads 1 2 8)
     ENVIRONMENT "DFTRACER_UTILS_THREADS=${threads}")
 endforeach()
 
-set_tests_properties(trace/views/test_agg_transform_memory PROPERTIES RUN_SERIAL
-                                                                    TRUE)
+set_tests_properties(trace/views/test_agg_transform_memory
+                     trace/views/test_view_stream_rows PROPERTIES RUN_SERIAL TRUE)
 
 # With more workers than units, every unit is claimed before narrow() lands.
 add_test(NAME trace/views/test_dynamic_prune_t224

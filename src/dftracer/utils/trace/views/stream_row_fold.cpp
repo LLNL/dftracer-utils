@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/trace/views/aggfold.h>
 #include <dftracer/utils/trace/views/batch_bridge.h>
 #include <dftracer/utils/trace/views/event_source.h>
@@ -12,25 +12,8 @@
 namespace dftracer::utils::trace::views::detail {
 
 std::uint64_t morsel_bytes(const dataframe::Morsel& m) {
-    std::uint64_t total = 0;
-    for (const dataframe::Series& c : m.columns) {
-        const dataframe::TypeId t = c.type();
-        if (c.encoding() == dataframe::Encoding::Dictionary ||
-            c.encoding() == dataframe::Encoding::View) {
-            total += static_cast<std::uint64_t>(
-                dftu_series_buffer_bytes(c.handle()));
-        } else if (t == dataframe::TypeId::String ||
-                   t == dataframe::TypeId::Binary) {
-            const std::int32_t* off = c.offsets();
-            total += off ? static_cast<std::uint64_t>(off[c.length()] - off[0])
-                         : static_cast<std::uint64_t>(c.length()) * 16;
-        } else if (t == dataframe::TypeId::List ||
-                   t == dataframe::TypeId::Struct) {
-            total += static_cast<std::uint64_t>(c.length()) * 16;
-        } else {
-            total += dataframe::buffer_bytes(t, c.length());
-        }
-    }
+    auto total = sizeof(m) + m.columns.size() * sizeof(dataframe::Series);
+    for (const auto& c : m.columns) total += dataframe::held_bytes(c);
     return total;
 }
 
@@ -65,7 +48,7 @@ dstd::Result<void> StreamRowFold::step(const FoldBatch& batch) {
     }
     // An ordered fold's rows reach the consumer in unit order, which counts
     // them, so only an unordered one numbers them.
-    if (ordered_) {
+    if (window_) {
         m.batch_index = static_cast<std::int64_t>(batch.unit.seq);
     } else {
         auto id = pack_row_id(unit_seq_, unit_rows_,
@@ -82,8 +65,7 @@ dstd::Result<void> StreamRowFold::step(const FoldBatch& batch) {
 }
 
 void StreamRowFold::end_unit(const ScanUnit& unit) {
-    if (!ordered_ || (dropped_ && dropped_->load(std::memory_order_relaxed)))
-        return;
+    if (!window_ || channel_->is_closed()) return;
     dataframe::Morsel end;
     end.batch_index = static_cast<std::int64_t>(unit.seq);
     pending_task_.emplace(send(std::move(end), 0));

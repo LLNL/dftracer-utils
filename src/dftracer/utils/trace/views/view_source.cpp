@@ -418,7 +418,7 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         dstd::SharedPtr<detail::DynamicPrune> dyn_prune,
         dstd::Vector<ViewFile> files, double time_scale,
         dstd::Vector<dstd::String> fnames, bool metadata_rows,
-        dstd::SharedPtr<coro::AsyncSemaphore> gate,
+        dstd::SharedPtr<detail::ScanWindow> gate,
         const trace::index::RecordSchema* read_as)
         : channel_(std::move(channel)),
           budget_(std::move(budget)),
@@ -444,7 +444,11 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         stop_->store(true, std::memory_order_relaxed);
         channel_->close();
         budget_->release(std::numeric_limits<std::uint32_t>::max());
-        if (gate_) gate_->release(std::numeric_limits<std::uint32_t>::max());
+        if (gate_) {
+            for (auto& turn : gate_->turns) turn.set();
+            gate_->head.release(1);
+            gate_->units.release(gate_->turns.size());
+        }
     }
 
     // The fold behind `channel_` fans out across scan workers (see
@@ -458,26 +462,7 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         const auto ordering =
             gate_ ? dftracer::utils::dataframe::Ordering::Sequence
                   : dftracer::utils::dataframe::Ordering::Unordered;
-        if (max_rows <= 0) {
-            std::uint64_t owed = 0;
-            auto item = co_await receive(owed);
-            if (item) {
-                budget_->release(owed);
-                if (!item->numbered) item->batch_index = next_index_;
-                ++next_index_;
-                item->ordering = ordering;
-            } else {
-                const auto& ended = producer_.get();
-                if (!ended) {
-                    if (ended.error().condition() == dstd::Condition::Cancelled)
-                        co_await coro::stop_here();
-                    co_return ended.error();
-                }
-            }
-            co_return dftracer::utils::dataframe::MorselResult(std::move(item));
-        }
-
-        if (!pending_ || offset_ >= pending_->rows) {
+        if (!pending_) {
             auto item = co_await receive(pending_bytes_);
             if (!item) {
                 const auto& ended = producer_.get();
@@ -489,10 +474,18 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
                 co_return dftracer::utils::dataframe::MorselResult(
                     dstd::nullopt);
             }
+            if (max_rows <= 0) {
+                hand_off();
+                if (!item->numbered) item->batch_index = next_index_;
+                ++next_index_;
+                item->ordering = ordering;
+                co_return item;
+            }
             pending_ = std::move(item);
             offset_ = 0;
         }
 
+        if (max_rows <= 0) max_rows = pending_->rows - offset_;
         const std::int64_t n = std::min(max_rows, pending_->rows - offset_);
         dftracer::utils::dataframe::Morsel out =
             slice_morsel(*pending_, offset_, n);
@@ -501,7 +494,7 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         out.ordering = ordering;
         offset_ += n;
         if (offset_ >= pending_->rows) {
-            budget_->release(pending_bytes_);
+            hand_off();
             pending_.reset();
         }
         co_return dftracer::utils::dataframe::MorselResult(std::move(out));
@@ -577,13 +570,15 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
    private:
     using Morsel = dftracer::utils::dataframe::Morsel;
 
-    // The next morsel with rows, or nullopt once the channel drains; `owed`
-    // is the budget it still holds. With `gate_`, morsels come in unit order:
-    // the ordered fold stamps each with its unit's seq and ends each unit with
-    // an empty morsel. One that arrives before its turn is held, its budget
-    // returned at once so no producer waits on budget the hold keeps; the
-    // gate bounds how many units can be held. Units a stopped scan never
-    // ended go out in seq order once the channel drains.
+    void hand_off() {
+        if (gate_ && !pending_bytes_)
+            gate_->head.release(1);
+        else
+            budget_->release(pending_bytes_);
+    }
+
+    // An unstamped row used the head slot. Stamped rows keep their byte
+    // charge across the channel, the hold queue and any partial pulls.
     coro::CoroTask<dstd::Optional<Morsel>> receive(std::uint64_t& owed) {
         if (!gate_) {
             auto item = co_await channel_->receive();
@@ -596,12 +591,15 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
             if (it != held_.end() && !it->second.empty()) {
                 Morsel m = std::move(it->second.front());
                 it->second.pop_front();
+                owed = detail::morsel_bytes(m);
                 co_return m;
             }
             if (ended_.erase(head_) > 0 || (drained_ && it != held_.end())) {
                 if (it != held_.end()) held_.erase(it);
+                gate_->turn(head_).reset();
                 ++head_;
-                gate_->release(1);
+                gate_->turn(head_).set();
+                gate_->units.release(1);
                 continue;
             }
             if (drained_) {
@@ -614,13 +612,14 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
                 drained_ = true;
                 continue;
             }
-            budget_->release(detail::morsel_bytes(*item));
+            if (item->batch_index < 0) co_return item;
             const auto seq = static_cast<std::size_t>(item->batch_index);
             if (item->rows == 0)
                 ended_.insert(seq);
-            else if (seq == head_)
+            else if (seq == head_) {
+                owed = detail::morsel_bytes(*item);
                 co_return item;
-            else
+            } else
                 held_[seq].push_back(std::move(*item));
         }
     }
@@ -640,7 +639,7 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
     std::int64_t offset_ = 0;
     std::uint64_t pending_bytes_ = 0;
     std::int64_t next_index_ = 0;
-    dstd::SharedPtr<coro::AsyncSemaphore> gate_;
+    dstd::SharedPtr<detail::ScanWindow> gate_;
     // Of the scan; the index of a file made with another prunes nothing.
     const trace::index::RecordSchema* read_as_ = nullptr;
     std::size_t head_ = 0;
@@ -1598,8 +1597,8 @@ const dftracer::utils::dataframe::DataFrame* ViewSource::as_frame() const {
 dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
     const detail::ScanPlan& v, std::uint64_t memory_budget,
     dstd::Vector<dstd::String> fnames) const {
-    // The shared budget semaphore is the sole backpressure, acquired before
-    // send and released once the cursor hands a morsel off.
+    if (v->ordered)
+        memory_budget = common::compute_memory_budget(v->memory_budget);
     auto channel =
         coro::make_unbounded_channel<dftracer::utils::dataframe::Morsel>();
     auto budget = dstd::make_shared<coro::AsyncSemaphore>(memory_budget);
@@ -1628,7 +1627,7 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
     // oldest unit the cursor has not finished.
     auto gate =
         v->ordered
-            ? dstd::make_shared<coro::AsyncSemaphore>(
+            ? dstd::make_shared<detail::ScanWindow>(
                   2 * std::max<std::size_t>(1, common::available_parallelism()))
             : nullptr;
     auto task =
@@ -1639,7 +1638,7 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
            dstd::SharedPtr<coro::AsyncSemaphore> sem,
            dstd::SharedPtr<dftracer::utils::dstd::StringIntern> iv,
            dstd::SharedPtr<detail::DynamicPrune> dp, bool emit_dyn,
-           dstd::SharedPtr<coro::AsyncSemaphore> gt)
+           dstd::SharedPtr<detail::ScanWindow> gt)
         -> coro::CoroTask<dstd::Result<void>> {
         auto json = detail::scan::json_columns(*vv);
         // No fold holds the channel yet, so the cursor would wait on it.
@@ -1653,9 +1652,10 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
         detail::StreamRowFold fold(
             ch, sem, iv, vv->select, ts, detail::metadata_rows(*vv), emit_dyn,
             nullptr, nullptr, detail::plan_by_path(*vv), gt != nullptr,
-            std::move(*json), std::move(named), vv->scalar_columns);
+            std::move(*json), std::move(named), vv->scalar_columns, gt.get());
         std::array<detail::Fold*, 1> folds{&fold};
-        auto ran = detail::scan::run_folds(vv, folds, *iv, dp.get(), gt.get());
+        auto ran = detail::scan::run_folds(vv, folds, *iv, dp.get(),
+                                           gt ? &gt->units : nullptr);
         auto stats = co_await std::move(ran);
         if (!stats) co_return stats.error();
         co_return dstd::Result<void>{};
