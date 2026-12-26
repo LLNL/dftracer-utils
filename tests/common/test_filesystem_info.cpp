@@ -99,6 +99,32 @@ TEST_CASE("find_mountpoint returns a mounted ancestor") {
     CHECK(common::find_mountpoint("/").str() == "/");
 }
 
+TEST_CASE("a new folder in new folders is on the file system above them") {
+    const dstd::Path here = common::find_mountpoint(".");
+    CHECK(common::find_mountpoint("dftu_none/a/b").str() == here.str());
+    dstd::StringView other;
+    for (const dstd::StringView mount : {"/dev", "/proc", "/sys"}) {
+        if (common::find_mountpoint(mount).str() == mount &&
+            here.str() != mount) {
+            other = mount;
+            break;
+        }
+    }
+    if (other.empty()) {
+        MESSAGE("no second mount on this machine");
+        return;
+    }
+    const dstd::Path missing = dstd::Path(other) / "dftu_none/a/b";
+    CHECK(common::find_mountpoint(missing).str() == other);
+    CHECK(common::filesystem_kind(missing) == common::filesystem_kind(other));
+
+    const auto folder = dftu_utils_test::make_temp_dir("dftu_mount");
+    const dstd::Path link = folder.path() / "link";
+    dftu_utils_test::require_ok(dstd::fs::create_symlink(other, link),
+                                "create_symlink");
+    CHECK(common::find_mountpoint(link / "dftu_none/a").str() == other);
+}
+
 TEST_CASE("ScratchSession creates and cleans up its directory") {
     dstd::Path dir;
     {

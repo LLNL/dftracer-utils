@@ -72,13 +72,16 @@ FilesystemKind classify_fstype_name(dstd::StringView name) noexcept {
     return FilesystemKind::Unknown;
 }
 
+// The path, or the nearest folder above it that exists.
 dstd::Path probe_path(dstd::PathView path) noexcept {
-    const auto found = dstd::fs::exists(path);
-    if (found.has_value() && *found) return dstd::Path(path);
-    const dstd::PathView parent = path.parent();
-    if (parent.empty()) return dstd::Path(".");
-    const auto parent_found = dstd::fs::exists(parent);
-    if (parent_found.has_value() && *parent_found) return dstd::Path(parent);
+    dstd::PathView current = path;
+    while (!current.empty()) {
+        const auto found = dstd::fs::exists(current);
+        if (found.has_value() && *found) return dstd::Path(current);
+        const dstd::PathView parent = current.parent();
+        if (parent.str() == current.str()) break;
+        current = parent;
+    }
     return dstd::Path(".");
 }
 
@@ -220,9 +223,10 @@ FilesystemKind filesystem_kind(dstd::PathView path) noexcept {
 }
 
 dstd::Path find_mountpoint(dstd::PathView path) noexcept {
-    const auto absolute = dstd::fs::absolute(probe_path(path));
-    if (!absolute) return {};
-    dstd::Path cur = dstd::normalize(absolute->view());
+    // A link can lead to another mount, so follow the links before the climb.
+    const auto real = dstd::fs::canonical(probe_path(path));
+    if (!real) return {};
+    dstd::Path cur = *real;
     // Climb until the parent crosses a device boundary.
     while (cur.str() != cur.view().root()) {
         const dstd::PathView parent = cur.view().parent();
