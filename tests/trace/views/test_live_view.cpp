@@ -8,6 +8,8 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/store/open_count.h>
+#include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/views/live_view.h>
@@ -107,6 +109,69 @@ double total_rows(const View& v,
 }  // namespace
 
 TEST_SUITE("LiveView") {
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a shared live scan uses its pinned index without reopening it") {
+        TestEnvironment env(10);
+        REQUIRE(env.is_valid());
+        const auto gz = env.dir() / "a.pfw.gz";
+        put(gz, member(0));
+        LiveView live({gz});
+        const auto counter = dstd::make_shared<ScanCounter>();
+        // Prune the only chunk so the gzip reader never opens its own index.
+        const auto view =
+            snap(live).time_range(100000, 200000).count_scans(counter);
+        const auto first = view.select({"name"}).lazy();
+        const auto second = view.select({"dur"}).lazy();
+
+        trace::index::release_root(trace::internal::determine_index_path(gz));
+        static std::atomic<int> open_count{0};
+        open_count = 0;
+        store::internal::set_open_probe([] { ++open_count; });
+        auto result = default_runtime()
+                          .submit(dataframe::collect_all({first, second}))
+                          .get();
+        store::internal::set_open_probe(nullptr);
+        REQUIRE(result);
+        const auto& frames = *result;
+        REQUIRE(frames.size() == 2);
+        CHECK(frames[0].num_rows() == 0);
+        CHECK(frames[1].num_rows() == 0);
+        CHECK(counter->chunks_skipped.load() == 1);
+        CHECK(open_count.load() == 0);
+    }
+#endif
+
+    TEST_CASE("live scans of a replaced file keep separate index snapshots") {
+        TestEnvironment env(10);
+        REQUIRE(env.is_valid());
+        const auto gz = env.dir() / "a.pfw.gz";
+        const auto event = [](int ts) {
+            return gzip_member(
+                dstd::fmt<"{\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
+                          "\"tid\":1,\"ts\":{},\"dur\":5,\"ph\":1}\n">(ts));
+        };
+        const auto before = event(3333);
+        const auto after = event(8888);
+        REQUIRE(before.size() == after.size());
+        put(gz, before);
+        LiveView live({gz});
+        const auto first =
+            snap(live).time_range(8000, 9000).select({"name"}).lazy();
+        const auto mtime = dstd::fs::mtime_ns(gz).value();
+        put(gz, after);
+        REQUIRE(
+            dstd::fs::set_mtime_ns(gz, mtime + 10'000'000'000ULL).has_value());
+        const auto second =
+            snap(live).time_range(8000, 9000).select({"dur"}).lazy();
+        const auto frames = dftu_utils_test::ok(
+            default_runtime()
+                .submit(dataframe::collect_all({first, second}))
+                .get());
+        REQUIRE(frames.size() == 2);
+        CHECK(frames[0].num_rows() == 0);
+        CHECK(frames[1].num_rows() == 1);
+    }
+
     TEST_CASE("an unfinished tail is left out until it is finished") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
