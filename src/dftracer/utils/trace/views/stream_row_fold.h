@@ -2,10 +2,12 @@
 #ifndef DFTRACER_UTILS_TRACE_VIEWS_STREAM_ROW_FOLD_H
 #define DFTRACER_UTILS_TRACE_VIEWS_STREAM_ROW_FOLD_H
 
+#include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
@@ -27,22 +29,32 @@ class GroupResolver;
 
 namespace dftracer::utils::trace::views::detail {
 
-/// Approximate resident size of `m`'s columns (flat buffers exact via
-/// buffer_bytes; String/Binary data from the offset span; List/Struct and a
-/// missing offset buffer fall back to a flat per-row estimate).
+// A turn stays set until the reader retires the unit and returns its slot.
+struct ScanWindow {
+    explicit ScanWindow(std::size_t count) : units(count), turns(count) {
+        turns.front().set();
+    }
+
+    coro::AsyncEvent& turn(std::size_t seq) {
+        return turns[seq % turns.size()];
+    }
+
+    coro::AsyncSemaphore units;
+    dstd::Deque<coro::AsyncEvent> turns;
+    coro::AsyncSemaphore head{1};
+};
+
 std::uint64_t morsel_bytes(const dataframe::Morsel& m);
 
 /// A row-query Fold that pushes each scanned batch as its own Morsel through a
 /// shared channel instead of accumulating every event like NativeRowFold.
-/// `budget` throttles in-flight (sent but not yet received) morsels by byte
+/// `budget` throttles in-flight (sent but not yet handed on) morsels by byte
 /// size, shared across every slice and the consuming cursor. The channel
 /// closes once every fold instance (the original plus each slice) releases
 /// its producer registration. With a `branch` plan, the fold serves one branch
 /// of a shared session scan: it keeps only the events that plan's phase and
-/// query select, as its own scan would. An `ordered` fold stamps each morsel's
-/// batch_index with its unit's seq and ends each unit with an empty morsel of
-/// that seq, so the consumer can hand rows out in unit order; an unordered
-/// fold numbers each morsel's rows instead (Morsel::row_id).
+/// query select, as its own scan would. Ordered folds send a unit number
+/// for late rows and an empty marker at the end of each unit.
 class StreamRowFold : public Fold {
    public:
     StreamRowFold(
@@ -56,7 +68,7 @@ class StreamRowFold : public Fold {
         bool by_path = false, bool ordered = false,
         dstd::SharedPtr<const JsonColumns> json = nullptr,
         dstd::Vector<dstd::String> named = {},
-        dstd::Vector<dstd::String> scalar = {})
+        dstd::Vector<dstd::String> scalar = {}, ScanWindow* window = nullptr)
         : channel_(std::move(channel)),
           budget_(std::move(budget)),
           intern_(std::move(intern)),
@@ -67,7 +79,7 @@ class StreamRowFold : public Fold {
           branch_(std::move(branch)),
           dropped_(std::move(dropped)),
           by_path_(by_path),
-          ordered_(ordered),
+          window_(ordered ? window : nullptr),
           json_(std::move(json)),
           named_(select_.empty() ? std::move(named)
                                  : dstd::Vector<dstd::String>{}),
@@ -101,8 +113,8 @@ class StreamRowFold : public Fold {
     dstd::UniquePtr<Fold> slice() const override {
         return dstd::make_unique<StreamRowFold>(
             channel_, budget_, intern_, select_, time_scale_, keep_metadata_,
-            emit_dyn_, branch_, dropped_, by_path_, ordered_, json_, named_,
-            scalar_);
+            emit_dyn_, branch_, dropped_, by_path_, window_ != nullptr, json_,
+            named_, scalar_, window_);
     }
 
     dstd::Result<void> step(const FoldBatch& batch) override;
@@ -126,11 +138,21 @@ class StreamRowFold : public Fold {
     void end_unit(const ScanUnit& unit);
 
     coro::CoroTask<void> send(dataframe::Morsel m, std::uint64_t bytes) {
-        co_await budget_->acquire(bytes);
-        // A closed channel never gives the permits back through a receive;
-        // return them so the senders still waiting on this budget wake too.
+        if (!window_) {
+            co_await budget_->acquire(bytes);
+        } else if (bytes) {
+            auto& turn = window_->turn(unit_seq_);
+            // Late rows never queue ahead of the head for its one free send.
+            if (turn.is_set() || !budget_->try_acquire(bytes)) {
+                if (!turn.is_set()) co_await turn.wait();
+                if (channel_->is_closed()) co_return;
+                co_await window_->head.acquire(1);
+                m.batch_index = -1;
+                bytes = 0;
+            }
+        }
         const bool sent = co_await channel_->send(std::move(m));
-        if (!sent) budget_->release(bytes);
+        if (!sent && bytes) budget_->release(bytes);
     }
 
     dstd::SharedPtr<coro::UnboundedChannel<dataframe::Morsel>> channel_;
@@ -144,7 +166,7 @@ class StreamRowFold : public Fold {
     // Set once the consumer let go; the fold then stops sending to it.
     dstd::SharedPtr<const std::atomic<bool>> dropped_;
     bool by_path_;
-    bool ordered_;
+    ScanWindow* window_;
     std::size_t unit_seq_ = static_cast<std::size_t>(-1);
     std::size_t unit_rows_ = 0;
     dstd::SharedPtr<const JsonColumns> json_;

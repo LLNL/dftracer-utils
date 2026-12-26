@@ -73,15 +73,6 @@ bool DynamicPrune::is_excluded(dstd::PathView file_path,
 
 namespace {
 
-struct ScanPermit {
-    coro::AsyncSemaphore& sem;
-    std::uint64_t bytes;
-    ScanPermit(coro::AsyncSemaphore& s, std::uint64_t n) : sem(s), bytes(n) {}
-    ~ScanPermit() { sem.release(bytes); }
-    ScanPermit(const ScanPermit&) = delete;
-    ScanPermit& operator=(const ScanPermit&) = delete;
-};
-
 // Interns through `cache` when there is one.
 struct Ids {
     dftracer::utils::dstd::StringIntern& intern;
@@ -4970,10 +4961,12 @@ coro::CoroTask<dstd::Result<void>> fuse_worker(FuseWorkerCtx ctx,
             continue;
         }
 
-        const std::uint64_t reserve =
-            unit_reserve_bytes(ctx.units[i], ctx.all_want_schema);
-        co_await ctx.budget_sem.acquire(reserve);
-        ScanPermit permit{ctx.budget_sem, reserve};
+        dstd::Optional<coro::AsyncSemaphore::Permit> permit;
+        if (!ctx.gate) {
+            const auto reserve = unit_reserve_bytes(unit, ctx.all_want_schema);
+            co_await ctx.budget_sem.acquire(reserve);
+            permit.emplace(ctx.budget_sem, reserve);
+        }
         // A narrow() may land while this unit waits for the budget, and with
         // many workers every unit is claimed before the first one runs.
         if (ctx.dyn_prune &&
@@ -5156,13 +5149,23 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
     // Coarse fan-out: one worker coroutine per runtime slot draining the shared
     // unit queue, so under the elastic runtime live threads grow toward the
     // cap.
-    const std::size_t nworkers =
+    auto nworkers =
         std::min<std::size_t>(units.size(), common::available_parallelism());
     // Bound bytes decoded concurrently so a scan cannot OOM the box. Always on:
     // an explicit memory_budget() or a RAM-fraction default. Workers park when
     // full, so a generous budget never throttles.
     const std::size_t scan_budget =
         common::compute_memory_budget(plan.memory_budget);
+    // An ordered worker owns a decoder before it takes a sequence number.
+    // A later unit cannot take the last decoder from the head.
+    if (gate) {
+        for (const auto& unit : units) {
+            const auto fit =
+                scan_budget / unit_reserve_bytes(unit, all_want_schema);
+            if (fit < nworkers) nworkers = fit ? fit : 1;
+            if (nworkers == 1) break;
+        }
+    }
     const memory::JobBudgetScope idle_budget(scan_budget);
     coro::AsyncSemaphore budget_sem(scan_budget);
     std::atomic<std::size_t> next_unit{0};
