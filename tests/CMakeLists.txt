@@ -787,6 +787,23 @@ if(DFTRACER_UTILS_TEST_PROBES)
     )
 endif()
 
+# The last part also runs any cases added at the end of the file.
+function(add_serial_test_parts name target ends)
+  set(part 0)
+  set(first 1)
+  foreach(last IN LISTS ends ITEMS 100000)
+    set(test ${name}_part${part})
+    set(dir "${CMAKE_CURRENT_BINARY_DIR}/workdirs/${test}")
+    file(MAKE_DIRECTORY "${dir}")
+    add_test(NAME ${test} COMMAND ${target} --order-by=file --first=${first}
+                                   --last=${last} --duration=true)
+    set_tests_properties(${test} PROPERTIES WORKING_DIRECTORY "${dir}"
+                          RUN_SERIAL TRUE ${ARGN})
+    math(EXPR first "${last} + 1")
+    math(EXPR part "${part} + 1")
+  endforeach()
+endfunction()
+
 set(DFTRACER_UTILS_MEMORY_DEBUG_TESTS trace/index/test_parse_allocations
                                       dstd/test_path
                                       dstd/test_fs_allocations)
@@ -829,6 +846,11 @@ foreach(test_file ${TEST_CPP_SOURCES})
     target_link_libraries(${target_name} PRIVATE --coverage)
   endif()
 
+  if(bin_exec STREQUAL "trace/index/test_build_memory"
+     AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN))
+    add_serial_test_parts(${bin_exec} ${target_name} "10;18;19;31" TIMEOUT 1800)
+    continue()
+  endif()
   add_test(NAME ${bin_exec} COMMAND ${target_name})
 
   # Default timeout for all tests (safety net against hangs in CI)

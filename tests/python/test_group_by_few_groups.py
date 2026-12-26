@@ -35,7 +35,7 @@ def _close(got: float, cells: np.ndarray) -> bool:
 def test_float_sum_and_mean_are_close_to_the_exact_sum(rows: int, groups: int, key: str) -> None:
     rng = np.random.default_rng(rows + groups)
     k = rng.integers(0, groups, rows)
-    keys = k if key == "int" else np.array([f"key{x:05d}" for x in k])
+    keys = k if key == "int" else np.array([f"key{x:05d}" for x in range(groups)])[k]
     v = _values(rng, rows)
     plan = (
         DataFrame.from_arrow(pa.table({"k": keys, "v": v}))
@@ -43,9 +43,10 @@ def test_float_sum_and_mean_are_close_to_the_exact_sum(rows: int, groups: int, k
         .group_by(["k"], "sum:v", "mean:v")
     )
     order = list(dict.fromkeys(keys.tolist()))
-    sums = np.array([math.fsum(v[keys == g].tolist()) for g in order])
-    counts = np.array([int((keys == g).sum()) for g in order])
-    scale = np.array([np.abs(v[keys == g]).sum() for g in order])
+    indices = pd.Series(v).groupby(keys, sort=False).indices
+    sums = np.array([math.fsum(v[indices[g]].tolist()) for g in order])
+    counts = np.array([len(indices[g]) for g in order])
+    scale = np.array([np.abs(v[indices[g]]).sum() for g in order])
     # Whole or batched, every read is within 1e-12 of the exact sum.
     for out in (
         plan.collect(),
@@ -151,7 +152,7 @@ def test_a_non_finite_cell_makes_its_groups_sum_non_finite_and_leaves_the_rest_e
         have = got["sum_v"][row]
         if np.isfinite(cells).all():
             assert _close(have, cells)
-        elif np.isnan(cells.sum()):
+        elif np.isnan(cells).any() or (np.isposinf(cells).any() and np.isneginf(cells).any()):
             assert np.isnan(have)
         else:
             assert have == cells.sum()
@@ -182,12 +183,13 @@ def test_several_summed_columns_each_fold_as_one_column_does(
         .group_by(["k"], *specs)
     )
     order = list(dict.fromkeys(k.tolist()))
+    indices = pd.Series(k).groupby(k, sort=False).indices
     for out in (plan.collect(), plan.collect(0), collect_all([plan])[0]):
-        got = out.to_pandas()
-        assert got["k"].tolist() == order
+        got = out.to_pandas().to_dict("list")
+        assert got["k"] == order
         for row, g in enumerate(order):
-            at = k == g
-            n = int(at.sum())
+            at = indices[g]
+            n = len(at)
             assert got["sum_big"][row] == sum(int(x) for x in big[at])
             assert got["sum_small"][row] == int(small[at].sum())
             assert _close(got["sum_f1"][row], f1[at])

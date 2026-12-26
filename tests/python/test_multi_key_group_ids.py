@@ -18,7 +18,8 @@ ROWS = 600_000  # past the row count the parallel pair numbering starts at
 def _frame(distinct: int, nulls: bool) -> pd.DataFrame:
     rng = np.random.default_rng(distinct)
     a = rng.integers(0, 100, ROWS)
-    b = np.array([f"id{x:07d}" for x in rng.integers(0, distinct, ROWS)], dtype=object)
+    names = np.array([f"id{x:07d}" for x in range(distinct)], dtype=object)
+    b = names[rng.integers(0, distinct, ROWS)]
     c = rng.integers(0, distinct, ROWS)
     v = rng.standard_normal(ROWS) * 10.0 ** rng.integers(-6, 7, ROWS)
     f = pd.DataFrame({"a": a, "b": b, "c": c, "v": v})
@@ -30,8 +31,10 @@ def _frame(distinct: int, nulls: bool) -> pd.DataFrame:
 
 def _keys(index: pd.Index) -> list:
     # pandas 2 can give pd.NA for a null key, which no == compares.
-    rows = index if isinstance(index, pd.MultiIndex) else [(k,) for k in index]
-    return [tuple(None if pd.isna(x) else x for x in row) for row in rows]
+    return [
+        index.get_level_values(i).to_numpy(dtype=object, na_value=None).tolist()
+        for i in range(index.nlevels)
+    ]
 
 
 def _bits(x: np.ndarray) -> np.ndarray:
@@ -139,10 +142,11 @@ def test_drop_duplicates_of_two_keys_keeps_the_first_rows() -> None:
     # The rows of a long frame, numbered by key pair on every thread, keep
     # each pair's first row in row order.
     rng = np.random.default_rng(13)
+    names = np.array([f"id{x:05d}" for x in range(2_000)], dtype=object)
     p = pd.DataFrame(
         {
             "a": rng.integers(0, 2_000, ROWS),
-            "b": np.array([f"id{x:05d}" for x in rng.integers(0, 2_000, ROWS)], dtype=object),
+            "b": names[rng.integers(0, 2_000, ROWS)],
             "v": np.arange(ROWS),
         }
     )

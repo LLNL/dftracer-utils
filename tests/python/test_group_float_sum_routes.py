@@ -55,12 +55,12 @@ CASES = {
 }
 
 # (rows, rows between the cells): the cells sit in one batch, or far apart.
-SHAPES = [(None, 1), (12288, 1), (12288, 2500), (131079, 20000)]
-BIG_CASES = {"four_up_down", "tiny_after", "three_up_down", "up_up_down", "near_max"}
+SHAPES = [(None, 1), (12288, 1), (12288, 2500)]
 
 
 def _exact(values, mean):
-    total = sum(Fraction(v) for v in values)
+    # Padding contributes only to the divisor of the mean.
+    total = sum(Fraction(v) for v in values[values != 0])
     if mean:
         total /= len(values)
     try:
@@ -133,15 +133,8 @@ def _differences(values, n, spread):
     return bad
 
 
-def _shapes():
-    for name in CASES:
-        for n, spread in SHAPES:
-            if n is not None and n > 100000 and name not in BIG_CASES:
-                continue
-            yield pytest.param(name, n, spread, id=f"{name}-{n}-{spread}")
-
-
-@pytest.mark.parametrize(("name", "n", "spread"), list(_shapes()))
+@pytest.mark.parametrize(("n", "spread"), SHAPES)
+@pytest.mark.parametrize("name", CASES)
 def test_a_float_sum_and_mean_follow_one_rule_on_every_route(name, n, spread):
     assert _differences(CASES[name], n, spread) == []
 

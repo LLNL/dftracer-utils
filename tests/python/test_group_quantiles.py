@@ -20,7 +20,7 @@ _PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
 _PYARROW_18 = int(pa.__version__.split(".")[0]) >= 18
 
 
-def _frame(seed: int = 3) -> pd.DataFrame:
+def _frame(seed: int = 3) -> tuple[pd.DataFrame, list]:
     rng = random.Random(seed)
     names = [f"call_{i:03d}" for i in range(120)]
     longs = [f"a_rather_long_function_name_{i}" for i in range(40)]
@@ -40,23 +40,23 @@ def _frame(seed: int = 3) -> pd.DataFrame:
         )
     df = pd.DataFrame(rows)
     df["small"] = df["small"].astype("int64")
-    df.attrs["v_raw"] = [r["v"] for r in rows]  # pandas reads None and NaN alike
-    return df
+    # pandas reads None and NaN alike and copies attrs on each group-by.
+    return df, [r["v"] for r in rows]
 
 
 @pytest.fixture(scope="module")
 def frames():
-    pdf = _frame()
+    pdf, raw = _frame()
     # from_pandas=False keeps a NaN a NaN; pandas reads both as missing.
     table = pa.table(
         {
-            c: pa.array(pdf.attrs["v_raw"], pa.float64())
+            c: pa.array(raw, pa.float64())
             if c == "v"
             else pa.array(pdf[c].tolist(), from_pandas=True)
             for c in pdf.columns
         }
     )
-    return pdf, DataFrame.from_arrow(table)
+    return pdf, DataFrame.from_arrow(table), raw
 
 
 def _plain(got: DataFrame) -> pd.DataFrame:
@@ -75,7 +75,7 @@ def _compare(got: DataFrame, want: pd.DataFrame, keys: list, cols: list) -> None
             if b is None or (isinstance(b, float) and math.isnan(b)):
                 assert a is None or math.isnan(a)
             else:
-                assert a == pytest.approx(b, rel=1e-12, abs=0.0), c
+                assert a == b or a == pytest.approx(b, rel=1e-12, abs=0.0), c
 
 
 def _median_nan_last(vals: list) -> float:
@@ -90,22 +90,23 @@ def _median_nan_last(vals: list) -> float:
     "key", [["name"], ["long"], ["small"], ["wide"], ["small", "id5"], ["name", "wide"]]
 )
 def test_median_by_key_matches_pandas(frames, key):
-    pdf, ours = frames
+    pdf, ours, raw = frames
     got = ours.groupby(key)[["v", "w"]].median()
     want = pdf.groupby(key)[["w"]].median()
     _compare(got, want, key, ["w"])
     # v holds NaN: each group against the NaN-last rule.
     g = _plain(got)
     by: dict = {}
-    for k, v in zip(pdf[key].itertuples(index=False), pdf.attrs["v_raw"]):
-        if v is not None and not any(pd.isna(x) for x in k):
-            by.setdefault(tuple(k), []).append(v)
-    for row, m in zip(g[key].itertuples(index=False), g["v"].tolist()):
-        if tuple(row) not in by:  # no present value: a null median
+    keys = pdf[key]
+    for k, v, keep in zip(keys.itertuples(index=False, name=None), raw, keys.notna().all(axis=1)):
+        if keep and v is not None:
+            by.setdefault(k, []).append(v)
+    for row, m in zip(g[key].itertuples(index=False, name=None), g["v"].tolist()):
+        if row not in by:  # no present value: a null median
             assert m is None or math.isnan(m)
             continue
-        want_m = _median_nan_last(by[tuple(row)])
-        assert (math.isnan(m) and math.isnan(want_m)) or m == pytest.approx(want_m, rel=1e-12)
+        want_m = _median_nan_last(by[row])
+        assert m == want_m or m == pytest.approx(want_m, rel=1e-12, nan_ok=True)
 
 
 @pytest.mark.parametrize("interp", ["linear", "lower", "higher", "nearest", "midpoint"])
@@ -114,14 +115,14 @@ def test_quantile_forms_match_pandas(frames, q, interp):
     if interp == "nearest" and not _PANDAS_3:
         # Series.quantile and numpy agree with pandas 3 here.
         pytest.skip("pandas 2 group-bys pick another row for a half rank of nearest")
-    pdf, ours = frames
+    pdf, ours, _ = frames
     got = ours.groupby("small")[["w"]].quantile(q, interp)
     want = pdf.groupby("small")[["w"]].quantile(q, interpolation=interp)
     _compare(got, want, ["small"], ["w"])
 
 
 def test_median_with_other_aggregates_matches_pandas(frames):
-    pdf, ours = frames
+    pdf, ours, _ = frames
     got = ours.groupby(["small", "id5"], sort=False).agg({"w": ["median", "std", "sum"]})
     want = pdf.groupby(["small", "id5"], sort=False).agg({"w": ["median", "std", "sum"]})
     g = _plain(got).sort_values(["small", "id5"]).reset_index(drop=True)
@@ -138,7 +139,7 @@ def test_median_with_other_aggregates_matches_pandas(frames):
 def test_lazy_median_groups_in_first_seen_order(frames, rows):
     # 1000 rows take the row-by-row driver, ROWS the grouped buffer: both
     # give the groups in first-seen order and the same medians.
-    pdf, ours = frames
+    pdf, ours, _ = frames
     part = ours.head(rows)
     got = part.lazy().group_by("name").agg(col("w").median().alias("m")).collect()
     names = [None if isinstance(k, float) else k for k in pdf["name"].head(rows).tolist()]
@@ -189,11 +190,11 @@ def test_group_corr_matches_numpy(frames, rows):
     # 1000 rows take the row-by-row driver, ROWS the grouped buffer.
     import numpy as np
 
-    pdf, ours = frames
+    pdf, ours, raw = frames
     part = ours.head(rows)
     got = part.lazy().group_by("small").agg(col("w").corr(col("v")).alias("r")).collect()
     pairs: dict = {}
-    for k, v, w in zip(pdf["small"].head(rows), pdf.attrs["v_raw"][:rows], pdf["w"].head(rows)):
+    for k, v, w in zip(pdf["small"].head(rows), raw[:rows], pdf["w"].head(rows)):
         if v is not None:
             pairs.setdefault(k, []).append((v, w))
     for k, r in zip(got["small"].to_list(), got["r"].to_list()):
