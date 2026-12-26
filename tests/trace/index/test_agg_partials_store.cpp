@@ -2327,8 +2327,10 @@ TEST_SUITE("AggPartialsStore") {
         static std::atomic<bool> late{false};
         awaited = g_parses_awaited.load();
         late.store(false);
+        // Only ends a hang: the driver writes runs before it waits, and a busy
+        // disk can take many seconds for that.
         static constexpr auto LIMIT =
-            std::chrono::seconds(dftu_utils_test::SLOW_BUILD ? 600 : 10);
+            std::chrono::seconds(dftu_utils_test::SLOW_BUILD ? 600 : 60);
         // The last piece parses until the driver waits for it.
         trace::index::build::g_parse_probe.store([](std::size_t cp) {
             if (cp != PIECES) return;
