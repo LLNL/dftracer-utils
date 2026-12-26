@@ -94,6 +94,21 @@ TEST_SUITE("struct concat by name") {
         CHECK(cb.data<std::int64_t>()[0] == 10);
     }
 
+    TEST_CASE("parts with one list of names keep a repeated name") {
+        Series a = st({"x", "x"}, two(i64s({1}), i64s({2})));
+        Series b = st({"x", "x"}, two(i64s({3}), f64s({4.5})));
+        Series out = dftu_utils_test::ok(concat_columns(
+            dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
+                {&a, &b})));
+        REQUIRE(out.num_children() == 2);
+        CHECK(out.field_name(0) == "x");
+        CHECK(out.field_name(1) == "x");
+        CHECK(out.child(0).data<std::int64_t>()[1] == 3);
+        REQUIRE(out.child(1).type() == TypeId::Float64);
+        CHECK(out.child(1).data<double>()[0] == 2.0);
+        CHECK(out.child(1).data<double>()[1] == 4.5);
+    }
+
     TEST_CASE("a field of two numeric types widens to Float64") {
         Series a = st({"a"}, one(i64s({1})));
         Series b = st({"a"}, one(f64s({2.5})));

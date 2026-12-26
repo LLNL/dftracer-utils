@@ -1978,13 +1978,21 @@ TEST_CASE(
         halved = (**first).rows == ROWS / 2;
         if (halved) {
             CHECK((**first).columns.front().data<std::int64_t>()[0] == 1);
-            auto second = default_runtime().submit((*cursor)->next(ROWS)).get();
-            REQUIRE(second);
-            REQUIRE(*second);
-            CHECK((**second).rows == ROWS / 2);
-            CHECK(
-                (**second).columns.front().data<std::int64_t>()[ROWS / 2 - 1] ==
-                ROWS);
+            // The first block still takes room, so a later one can be smaller.
+            std::int64_t rows = ROWS / 2;
+            while (rows < ROWS) {
+                auto pulling = (*cursor)->next(ROWS);
+                auto more = default_runtime().submit(std::move(pulling)).get();
+                REQUIRE(more);
+                REQUIRE(*more);
+                REQUIRE((**more).rows > 0);
+                const auto* keys =
+                    (**more).columns.front().data<std::int64_t>();
+                CHECK(keys[0] == rows + 1);
+                rows += (**more).rows;
+                CHECK(keys[(**more).rows - 1] == rows);
+            }
+            CHECK(rows == ROWS);
         }
     }
     CHECK(halved);

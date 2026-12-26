@@ -3,9 +3,14 @@
 // work takes the memory that was free as the merge began.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
+#include <dataframe/ints_series.h>
+#include <dataframe/peak_sampler.h>
+#include <dataframe/selection_over.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/reshape.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -18,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -220,5 +226,493 @@ TEST_CASE("a merge gives a wide row that fits no second time") {
                           frame.lazy().memory_budget(4 * MIB).sort_by("key"),
                           room))
                       .get()) == WIDE_ROWS);
+    }
+}
+
+TEST_CASE(
+    "eager sort spills rows larger than its room and keeps ties in order") {
+    default_runtime();
+    constexpr std::size_t BUDGET = 8 * MIB;
+    constexpr std::size_t N = 1 << 20;
+    dstd::Vector<std::int64_t> a(N), b(N), row(N);
+    dstd::Vector<std::uint8_t> valid(N), valid_b(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        a[i] = static_cast<std::int64_t>(i * STEP % 97);
+        b[i] = static_cast<std::int64_t>(i % 29);
+        valid[i] = i % 11 != 0;
+        valid_b[i] = i % 7 != 0;
+        row[i] = static_cast<std::int64_t>(i);
+    }
+    const DataFrame frame = test_types::frame({"a", "b", "row"}, ints(a, valid),
+                                              ints(b, valid_b), ints(row));
+    const dstd::String keys[] = {"a", "b"};
+    const dstd::Vector<std::uint8_t> desc{1, 0};
+    const dstd::Vector<std::uint8_t> last{0, 1};
+    const auto sort = [&](bool multi) {
+        return multi ? frame.sort_by_multi(keys, desc, last)
+                     : frame.sort_by("a", false, true);
+    };
+    for (const bool multi : {false, true}) {
+        CAPTURE(multi);
+        const DataFrame want = dftu_utils_test::ok(sort(multi));
+        DataFrame got;
+        {
+            const ConfigGuard limit(CapGuard::with(
+                multi ? cap_with(20 * MIB) : 0, multi ? 0 : BUDGET));
+            const std::size_t peak = dftu_utils_test::peak_of(
+                [&] { got = dftu_utils_test::ok(sort(multi)); });
+            MESSAGE("eager sort peak bytes " << peak);
+            CHECK(peak <= (multi ? 20 * MIB : 2 * BUDGET));
+        }
+        REQUIRE(got.names == want.names);
+        REQUIRE(got.num_rows() == want.num_rows());
+        const Series ids = got.column("row").materialize();
+        const Series expected = want.column("row").materialize();
+        std::size_t wrong = 0;
+        for (std::size_t i = 0; i < N; ++i)
+            wrong +=
+                ids.data<std::int64_t>()[i] != expected.data<std::int64_t>()[i];
+        CHECK(wrong == 0);
+    }
+}
+
+TEST_CASE("a spilled sort keeps each encoding's values and dictionary order") {
+    default_runtime();
+    constexpr std::size_t N = 4096;
+    dstd::Vector<std::int64_t> row(N);
+    test_types::Cells text(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        row[i] = static_cast<std::int64_t>(i * STEP % N);
+        if (i % 7) text[i] = i % 2 ? "z" : "a";
+    }
+    Series same = ints({4});
+    same.handle()->encoding = Encoding::Constant;
+    same.handle()->length = N;
+    dstd::Vector<Series> chunks;
+    chunks.push_back(ints({1, 2}));
+    chunks.push_back(ints(dstd::Vector<std::int64_t>(N - 2, 0)));
+    const auto df = test_types::frame(
+        {"flat", "same", "dict", "sel", "view", "chunks"}, ints(row),
+        std::move(same), test_types::make_string(text).dictionary_encode(),
+        selection_over(ints(row), row),
+        test_types::make_joined_views<TypeId::String>(text),
+        dftu_utils_test::ok(chunked_column(std::move(chunks))));
+    const dstd::String keys[] = {"dict", "flat"};
+    for (std::size_t k = 0; k <= df.columns.size(); ++k) {
+        CAPTURE(k);
+        const auto sort = [&] {
+            return k == df.columns.size() ? df.sort_by_multi(keys, true, false)
+                                          : df.sort_by(df.names[k]);
+        };
+        const auto want = dftu_utils_test::ok(sort());
+        const ConfigGuard limit(CapGuard::with(0, 64 * 1024));
+        const auto got = dftu_utils_test::ok(sort());
+        test_types::check_cell_texts(got, want);
+        for (std::size_t i = 0; i < df.columns.size(); ++i) {
+            CHECK(got.columns[i].type() == want.columns[i].type());
+        }
+        const auto* cat = got.columns[2].handle();
+        for (int j = 0; j < dftu_series_chunk_count(cat); ++j) {
+            const Series part{dftu_series_chunk(cat, j)};
+            CHECK(part.encoding() == Encoding::Dictionary);
+            CHECK(part.handle()->child() == df.columns[2].handle()->child());
+        }
+        // The chunks of this result are the input of a second sort.
+        const auto again = dftu_utils_test::ok(got.sort_by("flat"));
+        const auto* twice = again.columns[2].handle();
+        for (int j = 0; j < dftu_series_chunk_count(twice); ++j)
+            CHECK(Series{dftu_series_chunk(twice, j)}.encoding() ==
+                  Encoding::Dictionary);
+        test_types::check_cell_texts(again,
+                                     dftu_utils_test::ok(df.sort_by("flat")));
+    }
+}
+
+TEST_CASE("a spilled eager sort treats repeated names and __rest as data") {
+    default_runtime();
+    dstd::Vector<std::int64_t> row(4096);
+    for (std::size_t i = 0; i < row.size(); ++i)
+        row[i] = static_cast<std::int64_t>(i);
+    dstd::Vector<Series> fields;
+    fields.push_back(ints(dstd::Vector<std::int64_t>(row.size(), 5)));
+    fields.push_back(ints(row));
+    const auto df = test_types::frame(
+        {"x", "x", "__rest", "pair"}, ints(row),
+        ints(dstd::Vector<std::int64_t>(row.size(), 3)), ints(row),
+        Series::structs({"f", "f"}, std::move(fields)));
+    const auto want = dftu_utils_test::ok(df.sort_by("x", true));
+    const ConfigGuard limit(CapGuard::with(0, 64 * 1024));
+    const auto got = dftu_utils_test::ok(df.sort_by("x", true));
+    REQUIRE(got.names == want.names);
+    test_types::check_cell_texts(got, want);
+    const Series pair = got.columns[3].materialize();
+    REQUIRE(pair.num_children() == 2);
+    CHECK(pair.field_name(1) == "f");
+    CHECK(test_types::ints(pair.child(1).materialize()) ==
+          test_types::ints(want.columns[0].materialize()));
+}
+
+TEST_CASE("a spilled eager sort keeps the dictionaries in nested columns") {
+    default_runtime();
+    constexpr std::size_t N = 4096;
+    dstd::Vector<std::int64_t> row(N);
+    dstd::Vector<std::int32_t> codes(N), offsets(N + 1);
+    std::iota(offsets.begin(), offsets.end(), 0);
+    for (std::size_t i = 0; i < N; ++i) {
+        row[i] = static_cast<std::int64_t>(i * STEP % N);
+        codes[i] = static_cast<std::int32_t>(i % 2);
+    }
+    const Series text = dictionary_from_codes(
+        codes, test_types::make_string({"a", "b"}), nullptr);
+    const Series other = dictionary_from_codes(
+        codes, test_types::make_string({"b", "c"}), nullptr);
+    const auto chunks = [](const Series& a, const Series& b) {
+        dstd::Vector<Series> parts;
+        parts.push_back(a.share());
+        parts.push_back(b.share());
+        return dftu_utils_test::ok(chunked_column(std::move(parts)));
+    };
+    const auto frame_of = [&](const Series& leaf) {
+        dstd::Vector<Series> fields;
+        fields.push_back(ints(row));
+        fields.push_back(leaf.share());
+        return test_types::frame(
+            {"row", "pair", "list"}, ints(row),
+            Series::structs({"n", "text"}, std::move(fields)),
+            Series::list(offsets, leaf.share()));
+    };
+    auto df = frame_of(text);
+    const auto add_chunks = [&](const DataFrame& more) {
+        for (std::size_t c = 0; c < df.columns.size(); ++c)
+            df.columns[c] = chunks(df.columns[c], more.columns[c]);
+    };
+    bool has_one_dictionary = true;
+    SUBCASE("whole columns") {}
+    SUBCASE("chunks over one dictionary") { add_chunks(frame_of(text)); }
+    SUBCASE("chunks over two dictionaries") {
+        has_one_dictionary = false;
+        add_chunks(frame_of(other));
+    }
+    SUBCASE("a child in chunks") {
+        has_one_dictionary = false;
+        df = frame_of(chunks(text.slice(0, N / 4), other.slice(0, 3 * N / 4)));
+    }
+    SUBCASE("a field beside one that has two dictionaries of numbers") {
+        const auto with_numbers = [&](std::int64_t from) {
+            DataFrame out = frame_of(text);
+            const Series& pair = out.columns[1];
+            dstd::Vector<Series> both;
+            both.push_back(dftu_utils_test::ok(
+                dictionary_of(Series::flat(TypeId::Int32, codes.data(), N),
+                              ints({from, from + 1}))));
+            both.push_back(pair.child(1));
+            out.columns[1] = Series::structs({"n", "text"}, std::move(both));
+            return out;
+        };
+        df = with_numbers(10);
+        add_chunks(with_numbers(20));
+    }
+    const auto want = dftu_utils_test::ok(df.sort_by("row"));
+    const ConfigGuard limit(CapGuard::with(0, 64 * 1024));
+    const auto got = dftu_utils_test::ok(df.sort_by("row"));
+    test_types::check_cell_texts(got, want);
+    REQUIRE(got.columns[1].handle()->is_chunked());
+    for (const std::size_t c : {std::size_t{1}, std::size_t{2}})
+        for (const auto& chunk : got.columns[c].handle()->nested) {
+            const auto& field = *chunk.series->nested.back().series;
+            CHECK(field.encoding == Encoding::Dictionary);
+            if (has_one_dictionary)
+                CHECK(field.child() == text.handle()->child());
+        }
+}
+
+TEST_CASE("a spilled eager sort joins only the used part of a list child") {
+    if (memory::config().backend == memory::Backend::System) return;
+    default_runtime();
+    constexpr std::size_t N = 65536;
+    constexpr std::size_t KEPT = 8 * MIB;
+    dstd::Vector<std::int64_t> row(2 * N);
+    std::iota(row.begin(), row.end(), std::int64_t{0});
+    const dstd::Vector<std::int32_t> codes(KEPT, 1);
+    dstd::Vector<std::int32_t> offsets(N + 1);
+    std::iota(offsets.begin(), offsets.end(), 1000);
+    dstd::Vector<Series> parts;
+    for (const char* last : {"b", "c"})
+        parts.push_back(Series::list(
+            offsets,
+            dictionary_from_codes(codes, test_types::make_string({"a", last}),
+                                  nullptr)));
+    const auto df = test_types::frame(
+        {"row", "list"}, ints(row),
+        dftu_utils_test::ok(chunked_column(std::move(parts))));
+    DataFrame got;
+    const ConfigGuard limit(CapGuard::with(0, 4 * MIB));
+    const auto peak = dftu_utils_test::peak_of(
+        [&] { got = dftu_utils_test::ok(df.sort_by("row", true)); });
+    CAPTURE(peak);
+    CHECK(peak < KEPT);
+    const auto* list = got.columns[1].handle();
+    REQUIRE(list->is_chunked());
+    CHECK(list->nested.front().series->child()->encoding ==
+          Encoding::Dictionary);
+    const Series rows = got.columns[1].materialize();
+    CHECK(rows.child(0).string_at(0) == "c");
+    CHECK(rows.child(0).string_at(2 * N - 1) == "b");
+}
+
+TEST_CASE("a spilled eager sort keeps lists of labels beside lists of text") {
+    default_runtime();
+    constexpr std::size_t N = 4096;
+    dstd::Vector<std::int64_t> row(2 * N);
+    std::iota(row.begin(), row.end(), std::int64_t{0});
+    dstd::Vector<std::int32_t> codes(N + 1), offsets(N + 1);
+    std::iota(offsets.begin(), offsets.end(), 1);
+    offsets.back() = N;
+    for (std::size_t i = 0; i <= N; ++i)
+        codes[i] = static_cast<std::int32_t>(i % 3);
+    const Series values = test_types::make_string({"a", "b", "c"});
+    const Series labels = dictionary_from_codes(codes, values.share(), nullptr);
+    dstd::Vector<Series> parts;
+    parts.push_back(Series::list(offsets, labels.share()));
+    parts.push_back(Series::list(offsets, labels.materialize()));
+    const auto df = test_types::frame(
+        {"row", "list"}, ints(row),
+        dftu_utils_test::ok(chunked_column(std::move(parts))));
+    const auto want = dftu_utils_test::ok(df.sort_by("row", true));
+    const ConfigGuard limit(CapGuard::with(0, 64 * 1024));
+    test_types::check_cell_texts(dftu_utils_test::ok(df.sort_by("row", true)),
+                                 want);
+}
+
+TEST_CASE("a spilled eager sort takes no codes for unused structs of a list") {
+    if (memory::config().backend == memory::Backend::System) return;
+    default_runtime();
+    constexpr std::size_t N = 65536;
+    constexpr std::size_t KEPT = 8 * MIB;
+    dstd::Vector<std::int64_t> row(2 * N);
+    std::iota(row.begin(), row.end(), std::int64_t{0});
+    const dstd::Vector<std::int32_t> codes(KEPT, 1);
+    dstd::Vector<std::int32_t> offsets(N + 1);
+    std::iota(offsets.begin(), offsets.end(), 1000);
+    const auto labels = [&](dstd::StringView last) {
+        return dictionary_from_codes(
+            codes, test_types::make_string({"a", dstd::String(last)}), nullptr);
+    };
+    const auto list_of = [&](Series label) {
+        dstd::Vector<Series> fields;
+        fields.push_back(std::move(label));
+        return Series::list(offsets,
+                            Series::structs({"label"}, std::move(fields)));
+    };
+    dstd::Vector<Series> parts;
+    parts.push_back(labels("b"));
+    parts.push_back(labels("c"));
+    Series list;
+    SUBCASE("two chunks of lists") {
+        for (Series& part : parts) part = list_of(std::move(part));
+        list = dftu_utils_test::ok(chunked_column(std::move(parts)));
+    }
+    SUBCASE("one list over a field in chunks") {
+        list = list_of(dftu_utils_test::ok(chunked_column(std::move(parts))));
+        row.resize(N);
+    }
+    const auto df =
+        test_types::frame({"row", "list"}, ints(row), std::move(list));
+    const auto want = dftu_utils_test::ok(df.sort_by("row", true));
+    DataFrame got;
+    const ConfigGuard limit(CapGuard::with(0, 4 * MIB));
+    const auto peak = dftu_utils_test::peak_of(
+        [&] { got = dftu_utils_test::ok(df.sort_by("row", true)); });
+    CAPTURE(peak);
+    CHECK(peak < 3 * KEPT);
+    test_types::check_cell_texts(got.head(8), want.head(8));
+}
+
+TEST_CASE("a spilled eager sort does not copy the text of a chunked field") {
+    if (memory::config().backend == memory::Backend::System) return;
+    default_runtime();
+    constexpr std::size_t N = 65536;
+    dstd::Vector<std::int64_t> row(2 * N);
+    std::iota(row.begin(), row.end(), std::int64_t{0});
+    const dstd::String text(16 * MIB, 't');
+    const Series label =
+        dictionary_from_codes(dstd::Vector<std::int32_t>(2 * N, 1),
+                              test_types::make_joined_views<TypeId::String>(
+                                  test_types::Cells{text, "u"}),
+                              nullptr);
+    dstd::Vector<Series> parts;
+    parts.push_back(label.slice(0, N));
+    parts.push_back(label.slice(N, N));
+    dstd::Vector<Series> fields;
+    fields.push_back(dftu_utils_test::ok(chunked_column(std::move(parts))));
+    const auto df =
+        test_types::frame({"row", "pair"}, ints(row),
+                          Series::structs({"label"}, std::move(fields)));
+    const auto& field = *df.columns[1].handle()->nested[0].series;
+    REQUIRE(field.is_chunked());
+    REQUIRE(field.nested[0].series->child()->encoding == Encoding::View);
+    DataFrame got;
+    const ConfigGuard limit(CapGuard::with(0, 1 * MIB));
+    const auto peak = dftu_utils_test::peak_of(
+        [&] { got = dftu_utils_test::ok(df.sort_by("row", true)); });
+    CAPTURE(peak);
+    CHECK(peak < text.size());
+    const Series sorted = got.columns[1].materialize().child(0);
+    CHECK(sorted.string_at(2 * N - 1) == "u");
+}
+
+TEST_CASE("an eager sort of views over one text larger than its budget") {
+    if (memory::config().backend == memory::Backend::System) return;
+    default_runtime();
+    std::size_t n = 32768, text_size = 8 * MIB, room = 12 * MIB, soft = MIB;
+    SUBCASE("a row passes the budget") {}
+    SUBCASE("a write of a row passes the budget") {
+        n = 262144;
+        SUBCASE("as two copies") { text_size = 6 * MIB; }
+        SUBCASE("as four copies") { text_size = 3 * MIB; }
+        room = 8 * MIB;
+        soft = 0;
+    }
+    const dstd::String text(text_size, 't');
+    dstd::Vector<std::int64_t> row(n);
+    std::iota(row.begin(), row.end(), std::int64_t{0});
+    const auto df =
+        test_types::frame({"row", "text"}, ints(row),
+                          test_types::make_joined_views<TypeId::String>(
+                              test_types::Cells{text, "u"})
+                              .take(dstd::Vector<std::int64_t>(n, 0)));
+    const ConfigGuard limit(CapGuard::with(cap_with(room), soft));
+    const auto got = dftu_utils_test::ok(df.sort_by("row", true));
+    const auto rows = static_cast<std::int64_t>(n);
+    REQUIRE(got.num_rows() == rows);
+    CHECK(got.columns[0].materialize().data<std::int64_t>()[0] == rows - 1);
+    CHECK(got.columns[1].string_at(rows - 1).size() == text.size());
+}
+
+TEST_CASE("a spilled part keeps repeated long strings compact") {
+    constexpr std::size_t N = 65536;
+    constexpr std::size_t BUDGET = 128 * 1024;
+    const dstd::String a(1024, 'a'), b(1024, 'b');
+    dstd::Vector<std::int32_t> codes(N);
+    for (std::size_t i = 0; i < N; ++i) codes[i] = i % 2;
+    dstd::Vector<std::int64_t> at(codes.begin(), codes.end());
+    Series same = test_types::make_string({b});
+    same.handle()->encoding = Encoding::Constant;
+    same.handle()->length = N;
+    auto df = test_types::frame(
+        {"dict", "same", "views"},
+        dictionary_from_codes(codes, test_types::make_string({a, b}), nullptr),
+        std::move(same),
+        test_types::make_joined_views<TypeId::String>(test_types::Cells{a, b})
+            .take(at));
+    bool has_nulls = false;
+    SUBCASE("each encoding") {}
+    SUBCASE("a filter over views with null rows") {
+        has_nulls = true;
+        std::iota(at.begin(), at.end(), std::int64_t{0});
+        // The rows change, but not the text of a row.
+        for (std::size_t i = 0; i < N; ++i) at[i] ^= 2;
+        const dstd::Vector<std::uint8_t> valid(N / 8, 0x7F);
+        df.columns[2] = selection_over(df.columns[2], at);
+        test_types::set_validity(df.columns[2].handle(), valid.data(), N);
+    }
+    DataFrame got;
+    const auto peak = dftu_utils_test::peak_of([&] {
+        got = test_types::run(df.lazy().memory_budget(BUDGET).collect(N));
+    });
+    MESSAGE("repeated text peak " << peak);
+    CHECK(peak <= 2 * BUDGET);
+    REQUIRE(got.num_rows() == N);
+    CHECK(got.columns[0].encoding() == Encoding::Dictionary);
+    CHECK(got.columns[1].encoding() == Encoding::Constant);
+    for (std::size_t i = 0; i < N; ++i) {
+        REQUIRE(got.columns[0].string_at(i) == (i % 2 ? b : a));
+        REQUIRE(got.columns[1].string_at(i) == b);
+        const bool is_null = has_nulls && i % 8 == 7;
+        REQUIRE(got.columns[2].is_null(i) == is_null);
+        if (!is_null) REQUIRE(got.columns[2].string_at(i) == (i % 2 ? b : a));
+    }
+}
+
+TEST_CASE("a spilled sort writes repeated long strings in small batches") {
+    default_runtime();
+    constexpr std::size_t N = 65536;
+    constexpr std::size_t BUDGET = MIB;
+    const dstd::String text(4096, 't');
+    dstd::Vector<std::int64_t> row(N);
+    std::iota(row.begin(), row.end(), std::int64_t{0});
+    const auto df =
+        test_types::frame({"row", "text"}, ints(row),
+                          test_types::make_joined_views<TypeId::String>(
+                              test_types::Cells{text, text})
+                              .take(dstd::Vector<std::int64_t>(N, 0)));
+    const ConfigGuard limit(CapGuard::with(0, BUDGET));
+    DataFrame got;
+    const auto peak = dftu_utils_test::peak_of(
+        [&] { got = dftu_utils_test::ok(df.sort_by("row", true)); });
+    MESSAGE("repeated long text peak " << peak);
+    CHECK(peak <= 8 * BUDGET);
+    REQUIRE(got.num_rows() == N);
+    const Series ids = got.columns[0].materialize();
+    for (std::size_t i = 0; i < N; ++i) {
+        REQUIRE(ids.data<std::int64_t>()[i] ==
+                static_cast<std::int64_t>(N - 1 - i));
+        REQUIRE(got.columns[1].string_at(i) == text);
+    }
+}
+
+TEST_CASE("a spilled dictionary key sorts long values without expanding them") {
+    constexpr std::size_t N = 1'000'000;
+    dstd::Vector<dstd::String> labels;
+    for (char c = 'z'; c > 'p'; --c) labels.emplace_back(1024, c);
+    dstd::Vector<std::int32_t> codes(N);
+    for (std::size_t i = 0; i < N; ++i)
+        codes[i] = static_cast<std::int32_t>(i % 10);
+    const auto df = test_types::frame(
+        {"c"}, dictionary_from_codes(codes, Series::strings(labels), nullptr));
+    default_runtime();
+    const ConfigGuard limit(CapGuard::with(0, 8 * MIB));
+    DataFrame got;
+    const auto peak = dftu_utils_test::peak_of(
+        [&] { got = dftu_utils_test::ok(df.sort_by("c")); });
+    MESSAGE("dictionary key peak " << peak);
+    CHECK(peak <= 16 * MIB);
+    REQUIRE(got.num_rows() == N);
+    for (std::size_t i = 0; i < N; ++i)
+        REQUIRE(got.columns[0].string_at(i) == labels[9 - i / (N / 10)]);
+}
+
+TEST_CASE("a spilled sort ranks only the dictionary entries that rows use") {
+    default_runtime();
+    constexpr std::size_t BUDGET = 8 * MIB;
+    constexpr std::size_t N = 1 << 18;
+    dstd::Vector<dstd::StringView> entries(1 << 20, "no row");
+    entries[0] = "z";
+    entries[1] = "a";
+    dstd::Vector<std::int32_t> codes(N);
+    dstd::Vector<std::int64_t> row(N);
+    dstd::Vector<std::uint8_t> valid(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        codes[i] = static_cast<std::int32_t>(i % 2);
+        row[i] = static_cast<std::int64_t>(i);
+        valid[i] = i % 7 != 0;
+    }
+    const auto df = test_types::frame(
+        {"c", "row"},
+        dictionary_from_codes(codes, Series::strings(entries),
+                              test_types::bits_of(valid).data()),
+        ints(row));
+    for (const bool nulls_last : {false, true}) {
+        const auto sort = [&] {
+            return dftu_utils_test::ok(df.sort_by("c", nulls_last, nulls_last));
+        };
+        const DataFrame want = sort();
+        const ConfigGuard limit(CapGuard::with(0, BUDGET));
+        DataFrame got;
+        const auto peak = dftu_utils_test::peak_of([&] { got = sort(); });
+        MESSAGE("few entries peak " << peak);
+        CHECK(peak <= 2 * BUDGET);
+        CHECK(test_types::ints(got.columns[1].materialize()) ==
+              test_types::ints(want.columns[1].materialize()));
     }
 }

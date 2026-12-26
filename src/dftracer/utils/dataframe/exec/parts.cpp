@@ -13,6 +13,9 @@ namespace dftracer::utils::dataframe::exec {
 
 dstd::Result<void> PartHolder::add(DataFrame&& df) {
     if (budget_ != memory::NO_SPILL_BUDGET) {
+        if (!file_)
+            held_ = dstd::bits::add_sat<std::uint64_t>(
+                held_, spill::new_buffer_bytes(df.columns, seen_));
         if (held_ > budget_) {
             if (!file_) {
                 auto file = spill::PartFile::create();
@@ -22,8 +25,6 @@ dstd::Result<void> PartHolder::add(DataFrame&& df) {
             auto spilled = file_->append(df.columns);
             if (!spilled) return spilled.error();
             df.columns = std::move(*spilled);
-        } else {
-            held_ += spill::new_buffer_bytes(df.columns, seen_);
         }
     }
     parts_.push_back(std::move(df));

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
+#include <dataframe/frame_values.h>
 #include <dataframe/ints_series.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 
 using namespace dftracer::utils;
@@ -165,6 +168,20 @@ TEST_CASE("sort_by_multi takes one nulls_last flag per key") {
         dftu_utils_test::span_of<dstd::String>({"a", "b"}),
         dstd::Vector<std::uint8_t>{1, 1}, dstd::Vector<std::uint8_t>{0, 0}));
     CHECK(values_of(out.column("row")) == I{1, 4, 6, 5, 0, 3, 2, 7});
+}
+
+TEST_CASE("a sort by two keys puts every NaN of a Float16 key last") {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const dstd::Vector<float> keys = {nan, 1, nan, 0, 1, nan, 0, nan};
+    const dstd::Vector<std::int64_t> row = {0, 1, 2, 3, 4, 5, 6, 7};
+    const auto df = dataframe::test_types::frame(
+        {"key", "row"}, dataframe::test_types::make_float16(keys),
+        dataframe::Series::flat_i64(row.data(), 8));
+    const auto got = dftu_utils_test::ok(
+        df.sort_by_multi(dftu_utils_test::span_of<dstd::String>({"key", "row"}),
+                         dstd::Vector<std::uint8_t>{0, 0}));
+    CHECK(values_of(got.columns[1]) ==
+          dstd::Vector<std::int64_t>{3, 6, 1, 4, 0, 2, 5, 7});
 }
 
 TEST_CASE("a lazy sort with nulls first matches the eager one") {

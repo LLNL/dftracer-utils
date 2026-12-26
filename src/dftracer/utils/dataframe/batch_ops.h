@@ -37,13 +37,13 @@ Series null_column_like(const Series& like, std::int64_t n);
 dstd::Result<Series> join_chunks(const Series& c);
 /// Whether every value and offset of the column can be a 32-bit view field.
 bool fits_view(const dftu_series& c);
-/// Whether text dictionaries over the values `one` and `other` join with only
-/// their codes copied.
+/// Whether dictionaries over the values `one` and `other` join with only
+/// their codes copied. A null entry of text goes into the rows instead.
 bool keeps_dictionary(const dftu_series& one, const dftu_series& other);
 /// The parts joined into one dictionary column, when every part is a text
-/// dictionary and their values merge: the values keep the type of the parts
-/// (never a view) and only the codes are copied. An invalid Series otherwise.
-/// An error for a code out of range.
+/// dictionary and their values merge, or all are over one dictionary: the
+/// values keep the type of the parts (never a view) and only the codes are
+/// copied. An invalid Series otherwise. An error for a code out of range.
 dstd::Result<Series> concat_dictionaries(dstd::Span<const Series* const> parts);
 /// `f` with every CHUNKED column joined by `join_chunks`, for a caller that
 /// reads one buffer per column. The columns are joined in parallel on the
@@ -106,6 +106,14 @@ dstd::Result<DataFrame> with_column(const DataFrame& b, dstd::StringView name,
 /// order (a nested type).
 dstd::Result<DataFrame> sort_by(const DataFrame& b, dstd::StringView name,
                                 bool descending, bool nulls_last = true);
+
+/// Sort a run that already has room. Keys point into b.columns.
+dstd::Result<DataFrame> sort_in_memory(const DataFrame& b, std::size_t at,
+                                       bool descending, bool nulls_last);
+dstd::Result<DataFrame> sort_in_memory(
+    const DataFrame& b, dstd::Vector<const Series*> keys,
+    dstd::Span<const std::uint8_t> descending,
+    dstd::Span<const std::uint8_t> nulls_last);
 
 /// The k rows with the largest (or smallest) values of column `name`, ordered
 /// best-first. A NotFound error if `name` is absent, an InvalidArgument error

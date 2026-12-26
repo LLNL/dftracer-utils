@@ -692,14 +692,17 @@ class SortMergeCursor : public EndingCursor {
    private:
     dstd::Result<DataFrame> sort_rows(DataFrame df) const {
         if (keys_.size() == 1)
-            return df.sort_by(keys_.front(), descending_.front(),
-                              nulls_last_.front());
+            return sort_in_memory(df,
+                                  static_cast<std::size_t>(key_idx_.front()),
+                                  descending_.front(), nulls_last_.front());
         dstd::Vector<std::uint8_t> desc, last;
+        dstd::Vector<const Series*> keys;
         for (std::size_t i = 0; i < keys_.size(); ++i) {
+            keys.push_back(&df.columns[static_cast<std::size_t>(key_idx_[i])]);
             desc.push_back(descending_[i] ? 1 : 0);
             last.push_back(nulls_last_[i] ? 1 : 0);
         }
-        return df.sort_by_multi(keys_, desc, last);
+        return sort_in_memory(df, std::move(keys), desc, last);
     }
 
     dstd::Result<DataFrame> concat_pending(

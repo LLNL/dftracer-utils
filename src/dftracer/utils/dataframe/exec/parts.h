@@ -18,9 +18,8 @@
 
 namespace dftracer::utils::dataframe::exec {
 
-/// Collects parts of one result. Once the parts held in memory pass `budget`,
-/// every later part is written to one unlinked spill file and held as mapped
-/// columns.
+/// The first part that would exceed `budget` and all later parts share one
+/// unlinked spill file. Nested columns stay in memory.
 class PartHolder {
    public:
     explicit PartHolder(std::uint64_t budget) : budget_(budget) {}

@@ -459,7 +459,7 @@ bool needs_flat(const Series& v) {
 }  // namespace
 
 int compare_rows(const Series& v, std::int64_t a, std::int64_t b) {
-    return cmp_row(v, a, b);
+    return cmp_sort_row(v, a, b);
 }
 
 Series argsort(const Series& v, bool descending, bool nulls_last) {

@@ -321,6 +321,18 @@ TEST_CASE("concat refuses overflow and a change of zone") {
     CHECK_FALSE(joined(make_decimal128(a, 38, 0), make_decimal128(b, 38, 21)));
 }
 
+TEST_CASE("concat refuses a change of zone in dictionaries over one buffer") {
+    const std::int64_t times[] = {1, 2};
+    const Series utc = make_timestamp(times);
+    const auto row = [](const Series& values) {
+        return Series::structs({"t"},
+                               one_list(dftu_utils_test::ok(
+                                   dictionary_of(codes_of({0, 1}), values))));
+    };
+    CHECK(joined(row(utc), row(utc)));
+    CHECK_FALSE(joined(row(utc), row(utc.with_timezone("Asia/Tokyo"))));
+}
+
 TEST_CASE("a part with no values takes the zone of the others") {
     const std::int64_t a[] = {5};
     const Series zoned = make_timestamp(a, TimeUnit::Micro, "Asia/Tokyo");

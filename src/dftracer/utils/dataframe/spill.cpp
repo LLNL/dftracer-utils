@@ -630,11 +630,48 @@ struct Piece {
 
 struct ColumnPlan {
     Series flat;
+    // Whether the values behind the rows of `flat` stay in memory.
+    bool is_shared = false;
     Piece validity, offsets, data;
     BufferView rebased_offsets;
 };
 
+// The views of a VIEW column, or the row numbers of a selection over one, when
+// a flat copy of `c` would take far more than it holds in memory, else an
+// invalid Series.
+Series repeated_views(const Series& c) {
+    constexpr std::size_t FAR_ABOVE = 8;
+    constexpr std::int32_t VIEW_BYTES = 16;
+    const dftu_series& h = *c.handle();
+    const bool is_selection = h.encoding == Encoding::Selection && h.child();
+    if ((is_selection ? h.child()->encoding : h.encoding) != Encoding::View ||
+        flat_bytes(c) / FAR_ABOVE <=
+            static_cast<std::size_t>(dftu_series_buffer_bytes(&h)))
+        return Series{};
+    Series rows{new_flat_like(
+        h, is_selection ? TypeId::Int64 : TypeId::FixedSizeBinary, 0)};
+    if (!is_selection) rows.handle()->set_fixed_size(VIEW_BYTES);
+    rows.handle()->data = h.data;
+    return rows;
+}
+
 }  // namespace
+
+void restore_shared(dftu_series& codes, const dftu_series& original) {
+    adopt_type_from(codes, original);
+    if (codes.is_chunked()) {
+        codes.null_count = 0;
+        for (auto& chunk : codes.nested) {
+            restore_shared(*chunk.series, original);
+            codes.null_count += dftu_series_null_count(chunk.series.get());
+        }
+    } else {
+        codes.encoding = original.encoding;
+        codes.arrow_dictionary = original.arrow_dictionary;
+        codes.blobs = original.blobs;
+        codes.set_child(original.child());
+    }
+}
 
 PartFile::PartFile(dstd::UniquePtr<common::SpillFile> file)
     : file_(std::move(file)) {}
@@ -660,8 +697,17 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
     for (std::size_t i = 0; i < cols.size(); ++i) {
         const Series& c = cols[i];
         ColumnPlan& cp = plans[i];
-        if (is_nested(c.type()) || c.length() == 0) continue;
-        cp.flat = c.encoding() == Encoding::Flat ? c.share() : c.materialize();
+        if (is_nested(c.type()) || c.length() == 0 ||
+            c.encoding() == Encoding::Constant)
+            continue;
+        if (c.encoding() == Encoding::Dictionary)
+            cp.flat = Series{dftu_series_dictionary_codes(c.handle())};
+        else
+            cp.flat = repeated_views(c);
+        cp.is_shared = cp.flat.valid();
+        if (!cp.is_shared)
+            cp.flat =
+                c.encoding() == Encoding::Flat ? c.share() : c.materialize();
         const Series& s = cp.flat;
         const TypeId t = s.type();
         const std::int64_t n = s.length();
@@ -758,6 +804,7 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         col->data = window(cp.data);
         if (cp.offsets.bytes != 0) col->offsets = window(cp.offsets);
         if (cp.validity.bytes != 0) col->validity = window(cp.validity);
+        if (cp.is_shared) restore_shared(*col, *cols[i].handle());
         out.emplace_back(col);
     }
     return out;

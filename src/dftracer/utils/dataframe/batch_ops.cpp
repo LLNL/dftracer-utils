@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
@@ -28,6 +29,7 @@
 #include <dftracer/utils/dataframe/kernels/group_by.h>
 #include <dftracer/utils/dataframe/kernels/nan_rows.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -36,6 +38,7 @@
 #include <dftracer/utils/dstd/hash/splitmix64.h>  // row/cell hashing
 #include <dftracer/utils/dstd/hash/xxh3.h>        // string cell hashing
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/result.h>
@@ -47,6 +50,7 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
 #include <atomic>
@@ -602,16 +606,398 @@ static dstd::Result<DataFrame> with_column_raw(const DataFrame& b,
     return out;
 }
 
+namespace {
+
+// What a gather of every row of `c` allocates. The values of a dictionary and
+// the text of views stay shared.
+std::size_t gathered_bytes(const Series& c) {
+    const dftu_series& h = *c.handle();
+    const bool is_selection = h.encoding == Encoding::Selection && h.child();
+    const Encoding from = is_selection ? h.child()->encoding : h.encoding;
+    if (from == Encoding::Dictionary || from == Encoding::View) {
+        constexpr std::size_t VIEW_BYTES = 16;
+        return dstd::bits::mul_sat(
+            static_cast<std::size_t>(h.length),
+            1 + (from == Encoding::View ? VIEW_BYTES : sizeof(std::int32_t)));
+    }
+    if (is_selection) return spill::flat_bytes(c);
+    // Chunks over different dictionaries join into a new one.
+    if (!h.is_chunked() || is_nested(h.type) ||
+        std::any_of(h.nested.begin(), h.nested.end(), [&](const auto& chunk) {
+            const auto& first = h.nested.front().series->child();
+            return chunk.series->encoding == Encoding::Dictionary &&
+                   (!first ||
+                    !keeps_dictionary(*first, *chunk.series->child()));
+        }))
+        return spill::columns_bytes({&c, 1});
+    std::size_t bytes = 0;
+    for (const dftu_nested& chunk : h.nested)
+        bytes = dstd::bits::add_sat(
+            bytes,
+            gathered_bytes(Series{dftu_series_share(chunk.series.get())}));
+    return bytes;
+}
+
+bool has_codes(const dftu_series& h) {
+    return h.encoding == Encoding::Dictionary && h.data.block();
+}
+
+// Compares text by entry rank, a rank a row when that takes fewer ranks.
+dstd::Result<Series> dictionary_key(const Series& column, const Series& codes) {
+    const dftu_series& h = *column.handle();
+    Series values{dftu_series_dictionary_values(&h)};
+    if (!is_string_column(h)) return dictionary_of(codes, values);
+    if (h.length >= values.length())
+        return dictionary_of(codes, values.rank(RankMethod::Dense));
+    dstd::Vector<std::int32_t> ranks;
+    std::int32_t rank_count = 0;
+    dictionary_ranks(&h, ranks, rank_count);
+    dstd::Vector<std::uint8_t> valid(buffer_bytes(TypeId::Bool, h.length), 0);
+    for (std::size_t i = 0; i < ranks.size(); ++i)
+        if (ranks[i] >= 0)
+            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    return Series::flat(TypeId::Int32, ranks.data(), h.length, valid.data());
+}
+
+std::uint64_t sort_spill_budget(const DataFrame& frame, std::size_t key_count) {
+    if (frame.num_rows() < 2 || key_count == 0) return 0;
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    const auto rows = static_cast<std::size_t>(frame.num_rows());
+    const auto order = mul_sat(rows, sizeof(std::int64_t));
+    // Two packed keys per row during a merge, plus the key passes. The
+    // output gather keeps the permutation after the scratch is gone.
+    constexpr std::size_t PACKED_WORDS = 4;
+    const auto scratch = mul_sat(order, add_sat(PACKED_WORDS, key_count));
+    std::size_t bytes = 0;
+    for (const Series& column : frame.columns)
+        bytes = add_sat(bytes, gathered_bytes(column));
+    std::size_t gather = add_sat(bytes, order);
+    for (const Series& column : frame.columns)
+        if (is_nested(column.type()))
+            gather = add_sat(gather, spill::child_index_bytes(column));
+    const auto need = std::max(scratch, gather);
+    // What the runs of a spill hold.
+    std::size_t flat = 0;
+    for (const Series& column : frame.columns)
+        flat = add_sat(flat, column.encoding() == Encoding::Dictionary
+                                 ? gathered_bytes(column)
+                                 : spill::flat_bytes(column));
+    auto budget = memory::detail::Manager::get().budget();
+    const auto cap = memory::explicit_hard_cap();
+    if (cap != 0) {
+        const auto limit = memory::detail::limit_of(cap, true);
+        if (memory::detail::past_limit(need, limit))
+            memory::detail::Manager::get().trim();
+        const auto backed = memory::detail::backed_total();
+        budget =
+            std::min(budget, limit.fallible - std::min(limit.fallible, backed));
+    }
+    if (need <= budget) return 0;
+    // A write of a run asks for up to six copies of a whole row. Where the
+    // gather shares text that makes them pass the budget, the sort in memory
+    // takes less.
+    constexpr std::size_t WRITE_COPIES = 6;
+    if (flat > bytes && flat / rows > budget / WRITE_COPIES) return 0;
+    // The merge and the collected result coexist.
+    const auto room = std::max<std::uint64_t>(
+        1, budget / (cap ? share::OUTPUT : share::SPILL_STATE));
+    // The merge cuts runs by input bytes. Narrow rows can cost more than
+    // that share in sort scratch alone.
+    const auto run = mul_sat<std::uint64_t>(bytes, share::SORT_RUN);
+    if (run >= need) return room;
+    const auto scaled = static_cast<dstd::uint128_t>(room) * run / need;
+    return std::max<std::uint64_t>(1, static_cast<std::uint64_t>(scaled));
+}
+
+// Whether two dictionary value columns are one column: the same object, or
+// views over the same buffers (slices of one Arrow dictionary array import as
+// separate objects over them).
+bool same_values(const dftu_series& a, const dftu_series& b) {
+    if (a.encoding != Encoding::Flat) return false;
+    if (&a == &b) return true;
+    return a.type == b.type && a.params.same(a.type, b.params) &&
+           b.encoding == Encoding::Flat && a.length == b.length &&
+           a.data.block() && a.data.data() == b.data.data() &&
+           a.offsets.data() == b.offsets.data() &&
+           a.validity.data() == b.validity.data();
+}
+
+// Whether `h` is chunks that all are dictionaries.
+bool is_all_dictionaries(const dftu_series& h) {
+    return h.is_chunked() &&
+           std::all_of(h.nested.begin(), h.nested.end(), [](const auto& chunk) {
+               return chunk.series->encoding == Encoding::Dictionary;
+           });
+}
+
+dstd::Vector<Series> chunks_of(const Series& c) {
+    dstd::Vector<Series> parts;
+    if (!c.handle()->is_chunked() || c.handle()->nested.empty()) {
+        parts.push_back(c.share());
+        return parts;
+    }
+    for (const dftu_nested& chunk : c.handle()->nested)
+        parts.emplace_back(dftu_series_share(chunk.series.get()));
+    return parts;
+}
+
+template <class Off>
+void trim_list_child(Series& column, Series& child,
+                     dstd::Span<const Off> offsets);
+
+// Whether the rows of `list` show every row of its child. True for a column
+// that is no list.
+bool has_whole_child(const Series& list) {
+    const auto is_whole = [&](const auto& offsets) {
+        const auto rows = list.handle()->child()->length;
+        return offsets.empty() ? rows == 0
+                               : offsets.back() - offsets.front() == rows;
+    };
+    if (list.type() == TypeId::LargeList)
+        return is_whole(list.offsets64_span());
+    if (list.type() == TypeId::List || list.type() == TypeId::Map)
+        return is_whole(list.offsets_span());
+    return true;
+}
+
+// Whether `h` is chunks, or holds a field that is, at any depth.
+bool has_chunks(const dftu_series& h) {
+    return h.is_chunked() || (h.encoding == Encoding::Flat &&
+                              std::any_of(h.nested.begin(), h.nested.end(),
+                                          [](const dftu_nested& n) {
+                                              return has_chunks(*n.series);
+                                          }));
+}
+
+// Whether all of `parts`, dictionary columns, are over one dictionary.
+bool has_one_dictionary(dstd::Span<const Series> parts) {
+    const auto& values = parts.front().handle()->child();
+    return std::all_of(parts.begin(), parts.end(), [&](const Series& part) {
+        const auto& other = part.handle()->child();
+        return other == values || same_values(*other, *values);
+    });
+}
+
+// The rows of `parts` over one dictionary; invalid when they do not join.
+dstd::Result<Series> join_codes(dstd::Span<const Series> parts) {
+    const bool is_one = has_one_dictionary(parts);
+    dstd::Vector<Series> codes;
+    if (is_one)
+        for (const Series& part : parts)
+            codes.emplace_back(dftu_series_dictionary_codes(part.handle()));
+    dstd::Vector<const Series*> each;
+    for (const Series& part : is_one ? dstd::Span<const Series>(codes) : parts)
+        each.push_back(&part);
+    if (!is_one) return concat_dictionaries(each);
+    auto joined = concat_columns(each);
+    if (joined && joined->valid())
+        spill::restore_shared(*joined->handle(), *parts.front().handle());
+    return joined;
+}
+
+// Gives the chunks `parts` of one column one dictionary at each place, at any
+// depth, where they have dictionaries that join. Only codes are copied, and
+// none below a list of nested values that has rows no list shows. The result
+// is the first chunk with these dictionaries, and with an empty column at
+// every other place.
+dstd::Result<Series> share_dictionaries(dstd::Vector<Series>& parts) {
+    for (Series& part : parts) {
+        if (!is_all_dictionaries(*part.handle())) continue;
+        auto joined = join_codes(chunks_of(part));
+        if (!joined) return joined.error();
+        if (joined->valid()) part = std::move(*joined);
+    }
+    const dftu_series& first = *parts.front().handle();
+    const auto all = [&](auto is_fit) {
+        return std::all_of(parts.begin(), parts.end(), [&](const Series& part) {
+            return is_fit(*part.handle());
+        });
+    };
+    if (all([](const dftu_series& h) { return has_codes(h); })) {
+        if (!has_one_dictionary(parts)) {
+            auto joined = join_codes(parts);
+            if (!joined) return joined.error();
+            if (!joined->valid()) return Series::flat_i64(nullptr, 0);
+            std::int64_t at = 0;
+            for (Series& part : parts) {
+                const std::int64_t rows = part.length();
+                part = joined->slice(at, rows);
+                at += rows;
+            }
+        }
+        return parts.front().share();
+    }
+    const std::size_t fields = first.nested.size();
+    if (fields == 0 || !all([&](const dftu_series& h) {
+            return h.encoding == Encoding::Flat && h.nested.size() == fields;
+        }))
+        return Series::flat_i64(nullptr, 0);
+    dstd::Vector<Series> out;
+    for (const Series& part : parts)
+        out.emplace_back(new dftu_series(*part.handle()));
+    Series shape{new dftu_series(first)};
+    for (std::size_t i = 0; i < fields; ++i) {
+        const auto can_slice = [i](const Series& part) {
+            const dftu_series& child = *part.handle()->nested[i].series;
+            return has_codes(child) || is_all_dictionaries(child);
+        };
+        const bool is_joined =
+            out.size() > 1 || has_chunks(*first.nested[i].series);
+        // Decided for all chunks before any of them changes.
+        const bool can_share =
+            !is_joined ||
+            std::all_of(out.begin(), out.end(), [&](const Series& part) {
+                return can_slice(part) || has_whole_child(part);
+            });
+        if (!can_share) {
+            shape.handle()->nested[i].series =
+                adopt_series(Series::flat_i64(nullptr, 0).release());
+            continue;
+        }
+        dstd::Vector<Series> children;
+        for (Series& part : out) {
+            Series child{
+                dftu_series_share(part.handle()->nested[i].series.get())};
+            if (is_joined && can_slice(part)) {
+                if (part.type() == TypeId::LargeList)
+                    trim_list_child(part, child, part.offsets64_span());
+                else if (part.type() == TypeId::List ||
+                         part.type() == TypeId::Map)
+                    trim_list_child(part, child, part.offsets_span());
+            }
+            children.push_back(std::move(child));
+        }
+        auto shared = share_dictionaries(children);
+        if (!shared) return shared.error();
+        shape.handle()->nested[i].series = adopt_series(shared->release());
+        for (std::size_t k = 0; k < out.size(); ++k)
+            out[k].handle()->nested[i].series =
+                adopt_series(children[k].release());
+    }
+    parts = std::move(out);
+    return shape;
+}
+
+// `c` with the codes of each dictionary that `shape` has in its place.
+Series codes_of(const Series& c, const dftu_series& shape) {
+    const dftu_series& h = *c.handle();
+    if (has_codes(shape)) return Series{dftu_series_dictionary_codes(&h)};
+    if (shape.encoding != Encoding::Flat || shape.nested.empty())
+        return c.share();
+    auto* out = new dftu_series(h);
+    for (std::size_t i = 0; i < out->nested.size(); ++i) {
+        dftu_nested& n = out->nested[i];
+        n.series =
+            adopt_series(codes_of(Series{dftu_series_share(n.series.get())},
+                                  *shape.nested[i].series)
+                             .release());
+    }
+    return Series{out};
+}
+
+// Gives the codes in `out`, sorted rows of codes_of() with the shape
+// `original`, their dictionaries.
+void restore_dictionaries(dftu_series& out, const dftu_series& original) {
+    if (has_codes(original)) return spill::restore_shared(out, original);
+    if (original.encoding != Encoding::Flat || original.nested.empty()) return;
+    if (!out.is_chunked() && out.encoding != Encoding::Flat)
+        dstd::fatal("sort: a nested column did not leave the spill flat");
+    for (std::size_t i = 0; i < out.nested.size(); ++i)
+        restore_dictionaries(
+            *out.nested[i].series,
+            out.is_chunked() ? original : *original.nested[i].series);
+}
+
+dstd::Result<DataFrame> spill_sort(const DataFrame& frame,
+                                   dstd::Span<const Series* const> keys,
+                                   dstd::Vector<bool> descending,
+                                   dstd::Vector<bool> nulls_last,
+                                   std::uint64_t budget) {
+    DataFrame input;
+    dstd::Vector<Series> columns;
+    for (const Series& c : frame.columns) {
+        const bool is_split = is_all_dictionaries(*c.handle());
+        auto one = is_split ? join_chunks(c) : c.share();
+        if (!one) return one.error();
+        if (!is_nested(c.type())) {
+            input.columns.push_back(codes_of(*one, *one->handle()));
+            columns.push_back(std::move(*one));
+            continue;
+        }
+        dstd::Vector<Series> parts = chunks_of(*one);
+        auto shape = share_dictionaries(parts);
+        if (!shape) return shape.error();
+        for (Series& part : parts) part = codes_of(part, *shape->handle());
+        columns.push_back(std::move(*shape));
+        auto codes = chunked_column(std::move(parts));
+        if (!codes) return codes.error();
+        input.columns.push_back(std::move(*codes));
+    }
+    dstd::Vector<dstd::String> by;
+    for (const Series* key : keys) {
+        auto at = static_cast<std::size_t>(key - frame.columns.data());
+        const Series& column = columns[at];
+        if (column.encoding() == Encoding::Dictionary) {
+            // The original codes stay for the output.
+            auto ranked = dictionary_key(column, input.columns[at]);
+            if (!ranked) return ranked.error();
+            at = input.columns.size();
+            input.columns.push_back(std::move(*ranked));
+        }
+        by.push_back(dstd::fmt<"{}">(at));
+    }
+    for (std::size_t i = 0; i < input.columns.size(); ++i)
+        input.names.emplace_back(dstd::fmt<"{}">(i));
+    const auto rows = static_cast<std::size_t>(frame.num_rows());
+    // A run is written flat, one batch at a time.
+    std::size_t flat = 0;
+    for (const Series& c : input.columns)
+        flat = dstd::bits::add_sat(flat, spill::flat_bytes(c));
+    const auto batch = std::min(
+        lazy_internal::rows_within(budget, flat / rows,
+                                   lazy_internal::DEFAULT_BATCH_SIZE),
+        lazy_internal::rows_within(budget / share::SMALL,
+                                   spill::columns_bytes(input.columns) / rows,
+                                   lazy_internal::DEFAULT_BATCH_SIZE));
+    coro::RunLoop loop;
+    coro::CurrentScope bound(loop);
+    auto sorted = lazy(std::move(input))
+                      .sort_by_multi(std::move(by), std::move(descending),
+                                     std::move(nulls_last));
+    auto out = sorted.memory_budget(budget).collect(batch).get();
+    if (!out) return out.error();
+    out->names = frame.names;
+    out->columns.resize(columns.size());
+    for (std::size_t i = 0; i < columns.size(); ++i)
+        restore_dictionaries(*out->columns[i].handle(), *columns[i].handle());
+    return out;
+}
+
+}  // namespace
+
 static dstd::Result<DataFrame> sort_by_raw(const DataFrame& b,
                                            dstd::StringView name,
                                            bool descending, bool nulls_last) {
     const dstd::Result<std::int64_t> k = require_index(b, name, "sort_by");
     if (!k) return k.error();
-    Series order = argsort(b.columns[static_cast<std::size_t>(*k)], descending,
-                           nulls_last);
+    const auto at = static_cast<std::size_t>(*k);
+    if (is_orderable_type(b.columns[at].type()))
+        if (const auto budget = sort_spill_budget(b, 1)) {
+            const Series* keys[] = {&b.columns[at]};
+            return spill_sort(b, keys, {descending}, {nulls_last}, budget);
+        }
+    return sort_in_memory(b, at, descending, nulls_last);
+}
+
+dstd::Result<DataFrame> sort_in_memory(const DataFrame& b, std::size_t at,
+                                       bool descending, bool nulls_last) {
+    const Series& key = b.columns[at];
+    Series order = argsort(key, descending, nulls_last);
     if (!order.valid())
         return invalid_argument<
-            "sort_by: column {} has no order (nested type)">(name);
+            "sort_by: column {} has no order (nested type)">(
+            b.names[at].view());
     return take(b, order);
 }
 
@@ -1083,29 +1469,25 @@ bool fits_view(const dftu_series& c) {
 
 namespace {
 
-// Whether every part is a dictionary over text and none is JSON.
-bool all_text_dictionaries(dstd::Span<const Series* const> parts) {
-    return std::all_of(parts.begin(), parts.end(), [](const Series* p) {
-        const auto& c = p->handle()->child();
-        return !p->is_json() && p->encoding() == Encoding::Dictionary &&
-               (p->type() == TypeId::String ||
-                p->type() == TypeId::LargeString) &&
-               c &&
-               (c->type == TypeId::String || c->type == TypeId::LargeString);
-    });
-}
-
-// Whether two dictionary value columns are one column: the same object, or
-// views over the same buffers (slices of one Arrow dictionary array import as
-// separate objects over them).
-bool same_values(const dftu_series& a, const dftu_series& b) {
-    if (a.encoding != Encoding::Flat) return false;
-    if (&a == &b) return true;
-    return a.type == b.type && a.encoding == Encoding::Flat &&
-           b.encoding == Encoding::Flat && a.length == b.length &&
-           a.data.block() && a.data.data() == b.data.data() &&
-           a.offsets.data() == b.offsets.data() &&
-           a.validity.data() == b.validity.data();
+// Whether join_dictionaries takes the parts: dictionaries of text, or of any
+// type when all of them are over one dictionary.
+bool can_join_dictionaries(dstd::Span<const Series* const> parts) {
+    const auto is_text = [](TypeId t) {
+        return t == TypeId::String || t == TypeId::LargeString;
+    };
+    const auto all = [&](auto is_fit) {
+        return std::all_of(parts.begin(), parts.end(), [&](const Series* p) {
+            const auto& c = p->handle()->child();
+            return !p->is_json() && p->encoding() == Encoding::Dictionary &&
+                   c && is_fit(*p, *c);
+        });
+    };
+    return all([&](const Series& p, const dftu_series& c) {
+               return is_text(p.type()) && is_text(c.type);
+           }) ||
+           all([&](const Series&, const dftu_series& c) {
+               return keeps_dictionary(*parts.front()->handle()->child(), c);
+           });
 }
 
 // Dictionary parts over text join into one dictionary: the distinct values are
@@ -1243,7 +1625,7 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts) {
         total += p->length();
     }
 
-    if (!json && fam == TypeId::String && all_text_dictionaries(parts)) {
+    if (!json && fam == TypeId::String && can_join_dictionaries(parts)) {
         dstd::Result<Series> joined = join_dictionaries(parts, total, false);
         if (!joined || joined->valid()) return joined;
     }
@@ -1280,8 +1662,8 @@ dstd::Result<Series> concat_flat_columns(
 }
 
 bool keeps_dictionary(const dftu_series& one, const dftu_series& other) {
-    return one.null_count == 0 && !one.validity.block() &&
-           same_values(one, other);
+    const bool has_nulls = one.null_count != 0 || one.validity.block();
+    return !(has_nulls && is_string_column(one)) && same_values(one, other);
 }
 
 dstd::Result<Series> concat_dictionaries(
@@ -1291,7 +1673,7 @@ dstd::Result<Series> concat_dictionaries(
         if (!p->valid()) return Series{};
     if (std::any_of(parts.begin(), parts.end(),
                     [](const Series* p) { return p->is_json(); }) ||
-        !all_text_dictionaries(parts))
+        !can_join_dictionaries(parts))
         return Series{};
     std::int64_t rows = 0;
     for (const Series* p : parts) rows += p->length();
@@ -1417,7 +1799,7 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     // A JSON part makes the whole column JSON, its text parts quoted.
     const bool json = std::any_of(parts.begin(), parts.end(),
                                   [](const Series* p) { return p->is_json(); });
-    if (child && !json && all_text_dictionaries(parts)) {
+    if (child && !json && can_join_dictionaries(parts)) {
         std::int64_t rows = 0;
         for (const Series* p : parts) rows += p->length();
         dstd::Result<Series> joined = join_dictionaries(parts, rows, true);
@@ -2169,9 +2551,9 @@ dstd::Result<Series> concat_owned(dstd::Span<const Series> owned,
 
 }  // namespace
 
-// Struct parts join by field name, in first-seen order. A field a part lacks
-// is nulls, and a field with different types widens as the diagonal concat
-// does.
+// Struct parts join by field name, in first-seen order, or by position when
+// they share one list of names that repeats a name. A field a part lacks is
+// nulls, and a field with different types widens as the diagonal concat does.
 dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
     dstd::Vector<DataFrame> frames(mats.size());
     dstd::Vector<const DataFrame*> parts;
@@ -2187,6 +2569,18 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
         rows.push_back(mats[i].length());
         total += mats[i].length();
     }
+    const dstd::Vector<dstd::SharedString> names = frames.front().names;
+    const dstd::HashSet<dstd::SharedString> distinct(names.begin(),
+                                                     names.end());
+    const bool is_by_position =
+        distinct.size() < names.size() &&
+        std::all_of(
+            frames.begin(), frames.end(),
+            [&](const DataFrame& f) { return f.names == names; });
+    if (is_by_position)
+        for (DataFrame& frame : frames)
+            for (std::size_t f = 0; f < names.size(); ++f)
+                frame.names[f] = dstd::SharedString{dstd::fmt<"{}">(f)};
     dstd::Result<DiagonalSchema> found = diagonal_schema(parts);
     if (!found) return found.error();
     DiagonalSchema schema = std::move(*found);
@@ -2210,6 +2604,7 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
         if (!field) return field.error();
         fields.push_back(std::move(*field));
     }
+    if (is_by_position) schema.names = names;
     return struct_of_length(std::move(schema.names), std::move(fields), total);
 }
 
@@ -2826,6 +3221,38 @@ static dstd::Result<DataFrame> sort_by_multi_raw(
         return invalid_argument<
             "sort_by_multi: nulls_last must be empty, have size 1 or match "
             "names.size()">();
+    dstd::Vector<const Series*> keys;
+    keys.reserve(names.size());
+    for (const auto& name : names) {
+        auto k = require_index(b, name, "sort_by_multi");
+        if (!k) return k.error();
+        keys.push_back(&b.columns[static_cast<std::size_t>(*k)]);
+    }
+    if (const auto budget = sort_spill_budget(b, names.size()))
+        if (std::all_of(keys.begin(), keys.end(), [](const Series* k) {
+                return is_orderable_type(k->type());
+            }))
+            return spill_sort(
+                b, keys,
+                dstd::Vector<bool>(descending.begin(), descending.end()),
+                dstd::Vector<bool>(nulls_last.begin(), nulls_last.end()),
+                budget);
+    return sort_in_memory(b, std::move(keys), descending, nulls_last);
+}
+
+dstd::Result<DataFrame> sort_in_memory(
+    const DataFrame& b, dstd::Vector<const Series*> keys,
+    dstd::Span<const std::uint8_t> descending,
+    dstd::Span<const std::uint8_t> nulls_last) {
+    const auto name = [&](std::size_t i) {
+        return b.names[static_cast<std::size_t>(keys[i] - b.columns.data())]
+            .view();
+    };
+    for (std::size_t i = 0; i < keys.size(); ++i)
+        if (!is_orderable_type(keys[i]->type()))
+            return invalid_argument<
+                "sort_by_multi: column '{}' has type '{}' with no per-row "
+                "order">(name(i), type_name(keys[i]->type()));
     // An empty span is every key ascending, nulls last; one flag broadcasts.
     const auto desc_of = [&](std::size_t i) {
         return descending.empty()       ? false
@@ -2837,38 +3264,26 @@ static dstd::Result<DataFrame> sort_by_multi_raw(
                : nulls_last.size() == 1 ? nulls_last[0] != 0
                                         : nulls_last[i] != 0;
     };
-    dstd::Vector<const Series*> keys;
-    keys.reserve(names.size());
     dstd::Vector<Series> joined;
-    joined.reserve(names.size());
-    for (const dstd::String& name : names) {
-        const dstd::Result<std::int64_t> k =
-            require_index(b, name, "sort_by_multi");
-        if (!k) return k.error();
-        const Series& key = b.columns[static_cast<std::size_t>(*k)];
+    joined.reserve(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const Series& key = *keys[i];
         if (key.encoding() == Encoding::Chunked) {
             dstd::Result<Series> one = join_chunks(key);
             if (!one) return one.error();
             joined.push_back(std::move(*one));
-            keys.push_back(&joined.back());
+            keys[i] = &joined.back();
         } else if (key.encoding() != Encoding::Flat &&
                    !is_string_column(*key.handle())) {
             // The row compare below reads a number key's data pointer.
             Series flat = key.materialize();
             if (!flat.valid())
                 return invalid_argument<
-                    "sort_by_multi: cannot read key column '{}'">(name);
+                    "sort_by_multi: cannot read key column '{}'">(name(i));
             joined.push_back(std::move(flat));
-            keys.push_back(&joined.back());
-        } else {
-            keys.push_back(&key);
+            keys[i] = &joined.back();
         }
     }
-    for (std::size_t i = 0; i < keys.size(); ++i)
-        if (!is_orderable_type(keys[i]->type()))
-            return invalid_argument<
-                "sort_by_multi: column '{}' has type '{}' with no per-row "
-                "order">(names[i], type_name(keys[i]->type()));
     const std::int64_t n = b.num_rows();
     dstd::Vector<std::int64_t> order(static_cast<std::size_t>(n));
     if (keys.size() == 1 && permutation_order(*keys[0], desc_of(0), n, order))
