@@ -56,8 +56,17 @@ dstd::Result<Series> conform_batch(Series batch, const ArrowSchema& fixed) {
     return detail::conform_to_schema(batch, fixed, false);
 }
 
-/// One batch of a query, or the error that ended it.
-using QueryBatch = dstd::Result<DataFrame>;
+/// One batch of a query, or the error that ended it. One that the stream does
+/// not take, as when it is released first, is dropped on purpose.
+struct QueryBatch {
+    explicit QueryBatch(dstd::Result<DataFrame> value)
+        : frame(std::move(value)) {}
+    QueryBatch(QueryBatch&&) = default;
+    QueryBatch& operator=(QueryBatch&&) = default;
+    ~QueryBatch() { frame.discard(); }
+
+    dstd::Result<DataFrame> frame;
+};
 
 /// Batches a lazy stream's drain task runs ahead of the reader.
 constexpr std::size_t LAZY_CHANNEL_CAPACITY = 2;
@@ -367,12 +376,12 @@ LazyBody::Step LazyBody::pull(DataFrame& frame) {
         finished_ = true;
         return Step::End;
     }
-    if (!*item) {
-        message_ = (*item).error().c_str();
+    if (!item->frame) {
+        message_ = item->frame.error().c_str();
         finished_ = true;
         return Step::Error;
     }
-    frame = std::move(**item);
+    frame = std::move(*item->frame);
     return Step::Frame;
 }
 
@@ -385,21 +394,16 @@ coro::CoroTask<void> drain_query(
             co_await coro::stop_here();
         }
         if (settled.error) {
-            co_await channel->send(
-                QueryBatch(dstd::Unexpected<dstd::Error>(*settled.error)));
+            QueryBatch failed(dstd::Unexpected<dstd::Error>(*settled.error));
+            co_await channel->send(std::move(failed));
             channel->close();
             co_return;
         }
         if (!*settled.value) break;
-        QueryBatch next = std::move(**settled.value);
-        if (!next) {
-            co_await channel->send(
-                QueryBatch(dstd::Unexpected<dstd::Error>(next.error())));
-            channel->close();
-            co_return;
-        }
+        QueryBatch next(std::move(**settled.value));
+        const bool failed = !next.frame;
         const bool accepted = co_await channel->send(std::move(next));
-        if (!accepted) {
+        if (failed || !accepted) {
             channel->close();
             co_return;
         }

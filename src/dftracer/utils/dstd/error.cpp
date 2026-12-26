@@ -17,6 +17,7 @@ struct Error::Context {
     std::atomic<std::size_t> refs;
     std::size_t length;
     std::size_t capacity;
+    ErrorAttachment* attachment;
 };
 
 namespace {
@@ -79,6 +80,19 @@ StringView Error::message() const noexcept {
     return {reinterpret_cast<const char*>(context_ + 1), context_->length};
 }
 
+bool Error::attach(ErrorAttachment* attachment) noexcept {
+    if (context_ == nullptr || is_static(context_) ||
+        context_->attachment != nullptr)
+        return false;
+    context_->attachment = attachment;
+    return true;
+}
+
+ErrorAttachment* Error::attachment() const noexcept {
+    if (context_ == nullptr || is_static(context_)) return nullptr;
+    return context_->attachment;
+}
+
 const char* Error::c_str() const noexcept {
     if (context_ == nullptr) return "";
     if (is_static(context_)) return as_static(context_)->text;
@@ -104,6 +118,7 @@ Error::Context* Error::make_context(StringView message) noexcept {
     context->refs.store(1, std::memory_order_relaxed);
     context->length = message.size();
     context->capacity = message.size();
+    context->attachment = nullptr;
     std::memcpy(reinterpret_cast<char*>(block) + sizeof(Context),
                 message.data(), message.size());
     reinterpret_cast<char*>(block)[sizeof(Context) + message.size()] = '\0';
@@ -121,6 +136,7 @@ Error::Context* Error::make_context_buffer(std::size_t capacity) noexcept {
     context->refs.store(1, std::memory_order_relaxed);
     context->length = 0;
     context->capacity = capacity;
+    context->attachment = nullptr;
     reinterpret_cast<char*>(block)[sizeof(Context)] = '\0';
     return context;
 }
@@ -149,9 +165,11 @@ void Error::retain_context(Context* context) noexcept {
 
 void Error::release_context(Context* context) noexcept {
     if (context == nullptr || is_static(context)) return;
-    if (context->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        memory::detail::deallocate(context,
-                                   sizeof(Context) + context->capacity + 1);
+    if (context->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (context->attachment != nullptr)
+        context->attachment->release(context->attachment);
+    memory::detail::deallocate(context,
+                               sizeof(Context) + context->capacity + 1);
 }
 
 }  // namespace dftracer::utils::dstd

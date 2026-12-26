@@ -157,7 +157,9 @@ PyObject *close_task_callbacks(PyObject *, PyObject *) {
         gate.closing = true;
         gate.idle.wait(lock, [&] { return gate.active == 0; });
     }
-    Py_END_ALLOW_THREADS Py_RETURN_NONE;
+    Py_END_ALLOW_THREADS;
+    core::free_dropped_exceptions();
+    Py_RETURN_NONE;
 }
 
 PyMethodDef task_handle_module_methods[] = {

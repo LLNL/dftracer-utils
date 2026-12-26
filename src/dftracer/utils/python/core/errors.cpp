@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/dstd/no_destructor.h>
-#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/runtime/task_handle.h>
 
 #include <atomic>
-#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -149,68 +147,70 @@ bool set_exit_cancel(const dftracer::utils::dstd::Error &error) {
 
 namespace {
 
-// A Python exception that a callback raised, kept until the error that stands
-// for it reaches Python. The error is held too: while it is, the block of its
-// message is alive, so the address of the message names it and no other.
-struct HeldException {
-    dstd::Error error;
+// A Python exception that a callback raised, tied to the error that stands for
+// it: it lives as long as that error, or until one owner claims it.
+struct HeldException : dstd::HeapObject, dstd::ErrorAttachment {
+    std::atomic<bool> is_claimed{false};
     PyObject *type = nullptr;
     PyObject *value = nullptr;
     PyObject *trace = nullptr;
+    HeldException *next = nullptr;
 };
 
-struct HeldExceptions {
-    std::mutex mutex;
-    dstd::Vector<HeldException> items;
-};
+// The exceptions whose error went before they were claimed.
+std::atomic<HeldException *> g_dropped{nullptr};
 
-// The cap is for an error that nobody claims and that never reaches Python.
-constexpr std::size_t MAX_HELD_EXCEPTIONS = 32;
-
-HeldExceptions &held_exceptions() {
-    static dstd::NoDestructor<HeldExceptions> held;
-    return *held;
+int free_dropped(void *) {
+    free_dropped_exceptions();
+    return 0;
 }
 
-const char *message_key(const dstd::Error &error) {
-    return error.message().data();
-}
-
-// The references go outside the lock: letting go of one can run Python code.
-void release(HeldException &held) {
-    Py_XDECREF(held.type);
-    Py_XDECREF(held.value);
-    Py_XDECREF(held.trace);
-    held.type = held.value = held.trace = nullptr;
-}
-
-// Removes the exception that `error` stands for from the list and gives it.
-// Empty when it stands for none.
-dstd::Optional<HeldException> take_held(const dstd::Error &error) {
-    dstd::Optional<HeldException> found;
-    const char *key = message_key(error);
-    if (key == nullptr) return found;
-    HeldExceptions &held = held_exceptions();
-    std::lock_guard<std::mutex> lock(held.mutex);
-    for (auto it = held.items.begin(); it != held.items.end(); ++it) {
-        if (message_key(it->error) != key) continue;
-        found = std::move(*it);
-        held.items.erase(it);
-        break;
+// The last copy of an error can go on any thread and under any lock, so the
+// references wait for the interpreter to run free_dropped().
+void drop_held(dstd::ErrorAttachment *self) noexcept {
+    dstd::UniquePtr<HeldException> held(static_cast<HeldException *>(self));
+    if (held->is_claimed.load() || !runtime::enter_python()) return;
+    held->next = g_dropped.load();
+    while (!g_dropped.compare_exchange_weak(held->next, held.get())) {
     }
-    return found;
+    (void)held.release();
+    // A full queue refuses the call. One call frees all that wait, so the next
+    // drop or the next exception makes up for it.
+    (void)Py_AddPendingCall(free_dropped, nullptr);
+    runtime::leave_python();
+}
+
+// The exception that `error` stands for, for the one caller that gets it first.
+// Null when it stands for none. It lives as long as `error`.
+HeldException *claim_held(const dstd::Error &error) {
+    dstd::ErrorAttachment *attachment = error.attachment();
+    if (attachment == nullptr || attachment->release != drop_held)
+        return nullptr;
+    auto *held = static_cast<HeldException *>(attachment);
+    return held->is_claimed.exchange(true) ? nullptr : held;
 }
 
 // Raises the exception that `error` stands for, once. False when it stands
 // for none.
 bool raise_held(const dstd::Error &error) {
-    dstd::Optional<HeldException> found = take_held(error);
-    if (!found) return false;
-    PyErr_Restore(found->type, found->value, found->trace);
+    const HeldException *held = claim_held(error);
+    if (held == nullptr) return false;
+    PyErr_Restore(held->type, held->value, held->trace);
     return true;
 }
 
 }  // namespace
+
+void free_dropped_exceptions() {
+    HeldException *next = g_dropped.exchange(nullptr);
+    while (next != nullptr) {
+        dstd::UniquePtr<HeldException> held(next);
+        next = held->next;
+        Py_XDECREF(held->type);
+        Py_XDECREF(held->value);
+        Py_XDECREF(held->trace);
+    }
+}
 
 dftracer::utils::dstd::Error take_py_exception(
     dftracer::utils::dstd::StringView fallback) {
@@ -226,31 +226,29 @@ dftracer::utils::dstd::Error take_py_exception(
         dstd::Condition::InvalidArgument,
         text != nullptr ? dstd::StringView(text) : fallback);
     Py_XDECREF(str);
-    HeldException taken{error, type, value, trace};
-    if (type == nullptr || message_key(error) == nullptr) {
-        release(taken);
+    free_dropped_exceptions();
+    // With no memory for it the error stands alone.
+    dstd::UniquePtr<HeldException> held(new (std::nothrow) HeldException);
+    if (type != nullptr && held && error.attach(held.get())) {
+        held->release = drop_held;
+        held->type = type;
+        held->value = value;
+        held->trace = trace;
+        (void)held.release();
         return error;
     }
-    dstd::Optional<HeldException> evicted;
-    {
-        HeldExceptions &held = held_exceptions();
-        std::lock_guard<std::mutex> lock(held.mutex);
-        if (held.items.size() >= MAX_HELD_EXCEPTIONS) {
-            evicted = std::move(held.items.front());
-            held.items.erase(held.items.begin());
-        }
-        held.items.push_back(std::move(taken));
-    }
-    if (evicted) release(*evicted);
+    Py_XDECREF(type);
+    Py_XDECREF(value);
+    Py_XDECREF(trace);
     return error;
 }
 
 bool OwnedException::claim(const dstd::Error &error) {
-    dstd::Optional<HeldException> found = take_held(error);
-    if (!found) return false;
-    type_ = std::exchange(found->type, nullptr);
-    value_ = std::exchange(found->value, nullptr);
-    trace_ = std::exchange(found->trace, nullptr);
+    const HeldException *held = claim_held(error);
+    if (held == nullptr) return false;
+    type_ = held->type;
+    value_ = held->value;
+    trace_ = held->trace;
     return true;
 }
 

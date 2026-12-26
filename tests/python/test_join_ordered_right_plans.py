@@ -2805,6 +2805,53 @@ def test_a_failed_handle_keeps_its_exception_while_other_plans_fail():
             task.get()
 
 
+def _failing_with_payloads(refs, gate=None):
+    import weakref
+
+    class Payload:
+        pass
+
+    def build(plan):
+        payload = Payload()
+        refs.append(weakref.ref(payload))
+        if gate is not None:
+            gate.wait(30)
+        raise _Marker(payload)
+
+    return _piv(_PA)._later("fail", build)
+
+
+def _wait_until(true, what, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not true():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.001)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [lambda plan: plan.stream(), lambda plan: plan.__arrow_c_stream__()],
+    ids=["stream", "arrow"],
+)
+def test_a_dropped_failed_stream_frees_what_its_exception_captured(start):
+    refs = []
+    count = 40
+    streams = [start(_failing_with_payloads(refs)) for _ in range(count)]
+    _wait_until(lambda: len(refs) == count, "a stream did not fail")
+    del streams
+    _wait_until(lambda: not any(ref() for ref in refs), "a dropped stream kept its exception")
+
+
+def test_a_stream_dropped_before_it_fails_frees_what_its_exception_captured():
+    refs = []
+    gate = threading.Event()
+    stream = _failing_with_payloads(refs, gate).stream()
+    _wait_until(lambda: refs, "the callback did not run")
+    del stream
+    gate.set()
+    _wait_until(lambda: refs[0]() is None, "the dropped stream kept its exception")
+
+
 def test_a_dropped_failed_handle_frees_what_its_exception_captured():
     import gc
     import weakref

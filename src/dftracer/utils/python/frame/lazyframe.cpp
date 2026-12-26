@@ -1005,7 +1005,10 @@ dftracer::utils::coro::CoroTask<void> drain_stream(
     for (;;) {
         auto settled = co_await gen.settled_next();
         // A dropped iterator is a normal end, not a cancelled task.
-        if (state->cancelled()) break;
+        if (state->cancelled()) {
+            if (settled.value) dstd::discard_unread(*settled.value);
+            break;
+        }
         if (settled.stopped) co_await dftracer::utils::coro::stop_here();
         if (settled.error) {
             state->fail(std::move(*settled.error));

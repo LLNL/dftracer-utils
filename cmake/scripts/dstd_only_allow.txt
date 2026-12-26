@@ -59,6 +59,9 @@ tests/runtime/test_task_pool.cpp | set, thread, vector | a dstd container or thr
 include/dftracer/utils/dataframe/agg.h | unique_ptr | dstd::UniquePtr takes no custom deleter and AggState is incomplete
 tests/trace/index/input_syscalls_interpose.cpp | map, pair, string | the interposer library links no dstd
 
+# Objects of our heap that a caller can do without.
+src/dftracer/utils/python/core/errors.cpp | new | the nothrow form, which dstd::make_unique does not have
+
 # Registries that must outlive the memory exit check.
 src/dftracer/utils/dataframe/op_registry.cpp | make_shared, shared_ptr, string, unordered_map, vector | registered at static init, before the exit check, and the built-in index is never freed
 tests/testing_utilities.cpp | string, vector | test bookkeeping that outlives the exit check
