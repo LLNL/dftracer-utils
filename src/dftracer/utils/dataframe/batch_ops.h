@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/span.h>
@@ -167,6 +168,9 @@ class ConcatPlan {
     dstd::Vector<TypeId> types_;
     dstd::Vector<bool> json_;
 };
+
+dstd::Optional<DataType> concat_type(DataType a, const DataType& b);
+dstd::Result<void> cast_concat(Series& column, const DataType& target);
 
 /// Vertically concatenate columns of the same type into one FLAT column. A
 /// JSON part makes the result JSON, other parts converted by to_json_series.

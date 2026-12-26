@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
+#include <dataframe/builders_types.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/series_reprs.h>
 #include <dftracer/utils/arrow/arrow.h>
@@ -1249,4 +1250,33 @@ TEST_CASE("arrow stream: a join of uneven parts gives the declared types") {
                           sorted_rows({&eager, 1}));
             if (counts_disk(shape.how)) CHECK(rows_from_disk() > before);
         }
+}
+
+TEST_CASE("lazy concat reads Arrow streams with a required struct field") {
+    StreamGuard streams[2];
+    dstd::Vector<LazyFrame> plans;
+    for (auto unit : {TimeUnit::Milli, TimeUnit::Nano}) {
+        const std::int64_t values[] = {3};
+        dstd::Vector<Series> fields;
+        fields.push_back(test_types::make_timestamp(values, unit));
+        DataFrame frame;
+        frame.names.emplace_back("c");
+        frame.columns.push_back(Series::structs({"a"}, std::move(fields)));
+        auto batch = dftu_utils_test::ok(to_arrow(frame));
+        ArrowSchema schema{};
+        ArrowArray array{};
+        batch.release_into(&schema, &array);
+        schema.children[0]->children[0]->flags &= ~ARROW_FLAG_NULLABLE;
+        auto& stream = streams[plans.size()].stream;
+        REQUIRE(ArrowBasicArrayStreamInit(&stream, &schema, 1) == NANOARROW_OK);
+        ArrowBasicArrayStreamSetArray(&stream, 0, &array);
+        plans.push_back(
+            dftu_utils_test::ok(lazyframe_from_arrow_stream(&stream)));
+    }
+    auto plan = plans[0].concat(std::move(plans[1]));
+    const auto out = run(plan.collect());
+    REQUIRE(out.num_rows() == 2);
+    const auto child = out.columns[0].materialize().child(0);
+    CHECK(child.data_type().time_unit() == TimeUnit::Nano);
+    CHECK(i64_values(child) == dstd::Vector<std::int64_t>{3000000, 3});
 }

@@ -152,6 +152,8 @@ void ViewBuilder::append_row(const dftu_series& col, std::int64_t row) {
         switch (c->encoding) {
             case Encoding::Flat:
                 return append_flat(*c, i);
+            case Encoding::Constant:
+                return append_flat(*c, 0);
             case Encoding::View:
                 return append_view_row(*c, i);
             case Encoding::Dictionary:

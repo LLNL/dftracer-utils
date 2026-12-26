@@ -413,3 +413,88 @@ def test_a_quantile_of_a_large_column_picks_the_rank_numpy_picks(interp):
                 q,
                 interp,
             )
+
+
+@pytest.mark.parametrize("kind", [pa.timestamp, pa.duration])
+@pytest.mark.parametrize("units", [("ms", "ns"), ("ns", "ms")])
+def test_concat_time_units_keep_pandas_values_in_each_batch(kind, units):
+    pd = pytest.importorskip("pandas")
+    chunks = [_two([2, None], [-3], kind(unit)) for unit in units]
+    want = pd.concat([c.to_pandas() for c in chunks], ignore_index=True)
+    expected = pa.array(want, type=kind("ns"))
+    left, right = [DataFrame.from_arrow(pa.table({"x": c})) for c in chunks]
+    for how in ("vertical", "diagonal"):
+        out = left.concat(right, how=how).to_arrow().column("x")
+        assert out.combine_chunks().equals(expected)
+    plan = _lazy_concat(left, right)
+    assert plan.collect().to_arrow().column("x").combine_chunks().equals(expected)
+    batches = [df.to_arrow() for df in plan.stream(1)]
+    assert len(batches) > 1
+    assert pa.concat_tables(batches).column("x").combine_chunks().equals(expected)
+
+
+@pytest.mark.parametrize("shape", ["list", "struct"])
+def test_nested_concat_rescales_child_values(shape):
+    a = _nested_frame(shape, [2], pa.timestamp("ms"))
+    b = _nested_frame(shape, [3], pa.timestamp("ns"))
+    expected = _nested_frame(shape, [2000000, 3], pa.timestamp("ns")).to_arrow().column("c")
+    assert a.concat(b).to_arrow().column("c").equals(expected)
+    assert _lazy_concat(a, b).collect().to_arrow().column("c").equals(expected)
+
+
+def test_concat_decimals_and_dictionary_times():
+    from decimal import Decimal
+
+    for dtype in (pa.decimal128, pa.decimal256):
+        a = pa.array([Decimal("-1.2"), None], dtype(6, 1))
+        b = pa.array([Decimal("3.456")], dtype(6, 3))
+        left, right = [DataFrame.from_arrow(pa.table({"x": c})) for c in (a, b)]
+        out = left.concat(right).to_arrow().column("x")
+        assert out.type == dtype(8, 3)
+        assert out.to_pylist() == a.to_pylist() + b.to_pylist()
+    left, right = [
+        DataFrame.from_arrow(
+            pa.table({"x": pa.array([2, None], pa.timestamp(u)).dictionary_encode()})
+        )
+        for u in ("ms", "ns")
+    ]
+    out = left.concat(right).to_arrow().column("x")
+    assert out.cast(pa.int64()).to_pylist() == [2000000, None, 2, None]
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("shape", ["struct", "list", "large_list", "fixed_size_list"])
+def test_concat_ignores_times_hidden_by_null_rows(shape, lazy):
+    child = pa.array([2, 2**63 - 1], pa.timestamp("ms"))
+    mask = pa.array([False, True])
+    ns = pa.timestamp("ns")
+    if shape == "struct":
+        right = pa.StructArray.from_arrays([child], names=["a"], mask=mask)
+        want = pa.array([{"a": 3}, {"a": 2000000}, None], pa.struct([("a", ns)]))
+    else:
+        if shape == "fixed_size_list":
+            right = pa.FixedSizeListArray.from_arrays(child, 1, mask=mask)
+            dtype = pa.list_(ns, 1)
+        else:
+            large = shape == "large_list"
+            array = pa.LargeListArray if large else pa.ListArray
+            right = array.from_arrays([0, 1, 2], child, mask=mask)
+            dtype = pa.large_list(ns) if large else pa.list_(ns)
+        want = pa.array([[3], [2000000], None], dtype)
+    a, b = [DataFrame.from_arrow(pa.table({"c": c})) for c in (want.slice(0, 1), right)]
+    out = _lazy_concat(a, b).collect() if lazy else a.concat(b)
+    assert out.to_arrow().column("c").combine_chunks().equals(want)
+
+
+@pytest.mark.parametrize("dask", [False, True])
+@pytest.mark.parametrize("start", [0, 1])
+def test_concat_ignores_times_outside_an_arrow_list_slice(dask, start):
+    from dftracer.utils.dask import DaskFrame
+
+    a = _nested_frame("list", [3], pa.timestamp("ns"))
+    rows = [[0], [2**63 - 1]]
+    values = pa.array(rows[::-1] if start else rows, pa.list_(pa.timestamp("ms")))
+    b = DataFrame.from_arrow(pa.table({"c": values.slice(start, 1)}))
+    out = DaskFrame.from_frames([a, b]).to_frame() if dask else _lazy_concat(a, b).collect()
+    want = pa.array([[3], [0]], pa.list_(pa.timestamp("ns")))
+    assert out.to_arrow().column("c").combine_chunks().equals(want)

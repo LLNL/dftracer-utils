@@ -3543,14 +3543,22 @@ struct StageStats {
     }
 };
 
-// Every morsel of the input, then those of each side in turn, opened only when
-// the ones before it are drained. The plans share a schema, so morsels pass
-// through. A concat below this one gives its parts to this one, so a morsel
-// passes one cursor however deep the plan nests its concats.
+using ConcatCasts = dstd::Vector<dstd::Pair<std::size_t, DataType>>;
+
+// Concats with no casts share a cursor so nested plans use bounded stack.
 class ConcatCursor : public EndingCursor {
    public:
-    ConcatCursor(dstd::UniquePtr<Cursor> in, bool rest, RowPick pick)
-        : in_(std::move(in)), rest_(rest), pick_(pick) {}
+    ConcatCursor(dstd::UniquePtr<Cursor> in, bool rest, RowPick pick,
+                 ConcatCasts casts)
+        : in_(std::move(in)),
+          casts_(std::move(casts)),
+          rest_(rest),
+          pick_(pick) {}
+
+    static ConcatCursor* mergeable(Cursor* cursor) {
+        auto* inner = dynamic_cast<ConcatCursor*>(cursor);
+        return inner && inner->casts_.empty() ? inner : nullptr;
+    }
 
     // `stats`, when not null, measures the side.
     void add(LazyFrame side, StageStats* stats) {
@@ -3570,6 +3578,13 @@ class ConcatCursor : public EndingCursor {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (m) {
+                for (const auto& [i, target] : casts_) {
+                    if (i >= m->columns.size())
+                        co_return invalid_argument<"concat: missing column {}">(
+                            i);
+                    auto cast = cast_concat(m->columns[i], target);
+                    if (!cast) co_return cast.error();
+                }
                 m->ordering = Ordering::Unordered;
                 number(*m);
             }
@@ -3608,7 +3623,7 @@ class ConcatCursor : public EndingCursor {
         auto opened = concat_side(*plan_, rest_, pick_);
         if (!opened) return opened.error();
         in_ = std::move(*opened);
-        if (auto* inner = dynamic_cast<ConcatCursor*>(in_.get())) {
+        if (auto* inner = mergeable(in_.get())) {
             for (; !inner->sides_.empty(); inner->sides_.pop_back())
                 sides_.push_back(
                     {std::move(inner->sides_.back().plan), stats_});
@@ -3635,6 +3650,7 @@ class ConcatCursor : public EndingCursor {
     // The sides not read yet: in order until the first one is opened, then the
     // next one is the last.
     dstd::Vector<Side> sides_;
+    ConcatCasts casts_;
     bool is_next_last_ = false;
     bool rest_;
     RowPick pick_;
@@ -4052,6 +4068,7 @@ void set_right(JoinOp& join, LazyFrame other) {
 
 struct ConcatOp {
     LazyFrame other;
+    ConcatCasts casts{};
     // What `other` is, read once when it is set, as in JoinOp: whether it
     // names columns by its data, and whether it can return columns beyond its
     // schema. A plan that concatenates itself level on level reads each level
@@ -4884,7 +4901,11 @@ Schema out_types(const LazyOp& op, Schema in, dstd::Vector<DataType>& types) {
                 out.fields = std::move(*joined);
                 return out;
             },
-            [&](const ConcatOp&) { return std::move(in); },
+            [&](const ConcatOp& o) {
+                for (const auto& [i, target] : o.casts)
+                    if (i < in.fields.size()) in.fields[i].type = target;
+                return std::move(in);
+            },
             [&](const TapOp&) { return std::move(in); },
             [&](const UnnestOp& o) {
                 Schema out;
@@ -6361,11 +6382,9 @@ CursorResult make_cursor(
                     left_held, pick);
             },
             [&](const ConcatOp& o) -> CursorResult {
-                // A concat keeps the columns and the order of its input, so a
-                // side of a second one reads as a side of the first.
-                if (!dynamic_cast<ConcatCursor*>(in.get()))
-                    in = dstd::make_unique<ConcatCursor>(std::move(in),
-                                                         has_rest(sch), pick);
+                if (!o.casts.empty() || !ConcatCursor::mergeable(in.get()))
+                    in = dstd::make_unique<ConcatCursor>(
+                        std::move(in), has_rest(sch), pick, o.casts);
                 static_cast<ConcatCursor*>(in.get())->add(
                     detail::PlanAccess::with_run(within_budget(o.other, budget),
                                                  counters),
@@ -7723,6 +7742,7 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
     // batch has the type of the schema.
     dstd::Vector<dstd::Optional<Expr>> to_left(lhs.size());
     dstd::Vector<dstd::Optional<Expr>> to_right(rhs.size());
+    ConcatCasts casts;
     for (std::size_t i = 0; i < lhs.size(); ++i) {
         if (lhs[i].name != rhs[i].name)
             return failed(invalid_argument<"concat: column {} is '{}' vs '{}'">(
@@ -7733,6 +7753,10 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
         if (l == TypeId::Unknown || r == TypeId::Unknown ||
             lhs[i].type == rhs[i].type)
             continue;
+        if (auto target = concat_type(lhs[i].type, rhs[i].type)) {
+            casts.emplace_back(i, std::move(*target));
+            continue;
+        }
         const TypeId kind = narrow_varwidth_type(l);
         if (kind != narrow_varwidth_type(r) ||
             (kind != TypeId::String && kind != TypeId::Binary))
@@ -7744,9 +7768,9 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
         (l == kind ? to_left : to_right)[i] = expr_cast(
             l == kind ? r : l, expr_col(static_cast<std::int32_t>(i)));
     }
-    return replace_columns(*this, lhs, to_left)
-        .with_op(LazyOp{
-            make_concat(replace_columns(std::move(other), rhs, to_right))});
+    auto op = make_concat(replace_columns(std::move(other), rhs, to_right));
+    op.casts = std::move(casts);
+    return replace_columns(*this, lhs, to_left).with_op(LazyOp{std::move(op)});
 }
 
 namespace {
@@ -10712,6 +10736,7 @@ dstd::Optional<LazyFrame> rebase_wider(
             dstd::Optional<LazyFrame> other = widen_other(
                 reads_within(c->other, PlanAccess::memory_budget(lf)));
             if (!other || other->schema() != now) return dstd::nullopt;
+            if (!c->casts.empty()) return dstd::nullopt;
             out.push_back(dstd::make_shared<LazyOp>(
                 LazyOp{make_concat(std::move(*other))}));
         } else if (holds_any<SelectOp, DropOp, RenameColumnsOp, SortByOp,

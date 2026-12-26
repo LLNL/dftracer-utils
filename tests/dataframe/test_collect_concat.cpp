@@ -288,3 +288,22 @@ TEST_CASE("ConcatPlan refuses vertical parts with different schemas") {
     CHECK(common::errorcode_of(plan.error()) ==
           common::ErrorCode::InvalidArgument);
 }
+
+TEST_CASE("a concat cast does not apply to a later untyped side") {
+    const std::int64_t values[] = {3};
+    const auto part = [&](TimeUnit unit) {
+        return test_types::frame({"x"},
+                                 test_types::make_timestamp(values, unit));
+    };
+    const DataFrame parts[] = {part(TimeUnit::Nano)};
+    const auto last =
+        LazyFrame::scan(dstd::make_shared<UntypedSource>(parts, 1));
+    auto plan = part(TimeUnit::Second)
+                    .lazy()
+                    .concat(part(TimeUnit::Milli).lazy())
+                    .concat(last);
+    const auto out = test_types::run(plan.collect());
+    CHECK(out.columns[0].data_type() == parts[0].columns[0].data_type());
+    CHECK(test_types::i64_col(out, "x") ==
+          dstd::Vector<test_types::I>{3000000000, 3000000, 3});
+}
