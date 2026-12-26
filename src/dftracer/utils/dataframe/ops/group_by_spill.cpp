@@ -186,6 +186,8 @@ dstd::Result<void> GroupByOp::close_parts() {
         if (part_bytes_[p])
             todo_.push_back(
                 {part_paths_[p], part_bytes_[p], 0, part_spans_[p]});
+        else
+            dir_->remove_run(part_paths_[p]);
     }
     // The last one is merged first.
     if (in_.range.step != 0) std::reverse(todo_.begin(), todo_.end());
@@ -880,6 +882,8 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
         if (auto closed = close_part(*dir_, out[p]); !closed) return closed;
         if (bytes[p])
             todo_.push_back({paths[p], bytes[p], part.depth + 1, spans[p]});
+        else
+            dir_->remove_run(paths[p]);
     }
     if (in_.range.step != 0) std::reverse(todo_.begin() + before, todo_.end());
     dir_->remove_run(part.path);
