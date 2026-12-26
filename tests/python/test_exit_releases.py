@@ -198,3 +198,47 @@ def test_a_sub_interpreter_does_not_hide_that_a_worker_has_no_gil():
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.split() == ["ok"]
+
+
+_FORK_DURING_CALLBACK = """
+import os
+import sys
+import threading
+import time
+from dftracer.utils import DataFrame
+
+entered = threading.Event()
+go = threading.Event()
+
+def build(plan):
+    entered.set()
+    go.wait(60)
+    return plan
+
+stream = DataFrame({"a": [1, 2]}).lazy()._later("wait", build).stream()
+assert entered.wait(60)
+child = os.fork()
+if child == 0:
+    sys.exit(0)
+end = time.monotonic() + 60
+while True:
+    pid, status = os.waitpid(child, os.WNOHANG)
+    if pid:
+        break
+    if time.monotonic() > end:
+        os.kill(child, 9)
+        os.waitpid(child, 0)
+        go.set()
+        sys.exit("the child hangs at its exit")
+    time.sleep(0.01)
+go.set()
+print(os.waitstatus_to_exitcode(status), sum(len(chunk) for chunk in stream))
+"""
+
+
+def test_a_child_forked_while_a_callback_runs_exits():
+    done = subprocess.run(
+        [sys.executable, "-c", _FORK_DURING_CALLBACK], capture_output=True, text=True, timeout=120
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["0", "2"]
