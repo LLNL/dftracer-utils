@@ -153,9 +153,11 @@ class Held {
 };
 
 // Runs a kernel over `a` with the GIL released when `a` is long. The body
-// touches no Python object.
+// touches no Python object. A zone failure that an earlier call left on this
+// thread is dropped, so raise_tz_failure() gives none but this kernel's.
 template <class Fn>
 Series kernel(const Series& a, Fn&& fn) {
+    dftu_tz_take_error(nullptr);
     return without_gil(a.length(), fn);
 }
 
