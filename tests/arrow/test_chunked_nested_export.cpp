@@ -682,6 +682,39 @@ TEST_SUITE("chunked nested export") {
         }
     }
 
+    TEST_CASE("chunks that share one dictionary of numbers export it") {
+        const dstd::Vector<std::int64_t> numbers{70, 80};
+        const Series whole = dftu_utils_test::ok(dictionary_of(
+            codes_of({0, 1, 1, 0, 1}), Series::flat_i64(numbers.data(), 2)));
+        const auto check = [&](const Series& col) {
+            arrow::Batch batch = export_chunked(col);
+            check_dictionary_format(batch.schema(), "l");
+            CHECK(batch.array()->dictionary->buffers[1] ==
+                  whole.handle()->child()->data.data());
+            const Series back = import_series(batch.schema(), batch.array());
+            CHECK(test_types::ints(back.materialize()) ==
+                  dstd::Vector<std::int64_t>{70, 80, 80, 70, 80});
+        };
+        check(chunked_of(whole.slice(0, 2), whole.slice(2, 3)));
+    }
+
+    TEST_CASE("chunks that share one dictionary with a null number export it") {
+        const dstd::Vector<std::int64_t> numbers{70, 0, 80};
+        const std::uint8_t valid = 0b101;
+        const Series whole = dftu_utils_test::ok(
+            dictionary_of(codes_of({0, 1, 2, 2}),
+                          Series::flat_i64(numbers.data(), 3, &valid)));
+        arrow::Batch batch =
+            export_chunked(chunked_of(whole.slice(0, 2), whole.slice(2, 2)));
+        check_dictionary_format(batch.schema(), "l");
+        const Series back =
+            import_series(batch.schema(), batch.array()).materialize();
+        CHECK(back.null_count() == 1);
+        CHECK(back.is_null(1));
+        CHECK(back.data<std::int64_t>()[0] == 70);
+        CHECK(back.data<std::int64_t>()[3] == 80);
+    }
+
     TEST_CASE("chunks that share one dictionary export it without a copy") {
         Series whole = dict_of(
             {0, 1, 1, 0, 1}, Cells{dstd::String(LONG_A), dstd::String(LONG_B)});

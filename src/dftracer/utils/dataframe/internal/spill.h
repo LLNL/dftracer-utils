@@ -113,6 +113,10 @@ dstd::Result<std::size_t> read_full(const dstd::File& file, dstd::PathView path,
                                     std::uint64_t offset,
                                     dstd::Span<std::uint8_t> out);
 
+/// Give the private codes of a spill, or its views, the encoding and the shared
+/// values of `original`.
+void restore_shared(dftu_series& codes, const dftu_series& original);
+
 /// One collect's spill file. The file is unlinked as soon as it is created, so
 /// nothing stays in the spill directory; the open descriptor and the mappings
 /// keep its data. Each spilled part is a page-aligned region mapped read-only.
@@ -125,9 +129,10 @@ class PartFile {
     ~PartFile();
     PartFile(const PartFile&) = delete;
     PartFile& operator=(const PartFile&) = delete;
-    /// `cols` as FLAT columns whose buffers are windows over a mapped region
-    /// of the file; a region is unmapped when the last window is released.
-    /// Nested columns are returned as shared copies and stay in memory.
+    /// Flat values, dictionary codes and the views of much repeated text are
+    /// windows over a mapped region of the file; a region is unmapped when the
+    /// last window is released. Constants, the values behind codes and views
+    /// and nested columns stay shared in memory.
     /// A common::spill_error() on a write or mapping failure.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);
 

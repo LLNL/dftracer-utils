@@ -4,7 +4,11 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
+#include <dataframe/ints_series.h>
+#include <dataframe/selection_over.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -233,4 +237,105 @@ TEST_SUITE("collect spill") {
         CHECK(dir_msg.find(bad.str()) != dstd::String::npos);
         CHECK(dir_msg.find(DIR_VAR) != dstd::String::npos);
     }
+}
+
+TEST_CASE("a single oversized part and an eager sort need a spill file") {
+    SpillDirVar var("dftu_cs_one");
+    const dstd::Path blocker = var.dir / "file";
+    REQUIRE(dstd::fs::write_file(blocker, "x").has_value());
+    const dstd::Path bad_path = blocker / "sub";
+    const dftu_utils_test::ScopedEnv bad(DIR_VAR, bad_path);
+    const DataFrame df = make_frame();
+    SUBCASE("one part") {
+        const auto collected =
+            default_runtime().submit(lazy_of(df, 1).collect(N)).get();
+        dftu_utils_test::expect_error(collected, common::ErrorCode::Io);
+    }
+    SUBCASE("eager sort") {
+        REQUIRE(df.sort_by("i"));
+        const ConfigGuard limit(CapGuard::with(0, 64 * 1024));
+        SUBCASE("one key") {
+            dftu_utils_test::expect_error(df.sort_by("i"),
+                                          common::ErrorCode::Io);
+        }
+        SUBCASE("several keys") {
+            const dstd::String keys[] = {"i", "f"};
+            dftu_utils_test::expect_error(df.sort_by_multi(keys),
+                                          common::ErrorCode::Io);
+        }
+    }
+}
+
+TEST_CASE("a few rows over many shared values sort with no spill file") {
+    SpillDirVar var("dftu_cs_few");
+    const dstd::Path blocker = var.dir / "file";
+    REQUIRE(dstd::fs::write_file(blocker, "x").has_value());
+    const dftu_utils_test::ScopedEnv bad(DIR_VAR, blocker / "sub");
+    default_runtime();
+    constexpr std::int64_t ROWS = 4096;
+    dstd::Vector<dstd::StringView> entries(1 << 20, "an entry with no row");
+    entries[0] = "z of the even rows";
+    entries[1] = "a of the odd rows";
+    const Series values = Series::strings(entries);
+    dstd::Vector<std::int64_t> at(ROWS);
+    for (std::int64_t i = 0; i < ROWS; ++i) at[i] = i % 2;
+    const Series dictionary =
+        dictionary_from_codes(dstd::Vector<std::int32_t>(at.begin(), at.end()),
+                              values.share(), nullptr);
+    Series text;
+    SUBCASE("dictionary") { text = dictionary.share(); }
+    SUBCASE("chunks over one dictionary") {
+        dstd::Vector<Series> chunks;
+        chunks.push_back(dictionary.slice(0, ROWS / 2));
+        chunks.push_back(dictionary.slice(ROWS / 2, ROWS / 2));
+        text = dftu_utils_test::ok(chunked_column(std::move(chunks)));
+    }
+    SUBCASE("selection") { text = selection_over(values, at); }
+    SUBCASE("views") {
+        const Series* twice[] = {&values, &values};
+        text = dftu_utils_test::ok(concat_columns(twice)).take(at);
+        REQUIRE(text.encoding() == Encoding::View);
+    }
+    const DataFrame df = test_types::frame({"text"}, std::move(text));
+    const ConfigGuard limit(CapGuard::with(0, 8 << 20));
+    const DataFrame got = dftu_utils_test::ok(df.sort_by("text"));
+    REQUIRE(got.num_rows() == ROWS);
+    for (std::int64_t i = 0; i < ROWS; ++i)
+        REQUIRE(got.columns[0].string_at(i) == entries[i < ROWS / 2]);
+}
+
+TEST_CASE("a lazy sort admits its run once") {
+    SpillDirVar var("dftu_cs_run");
+    const auto blocker = var.dir / "file";
+    REQUIRE(dstd::fs::write_file(blocker, "x").has_value());
+    const dftu_utils_test::ScopedEnv bad(DIR_VAR, blocker / "sub");
+    default_runtime();
+    constexpr std::size_t BUDGET = 8 << 20;
+    constexpr std::size_t ROWS = 230000;
+    dstd::Vector<std::int64_t> keys(ROWS);
+    keys[0] = 1;
+    const auto one = test_types::frame({"a"}, ints(std::move(keys)));
+    std::uint64_t budget = BUDGET;
+    std::size_t cap = 0, soft = BUDGET;
+    SUBCASE("bounded") {}
+    SUBCASE("no spill") { budget = memory::NO_SPILL_BUDGET; }
+    SUBCASE("hard cap") {
+        cap = cap_with(96 << 20);
+        SUBCASE("refused run") {
+            const ConfigGuard limit(CapGuard::with(cap, soft));
+            const auto result =
+                default_runtime()
+                    .submit(lazy_of(one, budget).sort_by("a").collect(ROWS))
+                    .get();
+            dftu_utils_test::expect_condition(result,
+                                              dstd::Condition::OutOfMemory);
+            CHECK(one.columns[0].data<std::int64_t>()[0] == 1);
+            return;
+        }
+        SUBCASE("admitted run") { soft = 32 << 20; }
+    }
+    const ConfigGuard limit(CapGuard::with(cap, soft));
+    const auto got = run(lazy_of(one, budget).sort_by("a").collect(ROWS));
+    REQUIRE(got.num_rows() == ROWS);
+    CHECK(got.columns[0].materialize().data<std::int64_t>()[ROWS - 1] == 1);
 }

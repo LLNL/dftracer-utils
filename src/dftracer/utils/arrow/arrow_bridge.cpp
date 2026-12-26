@@ -477,11 +477,13 @@ bool is_text(TypeId t) {
 }
 
 // Whether the Arrow type of the join of a CHUNKED column depends on the chunks
-// beyond their type: a nested one keeps the layout of its children, and a text
-// one joins into a view or a dictionary.
+// beyond their type: a nested one keeps the layout of its children, a text one
+// joins into a view or a dictionary, and one over a dictionary keeps it.
 bool type_depends_on_join(const dftu_series& col) {
     return col.is_chunked() &&
-           (dataframe::is_nested(col.type) || is_text(col.type));
+           (dataframe::is_nested(col.type) || is_text(col.type) ||
+            (!col.nested.empty() &&
+             col.nested.front().series->encoding == Encoding::Dictionary));
 }
 
 // Sets `out` to `col` with every CHUNKED column that its exported type depends
@@ -489,7 +491,8 @@ bool type_depends_on_join(const dftu_series& col) {
 // has no chunks, and the first chunk's schema can differ from the join's. The
 // join copies the rows, as an export of a chunked column always did, except
 // that chunked text dictionaries join into one dictionary (only the codes are
-// copied) when their values merge, and into plain text otherwise. The
+// copied) when their values merge, and into plain text otherwise. Chunks over
+// one dictionary of another type keep it too. The
 // search goes through struct fields, list-like and map children, and the
 // base of a SELECTION or DICTIONARY. False, leaving `out` alone, when `col`
 // has none.
@@ -502,7 +505,7 @@ bool join_for_export(const dftu_series& col, Series& out) {
         return true;
     }
     if (type_depends_on_join(col)) {
-        if (is_text(col.type)) {
+        if (!dataframe::is_nested(col.type)) {
             dstd::Vector<Series> owned;
             dstd::Vector<const Series*> parts;
             owned.reserve(col.nested.size());

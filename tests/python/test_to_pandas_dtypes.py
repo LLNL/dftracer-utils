@@ -1,4 +1,9 @@
 # SPDX-License-Identifier: MIT
+import os
+import subprocess
+import sys
+import textwrap
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -158,3 +163,28 @@ def test_pyarrow_strings_import_with_values_and_nulls():
     assert [v for v in back if isinstance(v, str)] == [v for v in values if v is not None]
     # A string kernel takes the column, which it does not for 64-bit offsets.
     assert df.eval("s.str.contains('x')").to_pandas().tolist()[0] is True
+
+
+def test_spilled_sort_keeps_category_order():
+    script = textwrap.dedent(
+        """
+        import pandas as pd
+        from dftracer.utils import DataFrame, runtime
+        from dftracer.utils.dftracer_utils_ext import _process_memory_budget
+
+        runtime.get_default_runtime()
+        assert _process_memory_budget() == 1 << 20
+        def sort(n):
+            cat = pd.Categorical(["a", "z", None] * n, categories=["z", "a"], ordered=True)
+            frame = DataFrame.from_pandas(pd.DataFrame({"c": cat, "k": list(range(3 * n))}))
+            return frame.sort_by("k", descending=True).to_pandas()["c"]
+
+        small = sort(1)
+        big = sort(20000)
+        assert isinstance(big.dtype, pd.CategoricalDtype)
+        assert big.cat.categories.tolist() == small.cat.categories.tolist() == ["z", "a"]
+        assert big.cat.codes.tolist() == small.cat.codes.tolist() * 20000
+        """
+    )
+    env = dict(os.environ, DFTRACER_UTILS_MEM_BUDGET="1MiB")
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)
