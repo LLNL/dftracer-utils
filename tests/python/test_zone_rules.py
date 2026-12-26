@@ -308,6 +308,13 @@ def test_an_op_that_reads_the_zone_of_a_column_the_database_lacks_is_refused_in_
         assert got[0] == "err" or "u" not in (got[1] or []), (how, got)
 
 
+def test_a_failed_series_op_does_not_raise_the_zone_error_of_an_earlier_call():
+    with pytest.raises(ValueError):
+        _frame("us", "No/SuchZone").with_column("u", col("t").dt.year())
+    with pytest.raises(ValueError, match="null column"):
+        Series.from_list([1, None, 3]).fill_null("z")
+
+
 @pytest.mark.parametrize("unit", UNITS)
 def test_with_timezone_of_a_column_the_database_lacks_is_typed_as_the_eager_frame_types_it(unit):
     plan = _plan(_frame(unit, "No/SuchZone"), CONVERT, "UTC")
