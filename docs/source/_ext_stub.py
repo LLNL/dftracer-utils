@@ -1730,7 +1730,7 @@ class LazyFrame:
         ...
     def stream(self, batch_size: int = 0, runtime: RuntimeArg = None) -> Iterator[PublicDataFrame]:
         """The rows as DataFrame chunks of about ``batch_size`` rows (0 is
-        auto); starts on the first pull."""
+        auto). The run starts at once and stops when the iterator is dropped."""
         ...
 
 

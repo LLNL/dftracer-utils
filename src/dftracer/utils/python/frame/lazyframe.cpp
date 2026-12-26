@@ -1004,13 +1004,14 @@ dftracer::utils::coro::CoroTask<void> drain_stream(
     auto gen = lf.stream(batch_size);
     for (;;) {
         auto settled = co_await gen.settled_next();
+        // A dropped iterator is a normal end, not a cancelled task.
+        if (state->cancelled()) break;
         if (settled.stopped) co_await dftracer::utils::coro::stop_here();
         if (settled.error) {
             state->fail(std::move(*settled.error));
             co_return;
         }
         if (!*settled.value) break;
-        if (state->cancelled()) break;
         auto& next_frame = **settled.value;
         if (!next_frame) {
             state->fail(next_frame.error());
@@ -1041,12 +1042,18 @@ PyObject* LazyFrame_stream(PyObject* self, PyObject* args, PyObject* kwds) {
     it->cpp_state->state = state;
     it->cpp_state->pull_df = [state]() { return state->pull(); };
     it->cpp_state->get_error = [state]() { return state->error(); };
-    it->cpp_state->cancel = [state]() { state->cancel(); };
-    LazyFrame lf = b->lf;
-    Py_BEGIN_ALLOW_THREADS rt->submit(
-        drain_stream(state, std::move(lf),
-                     static_cast<std::int64_t>(batch_size)),
-        "lazyframe_stream");
+    // The iterator can live longer than the runtime.
+    it->cpp_state->cancel =
+        [state, weak = dftracer::utils::dstd::WeakPtr<dftracer::utils::Runtime>(
+                    rt)]() {
+            state->cancel();
+            if (const auto live = weak.lock())
+                live->executor()->wake_cancelled();
+        };
+    auto drain =
+        drain_stream(state, b->lf, static_cast<std::int64_t>(batch_size));
+    drain.handle().promise().cancel_source = state->cancel_flag();
+    Py_BEGIN_ALLOW_THREADS rt->submit(std::move(drain), "lazyframe_stream");
     Py_END_ALLOW_THREADS return reinterpret_cast<PyObject*>(it);
 }
 
