@@ -18,11 +18,13 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
+#include <dftracer/utils/fileio/parallel/parallel_writer.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dirent.h>
 #include <doctest/doctest.h>
 #include <fileio/gunzip.h>
+#include <small_files.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_runtime.h>
@@ -1110,4 +1112,66 @@ TEST_CASE("GzipLineWriter - a stop during close ends the task stopped") {
     CHECK(run.stopped);
     CHECK(!run.errored);
     CHECK(!has_output(dstd::String(path.str())));
+}
+
+TEST_CASE("gzip reports the cause of open and write failures") {
+    dftu_utils_test::TestEnvironment env(0);
+    const auto path = env.dir() / "missing" / "out.pfw.gz";
+    auto missing = GzipLineWriterBlocking::open(path, {});
+    REQUIRE_FALSE(missing);
+    CHECK(missing.error().is(dstd::Condition::NotFound));
+    CHECK(missing.error().message().find("No such file") !=
+          dstd::StringView::npos);
+    const auto output = env.dir() / "out.pfw.gz";
+    const auto layout =
+        parallel::make_writer_for_path({output, 1, 4096, 0, true})
+            .layout.layout;
+    const bool is_sharded = layout == parallel::FileLayout::Sharded;
+    const auto shard = env.dir() / "out.pfw.gz.shard_0.gz";
+    const auto& backing = is_sharded ? shard : output;
+    SUBCASE("open") {
+        REQUIRE(dstd::fs::create_directories(backing).has_value());
+        const auto opened = GzipLineWriterBlocking::open(output, {});
+        REQUIRE_FALSE(opened);
+        CHECK(opened.error().message().find(backing.str()) !=
+              dstd::StringView::npos);
+        CHECK(opened.error().message().find("Is a directory") !=
+              dstd::StringView::npos);
+    }
+    SUBCASE("write") {
+        auto writer = GzipLineWriterBlocking::open(output, {});
+        REQUIRE(writer);
+        const dftu_utils_test::SmallFiles guard(1);
+        auto result = writer->close("tail");
+        REQUIRE_FALSE(result);
+        CHECK(result.error().message().find("File too large") !=
+              dstd::StringView::npos);
+        CHECK(result.error().message().find(backing.str()) !=
+              dstd::StringView::npos);
+    }
+    if (is_sharded) {
+        SUBCASE("merge input") {
+            auto writer = GzipLineWriterBlocking::open(output, {});
+            REQUIRE(writer);
+            REQUIRE(dstd::fs::remove(shard).value());
+            auto result = writer->close("tail");
+            REQUIRE_FALSE(result);
+            CHECK(result.error().is(dstd::Condition::NotFound));
+            CHECK(result.error().message().find(shard.str()) !=
+                  dstd::StringView::npos);
+        }
+        SUBCASE("merge output") {
+            REQUIRE(dstd::fs::create_directories(output).has_value());
+            auto writer = GzipLineWriterBlocking::open(output, {});
+            REQUIRE(writer);
+            auto result = writer->close("tail");
+            REQUIRE_FALSE(result);
+            CHECK(result.error().message().find(output.str()) !=
+                  dstd::StringView::npos);
+            CHECK(result.error().message().find("Is a directory") !=
+                  dstd::StringView::npos);
+            CHECK(result.error().message().find(shard.str()) ==
+                  dstd::StringView::npos);
+        }
+    }
 }

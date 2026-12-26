@@ -9,19 +9,26 @@
 #include <dftracer/utils/runtime/io/io.h>
 #include <fcntl.h>
 
+#include <cerrno>
+
 namespace dftracer::utils::fileio::parallel {
 
 namespace {
 
 constexpr std::size_t COPY_BUFFER_BYTES = 256 * 1024;
 
-coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard) {
+coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard,
+                                       dstd::Path* failed_shard) {
+    const auto input_error = [&](ssize_t rc) {
+        if (failed_shard) *failed_shard = dstd::Path(shard);
+        return static_cast<int>(rc);
+    };
     ssize_t in_fd = co_await ::dftracer::utils::runtime::io::open(shard.c_str(),
                                                                   O_RDONLY, 0);
     if (in_fd < 0) {
         DFTRACER_UTILS_LOG_ERROR("merge_shards: failed to open shard: {}",
                                  shard);
-        co_return -1;
+        co_return input_error(in_fd);
     }
     dstd::Vector<char> buf(COPY_BUFFER_BYTES);
     while (true) {
@@ -32,7 +39,7 @@ coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard) {
             co_await ::dftracer::utils::runtime::io::close(
                 static_cast<int>(in_fd));
             DFTRACER_UTILS_LOG_ERROR("merge_shards: read failed on {}", shard);
-            co_return -1;
+            co_return input_error(n);
         }
         std::size_t remaining = static_cast<std::size_t>(n);
         const char* ptr = buf.data();
@@ -44,20 +51,22 @@ coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard) {
                     static_cast<int>(in_fd));
                 DFTRACER_UTILS_LOG_ERROR(
                     "merge_shards: write failed while draining {}", shard);
-                co_return -1;
+                co_return w < 0 ? static_cast<int>(w) : -EIO;
             }
             remaining -= static_cast<std::size_t>(w);
             ptr += w;
         }
     }
-    co_await ::dftracer::utils::runtime::io::close(static_cast<int>(in_fd));
-    co_return 0;
+    const auto closed =
+        co_await ::dftracer::utils::runtime::io::close(static_cast<int>(in_fd));
+    co_return closed < 0 ? input_error(closed) : 0;
 }
 
 }  // namespace
 
 coro::CoroTask<int> merge_shards(dstd::CStringView target,
-                                 dstd::Vector<dstd::Path> shards) {
+                                 dstd::Vector<dstd::Path> shards,
+                                 dstd::Path* failed_shard) {
     if (shards.empty()) co_return 0;
 
     ssize_t out_fd = co_await ::dftracer::utils::runtime::io::open(
@@ -65,20 +74,22 @@ coro::CoroTask<int> merge_shards(dstd::CStringView target,
     if (out_fd < 0) {
         DFTRACER_UTILS_LOG_ERROR("merge_shards: failed to open target: {}",
                                  target);
-        co_return -1;
+        co_return static_cast<int>(out_fd);
     }
 
     for (const auto& shard : shards) {
-        const auto stream_shard_to_fd_rc =
-            co_await stream_shard_to_fd(static_cast<int>(out_fd), shard);
+        const auto stream_shard_to_fd_rc = co_await stream_shard_to_fd(
+            static_cast<int>(out_fd), shard, failed_shard);
         if (stream_shard_to_fd_rc != 0) {
             co_await ::dftracer::utils::runtime::io::close(
                 static_cast<int>(out_fd));
-            co_return -1;
+            co_return stream_shard_to_fd_rc;
         }
     }
 
-    co_await ::dftracer::utils::runtime::io::close(static_cast<int>(out_fd));
+    const auto closed = co_await ::dftracer::utils::runtime::io::close(
+        static_cast<int>(out_fd));
+    if (closed < 0) co_return static_cast<int>(closed);
 
     for (const auto& shard : shards) {
         dstd::fs::remove(shard).discard();

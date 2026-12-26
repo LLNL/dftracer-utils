@@ -23,7 +23,8 @@ namespace dftracer::utils::fileio::parallel {
 
 /// Parallel file writer interface. Concrete impls (striped, sharded) hide the
 /// on-disk layout; for gzip output the caller must feed standalone gzip
-/// members so chunks stay valid at any offset.
+/// members so chunks stay valid at any offset. I/O calls return zero on success
+/// and negative errno on failure.
 class ParallelWriter {
    public:
     virtual ~ParallelWriter() = default;
@@ -46,6 +47,13 @@ class ParallelWriter {
     virtual coro::CoroTask<int> write_footer(dstd::ByteView data) = 0;
 
     virtual coro::CoroTask<int> close() = 0;
+
+    /// The shard of a failed write, or of a failed open or close when
+    /// no worker is given. Empty for a single output file.
+    virtual dstd::PathView failed_shard(
+        dstd::Optional<std::size_t> = dstd::nullopt) const {
+        return {};
+    }
 
     /// One entry for striped; N entries (read order) for sharded.
     virtual dstd::Vector<dstd::Path> output_paths() const = 0;

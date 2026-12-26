@@ -1210,7 +1210,8 @@ dstd::Result<void> write_trace_file(const PluginTraceWriter& tw) {
         fileio::GzipLineWriterBlocking::open(tw.path, std::move(opts));
     if (!opened) {
         return common::make_error<"trace_close: cannot open '{}': {}">(
-            common::ErrorCode::Io, tw.path.str(), opened.error().message());
+            common::errorcode_of(opened.error()), tw.path.str(),
+            opened.error().message());
     }
     auto& writer = *opened;
     const dstd::StringView buf = tw.buffer;
@@ -1219,15 +1220,17 @@ dstd::Result<void> write_trace_file(const PluginTraceWriter& tw) {
     while (pos < end) {
         std::size_t cut = buf.find('\n', pos + member_size);
         cut = cut == dstd::StringView::npos || cut >= end ? end : cut + 1;
-        if (!writer.append(buf.substr(pos, cut - pos))) {
-            return common::make_error<"trace_close: cannot write '{}'">(
-                common::ErrorCode::Io, tw.path.str());
+        if (auto result = writer.append(buf.substr(pos, cut - pos)); !result) {
+            return common::make_error<"trace_close: cannot write '{}': {}">(
+                common::errorcode_of(result.error()), tw.path.str(),
+                result.error().message());
         }
         pos = cut;
     }
-    if (!writer.close(buf.substr(end))) {
-        return common::make_error<"trace_close: cannot finish '{}'">(
-            common::ErrorCode::Io, tw.path.str());
+    if (auto result = writer.close(buf.substr(end)); !result) {
+        return common::make_error<"trace_close: cannot finish '{}': {}">(
+            common::errorcode_of(result.error()), tw.path.str(),
+            result.error().message());
     }
     return {};
 }

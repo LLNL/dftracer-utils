@@ -4,6 +4,7 @@
 // index root. A stale or unknown source gives nothing, never an old value.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -324,3 +325,21 @@ TEST_SUITE("PhaseSeedStore") {
         CHECK_FALSE(read_input_stats(*writer, 2).value().has_value());
     }
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("cache reports the cause of a failed write") {
+    dftu_utils_test::TestEnvironment env(0);
+    auto cache =
+        CacheStore::open(env.dir() / "seeds", CacheStore::Mode::ReadWrite);
+    REQUIRE(cache);
+    const dstd::Pair<dstd::String, dstd::String> entries[] = {{"key", "value"}};
+    dstd::detail::set_disk_room(0);
+    const auto result = cache->put(1, entries, 8);
+    dstd::detail::set_disk_room(-1);
+    REQUIRE_FALSE(result);
+    INFO(dstd::StringView(result.error().message()));
+    CHECK(result.error().is(dstd::Condition::NoSpace));
+    CHECK(result.error().message().find("No space left") !=
+          dstd::StringView::npos);
+}
+#endif

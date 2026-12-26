@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
@@ -789,3 +790,21 @@ TEST_SUITE("Truncated") {
         rt.shutdown();
     }
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("drop extension reports the cause of a failed write") {
+    Runtime rt(4);
+    dftu_utils_test::TestEnvironment env(10);
+    const auto trace = env.create_dft_test_gzip_file(30);
+    auto ix = open_one(trace, with_runtime(rt));
+    REQUIRE(dftu_utils_test::ok(ix.build()).indexed == 1);
+    dstd::detail::set_disk_room(0);
+    const auto result = ix.drop_extension("counts");
+    dstd::detail::set_disk_room(-1);
+    REQUIRE_FALSE(result);
+    INFO(dstd::StringView(result.error().message()));
+    CHECK(result.error().is(dstd::Condition::NoSpace));
+    CHECK(result.error().message().find("No space left") !=
+          dstd::StringView::npos);
+}
+#endif

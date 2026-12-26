@@ -12,6 +12,7 @@
 #include <dftracer/utils/fileio/file_decompressor_utility.h>
 #include <doctest/doctest.h>
 #include <fileio/file_utility.h>
+#include <small_files.h>
 #include <testing_utilities.h>
 
 #include <cstddef>
@@ -291,4 +292,19 @@ TEST_SUITE("FileDecompressor") {
                 dftracer::utils::common::ErrorCode::NotFound));
         }
     }
+}
+
+TEST_CASE("decompression reports the cause of a buffered write failure") {
+    const fileio_test::ScratchDir dir("dftu_flush");
+    const auto path = dir.file("small.txt");
+    write(path, "short text");
+    const auto compressed =
+        compress_and_remove(FileCompressionUtilityInput::from_file(path));
+    const dftu_utils_test::SmallFiles guard(1);
+    const auto result = decompress(
+        FileDecompressionUtilityInput::from_file(compressed->output_path));
+    REQUIRE_FALSE(result);
+    CHECK(result.error().message().find("File too large") !=
+          dstd::StringView::npos);
+    CHECK_FALSE(dstd::fs::exists(path).value());
 }

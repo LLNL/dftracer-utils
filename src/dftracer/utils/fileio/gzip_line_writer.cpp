@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -244,6 +245,12 @@ struct GzipLineWriter::Impl {
         if (!error) error = std::move(e);
     }
 
+    void set_io_error(dstd::StringView what, int rc, dstd::PathView shard) {
+        set_error(dstd::internal::errno_error(
+            -rc, dstd::fmt<"{} {}">(
+                     what, shard.empty() ? cur_path.str() : shard.str())));
+    }
+
     dstd::Error get_error() {
         std::lock_guard<std::mutex> lk(mu);
         return *error;
@@ -268,8 +275,7 @@ struct GzipLineWriter::Impl {
         const auto open_rc = co_await writer->open(
             cur_path, unordered() ? workers : 1, opts.compress, &scope);
         if (open_rc != 0) {
-            set_error(common::ErrorCode::Io,
-                      dstd::fmt<"cannot open {}">(cur_path.str()));
+            set_io_error("cannot open", open_rc, writer->failed_shard());
             co_return false;
         }
         for (auto& p : writer->output_paths()) created.push_back(p);
@@ -299,8 +305,8 @@ struct GzipLineWriter::Impl {
             const int rc = header ? co_await writer->write_header(chunk)
                                   : co_await writer->write_footer(chunk);
             if (rc != 0) {
-                set_error(common::ErrorCode::Io,
-                          dstd::fmt<"write failed for {}">(cur_path.str()));
+                set_io_error("write failed for", rc,
+                             writer->failed_shard(header ? 0 : workers - 1));
                 co_return false;
             }
             summary.c_bytes += chunk.size();
@@ -308,8 +314,8 @@ struct GzipLineWriter::Impl {
         }
         const auto write_chunk_rc = co_await writer->write_chunk(0, chunk);
         if (write_chunk_rc != 0) {
-            set_error(common::ErrorCode::Io,
-                      dstd::fmt<"write failed for {}">(cur_path.str()));
+            set_io_error("write failed for", write_chunk_rc,
+                         writer->failed_shard(0));
             co_return false;
         }
         auto span = writer->last_member(0);
@@ -320,21 +326,19 @@ struct GzipLineWriter::Impl {
 
     coro::CoroTask<bool> close_part() {
         if (!writer) co_return true;
-        bool ok = co_await write_extra(opts.part_footer, false);
-        ok = co_await writer->close() == 0 && ok;
-        if (ok && layout == parallel::FileLayout::Sharded) {
-            // GCC 12 destroys a temporary built inside co_await twice.
-            dstd::Vector<dstd::Path> shards = writer->output_paths();
-            ok = co_await parallel::merge_shards(cur_path, std::move(shards)) ==
-                 0;
+        const bool wrote = co_await write_extra(opts.part_footer, false);
+        int rc = co_await writer->close();
+        if (rc != 0) {
+            set_io_error("cannot finish", rc, writer->failed_shard());
+        } else if (wrote && layout == parallel::FileLayout::Sharded) {
+            dstd::Path failed_shard;
+            auto merging = parallel::merge_shards(
+                cur_path, writer->output_paths(), &failed_shard);
+            rc = co_await merging;
+            if (rc != 0) set_io_error("cannot finish", rc, failed_shard);
         }
         writer.reset();
-        if (!ok) {
-            if (!failed())
-                set_error(common::ErrorCode::Io,
-                          dstd::fmt<"cannot finish {}">(cur_path.str()));
-            co_return false;
-        }
+        if (!wrote || rc != 0) co_return false;
         if (opts.on_part) opts.on_part(part, cur_path, part_uc, part_lines);
         co_return true;
     }
@@ -351,8 +355,8 @@ struct GzipLineWriter::Impl {
                : dstd::ByteView(d.plain.data(), d.plain.size());
         const auto write_chunk_rc = co_await writer->write_chunk(0, chunk);
         if (write_chunk_rc != 0) {
-            set_error(common::ErrorCode::Io,
-                      dstd::fmt<"write failed for {}">(cur_path.str()));
+            set_io_error("write failed for", write_chunk_rc,
+                         writer->failed_shard(0));
             co_return;
         }
         auto span = writer->last_member(0);
@@ -385,8 +389,8 @@ struct GzipLineWriter::Impl {
                           : dstd::ByteView(d.plain.data(), d.plain.size());
         const auto write_chunk_rc = co_await writer->write_chunk(slot, chunk);
         if (write_chunk_rc != 0) {
-            set_error(common::ErrorCode::Io,
-                      dstd::fmt<"write failed for {}">(cur_path.str()));
+            set_io_error("write failed for", write_chunk_rc,
+                         writer->failed_shard(slot));
             co_return;
         }
         std::lock_guard<std::mutex> lk(mu);

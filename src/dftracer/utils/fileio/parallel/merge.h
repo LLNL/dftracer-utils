@@ -13,9 +13,11 @@ namespace dftracer::utils::fileio::parallel {
 /// Concatenate `shards` into `target` (truncating) and unlink the shards on
 /// success. Valid for any format whose bytes concatenate cleanly (plain
 /// JSON/NDJSON, gzip members). Shards are left in place on failure.
-/// Returns 0 on success, -1 on any I/O failure.
+/// Returns 0 on success, negative errno on I/O failure. On an input
+/// failure, stores the path in `failed_shard` if supplied.
 coro::CoroTask<int> merge_shards(dstd::CStringView target,
-                                 dstd::Vector<dstd::Path> shards);
+                                 dstd::Vector<dstd::Path> shards,
+                                 dstd::Path* failed_shard = nullptr);
 
 }  // namespace dftracer::utils::fileio::parallel
 
