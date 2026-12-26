@@ -49,6 +49,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_chunked_columns.cpp
                            test_collect_spill.cpp
                            test_spill_external.cpp
+                           test_sort_room.cpp
                            test_eval_inputs_in_place.cpp
                            test_distinct_on_ids.cpp
                            test_hash_arena.cpp
