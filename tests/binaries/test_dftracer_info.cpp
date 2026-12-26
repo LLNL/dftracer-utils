@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/trace/index/indexer.h>
 #include <doctest/doctest.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
@@ -14,6 +15,7 @@
 #include <zlib.h>
 
 #include <cstdlib>
+#include <string>
 
 using namespace dftracer::utils;
 
@@ -54,9 +56,56 @@ TEST_SUITE("DFTracerInfo") {
         CHECK(output.find("Total Files") != dstd::String::npos);
     }
 
+    TEST_CASE("info uses the line count when the index has no statistics") {
+        dftu_utils_test::TestEnvironment env(10);
+        dstd::String lines;
+        for (int i = 0; i < 10; ++i)
+            lines +=
+                R"({"ph":1,"name":"read","cat":"io","pid":1,"tid":1,"ts":1,"dur":2})"
+                "\n";
+        const auto file =
+            dftu_utils_test::write_gz_trace(env.dir() / "t.pfw.gz", lines);
+        trace::index::IndexerOptions options;
+        options.bloom.reset();
+        auto indexer = trace::index::Indexer::open(
+            {dftu_utils_test::cli_arg(file)}, options);
+        REQUIRE(indexer.has_value());
+        REQUIRE(indexer->build().has_value());
+        const auto result = dftu_utils_test::run_tool_result(
+            find_info_binary(), {dftu_utils_test::cli_arg(file)});
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+        dftu_utils_test::check_all(result.text, {"Total Lines:        10\n",
+                                                 "Valid Events:       10\n"});
+    }
+
+    TEST_CASE("info reports the good file next to an unreadable one") {
+        dftu_utils_test::OneTrace one(30);
+        const auto bad = one.env.dir() / "trace_1.pfw.gz";
+        REQUIRE(dstd::fs::write_file(bad, "not a gzip stream").has_value());
+        for (const char* report : {"summary", "detailed"}) {
+            const auto result = dftu_utils_test::run_tool_result(
+                find_info_binary(),
+                {one.trace, dftu_utils_test::cli_arg(bad), "--report", report});
+            CHECK(result.exit_code == 1);
+            CHECK(dftu_utils_test::has(result.text, "is not gzip"));
+            auto text = result.text;
+            std::erase(text, ' ');
+            CAPTURE(text);
+            dftu_utils_test::check_all(
+                text, {"TotalFiles:2\n", "Successful:1\n", "Failed:1\n"});
+        }
+    }
+
     TEST_CASE("info with directory") {
         dftu_utils_test::run_over_traces("DFTRACER_UTILS_INFO_PATH",
                                          "dftracer_info", 2, 20);
+    }
+
+    TEST_CASE("info counts every selected trace across folders") {
+        dftu_utils_test::check_report_roots(
+            find_info_binary(),
+            {"Total Files:        2\n", "Valid Events:       30\n"});
     }
 
     TEST_CASE("info detailed query produces more output") {

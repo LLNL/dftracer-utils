@@ -72,6 +72,9 @@ struct ResolveAndBuildInput {
 coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_index(
     ResolveAndBuildInput input);
 
+/// The files of `result.all_files` that no failure names, in their order.
+dstd::Vector<dstd::Path> files_without_failure(const ResolverResult& result);
+
 /// The files of `input` that need a whole-file build: not indexed, changed
 /// since they were, or indexed with other settings than `input` names. Uses the
 /// size and mtime of `input.entries` when it holds them. An index in another

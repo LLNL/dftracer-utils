@@ -5,10 +5,13 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/vector.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -199,6 +202,12 @@ bool is_data_transfer_op(dstd::StringView cat, dstd::StringView name);
  */
 dstd::Path determine_index_path(dstd::PathView path,
                                 dstd::PathView index_dir = {});
+
+using IndexGroups = dstd::HashMap<dstd::Path, dstd::Vector<std::size_t>>;
+
+// Positions in files, in input order within each root.
+IndexGroups group_by_index_root(dstd::Span<const dstd::Path> files,
+                                dstd::PathView index_dir);
 
 }  // namespace dftracer::utils::trace::internal
 

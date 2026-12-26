@@ -371,6 +371,17 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
 
 }  // namespace
 
+dstd::Vector<dstd::Path> files_without_failure(const ResolverResult& result) {
+    dstd::HashSet<dstd::StringView> failed;
+    for (const auto& failure : result.failures)
+        failed.insert(failure.file_path.str());
+    dstd::Vector<dstd::Path> files;
+    files.reserve(result.all_files.size());
+    for (const auto& file : result.all_files)
+        if (!failed.contains(file.str())) files.push_back(file);
+    return files;
+}
+
 coro::CoroTask<dstd::Result<IndexWork>> files_needing_index(
     ResolverInput input) {
     Resolver resolver;

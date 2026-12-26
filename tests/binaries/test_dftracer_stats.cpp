@@ -136,6 +136,25 @@ TEST_SUITE("DFTracerStats") {
             find_stats_binary(), "dftracer_stats", "DFTRACER_UTILS_STATS_PATH");
     }
 
+    TEST_CASE("stats explains why it found no inputs") {
+        dftu_utils_test::TestEnvironment env(1);
+        REQUIRE(env.is_valid());
+        const auto refuses = [](dstd::Vector<dstd::String> args,
+                                dstd::StringView why) {
+            for (int run = 0; run < 2; ++run) {
+                const auto result =
+                    dftu_utils_test::run_tool_result(find_stats_binary(), args);
+                CHECK(result.exit_code == 1);
+                CHECK_MESSAGE(dftu_utils_test::has(result.text, why),
+                              result.text);
+                args.emplace_back("--no-auto-index");
+            }
+        };
+        refuses({}, "No files or directory specified. Use --help for usage.");
+        refuses({dftu_utils_test::cli_arg(env.dir())},
+                dstd::fmt<"No trace files found in: {}">(env.dir()));
+    }
+
     TEST_CASE("basic stats from directory") {
         auto binary = find_stats_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
@@ -149,6 +168,13 @@ TEST_SUITE("DFTracerStats") {
         CHECK(rc == 0);
         // Text summary always prints "Events Scanned:".
         CHECK(output.find("Events Scanned") != dstd::String::npos);
+    }
+
+    TEST_CASE("stats counts every selected trace across folders") {
+        dftu_utils_test::check_report_roots(
+            find_stats_binary(),
+            {"Consolidated (2 files, 2 successful, 0 failed)",
+             "Events Scanned: 30\n"});
     }
 
     TEST_CASE("json output") {
@@ -167,7 +193,7 @@ TEST_SUITE("DFTracerStats") {
         CHECK(output.find("total_events") != dstd::String::npos);
     }
 
-    TEST_CASE("detailed report on an unreadable input exits 1") {
+    TEST_CASE("stats with one good file and one unreadable file") {
         auto binary = find_stats_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
 
@@ -180,12 +206,49 @@ TEST_SUITE("DFTracerStats") {
             std::fclose(out);
         }
 
-        int rc = 0;
-        auto output = dftu_utils_test::run_tool_capture(
-            binary, {dstd::String(one.env.dir().str()), "--report", "detailed"},
-            &rc);
-        CHECK(rc == 1);
-        CHECK(output.find("Error: ") != dstd::String::npos);
+        SUBCASE("summary counts the failure and reports the good file") {
+            const auto result = dftu_utils_test::run_tool_result(
+                binary, {one.trace, dftu_utils_test::cli_arg(bad)});
+            CAPTURE(result.text);
+            CHECK(result.exit_code == 1);
+            dftu_utils_test::check_all(
+                result.text, {"Consolidated (2 files, 1 successful, 1 failed)",
+                              "Events Scanned: 30\n"});
+        }
+        SUBCASE("a file given twice counts twice") {
+            const auto name = dftu_utils_test::cli_arg(bad);
+            const auto result = dftu_utils_test::run_tool_result(
+                binary, {name, one.trace, name});
+            CHECK_MESSAGE(dftu_utils_test::has(
+                              result.text,
+                              "Consolidated (3 files, 1 successful, 2 failed)"),
+                          result.text);
+        }
+        SUBCASE("json keeps one row for each input, in their order") {
+            const auto name = dftu_utils_test::cli_arg(bad);
+            const auto result = dftu_utils_test::run_tool_result(
+                binary, {name, one.trace, name, "--json"},
+                dftu_utils_test::Capture::Stdout);
+            CHECK(result.exit_code == 1);
+            CAPTURE(result.text);
+            const dstd::StringView text(result.text);
+            const dstd::StringView failed = "\"success\":false";
+            const auto first = text.find(failed);
+            const auto good = text.find("\"total_events\":30");
+            const auto last = text.rfind(failed);
+            REQUIRE(good != dstd::StringView::npos);
+            CHECK(first < good);
+            REQUIRE(last != dstd::StringView::npos);
+            CHECK(good < last);
+        }
+        SUBCASE("detailed report on an unreadable input exits 1") {
+            const auto result = dftu_utils_test::run_tool_result(
+                binary,
+                {dstd::String(one.env.dir().str()), "--report", "detailed"});
+            CHECK(result.exit_code == 1);
+            dftu_utils_test::check_all(result.text,
+                                       {"Error: ", "Events Scanned: 30\n"});
+        }
     }
 
     TEST_CASE("multiple files") {
