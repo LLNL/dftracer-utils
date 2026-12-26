@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/hash/hex64.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
@@ -13,11 +14,13 @@
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/varint.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/detail/ast.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/duql/term.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/trace/agg_query.h>
 #include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -38,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <new>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -709,6 +713,18 @@ class Seeder {
         return state;
     }
 
+    // The group of `key` as one text.
+    void group_id(const AggKey& key, bool split,
+                  dstd::Vector<dstd::String>& keys,
+                  dstd::Vector<std::uint8_t>& nulls, dstd::String& id) const {
+        keys_of(key, keys, nulls);
+        id.assign(1, split && key.kind == AggKind::Aggregated);
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            dstd::append_varint(id, nulls[i] ? 0 : keys[i].size() + 1);
+            if (!nulls[i]) id += keys[i];
+        }
+    }
+
     // A file key of a row without a file hash is null, as a scan keys it.
     void keys_of(const AggKey& key, dstd::Vector<dstd::String>& out,
                  dstd::Vector<std::uint8_t>& nulls) const {
@@ -730,6 +746,98 @@ class Seeder {
             }
             out.emplace_back(v);
         }
+    }
+
+    void observe(dstd::Vector<dataframe::AggSeedDomain>& other,
+                 const trace::index::schemas::dft::agg::AggPartial& p) const {
+        if (other.empty()) other.resize(lowered_.value_names.size());
+        for (const auto& col : cols_)
+            other[static_cast<std::size_t>(col.value_col)].add(
+                field_stat(col.field, p, domain_));
+    }
+
+    // Mixed signs in one group become doubles at merge. Distinct groups
+    // can still share a uint64 column, so only ambiguous columns need keys.
+    dstd::Result<void> resolve_mixed(dstd::Span<dataframe::AggSeedDomain> other,
+                                     const AggQueryResult::Rows& rows,
+                                     bool is_profile, bool split) const {
+        if (other.empty()) return {};
+        // A hash of the group, whose lowest bit says whether the sum is
+        // unsigned.
+        struct Cell {
+            std::uint64_t tag;
+            const AggQueryResult::Rows::value_type* row;
+        };
+        // Room for every row, from an allocation that can fail.
+        struct Room {
+            std::size_t bytes;
+            Cell* cells;
+            explicit Room(std::size_t count)
+                : bytes(count * sizeof(Cell)),
+                  cells(static_cast<Cell*>(
+                      memory::detail::try_allocate(bytes, alignof(Cell)))) {}
+            Room(const Room&) = delete;
+            Room& operator=(const Room&) = delete;
+            ~Room() {
+                if (cells) memory::detail::deallocate(cells, bytes);
+            }
+        };
+        dstd::Optional<Room> room;
+        dstd::Vector<dstd::String> keys;
+        dstd::Vector<std::uint8_t> nulls;
+        dstd::String id, other_id;
+        for (const auto& col : cols_) {
+            auto& seen = other[static_cast<std::size_t>(col.value_col)];
+            if (!seen.has_i64 || !seen.has_u64 || seen.has_negative ||
+                seen.has_f64)
+                continue;
+            if (!room) room.emplace(rows.size());
+            if (!room->cells)
+                return dstd::Error::from_format<
+                    "aggregation: no memory for {} bytes to compare the "
+                    "groups of an index shard">(dstd::Condition::OutOfMemory,
+                                                room->bytes);
+            std::size_t count = 0;
+            for (const auto& row : rows) {
+                const AggKey& key = row.first;
+                if (key.kind == AggKind::System ||
+                    (key.kind == AggKind::Profile) != is_profile)
+                    continue;
+                const auto f = field_stat(col.field, row.second, domain_);
+                if (!f.n) continue;
+                group_id(key, split, keys, nulls, id);
+                const bool is_unsigned =
+                    f.domain == dataframe::FieldStatDomain::U64;
+                new (room->cells + count++)
+                    Cell{(dstd::hash::xxh3_64(id) << 1) | is_unsigned, &row};
+            }
+            const dstd::Span<Cell> cells(room->cells, count);
+            std::sort(
+                cells.begin(), cells.end(),
+                [](const Cell& a, const Cell& b) { return a.tag < b.tag; });
+            for (std::size_t end = 0; end < cells.size() && !seen.has_f64;) {
+                const std::size_t begin = end;
+                const std::uint64_t hash = cells[begin].tag >> 1;
+                while (end < cells.size() && cells[end].tag >> 1 == hash) ++end;
+                const auto first_unsigned = static_cast<std::size_t>(
+                    std::partition_point(
+                        cells.begin() + static_cast<std::ptrdiff_t>(begin),
+                        cells.begin() + static_cast<std::ptrdiff_t>(end),
+                        [](const Cell& c) { return !(c.tag & 1); }) -
+                    cells.begin());
+                for (std::size_t i = begin; i < first_unsigned; ++i) {
+                    group_id(cells[i].row->first, split, keys, nulls, id);
+                    for (std::size_t j = first_unsigned;
+                         j < end && !seen.has_f64; ++j) {
+                        group_id(cells[j].row->first, split, keys, nulls,
+                                 other_id);
+                        seen.has_f64 = id == other_id;
+                    }
+                    if (seen.has_f64) break;
+                }
+            }
+        }
+        return {};
     }
 
     void seed(dataframe::AggState& state, dstd::Span<const dstd::String> keys,
@@ -1046,6 +1154,7 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
     dstd::Vector<dstd::String> keys;
     dstd::Vector<std::uint8_t> nulls;
     dstd::String joined;
+    dstd::Vector<dataframe::AggSeedDomain> other_events, other_profiles;
     bool has_producer_aggregates = false;
     for (const auto& [key, partial] : result.rows) {
         if (key.kind == AggKind::System) continue;
@@ -1059,7 +1168,12 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
             const auto shard =
                 static_cast<int>(dftracer::utils::dstd::hash::xxh3_64(joined) %
                                  static_cast<std::uint64_t>(shards));
-            if (shard < shard_begin || shard >= shard_end) continue;
+            if (shard < shard_begin || shard >= shard_end) {
+                seeder.observe(key.kind == AggKind::Profile ? other_profiles
+                                                            : other_events,
+                               partial);
+                continue;
+            }
         }
         auto* state =
             key.kind == AggKind::Profile ? profiles.get() : events.get();
@@ -1069,11 +1183,18 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
         }
         seeder.seed(*state, keys, nulls, partial);
     }
+    auto mixed = seeder.resolve_mixed(other_events, result.rows, false,
+                                      producers != nullptr);
+    if (mixed)
+        mixed = seeder.resolve_mixed(other_profiles, result.rows, true, false);
+    if (!mixed) co_return mixed.error();
     // A split must not change the type of a column, so its two states share it.
     dataframe::AggState* const shared[] = {events.get(), producers.get()};
     dataframe::agg_seed_finalize(
-        dstd::Span<dataframe::AggState* const>(shared, producers ? 2 : 1));
-    dataframe::agg_seed_finalize(*profiles);
+        dstd::Span<dataframe::AggState* const>(shared, producers ? 2 : 1),
+        other_events);
+    dataframe::AggState* const only_profiles[] = {profiles.get()};
+    dataframe::agg_seed_finalize(only_profiles, other_profiles);
     const auto finish = [&](dataframe::AggState& state,
                             dataframe::DataFrame& frame) -> dstd::Result<void> {
         DFTRACER_UTILS_TRY(frame, finalize_engine_result(state, plan));
