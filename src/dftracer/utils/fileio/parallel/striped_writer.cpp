@@ -25,15 +25,15 @@ class StripedWriter final : public ParallelWriter {
     coro::CoroTask<int> open(dstd::Path path, std::size_t worker_count,
                              bool /*gzip_extension*/,
                              coro::Scope* /*scope*/) override {
-        path_ = std::move(path);
         ssize_t fd = co_await ::dftracer::utils::runtime::io::open(
-            path_, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open striped output: {}",
-                                     path_.str());
+                                     path.str());
             co_return static_cast<int>(fd);
         }
         fd_ = static_cast<int>(fd);
+        output_ = make_output_file(std::move(path), fd_);
         offset_.store(0, std::memory_order_relaxed);
         per_worker_layout_.assign(std::max<std::size_t>(worker_count, 1),
                                   dstd::Vector<MemberSpan>{});
@@ -61,7 +61,8 @@ class StripedWriter final : public ParallelWriter {
             data.size(), static_cast<off_t>(base));
         if (rc != 0)
             DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
-                                     path_.str(), static_cast<long long>(base));
+                                     output_->path.str(),
+                                     static_cast<long long>(base));
         co_return rc;
     }
 
@@ -76,7 +77,10 @@ class StripedWriter final : public ParallelWriter {
         co_return static_cast<int>(rc);
     }
 
-    dstd::Vector<dstd::Path> output_paths() const override { return {path_}; }
+    dstd::Vector<OutputFile> output_files() const override {
+        if (!output_) return {};
+        return {*output_};
+    }
 
     dstd::Optional<MemberSpan> last_member(
         std::size_t worker_idx) const override {
@@ -117,11 +121,12 @@ class StripedWriter final : public ParallelWriter {
             data.size(), static_cast<off_t>(base));
         if (rc != 0)
             DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
-                                     path_.str(), static_cast<long long>(base));
+                                     output_->path.str(),
+                                     static_cast<long long>(base));
         co_return rc;
     }
 
-    dstd::Path path_;
+    dstd::Optional<OutputFile> output_;
     int fd_ = -1;
     std::atomic<std::uint64_t> offset_{0};
     dstd::Vector<dstd::Vector<MemberSpan>> per_worker_layout_;

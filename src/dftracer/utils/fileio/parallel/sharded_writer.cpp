@@ -26,6 +26,7 @@ class ShardedWriter final : public ParallelWriter {
         base_path_ = std::move(path);
         const dstd::String ext = gzip_extension ? ".gz" : "";
         shard_paths_.resize(worker_count);
+        output_files_.clear();
         shard_fds_.assign(worker_count, -1);
         shard_offsets_.assign(worker_count, 0);
         per_worker_last_.assign(worker_count, dstd::nullopt);
@@ -41,6 +42,8 @@ class ShardedWriter final : public ParallelWriter {
                 co_return static_cast<int>(fd);
             }
             shard_fds_[i] = static_cast<int>(fd);
+            output_files_.push_back(
+                make_output_file(shard_paths_[i], shard_fds_[i]));
         }
         co_return 0;
     }
@@ -92,8 +95,8 @@ class ShardedWriter final : public ParallelWriter {
         return shard_paths_[i];
     }
 
-    dstd::Vector<dstd::Path> output_paths() const override {
-        return shard_paths_;
+    dstd::Vector<OutputFile> output_files() const override {
+        return output_files_;
     }
 
     dstd::Optional<MemberSpan> last_member(
@@ -132,6 +135,7 @@ class ShardedWriter final : public ParallelWriter {
     std::size_t failed_ = 0;
     dstd::Path base_path_;
     dstd::Vector<dstd::Path> shard_paths_;
+    dstd::Vector<OutputFile> output_files_;
     dstd::Vector<int> shard_fds_;
     dstd::Vector<std::uint64_t> shard_offsets_;
     dstd::Vector<dstd::Optional<MemberSpan>> per_worker_last_;

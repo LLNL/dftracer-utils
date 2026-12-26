@@ -101,7 +101,7 @@ struct Chunk {
 struct PaddedStripedImpl {
     explicit PaddedStripedImpl(std::size_t stripe) : stripe_size(stripe) {}
 
-    dstd::Path path;
+    dstd::Optional<OutputFile> output;
     dstd::File file;
     std::size_t stripe_size;
     std::atomic<std::uint64_t> next_stripe_idx{0};
@@ -263,7 +263,7 @@ struct PaddedStripedImpl {
             co_await pwrite_fully(file.native_handle(), bytes, size, offset);
         if (rc != 0)
             DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
-                                     path.str(),
+                                     output->path.str(),
                                      static_cast<long long>(offset));
         co_return rc;
     }
@@ -289,14 +289,14 @@ class PaddedStripedWriter : public ParallelWriter {
                              bool /*gzip_extension*/,
                              coro::Scope* /*scope*/) override {
         PaddedStripedImpl& s = *impl_;
-        s.path = std::move(path);
         ssize_t fd = co_await ::dftracer::utils::runtime::io::open(
-            s.path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open padded output: {}",
-                                     s.path.str());
+                                     path.str());
             co_return static_cast<int>(fd);
         }
+        s.output = make_output_file(std::move(path), static_cast<int>(fd));
         s.file = dstd::File::from_native_handle(static_cast<int>(fd));
         s.next_stripe_idx.store(0, std::memory_order_relaxed);
         per_worker_last_.assign(worker_count, dstd::nullopt);
@@ -400,8 +400,9 @@ class PaddedStripedWriter : public ParallelWriter {
         co_return static_cast<int>(rc);
     }
 
-    dstd::Vector<dstd::Path> output_paths() const override {
-        return {impl_->path};
+    dstd::Vector<OutputFile> output_files() const override {
+        if (!impl_->output) return {};
+        return {*impl_->output};
     }
 
     dstd::Optional<MemberSpan> last_member(

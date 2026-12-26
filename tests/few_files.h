@@ -11,14 +11,14 @@
 
 namespace dftu_utils_test {
 
-// No more than count() files can be open while this lives: 256, or fewer when
-// the process may not have so many.
+// No more than count() files can be open while this lives: `most`, or fewer
+// when the process may not have so many.
 class FewFiles {
    public:
-    FewFiles() {
+    explicit FewFiles(rlim_t most = 256) {
         REQUIRE(::getrlimit(RLIMIT_NOFILE, &old_) == 0);
         rlimit low = old_;
-        low.rlim_cur = std::min<rlim_t>(old_.rlim_max, 256);
+        low.rlim_cur = std::min<rlim_t>(old_.rlim_max, most);
         REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
         count_ = static_cast<std::int64_t>(low.rlim_cur);
     }
