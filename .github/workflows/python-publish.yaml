@@ -210,6 +210,7 @@ jobs:
     env:
       SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS: ${{ needs.check.outputs.version }}
       SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS_NATIVE: ${{ needs.check.outputs.native-version }}
+      UV_HTTP_RETRIES: 6
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@v10.4.2

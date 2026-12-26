@@ -41,6 +41,7 @@ on:
 env:
   RELEASE_VERSION: ${{ inputs.version }}
   RELEASE_NATIVE_VERSION: ${{ inputs.native-version }}
+  UV_HTTP_RETRIES: 6
 
 jobs:
   warm:
