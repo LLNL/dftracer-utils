@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
@@ -35,7 +36,7 @@ namespace {
 // to keep its order as a signed one), floats as doubles, strings as views into
 // the morsel; nulls sort last in both directions, as in cmp_cell.
 struct KeyData {
-    enum class Kind { Int, Float, Bytes, Dec128, Dec256 };
+    enum class Kind { Int, Uint64, Float, Bytes, Dec128, Dec256 };
     Kind kind = Kind::Int;
     dstd::Vector<std::int64_t> ints;
     dstd::Vector<double> floats;
@@ -95,7 +96,7 @@ struct KeyData {
                     floats[static_cast<std::size_t>(i)] = c.data<double>()[i];
                 break;
             default:
-                kind = Kind::Int;
+                kind = t == TypeId::Uint64 ? Kind::Uint64 : Kind::Int;
                 ints.resize(size);
                 for (std::int64_t i = 0; i < n; ++i)
                     ints[static_cast<std::size_t>(i)] = int_cell(c, t, i);
@@ -113,6 +114,7 @@ struct KeyData {
         const auto b = static_cast<std::size_t>(j);
         switch (kind) {
             case Kind::Int:
+            case Kind::Uint64:
                 return ints[a] < o.ints[b] ? -1 : (ints[a] > o.ints[b] ? 1 : 0);
             case Kind::Bytes:
                 return bytes[a] < o.bytes[b] ? -1
@@ -173,9 +175,13 @@ dstd::Result<memory::Reservation> gather_room(std::size_t bytes) {
 // first, so the merge is stable. It holds one morsel per run.
 class RunMerger {
    public:
-    RunMerger(dstd::Vector<int> key_idx, dstd::Vector<bool> descending,
+    // `key_names` must outlive the merger.
+    RunMerger(dstd::Span<const dstd::String> key_names,
+              dstd::Vector<int> key_idx, dstd::Vector<bool> descending,
               dstd::Vector<bool> nulls_last)
-        : key_idx_(std::move(key_idx)),
+        : key_names_(key_names),
+          key_kinds_(key_idx.size()),
+          key_idx_(std::move(key_idx)),
           descending_(std::move(descending)),
           nulls_last_(std::move(nulls_last)) {}
 
@@ -499,9 +505,20 @@ class RunMerger {
         pos_[k] = 0;
         run_keys_[k].clear();
         if (!cur_[k]) return {};
-        for (int idx : key_idx_)
-            run_keys_[k].emplace_back(
-                cur_[k]->columns[static_cast<std::size_t>(idx)]);
+        for (std::size_t i = 0; i < key_idx_.size(); ++i) {
+            const Series& key =
+                cur_[k]->columns[static_cast<std::size_t>(key_idx_[i])];
+            const KeyData& data = run_keys_[k].emplace_back(key);
+            if (key.null_count() == key.length()) continue;
+            dstd::Optional<KeyKind>& known = key_kinds_[i];
+            if (!known) known = KeyKind{data.kind, key.type()};
+            if (known->kind != data.kind)
+                return invalid_argument<
+                    "sort_by: column '{}' is '{}' in one part of the input and "
+                    "'{}' in another, cast it to one type">(
+                    key_names_[i], type_name(known->type),
+                    type_name(key.type()));
+        }
         return {};
     }
 
@@ -514,6 +531,14 @@ class RunMerger {
         co_return load(i, std::move(next_morsel));
     }
 
+    // How a key with values compares, and the type it came with first.
+    struct KeyKind {
+        KeyData::Kind kind;
+        TypeId type;
+    };
+
+    dstd::Span<const dstd::String> key_names_;
+    dstd::Vector<dstd::Optional<KeyKind>> key_kinds_;
     dstd::Vector<int> key_idx_;
     dstd::Vector<bool> descending_;
     dstd::Vector<bool> nulls_last_;
@@ -981,7 +1006,7 @@ class SortMergeCursor : public EndingCursor {
             // every later one.
             const auto rows = admitted_rows(ids.size(), merge_rows(max_rows));
             if (!rows) co_return rows.error();
-            RunMerger merger(key_idx_, descending_, nulls_last_);
+            RunMerger merger(keys_, key_idx_, descending_, nulls_last_);
             auto runs = open_runs(ids, /*can_use_spare=*/false);
             if (!runs) co_return runs.error();
             ids.resize(runs->size());
@@ -1147,7 +1172,7 @@ class SortMergeCursor : public EndingCursor {
             single_ = std::move(runs.front());
         } else {
             merged_runs_ = runs.size();
-            merger_.emplace(key_idx_, descending_, nulls_last_);
+            merger_.emplace(keys_, key_idx_, descending_, nulls_last_);
             for (dstd::UniquePtr<Cursor>& r : runs)
                 merger_->add_run(std::move(r));
             auto opening = merger_->open(max_rows);
