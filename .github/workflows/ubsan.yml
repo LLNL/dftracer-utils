@@ -16,9 +16,13 @@ jobs:
     permissions:
       contents: read
       actions: read
-    name: UBSan (dataframe and coro tests)
+    name: UBSan (dataframe and coro tests ${{ matrix.shard }}/${{ inputs.long && 2 || 1 }})
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.long && 180 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.long && '[1, 2]' || '[1]') }}
     env:
       CMAKE_POLICY_VERSION_MINIMUM: 3.5
       CMAKE_C_COMPILER_LAUNCHER: sccache
@@ -92,7 +96,8 @@ jobs:
         # The peak-memory bounds hold for an optimized build, not this one.
         run: |
           ctest --test-dir build/build-ubsan -R '^(dataframe|coro)/' \
-            -E "$EXCLUDE" -j 4 --output-on-failure --timeout 900
+            -E "$EXCLUDE" -I ${{ matrix.shard }},,${{ inputs.long && 2 || 1 }} \
+            -j 4 --output-on-failure --timeout 900
 
       - name: sccache stats
         if: always()
