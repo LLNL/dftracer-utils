@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -8,6 +9,7 @@
 #include <dftracer/utils/trace/internal/index_root.h>
 
 #include <mutex>
+#include <new>
 
 namespace dftracer::utils::trace::internal {
 
@@ -19,7 +21,22 @@ struct IndexRoots {
     std::mutex guard;
     dstd::Optional<RootMap> roots;
     dstd::Optional<RootMap> by_spelling;
+    void renew_in_child() noexcept {
+        if (!dstd::is_idle_in_child(guard)) {
+            new (this) IndexRoots();
+            return;
+        }
+        // Every user of the gate or current_mutex owns a reference.
+        if (by_spelling)
+            for (auto& entry : *by_spelling) entry.second.reset();
+        if (roots)
+            for (auto& entry : *roots)
+                if (entry.second.use_count() > 1) entry.second.reset();
+    }
 };
+
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_singleton_in_child<IndexRoots>();
 
 RootMap& held(dstd::Optional<RootMap>& slot) {
     if (!slot) slot.emplace();
@@ -39,9 +56,10 @@ dstd::SharedPtr<IndexRoot> index_root(dstd::PathView index_path) {
         dstd::singleton_cleared_at_shutdown<IndexRoots, clear_index_roots>();
     {
         const std::lock_guard<std::mutex> lock(known.guard);
+        DFTRACER_UTILS_TABLE_PROBE("roots");
         RootMap& spellings = held(known.by_spelling);
         const auto it = spellings.find(index_path.str());
-        if (it != spellings.end()) return it->second;
+        if (it != spellings.end() && it->second) return it->second;
     }
     const auto canonical = dstd::fs::weakly_canonical(index_path);
     const std::lock_guard<std::mutex> lock(known.guard);

@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <array>
@@ -158,6 +159,16 @@ class MemberDecodeCache {
             }
         }
         co_return entry->bytes;
+    }
+
+    bool is_idle_in_child() noexcept {
+        for (auto& shard : shards_) {
+            if (!dstd::is_idle_in_child(shard.mu)) return false;
+            for (const auto& item : shard.map)
+                if (!item.second->ready.load(std::memory_order_acquire))
+                    return false;
+        }
+        return true;
     }
 
     Stats stats() const {

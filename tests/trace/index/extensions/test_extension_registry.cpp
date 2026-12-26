@@ -3,22 +3,34 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/scratch.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/extensions/extension_registry.h>
 #include <dftracer/utils/trace/index/index.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/tables.h>
+#include <dftracer/utils/trace/internal/index_root.h>
+#include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
 #include <dftracer/utils/trace/views/fold_event.h>
+#include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <doctest/doctest.h>
+#include <sys/wait.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -188,6 +200,82 @@ void check_chunks_zero_and_two_stored(const PluginData& data) {
 }
 
 }  // namespace
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a fork child can use a process table held by another thread") {
+    Registered reg;
+    dftu_utils_test::TestEnvironment env;
+    const auto file = env.create_dft_test_file(1);
+    REQUIRE_FALSE(file.empty());
+    const auto add = [] {
+        return register_schema(
+                   "id: fork_test\nfields: {fork_only: {type: int}}\n", "test")
+            .has_value();
+    };
+    REQUIRE(add());
+    const dstd::Pair<dstd::StringView, dstd::Function<bool()>> cases[] = {
+        {"scratch",
+         [] {
+             common::scratch_root();
+             return true;
+         }},
+        {"spill",
+         [] {
+             common::local_spill_root();
+             return true;
+         }},
+        {"environment", [] { return get_schema("fork_test").has_value(); }},
+        {"schemas", add},
+        {"paths", [&] { return load_schemas(env.dir().str()).has_value(); }},
+        {"detection", [&] { return explain_file_schema(file).has_value(); }},
+        {"extensions",
+         [] {
+             unregister_extension("absent");
+             return true;
+         }},
+        {"roots",
+         [&] { return trace::internal::index_root(env.dir()) != nullptr; }},
+        {"confirmed",
+         [&] { return !trace::views::detail::scan::from_file(file)->error; }},
+        {"members",
+         [] {
+             trace::reader::internal::configure_global_member_decode_cache(
+                 1024);
+             return trace::reader::internal::global_member_decode_cache() !=
+                    nullptr;
+         }},
+    };
+    for (const auto& item : cases) {
+        CAPTURE(item.first);
+        static const dstd::Function<bool()>* use;
+        static dstd::StringView target;
+        static pid_t child;
+        use = &item.second;
+        target = item.first;
+        child = -1;
+        common::t_table_probe = [](dstd::StringView table) {
+            if (table != target) return;
+            common::t_table_probe = nullptr;
+            dstd::Thread other([] {
+                child = ::fork();
+                if (child != 0) return;
+                ::alarm(dftu_utils_test::SLOW_BUILD ? 120 : 30);
+                const bool is_ok =
+                    (*use)() && get_schema("fork_test") && find_extension(NAME);
+                dftu_utils_test::exit_forked_child(is_ok ? 0 : 1);
+            });
+        };
+        const bool is_ok = item.second();
+        common::t_table_probe = nullptr;
+        use = nullptr;
+        CHECK(is_ok);
+        REQUIRE(child > 0);
+        int status = 0;
+        REQUIRE(::waitpid(child, &status, 0) == child);
+        CHECK_MESSAGE(status == 0, "child wait status ", status);
+    }
+}
+#endif
 
 TEST_CASE("an extension is found by name until it is unregistered") {
     {

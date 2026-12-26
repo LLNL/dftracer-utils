@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/cache/eviction_policies/eviction_policy_factory.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
 
 #include <atomic>
 #include <mutex>
+#include <new>
 
 // Compile the eviction policies once for the member cache's key type. This is
 // the only place the concrete LRU/CLOCK policies are instantiated, so they
@@ -25,7 +26,23 @@ struct GlobalCache {
     std::mutex mutex;
     dstd::Optional<MemberDecodeCache> cache;
     std::atomic<MemberDecodeCache*> published{nullptr};
+    void renew_in_child() noexcept {
+        if (!dstd::is_idle_in_child(mutex) ||
+            (cache && !cache->is_idle_in_child()))
+            new (this) GlobalCache();
+        else
+            published.store(nullptr, std::memory_order_release);
+    }
 };
+
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_singleton_in_child<GlobalCache>();
+
+void clear_global(GlobalCache& held) {
+    std::lock_guard lock(held.mutex);
+    held.published.store(nullptr, std::memory_order_release);
+    held.cache.reset();
+}
 
 GlobalCache& global_cache() { return dstd::Singleton<GlobalCache>::get(); }
 
@@ -37,18 +54,12 @@ MemberDecodeCache* global_member_decode_cache() noexcept {
 
 void configure_global_member_decode_cache(std::size_t capacity_bytes,
                                           dstd::cache::EvictionKind kind) {
-    GlobalCache& global = global_cache();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            GlobalCache& held = global_cache();
-            std::lock_guard<std::mutex> lock(held.mutex);
-            held.published.store(nullptr, std::memory_order_release);
-            held.cache.reset();
-        });
-        return true;
-    }();
+    auto& global =
+        dstd::singleton_cleared_at_shutdown<GlobalCache, clear_global>();
     std::lock_guard<std::mutex> lock(global.mutex);
-    if (!global.cache) global.cache.emplace(capacity_bytes, kind);
+    DFTRACER_UTILS_TABLE_PROBE("members");
+    if (!global.published.load(std::memory_order_relaxed))
+        global.cache.emplace(capacity_bytes, kind);
     global.published.store(&*global.cache, std::memory_order_release);
 }
 

@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/common/input_stat.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dataframe/internal/file_format_registry.h>
@@ -56,6 +57,7 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <tuple>
 #include <utility>
 
@@ -318,7 +320,13 @@ struct ConfirmedFiles {
         if (!slot) slot.emplace();
         return *slot;
     }
+    void renew_in_child() noexcept {
+        if (!dstd::is_idle_in_child(mu)) new (this) ConfirmedFiles();
+    }
 };
+
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_singleton_in_child<ConfirmedFiles>();
 
 void drop_confirmed(ConfirmedFiles& confirmed) {
     const std::lock_guard<std::mutex> lock(confirmed.mu);
@@ -390,6 +398,7 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
         Snapshots snapshots;
         dstd::HashSet<dstd::String> missing_roots;
         std::lock_guard<std::mutex> lock(confirmed_files().mu);
+        DFTRACER_UTILS_TABLE_PROBE("confirmed");
         for (const auto& f : files) {
             if (f.index_path.empty() || f.pinned_c_end > 0) continue;
             dftracer::utils::common::InputFileStat file_stat;

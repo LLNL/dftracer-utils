@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -14,6 +14,7 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 
 namespace dftracer::utils::trace::index::extensions {
@@ -23,21 +24,23 @@ constexpr std::uint64_t DEFAULT_MAX_PAYLOAD = std::uint64_t{1} << 20;
 
 struct Registry {
     std::shared_mutex mutex;
-    dstd::Map<dstd::String, ExtensionPtr, std::less<>> by_name;
+    dstd::Map<dstd::String, ExtensionPtr> by_name;
+
+    void renew_in_child() noexcept { new (&mutex) std::shared_mutex(); }
 };
 
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_registry_in_child<Registry>();
+
+void clear_registry(Registry& held) {
+    dstd::Map<dstd::String, ExtensionPtr> dropped;
+    std::unique_lock lock(held.mutex);
+    std::lock_guard write(dstd::registry_write<Registry>());
+    dropped.swap(held.by_name);
+}
+
 Registry& registry() {
-    Registry& r = dstd::Singleton<Registry>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, []() noexcept {
-            Registry& held = dstd::Singleton<Registry>::get();
-            decltype(held.by_name) dropped;
-            std::unique_lock lock(held.mutex);
-            dropped.swap(held.by_name);
-        });
-        return true;
-    }();
-    return r;
+    return dstd::singleton_cleared_at_shutdown<Registry, clear_registry>();
 }
 
 }  // namespace
@@ -51,7 +54,8 @@ dstd::Result<void> register_extension(ExtensionPtr extension) {
     const dstd::String name(extension->name());
     auto& r = registry();
     std::unique_lock lock(r.mutex);
-    if (!r.by_name.emplace(name, std::move(extension)).second) {
+    std::lock_guard write(dstd::registry_write<Registry>());
+    if (!r.by_name.try_emplace(name, std::move(extension)).second) {
         return common::make_error<
             "index extension '{}' refused: that name is already registered">(
             common::ErrorCode::InvalidArgument, name);
@@ -60,10 +64,15 @@ dstd::Result<void> register_extension(ExtensionPtr extension) {
 }
 
 void unregister_extension(dstd::StringView name) {
+    ExtensionPtr dropped;
     auto& r = registry();
     std::unique_lock lock(r.mutex);
-    if (auto it = r.by_name.find(name); it != r.by_name.end())
+    DFTRACER_UTILS_TABLE_PROBE("extensions");
+    if (auto it = r.by_name.find(name); it != r.by_name.end()) {
+        std::lock_guard write(dstd::registry_write<Registry>());
+        dropped = std::move(it->second);
         r.by_name.erase(it);
+    }
 }
 
 dstd::Vector<ExtensionPtr> registered_extensions() {

@@ -61,7 +61,8 @@ class ReaderInflater {
     /// Route member decodes through `cache`, keyed by `file_token`. Pass
     /// nullptr to decode locally. Set once before reads.
     void set_cache(MemberDecodeCache* cache, std::uint64_t file_token) {
-        cache_ = cache;
+        has_global_cache_ = cache && cache == global_member_decode_cache();
+        cache_ = has_global_cache_ ? nullptr : cache;
         file_token_ = file_token;
     }
 
@@ -238,7 +239,7 @@ class ReaderInflater {
         // Pre-size so the first member does not grow the buffer by doubling:
         // to the size of that member when the index gave it, else to the known
         // span. A span past the member has more members, of unknown sizes.
-        if (!cache_) {
+        if (!cache_ && !has_global_cache_) {
             const std::size_t room =
                 first_out == 0
                     ? std::max<std::size_t>(INIT_OUT, expected_out)
@@ -390,7 +391,8 @@ class ReaderInflater {
             if (!begin_member_stream()) co_return false;
             co_return co_await decode_next_stream(fd, offset);
         }
-        if (cache_) co_return co_await decode_next_member_cached(fd, offset);
+        if (cache_ || has_global_cache_)
+            co_return co_await decode_next_member_cached(fd, offset);
         co_return co_await decode_next_member_local(fd, offset);
     }
 
@@ -400,7 +402,7 @@ class ReaderInflater {
         // Cached decodes advance comp_off_ and leave no input behind, so the
         // stream reads from the member's offset. A local decode leaves in comp_
         // the input that starts at comp_off_, which the stream consumes first.
-        if (cache_) {
+        if (cache_ || has_global_cache_) {
             comp_.clear();
             next_read_ = comp_off_;
         }
@@ -437,8 +439,12 @@ class ReaderInflater {
                 dstd::make_shared<const DecodedMember>(std::move(*decoded)));
         };
 
-        auto fetched = co_await cache_->get_or_decode(file_token_, off,
-                                                      std::move(produce));
+        // A child can finish the read even when the parent cache was busy.
+        auto* cache = has_global_cache_ ? global_member_decode_cache() : cache_;
+        auto request =
+            cache ? cache->get_or_decode(file_token_, off, std::move(produce))
+                  : produce();
+        auto fetched = co_await request;
         if (!fetched) co_return false;
         member_shared_ = std::move(*fetched);
         if (!member_shared_) {
@@ -604,6 +610,7 @@ class ReaderInflater {
     bool stream_open_ = false;
     bool stream_raw_ = false;
 
+    bool has_global_cache_ = false;
     MemberDecodeCache* cache_ = nullptr;
     std::uint64_t file_token_ = 0;
 

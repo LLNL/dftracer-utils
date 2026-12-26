@@ -19,11 +19,13 @@
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
+#include <sys/wait.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
 #include <trace/reader/member_cache_helpers.h>
 #include <trace/views/indexed_files_helpers.h>
+#include <unistd.h>
 
 #include <cstdint>
 
@@ -115,6 +117,29 @@ TEST_SUITE("member_cache_integration") {
         CHECK(reqs > 0);
         CHECK(decs < reqs);
         CHECK(decs * 2 < reqs);
+
+        auto stream_reader =
+            dftu_utils_test::ok(trace::reader::internal::ReaderFactory::create(
+                gz, trace::internal::determine_index_path(gz, index_dir)));
+        const auto expected = make_trace(n);
+        dstd::String data(expected.size(), ' ');
+        const auto end = data.size();
+        REQUIRE(dftu_utils_test::ok(
+                    stream_reader->read(0, end, data.data(), 4096)) == 4096);
+        const pid_t child = ::fork();
+        if (child == 0) {
+            ::alarm(dftu_utils_test::SLOW_BUILD ? 120 : 30);
+            if (trace::reader::internal::global_member_decode_cache())
+                dftu_utils_test::exit_forked_child(2);
+            const auto next =
+                stream_reader->read(4096, end, data.data() + 4096, end - 4096);
+            dftu_utils_test::exit_forked_child(
+                next && *next == end - 4096 && data == expected ? 0 : 1);
+        }
+        REQUIRE(child > 0);
+        int status = 0;
+        REQUIRE(::waitpid(child, &status, 0) == child);
+        CHECK_MESSAGE(status == 0, "child wait status ", status);
 
         const auto large = at.dir / "large.pfw.gz";
         gzip_member_helpers::write_single_member(large, make_trace(40000));
