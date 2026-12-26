@@ -237,8 +237,8 @@ void export_view(const dftu_series& col, ArrowArray* array) {
 }
 
 // SELECTION and DICTIONARY both export as an Arrow dictionary array: int32
-// indices/codes with the base/dictionary as the child array. A SELECTION
-// outer-fill row (index -1) exports as a null row over index 0.
+// codes or int64 indices with the base/dictionary as the child array. A
+// SELECTION outer-fill row (index -1) exports as a null row over index 0.
 void export_dict(const dftu_series& col, ArrowArray* array) {
     auto* h = begin_export(col, array, 2);
     h->keep.push_back(col.data);
@@ -621,7 +621,7 @@ dstd::Result<Series> conform_column(const Series& col,
                 return false;
         }
     };
-    const bool encode = !is_dict_encoded(c) && want_dict && !want_selection &&
+    const bool encode = !is_dict_encoded(c) && want_dict &&
                         is_text_column(c.type) && !c.json() &&
                         own_values(target.dictionary->format);
     if (decode || encode) {
@@ -639,9 +639,23 @@ dstd::Result<Series> conform_column(const Series& col,
             conform_column(Series{dftu_series_share(c.child().get())},
                            *target.dictionary, false);
         if (!values) return values;
-        auto* copy = new dftu_series(c);
+        Series result = col.share();
+        auto* copy = result.handle();
+        if (want_selection && c.encoding == Encoding::Dictionary) {
+            if (c.length > 0) {
+                const Series codes{dftu_series_dictionary_codes(&c)};
+                const Series wide = codes.cast(TypeId::Int64);
+                if (!wide.valid())
+                    return common::make_error<
+                        "to_arrow_stream: cannot widen dictionary indices">(
+                        common::ErrorCode::InvalidArgument);
+                copy->data = wide.handle()->data;
+            }
+            copy->encoding = Encoding::Selection;
+            copy->arrow_dictionary = true;
+        }
         copy->set_child(adopt_series(values->release()));
-        return Series{copy};
+        return result;
     }
     if (is_text_column(c.type)) {
         const bool want_view = std::strcmp(target.format, "vu") == 0 ||
