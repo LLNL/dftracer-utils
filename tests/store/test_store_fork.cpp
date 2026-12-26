@@ -12,7 +12,6 @@
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/transaction.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
 #include <unistd.h>
@@ -358,18 +357,6 @@ TEST_CASE("a child that removes a store looks at no state of its parent") {
 }
 #endif
 
-namespace {
-
-int open_descriptors() {
-    int open = 0;
-    for (int fd = 0; fd < 1024; ++fd) {
-        if (::fcntl(fd, F_GETFD) != -1) ++open;
-    }
-    return open;
-}
-
-}  // namespace
-
 TEST_CASE("a child skips an inherited handle at close and when it drops it") {
     if (TSAN_BUILD) return;
     dftu_utils_test::ScopedTestDir dir("store_fork_exit");
@@ -412,12 +399,13 @@ TEST_CASE("a child skips an inherited handle at close and when it drops it") {
         REQUIRE(pid >= 0);
         if (pid == 0) {
             ::alarm(CHILD_LIMIT_SECONDS);
-            const int before = open_descriptors();
+            const int before = dftu_utils_test::open_descriptor_count();
             {
                 Store gone = std::move(*closed.opened);
             }
             // The directory and the lock file.
-            ::_exit(open_descriptors() == before - 2 ? 0 : 1);
+            ::_exit(dftu_utils_test::open_descriptor_count() == before - 2 ? 0
+                                                                           : 1);
         }
         given_back = wait_for(pid) == 0;
     }

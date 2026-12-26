@@ -2291,6 +2291,37 @@ TEST_CASE("reopening an unchanged index keeps its store") {
     CHECK(dftracer::utils::store::internal::opens() == opens);
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a child can reopen an index while its store is opening") {
+    OpenIndex fixture;
+    static dstd::PathView root;
+    static pid_t child;
+    root = fixture.root;
+    child = -1;
+    dftracer::utils::store::internal::set_open_probe([] {
+        dftracer::utils::store::internal::set_open_probe(nullptr);
+        dstd::Thread other([] {
+            child = ::fork();
+            if (child != 0) return;
+            ::alarm(30);
+            auto opened = Index::open(root);
+            dftu_utils_test::exit_forked_child(
+                opened && opened->snapshot() ? 0 : 1);
+        });
+        other.join();
+    });
+    auto writing = fixture.opened->build("/traces/a.pfw.gz", stat_of(1, 10, 1));
+    dftracer::utils::store::internal::set_open_probe(nullptr);
+    root = {};
+    REQUIRE(child > 0);
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    REQUIRE_MESSAGE(WIFEXITED(status), "child wait status ", status);
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(writing.has_value());
+}
+#endif
+
 TEST_CASE("a child of a fork opens a retained root without waiting") {
     IndexRoot fixture;
     const dstd::Path& root = fixture.root;
@@ -2302,10 +2333,15 @@ TEST_CASE("a child of a fork opens a retained root without waiting") {
     REQUIRE(pid >= 0);
     if (pid == 0) {
         ::alarm(60);
-        auto again = Index::open(root);
-        if (!again) dftu_utils_test::exit_forked_child(1);
-        dftu_utils_test::exit_forked_child(again->snapshot().has_value() ? 0
-                                                                         : 2);
+        const int inherited = dftu_utils_test::open_descriptor_count();
+        {
+            auto again = Index::open(root);
+            if (!again) dftu_utils_test::exit_forked_child(1);
+            if (!again->snapshot()) dftu_utils_test::exit_forked_child(2);
+        }
+        // The new handle takes the place of the one from the parent.
+        dftu_utils_test::exit_forked_child(
+            dftu_utils_test::open_descriptor_count() <= inherited ? 0 : 3);
     }
     int status = 0;
     REQUIRE(::waitpid(pid, &status, 0) == pid);

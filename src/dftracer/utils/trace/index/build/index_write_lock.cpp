@@ -11,6 +11,7 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 
 #include <mutex>
+#include <new>
 
 namespace dftracer::utils::trace::index::build {
 
@@ -20,6 +21,19 @@ struct IndexLocks {
     std::mutex mutex;
     dstd::Optional<dstd::StringViewMap<dstd::UniquePtr<coro::AsyncMutex>>>
         by_path;
+
+    /// The threads of the parent that hold or wait for a lock are not in the
+    /// child, so each lock starts again as a free one in its place.
+    void renew_in_child() noexcept {
+        if (!mutex.try_lock()) {
+            new (this) IndexLocks();
+            return;
+        }
+        if (by_path)
+            for (auto& [path, lock] : *by_path)
+                if (lock) new (lock.get()) coro::AsyncMutex();
+        mutex.unlock();
+    }
 };
 
 void drop_index_locks(IndexLocks& dropped) {
@@ -30,6 +44,9 @@ void drop_index_locks(IndexLocks& dropped) {
 IndexLocks& locks() {
     return dstd::singleton_cleared_at_shutdown<IndexLocks, drop_index_locks>();
 }
+
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_singleton_in_child<IndexLocks>();
 
 }  // namespace
 

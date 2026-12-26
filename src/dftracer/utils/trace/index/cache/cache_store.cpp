@@ -14,8 +14,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -25,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <mutex>
+#include <new>
 
 namespace dftracer::utils::trace::index::cache {
 
@@ -121,19 +121,25 @@ struct CacheRoots {
         std::lock_guard<std::mutex> lock(mutex);
         dropped.swap(roots);
     }
+
+    /// In the child of a fork. The roots stay, so the next open of one closes
+    /// the files that the child got from the parent, unless a thread that is
+    /// gone was changing the map.
+    void renew_in_child() noexcept {
+        if (mutex.try_lock())
+            mutex.unlock();
+        else
+            new (this) CacheRoots();
+    }
 };
 
 CacheRoots& cache_roots() {
-    CacheRoots& roots = dstd::Singleton<CacheRoots>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        store::Store::register_shutdown_close();
-        dstd::add_shutdown_hook(
-            dstd::ShutdownStage::CloseStores,
-            []() noexcept { dstd::Singleton<CacheRoots>::get().clear(); });
-        return true;
-    }();
-    return roots;
+    store::Store::register_shutdown_close();
+    return dstd::singleton_closed_at_shutdown<CacheRoots>();
 }
+
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_singleton_in_child<CacheRoots>();
 
 }  // namespace
 

@@ -3,13 +3,18 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
+#include <dftracer/utils/trace/index/build/index_write_lock.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 
@@ -90,6 +95,48 @@ bool build_directory(Runtime& rt, dstd::PathView directory) {
 }  // namespace
 
 TEST_SUITE("trace/index/concurrent_build") {
+    TEST_CASE("a child frees the index locks that no one held at the fork") {
+        build::index_write_mutex("free");
+        const pid_t child = ::fork();
+        if (child == 0) {
+            memory::detail::set_exit_check(true);
+            ::exit(0);
+        }
+        REQUIRE(child > 0);
+        int status = 0;
+        REQUIRE(::waitpid(child, &status, 0) == child);
+        REQUIRE_MESSAGE(WIFEXITED(status), "child wait status ", status);
+        CHECK(WEXITSTATUS(status) == 0);
+    }
+
+    TEST_CASE("a child builds an index while a parent thread holds its lock") {
+        dftu_utils_test::TestEnvironment env(10);
+        const auto trace = env.create_dft_test_gzip_file(20);
+        const auto root = trace::internal::determine_index_path(trace);
+        auto& mutex = build::index_write_mutex(build::index_write_key(root));
+        const auto take = [&]() -> coro::CoroTask<void> {
+            co_await mutex.lock();
+        };
+        dftu_utils_test::run_here(take());
+        const coro::AsyncMutexGuard held(mutex);
+        pid_t child = -1;
+        dstd::Thread other([&] {
+            child = ::fork();
+            if (child == 0) {
+                ::alarm(dftu_utils_test::SLOW_BUILD ? 120 : 30);
+                Runtime rt(2);
+                dftu_utils_test::exit_forked_child(
+                    build_files(rt, trace.str()) ? 0 : 1);
+            }
+        });
+        other.join();
+        REQUIRE(child > 0);
+        int status = 0;
+        REQUIRE(::waitpid(child, &status, 0) == child);
+        REQUIRE_MESSAGE(WIFEXITED(status), "child wait status ", status);
+        CHECK(WEXITSTATUS(status) == 0);
+    }
+
     TEST_CASE("a build that starts while another builds the same index waits") {
         Runtime rt(4);
         dftu_utils_test::TestEnvironment env(10);

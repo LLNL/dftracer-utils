@@ -174,7 +174,7 @@ std::atomic<bool> g_exit_ran{false};
 constexpr std::size_t EXIT_HOOK_SLOTS = 8;
 std::atomic<void (*)() noexcept> g_exit_hooks[EXIT_HOOK_SLOTS];
 std::atomic<std::size_t> g_exit_hook_count{0};
-constexpr std::size_t FORK_HOOK_SLOTS = 4;
+constexpr std::size_t FORK_HOOK_SLOTS = 8;
 std::atomic<void (*)() noexcept> g_fork_hooks[FORK_HOOK_SLOTS];
 std::atomic<std::size_t> g_fork_hook_count{0};
 
