@@ -246,10 +246,11 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
         input.force_rebuild = cli->indexing.force;
         input.checkpoint_size = cli->indexing.checkpoint_size;
         input.parallelism = cli->runtime_args.executor_threads;
+        input.report_failed_roots = true;
         auto resolved = co_await resolve_and_build_index(std::move(input));
         if (!resolved) co_return cli::report_error(resolved.error());
         for (const auto& failure : resolved->failures)
-            DFTRACER_UTILS_LOG_ERROR("{}: {}", failure.file_path,
+            DFTRACER_UTILS_LOG_ERROR("Error: {}: {}", failure.file_path,
                                      failure.message);
         files = files_without_failure(*resolved);
         bad = resolved->all_files.size() - files.size();

@@ -35,6 +35,7 @@ from .dftracer_utils_ext import (
 from .dftracer_utils_ext import CheckpointIndexer as _NativeCheckpointIndexer
 from .dftracer_utils_ext import Index as _NativeIndex
 from .dftracer_utils_ext import Indexer as _NativeIndexer
+from .dftracer_utils_ext import index_root as _index_root
 from .runtime import Runtime as _Runtime
 from .runtime import TaskHandle as _TaskHandle
 from .schemas import RecordSchema as _RecordSchema
@@ -323,6 +324,7 @@ class Indexer:
 
         # Build native indexer
         native_runtime = runtime._native if runtime else None
+        self._index_dir = index_dir
         self._native = _NativeIndexer(
             files=files,
             index_dir=index_dir,
@@ -459,7 +461,8 @@ class Indexer:
         Raises:
             DFTUtilsNotFoundError: The index holds no entry for `file`.
         """
-        return Index(self.status().index_dir).summaries(file)
+        directory = self._index_dir or os.path.dirname(os.path.abspath(file))
+        return Index(_index_root(directory)).summaries(file)
 
     def rebuild_extension(self, name: str) -> IndexStatus:
         """Rewrite one tier extension of every file, leaving the others.

@@ -177,6 +177,13 @@ TEST_SUITE("DFTracerStats") {
              "Events Scanned: 30\n"});
     }
 
+    TEST_CASE("stats reports a trace beside one with no index folder") {
+        dftu_utils_test::check_unwritable_root(
+            find_stats_binary(),
+            {"Consolidated (2 files, 1 successful, 1 failed)",
+             "Events Scanned: 30\n"});
+    }
+
     TEST_CASE("json output") {
         auto binary = find_stats_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");

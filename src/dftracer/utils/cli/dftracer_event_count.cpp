@@ -282,6 +282,10 @@ static int run_event_count(const EventCountArgParse* cli) {
 
     dstd::Vector<dstd::Path> stream_items;
     dstd::Map<dstd::Path, dstd::Vector<ResolvedFile>> index_groups;
+    // A changed aggregation interval leaves the file's event count current.
+    for (auto& item : resolve_result.needs_aggregation)
+        resolve_result.cached.push_back(
+            {item.file_index, std::move(item.file_path), {}});
     for (auto& entry : resolve_result.cached) {
         if (force) {
             stream_items.push_back(std::move(entry.file_path));

@@ -108,6 +108,13 @@ TEST_SUITE("DFTracerInfo") {
             {"Total Files:        2\n", "Valid Events:       30\n"});
     }
 
+    TEST_CASE("info reports a trace beside one with no index folder") {
+        dftu_utils_test::check_unwritable_root(
+            find_info_binary(),
+            {"Successful:         1\n", "Failed:             1\n",
+             "Valid Events:       30\n"});
+    }
+
     TEST_CASE("info detailed query produces more output") {
         auto binary = find_info_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_info");

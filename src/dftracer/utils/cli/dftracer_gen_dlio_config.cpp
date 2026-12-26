@@ -17,9 +17,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
-#include <dftracer/utils/trace/internal/utils.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -207,11 +205,6 @@ int main(int argc, char** argv) {
                     dstd::String(cli.inputs.directory));
                 return 1;
             }
-            const dstd::Path index_path = trace::internal::determine_index_path(
-                scanned.front().path, cli.indexing.index_dir);
-
-            // --- Load aggregated traces
-            // ---------------------------------------------
             domains::workload::dlio::TraceLoaderOptions loader_opts;
             loader_opts.max_samples_per_entry = cli.max_samples_per_entry;
             loader_opts.seed = cli.seed;
@@ -225,26 +218,11 @@ int main(int argc, char** argv) {
                 }
             }
             domains::workload::dlio::AggregatedTraces traces;
-            trace::index::build::ResolverInput resolver_input;
-            auto absolute = cli::absolute_path(cli.inputs.directory);
-            if (!absolute) {
-                DFTRACER_UTILS_LOG_ERROR("Failed to query the aggregation: {}",
-                                         absolute.error().c_str());
-                return 1;
-            }
-            resolver_input.directory = std::move(*absolute);
-            resolver_input.index_dir = dstd::Path(cli.indexing.index_dir);
-            resolver_input.require_checkpoints = false;
-            const auto resolved =
-                trace::index::build::Resolver{}(resolver_input).get();
-            if (!resolved) {
-                DFTRACER_UTILS_LOG_ERROR("{}", resolved.error().format());
-                return 1;
-            }
             dstd::Vector<dstd::Path> files;
-            files = resolved->all_files;
+            files.reserve(scanned.size());
+            for (auto& entry : *scan) files.push_back(std::move(entry.path));
             auto loaded = domains::workload::dlio::load_aggregated_traces(
-                index_path, files, query_config, loader_opts);
+                cli.indexing.index_dir, files, query_config, loader_opts);
             if (!loaded) {
                 DFTRACER_UTILS_LOG_ERROR("Failed to query the aggregation: {}",
                                          loaded.error().message());
@@ -263,9 +241,8 @@ int main(int argc, char** argv) {
             std::printf("==========================================\n");
             std::printf("DLIO Config Generation\n");
             std::printf("==========================================\n");
-            std::printf("  Loaded %d rank(s), %d step(s) from index at %s\n",
-                        traces.rank_count, traces.step_count,
-                        index_path.c_str());
+            std::printf("  Loaded %d rank(s), %d step(s) from %zu files\n",
+                        traces.rank_count, traces.step_count, files.size());
             std::printf(
                 "  computation_times: %zu samples (min %.6fs, max %.6fs)\n",
                 traces.computation_times.size(), traces.fetch_block_stats.min(),

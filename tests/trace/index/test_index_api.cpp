@@ -27,6 +27,7 @@
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/store/writer.h>
 #include <dftracer/utils/trace/index/build/file_group.h>
+#include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
@@ -436,6 +437,82 @@ TEST_CASE("the index api reads a built index and a plugin extension") {
         CHECK(got == Freshness::Current);
         CHECK(snapshot.freshness(logical, stat_of(st.mtime + 1, st.size)) ==
               Freshness::Stale);
+    }
+}
+
+TEST_CASE("each root keeps its own aggregation config and time bounds") {
+    dftu_utils_test::TestEnvironment env;
+    REQUIRE(env.is_valid());
+    const auto sub = env.dir() / "sub";
+    REQUIRE(dstd::fs::create_directories(sub).has_value());
+    const auto a = env.dir() / "a.pfw.gz";
+    const auto b = sub / "b.pfw.gz";
+    ok(dstd::fs::rename(env.create_dft_test_gzip_file(10), a));
+    ok(dstd::fs::rename(env.create_dft_test_gzip_file(20), b));
+    IndexerOptions options;
+    options.aggregation.time_interval_us = 100000;
+    const dstd::Vector<dstd::String> files{str(a.str()), str(b.str())};
+    for (int pass = 0; pass < 2; ++pass) {
+        auto indexer = take(Indexer::open(files, options));
+        CHECK(take(indexer.build()).needs_work.empty());
+        for (const auto& dir : {env.dir(), sub}) {
+            const auto snapshot =
+                take(take(Index::open(dir / ".dftindex")).snapshot());
+            const auto cfg =
+                take(schemas::dft::agg::tier::read_config(snapshot));
+            REQUIRE(cfg);
+            CHECK(cfg->time_interval_us ==
+                  options.aggregation.time_interval_us);
+            const auto bounds =
+                take(schemas::dft::agg::tier::read_time_bounds(snapshot));
+            REQUIRE(bounds);
+            CHECK(bounds->max_bucket == (dir == sub ? 1002000000 : 1001000000));
+        }
+        options.aggregation.time_interval_us = 50000;
+    }
+}
+
+TEST_CASE("a build fails when the index of one of its folders cannot be") {
+    dftu_utils_test::TestEnvironment env;
+    REQUIRE(env.is_valid());
+    const auto closed = env.dir() / "closed";
+    REQUIRE(dstd::fs::create_directories(closed).has_value());
+    const auto a = env.dir() / "a.pfw.gz";
+    const auto b = closed / "b.pfw.gz";
+    ok(dstd::fs::rename(env.create_dft_test_gzip_file(10), a));
+    ok(dstd::fs::rename(env.create_dft_test_gzip_file(20), b));
+    ok(dstd::fs::write_file(closed / ".dftindex", "x"));
+    auto indexer = take(Indexer::open({str(a.str()), str(b.str())}, {}));
+    CHECK_FALSE(indexer.build().has_value());
+    CHECK_FALSE(default_runtime()
+                    .block_on(build::ensure_indexes_fresh({}, {a, b}, {}))
+                    .has_value());
+}
+
+TEST_CASE("a build names each failed file of a closed folder once") {
+    dftu_utils_test::TestEnvironment env;
+    REQUIRE(env.is_valid());
+    const auto good = env.dir() / "good.pfw.gz";
+    const auto bad = env.dir() / "bad.pfw.gz";
+    ok(dstd::fs::rename(env.create_dft_test_gzip_file(10), good));
+    ok(dstd::fs::write_file(bad, "not a gzip file"));
+    ok(dstd::fs::write_file(env.dir() / ".dftindex", "x"));
+    for (const char* stage : {"never", "always"}) {
+        CAPTURE(stage);
+        ::setenv("DFTRACER_UTILS_INDEX_STAGE", stage, 1);
+        build::ResolveAndBuildInput input;
+        input.files = {good, bad};
+        input.require_checkpoints = true;
+        input.report_failed_roots = true;
+        const auto built = default_runtime().block_on(
+            build::resolve_and_build_index(std::move(input)));
+        ::unsetenv("DFTRACER_UTILS_INDEX_STAGE");
+        REQUIRE(built.has_value());
+        dstd::Vector<dstd::Path> failed;
+        for (const auto& failure : built->failures)
+            failed.push_back(failure.file_path);
+        std::sort(failed.begin(), failed.end());
+        CHECK(failed == dstd::Vector<dstd::Path>{bad, good});
     }
 }
 

@@ -107,11 +107,11 @@ struct TraceLoaderOptions {
 };
 
 /// Loads aggregated DLIO trace data with one aggregation query over `files`,
-/// grouped by (pid, `config.time_interval_us` window, cat, name). `index_path`
-/// is the index store of `files` and `config` the config it was built with.
+/// grouped by (pid, `config.time_interval_us` window, cat, name). An empty
+/// `index_dir` selects the index next to each file.
 /// Blocks until the query ends. Returns an Io error when the query fails.
 dstd::Result<AggregatedTraces> load_aggregated_traces(
-    dstd::PathView index_path, dstd::Span<const dstd::Path> files,
+    dstd::PathView index_dir, dstd::Span<const dstd::Path> files,
     const trace::index::schemas::dft::agg::AggregationConfig& config,
     const TraceLoaderOptions& options = {});
 

@@ -5,7 +5,6 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
-#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -551,21 +550,7 @@ coro::CoroTask<dstd::Result<SideAggregate>> aggregate_side(
     side.groups.resize(filters.size());
 
     trace::AggQuery base;
-    {
-        dstd::Map<dstd::Path, std::size_t> root_of;
-        for (const auto& f : files) {
-            dstd::Path root =
-                trace::internal::determine_index_path(f, index_dir);
-            auto it = root_of.find(root);
-            if (it == root_of.end()) {
-                it = root_of.emplace(root, base.sources.size()).first;
-                trace::AggQuerySource src;
-                src.index_path = std::move(root);
-                base.sources.push_back(std::move(src));
-            }
-            base.sources[it->second].files.push_back(f);
-        }
-    }
+    base.sources = trace::make_agg_sources(files, index_dir);
     base.config =
         trace::index::schemas::dft::agg::standard_aggregation_config();
     base.workers = workers;

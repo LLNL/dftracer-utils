@@ -1314,6 +1314,7 @@ static coro::CoroTask<dstd::Result<int>> run_stats(const StatsArgParse* args) {
             input.index_dir = config.index_dir;
             input.checkpoint_size = config.checkpoint_size;
             input.parallelism = config.executor_threads;
+            input.report_failed_roots = true;
             auto resolved = co_await resolve_and_build_index(std::move(input));
             if (!resolved) co_return resolved.error();
             for (const auto& failure : resolved->failures)

@@ -5,9 +5,11 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -25,6 +27,7 @@ class StringIntern;
 }  // namespace dftracer::utils::dstd
 
 namespace dftracer::utils::trace::index::schemas::dft::agg {
+struct AggregationConfig;
 class AggregationFold;
 }  // namespace dftracer::utils::trace::index::schemas::dft::agg
 
@@ -76,6 +79,8 @@ struct IndexBuildResult {
     /// Added new members to the index of the file, without a full rebuild.
     bool was_appended = false;
     dstd::String error_message;
+    /// Set when the whole index failed, so each file of its root did.
+    dstd::Optional<dstd::Error> index_error;
 };
 
 struct IndexBuildBatchConfig {
@@ -166,8 +171,12 @@ struct IndexBuildBatchResult {
 
 class BatchBuilder {
    public:
+    /// Builds the index of each root and, with @p aggregation, its aggregation
+    /// tier. A root whose index fails does not stop the others: each of its
+    /// files is a failure with IndexBuildResult::index_error.
     static coro::CoroTask<IndexBuildBatchResult> process(
-        dstd::SharedPtr<IndexBuildBatchConfig> config);
+        dstd::SharedPtr<IndexBuildBatchConfig> config,
+        const schemas::dft::agg::AggregationConfig* aggregation = nullptr);
 };
 
 }  // namespace dftracer::utils::trace::index::build

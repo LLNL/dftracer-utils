@@ -82,6 +82,24 @@ TEST_SUITE("DFTracerIndex") {
         check_index_built(one.trace);
     }
 
+    TEST_CASE("a recursive build puts each index beside its traces") {
+        dftu_utils_test::OneTrace one(10);
+        const auto sub = one.env.dir() / "sub";
+        REQUIRE(dstd::fs::create_directories(sub).has_value());
+        const auto second = dftu_utils_test::create_pfw_gz(one.env, 20, 1, sub);
+        REQUIRE(!second.empty());
+        for (int run = 0; run < 2; ++run) {
+            const auto result = dftu_utils_test::run_tool_result(
+                find_index_binary(), {dftu_utils_test::cli_arg(one.env.dir())});
+            CHECK(result.exit_code == 0);
+            CHECK(dftu_utils_test::has(result.text, run == 0
+                                                        ? "Files processed: 2"
+                                                        : "Files skipped: 2"));
+            check_index_built(one.trace);
+            check_index_built(second.str());
+        }
+    }
+
     TEST_CASE("build index with custom index-dir") {
         auto binary = find_index_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_index");
