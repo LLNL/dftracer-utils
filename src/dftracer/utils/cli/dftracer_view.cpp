@@ -23,21 +23,25 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/pipeline.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/fileio/parallel/merge.h>
 #include <dftracer/utils/memory/budget.h>  // NO_SPILL_BUDGET
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
 #include <dftracer/utils/trace/index/index.h>
+#include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/store/shard_manifest.h>
 #include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/table/table_source.h>
 #include <dftracer/utils/trace/views/named_group_key.h>
 #include <dftracer/utils/trace/views/sharded_view.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_definition.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -47,17 +51,6 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::trace;
 using namespace dftracer::utils::trace::index::store;
 using namespace dftracer::utils::trace::views;
-
-// The files owned by `rank` of `size`: a deterministic round-robin split, so
-// every rank derives the same assignment from the same sorted file list.
-static dstd::Vector<dstd::Path> shard_files(
-    dstd::Span<const dstd::Path> all_files, std::uint32_t rank,
-    std::uint32_t size) {
-    dstd::Vector<dstd::Path> shard;
-    for (std::size_t i = 0; i < all_files.size(); ++i)
-        if (i % size == rank) shard.push_back(all_files[i]);
-    return shard;
-}
 
 class ViewArgParse : public cli::ArgParse {
    public:
@@ -698,19 +691,47 @@ static bool collect_input_files(const ViewArgParse& cli,
     return true;
 }
 
+static bool has_current_entry(const trace::index::Snapshot& snapshot,
+                              dstd::PathView path) {
+    common::InputFileStat now;
+    return common::stat_input(path, now) &&
+           snapshot.freshness(fileio::get_logical_path(path),
+                              {static_cast<std::uint64_t>(now.mtime),
+                               now.size}) == trace::index::Freshness::Current;
+}
+
 // False when a file lacks its index and --no-auto-index forbids building it.
 static bool check_missing_indexes(dstd::Span<const dstd::Path> files,
                                   dstd::PathView index_dir,
                                   bool no_auto_index) {
     dstd::Vector<dstd::Path> files_needing_index;
-    for (const auto& file_path : files) {
-        const dstd::Path index_path =
-            internal::determine_index_path(file_path, index_dir);
-        auto store_exists = dstd::fs::exists(
-            dftracer::utils::trace::index::store_dir(index_path));
+    dstd::Vector<dstd::PathView> without_entry;
+    const auto groups = internal::group_by_index_root(files, index_dir);
+    for (const auto& [root, positions] : groups) {
+        auto store_exists =
+            dstd::fs::exists(dftracer::utils::trace::index::store_dir(root));
         if (!store_exists.has_value()) return fatal(store_exists.error());
-        if (!*store_exists) files_needing_index.push_back(file_path);
+        if (!*store_exists) {
+            for (auto i : positions) {
+                if (no_auto_index)
+                    without_entry.push_back(files[i]);
+                else
+                    files_needing_index.push_back(files[i]);
+            }
+        } else if (no_auto_index) {
+            const auto snapshot = trace::index::plan::open_snapshot(root);
+            if (!snapshot) return fatal(snapshot.error());
+            for (auto i : positions)
+                if (!has_current_entry(*snapshot, files[i]))
+                    without_entry.push_back(files[i]);
+        }
     }
+    // A view reads a table without an index entry.
+    const auto is_table = table::table_flags(without_entry);
+    if (!is_table) return fatal(is_table.error());
+    for (std::size_t i = 0; i < without_entry.size(); ++i)
+        if ((*is_table)[i] == 0)
+            files_needing_index.emplace_back(without_entry[i]);
 
     if (!files_needing_index.empty()) {
         if (no_auto_index) {
@@ -803,9 +824,9 @@ struct ViewRun {
     dstd::Optional<int> probe_duql();
     // The part of a distributed run a rank does before it gathers: a rank that
     // fails here aborts the group, so no peer waits for it at the gather.
-    // `run_dir` holds the shards of the ranks, empty for ranks that build none.
     coro::CoroTask<dstd::Result<dstd::String>> shard_partial(
-        comm::Group& world, dstd::PathView run_dir);
+        comm::Group& world, const internal::IndexGroups& groups,
+        dstd::Span<const ShardRun> runs);
     coro::CoroTask<dstd::Result<dstd::String>> shard_write(comm::Group& world);
     bool distributes(const comm::Group& world) const;
     // Whether the run may write the index and its mode builds shards on more
@@ -841,7 +862,8 @@ ViewRun::ViewRun(const ViewArgParse* c)
       // One knob: gzip member size == checkpoint size (a checkpoint is a
       // member).
       member_size(c->indexing.checkpoint_size),
-      checkpoint_size(c->indexing.checkpoint_size),
+      // A view rebuilds an entry of another size, and 0 takes any.
+      checkpoint_size(c->no_auto_index ? 0 : c->indexing.checkpoint_size),
       index_dir(c->indexing.index_dir.str()),
       // collect() returns only its table, so its scans count here.
       scans(dstd::make_shared<ScanCounter>()) {
@@ -966,33 +988,30 @@ static coro::CoroTask<dstd::Result<void>> share_outcome(
 }
 
 coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_partial(
-    comm::Group& world, dstd::PathView run_dir) {
-    auto shard = shard_files(files, world.rank(), world.size());
-    // Each rank builds its own shard of the root, on node-local scratch when
-    // the destination warrants it, and publishes it as <run_dir>/<rank>.
-    // Rank 0 merges the shards once every rank closed its own.
-    const dstd::Path idx_root =
-        internal::determine_index_path(files.front(), index_dir);
-    const dstd::Path rank_idx =
-        run_dir.empty() ? dftracer::utils::trace::index::shard_root(
-                              idx_root, static_cast<std::size_t>(world.rank()))
-                        : run_dir / dstd::to_string(world.rank());
-    if (!no_auto_index) {
-        // Build each rank's index with its aggregation tier.
-        dftracer::utils::trace::index::build::ResolveAndBuildInput bin;
-        bin.files = shard;
-        bin.index_dir = rank_idx;
-        bin.in_shard_run = !run_dir.empty();
-        bin.checkpoint_size = checkpoint_size;
-        bin.require_checkpoints = true;
-        auto built = co_await dftracer::utils::trace::index::build::
-            resolve_and_build_index(std::move(bin));
-        if (!built) co_return built.error();
-    }
+    comm::Group& world, const internal::IndexGroups& groups,
+    dstd::Span<const ShardRun> runs) {
     dstd::Vector<ViewFile> shard_files_vf;
-    for (const auto& f : shard) {
-        shard_files_vf.push_back(
-            make_view_file(f, rank_idx, checkpoint_size, cli->reader.format));
+    dstd::Vector<dstd::Path> built_roots;
+    std::size_t n = 0;
+    for (const auto& [root, positions] : groups) {
+        const auto& run = runs[n++];
+        const auto rank_idx =
+            no_auto_index ? root : run.dir / dstd::to_string(world.rank());
+        trace::index::build::ResolveAndBuildInput bin;
+        for (auto i : positions) {
+            if (i % world.size() != world.rank()) continue;
+            shard_files_vf.push_back(make_view_file(
+                files[i], rank_idx, checkpoint_size, cli->reader.format));
+            if (!no_auto_index) bin.files.push_back(files[i]);
+        }
+        if (bin.files.empty()) continue;
+        bin.index_dir = rank_idx;
+        bin.in_shard_run = true;
+        bin.checkpoint_size = checkpoint_size;
+        auto built = co_await trace::index::build::resolve_and_build_index(
+            std::move(bin));
+        if (!built) co_return built.error();
+        built_roots.push_back(rank_idx);
     }
     View shard_view = configure(View::from_files(std::move(shard_files_vf)));
     dataframe::LazyResult<dstd::String> partial_plan =
@@ -1000,7 +1019,7 @@ coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_partial(
                 : shard_view.aggregate_partial();
     auto collected = co_await partial_plan.collect();
     if (!collected) co_return collected.error();
-    if (!no_auto_index) {
+    for (const auto& rank_idx : built_roots) {
         // Rank 0 moves only the files of a closed store.
         auto closed =
             co_await dftracer::utils::trace::index::close_root(rank_idx);
@@ -1013,44 +1032,68 @@ coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_partial(
 // partial, the partials are gathered, and rank 0 merges and emits.
 coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
     comm::Group& world) {
-    // Held while a rank needs the shards, so no other call removes them.
-    dstd::File run_lock;
-    dstd::Path run_dir;
+    const auto groups = internal::group_by_index_root(files, index_dir);
+    dstd::Vector<ShardRun> runs(groups.size());
     if (!no_auto_index) {
-        dstd::String made_dir;
+        // Each root and its run folder, each ended with a '\0'.
+        dstd::String names;
         if (world.rank() == 0) {
-            auto started = start_shard_run(
-                internal::determine_index_path(files.front(), index_dir));
-            if (!started) {
-                world.abort(started.error());
-                co_return started.error();
+            std::size_t i = 0;
+            for (const auto& [root, positions] : groups) {
+                auto started = start_shard_run(root);
+                if (!started) {
+                    world.abort(started.error());
+                    co_return started.error();
+                }
+                for (const auto name : {root.str(), started->dir.str()}) {
+                    names.append(name);
+                    names.push_back('\0');
+                }
+                runs[i++] = std::move(*started);
             }
-            made_dir = dstd::String(started->dir.str());
-            run_lock = std::move(started->lock);
         }
         auto sharing =
-            world.broadcast_object(0, std::move(made_dir), comm::StringCodec{});
+            world.broadcast_object(0, std::move(names), comm::StringCodec{});
         auto shared = co_await sharing;
         if (!shared) co_return shared.error();
-        run_dir = dstd::Path(**shared);
         if (world.rank() != 0) {
-            auto held = hold_shard_run(run_dir);
-            if (!held) {
-                world.abort(held.error());
-                co_return held.error();
+            dstd::StringView left(**shared);
+            const auto next = [&left] {
+                const auto name = left.substr(0, left.find('\0'));
+                left.remove_prefix(std::min(name.size() + 1, left.size()));
+                return name;
+            };
+            bool is_same = true;
+            std::size_t i = 0;
+            for (const auto& [root, positions] : groups) {
+                is_same = is_same && next() == root.str();
+                runs[i++].dir = dstd::Path(next());
             }
-            run_lock = std::move(*held);
+            if (!is_same || !left.empty()) {
+                auto error =
+                    common::make_error(common::ErrorCode::InvalidArgument,
+                                       "MPI ranks found different index roots");
+                world.abort(error.error());
+                co_return error;
+            }
+            for (auto& run : runs) {
+                auto held = hold_shard_run(run.dir);
+                if (!held) {
+                    world.abort(held.error());
+                    co_return held.error();
+                }
+                run.lock = std::move(*held);
+            }
         }
     }
-    auto made = co_await shard_partial(world, run_dir);
+    auto made = co_await shard_partial(world, groups, runs);
     if (!made) {
         world.abort(made.error());
         co_return made.error();
     }
     dstd::String partial = std::move(*made);
-    if (world.rank() != 0) run_lock.close().discard();
-    const dstd::Path idx_root =
-        internal::determine_index_path(files.front(), index_dir);
+    if (world.rank() != 0 && !no_auto_index)
+        for (auto& run : runs) run.lock.close().discard();
     auto gather =
         world.all_gather_object(std::move(partial), comm::StringCodec{});
     auto gathered = co_await gather;
@@ -1061,7 +1104,10 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
         // Every rank closed its shard before the gather, so the set is
         // complete. A failed merge keeps the manifest and the shards, so a
         // later call retries it without a rebuild.
-        if (!no_auto_index) {
+        std::size_t j = 0;
+        for (const auto& [idx_root, positions] : groups) {
+            if (no_auto_index) break;
+            auto& [run_dir, run_lock] = runs[j++];
             dstd::Vector<dstd::Path> shard_dirs;
             for (std::uint32_t r = 0; r < world.size(); ++r) {
                 dstd::Path d = run_dir / dstd::to_string(r);
@@ -1115,20 +1161,28 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
 
 coro::CoroTask<dstd::Result<dstd::String>> ViewRun::shard_write(
     comm::Group& world) {
-    auto shard = shard_files(files, world.rank(), world.size());
-    dstd::Path idx_base = index_dir;
-    if (idx_base.str().empty())
-        idx_base = dstd::Path(files.front().view().parent());
-    const dstd::Path rank_idx = idx_base / dstd::fmt<"rank_{}">(world.rank());
-    if (!no_auto_index) {
-        auto refreshed = co_await refresh_indexes(shard, rank_idx);
+    const auto count =
+        (files.size() + world.size() - 1 - world.rank()) / world.size();
+    dstd::Vector<ViewFile> shard_vf(count);
+    const auto groups = internal::group_by_index_root(files, index_dir);
+    for (const auto& [root, positions] : groups) {
+        dstd::Path rank_idx = root;
+        if (!no_auto_index) {
+            const auto base =
+                index_dir.empty() ? root.view().parent() : index_dir.view();
+            rank_idx = base / dstd::fmt<"rank_{}">(world.rank());
+        }
+        dstd::Vector<dstd::Path> shard;
+        for (auto i : positions) {
+            if (i % world.size() != world.rank()) continue;
+            shard_vf[i / world.size()] = make_view_file(
+                files[i], internal::determine_index_path(files[i], rank_idx),
+                checkpoint_size, cli->reader.format);
+            if (!no_auto_index) shard.push_back(files[i]);
+        }
+        if (shard.empty()) continue;
+        auto refreshed = co_await refresh_indexes(std::move(shard), rank_idx);
         if (!refreshed) co_return refreshed.error();
-    }
-    dstd::Vector<ViewFile> shard_vf;
-    for (const auto& f : shard) {
-        shard_vf.push_back(
-            make_view_file(f, internal::determine_index_path(f, rank_idx),
-                           checkpoint_size, cli->reader.format));
     }
     dstd::Path rank_out(dstd::fmt<"{}.rank_{}">(final_output, world.rank()));
     TraceWriteOptions topts;
@@ -1352,13 +1406,14 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run() {
     // One rank finishes the merge that an earlier run left, as rank 0 of more
     // ranks does after its gather.
     if (merges_shards()) {
-        const dstd::Path idx_root =
-            internal::determine_index_path(files.front(), index_dir);
-        const auto unfinished = has_unfinished_run(idx_root);
-        if (!unfinished.has_value()) co_return unfinished.error();
-        if (*unfinished) {
-            auto finished = consolidate_shard_set(idx_root, {});
-            if (!finished) co_return finished.error();
+        const auto groups = internal::group_by_index_root(files, index_dir);
+        for (const auto& [idx_root, positions] : groups) {
+            const auto unfinished = has_unfinished_run(idx_root);
+            if (!unfinished.has_value()) co_return unfinished.error();
+            if (*unfinished) {
+                auto finished = consolidate_shard_set(idx_root, {});
+                if (!finished) co_return finished.error();
+            }
         }
     }
     co_return co_await run_local();
@@ -1465,7 +1520,8 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
     if (run.shard_set_root.empty() && !run.index_dir.empty())
         run.shard_set_root = resolve_shard_set_root(run.index_dir);
     // The set of a run that ended before its merge holds only some files.
-    if (!run.shard_set_root.empty() && run.merges_shards()) {
+    if (!run.shard_set_root.empty() &&
+        (run.merges_shards() || run.no_auto_index)) {
         const auto unfinished = has_unfinished_run(run.shard_set_root);
         if (!unfinished.has_value()) {
             fatal(unfinished.error());
@@ -1503,6 +1559,9 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
             run.checkpoint_size, cli->reader.format));
     }
 
+    // The probe opens a view, which builds the entry of a changed file.
+    if (!check_missing_indexes(run.files, run.index_dir, run.no_auto_index))
+        co_return 1;
     if (const auto probe_rc = run.probe_duql()) co_return *probe_rc;
     if (run.duql_rows &&
         (run.aggregate || run.counters || run.records_mode || run.mv_mode ||
@@ -1515,9 +1574,6 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
         co_return 1;
     }
     run.write_trace = run.write_trace && !run.duql_rows;
-
-    if (!check_missing_indexes(run.files, run.index_dir, run.no_auto_index))
-        co_return 1;
 
     // Trace output is always compressed; ensure the .gz extension.
     dstd::String output_text(cli->output.str());

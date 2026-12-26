@@ -73,6 +73,19 @@ def _build_distributed(env, pids, num_events=100):
     return files, index_path, result
 
 
+def test_batch_without_destination_builds_each_folder(tmp_path, monkeypatch):
+    from dftracer.utils.dftracer_utils_ext import build_index_batch
+
+    monkeypatch.chdir(tmp_path)
+    with Environment(lines=20) as env:
+        files = [env.create_dft_trace_file_with_pid(f"g{p}/a.pfw.gz", p) for p in (1, 2)]
+        build_index_batch(files, "", aggregation_config=AGG_CFG)
+        assert not (tmp_path / ".dftindex").exists()
+        for path in files:
+            with Indexer(files=[path], aggregation_config=AGG_CFG) as ix:
+                assert len(ix.status().ready) == 1
+
+
 @pytest.mark.skipif(not DASK_AVAILABLE, reason="Dask not available")
 class TestDistributedIndexUnified:
     def test_no_manifest_left_behind(self):

@@ -320,7 +320,14 @@ TEST_SUITE("dftracer_view_mpi") {
     TEST_CASE("a failed merge fails every rank and one rank finishes it") {
         const ViewMpiCase c;
         if (!c.ready()) return;
-        write_two_shards(c.in);
+        bool is_read_only = false;
+        SUBCASE("finish the merge") { write_two_shards(c.in); }
+        SUBCASE("a read-only retry must not lose a subfolder") {
+            is_read_only = true;
+            REQUIRE(dstd::fs::create_directories(c.in / "sub").has_value());
+            write_event_file(c.in / "a.pfw.gz", "alpha", 1000, 10);
+            write_event_file(c.in / "sub" / "b.pfw.gz", "beta", 2000, 10);
+        }
         const dstd::Path root = c.in / ".dftindex";
         REQUIRE(dstd::fs::create_directories(root).has_value());
         const dstd::Path store = trace::index::store_dir(root);
@@ -334,7 +341,15 @@ TEST_SUITE("dftracer_view_mpi") {
         const dstd::Path manifest = trace::index::shard_manifest_path(root);
         CHECK(dstd::fs::exists(manifest).value());
 
-        dstd::fs::remove(store).discard();
+        REQUIRE(dstd::fs::remove(store).has_value());
+        if (is_read_only) {
+            const dstd::String flags[] = {"--no-auto-index"};
+            const auto retry = c.exits_of(1, "retry.json", c.in, flags);
+            CHECK_MESSAGE(retry.find("exit 1") != dstd::String::npos, retry);
+            CHECK_MESSAGE(retry.find("Missing index:") != dstd::String::npos,
+                          retry);
+            return;
+        }
         const dstd::String done = c.exits_of(1, "o.json", c.in);
         CHECK_MESSAGE(done.find("exit 0") != dstd::String::npos, done);
         CHECK_FALSE(dstd::fs::exists(manifest).value());
@@ -425,6 +440,78 @@ TEST_SUITE("dftracer_view_mpi") {
         CHECK(std::count(s.begin(), s.end(), '\n') == 4);
         CHECK(s.find("40") != dstd::String::npos);
         CHECK(s.find("80") != dstd::String::npos);
+    }
+
+    TEST_CASE("each input folder keeps its index after a distributed query") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        const auto sub = c.in / "sub";
+        REQUIRE(dstd::fs::create_directories(sub).has_value());
+        write_event_file(c.in / "r0.pfw.gz", "alpha", 1000, 10);
+        write_event_file(sub / "r1.pfw.gz", "beta", 2000, 10);
+        const auto rows =
+            c.run_into("first.json", {"--group-by", "name", "--agg", "count"});
+        CHECK(rows.find("alpha") != dstd::String::npos);
+        CHECK(rows.find("beta") != dstd::String::npos);
+        for (const auto& dir : {c.in, sub})
+            CHECK(dstd::fs::exists(dir / ".dftindex" / "store").value());
+        const auto before = dftu_utils_test::file_texts(c.in);
+        CHECK(c.run_into("again.json", {"--group-by", "name", "--agg", "count",
+                                        "--no-auto-index", "--checkpoint-size",
+                                        "65536"}) == rows);
+        CHECK(dftu_utils_test::file_texts(c.in) == before);
+    }
+
+    TEST_CASE(
+        "no-auto-index refuses a missing or stale entry in an existing store") {
+        bool is_stale = false;
+        SUBCASE("missing") {}
+        SUBCASE("stale") { is_stale = true; }
+        // A query opens a view before the ranks start.
+        const dstd::String flags[] = {"--no-auto-index", "-q", "dur > 0"};
+        for (int ranks : {1, 2}) {
+            const ViewMpiCase c;
+            if (!c.ready()) return;
+            const auto file = c.in / "a.pfw.gz";
+            write_event_file(file, "alpha", 1000, 10);
+            auto indexer =
+                trace::index::Indexer::open({dstd::String(file.str())});
+            REQUIRE(indexer.has_value());
+            REQUIRE(indexer->build().has_value());
+            if (is_stale)
+                write_counter_file(file, "changed", {1, 2, 3});
+            else
+                write_event_file(c.in / "b.pfw.gz", "beta", 2000, 10);
+            const auto done = c.exits_of(ranks, "o.json", c.in, flags);
+            CAPTURE(ranks);
+            CAPTURE(done);
+            CHECK(done.find("Missing index:") != dstd::String::npos);
+            CHECK(done.find("exit 1") != dstd::String::npos);
+            CHECK(done.find("exit 0") == dstd::String::npos);
+        }
+    }
+
+    // The ranks see other folders, as after a change between their scans. The
+    // link gives rank 1 the run folder of rank 0.
+    TEST_CASE("ranks that find other index roots end before a merge") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        const auto a = c.env.dir() / "0" / "in" / "a";
+        const auto b = c.env.dir() / "1" / "in" / "b";
+        const auto link = b.view().parent() / "a";
+        for (const auto& dir : {a / ".dftindex", b, link})
+            REQUIRE(dstd::fs::create_directories(dir).has_value());
+        REQUIRE(::symlink((a / ".dftindex").c_str(),
+                          (link / ".dftindex").c_str()) == 0);
+        write_two_shards(a);
+        write_two_shards(b);
+        const auto done = c.exits_of(2, "o.json", dstd::PathView("in"));
+        CAPTURE(done);
+        CHECK(done.find("MPI ranks found different index roots") !=
+              dstd::String::npos);
+        CHECK(done.find("exit 0") == dstd::String::npos);
+        CHECK_FALSE(
+            dstd::fs::exists(trace::index::store_dir(a / ".dftindex")).value());
     }
 
     // Each rank leaves its shard closed and rank 0 merges them. The ranks see
