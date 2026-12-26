@@ -46,6 +46,19 @@ coro::CoroTask<void> releaser(coro::AsyncMutex& mutex) {
     co_return;
 }
 
+/// Takes the lock again and again until `is_done` or `turn_count` reaches
+/// `max_turns`. Two of these keep a waiter in the queue at each unlock.
+coro::CoroTask<void> contender(coro::AsyncMutex& mutex, const bool& is_done,
+                               std::size_t& start_count,
+                               std::size_t& turn_count, std::size_t max_turns) {
+    ++start_count;
+    while (!is_done && turn_count < max_turns) {
+        co_await mutex.lock();
+        ++turn_count;
+        mutex.unlock();
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("AsyncMutex") {
@@ -80,5 +93,63 @@ TEST_SUITE("AsyncMutex") {
 
         CHECK(acquired == WAITERS);
         CHECK(span.highest - span.lowest < MAX_SPAN);
+    }
+
+    TEST_CASE("waiters with no executor get the lock in the order they came") {
+        coro::AsyncMutex mutex;
+        dstd::Vector<int> order;
+        const auto hold = [&]() -> coro::detail::Coro {
+            co_await mutex.lock();
+        };
+        const auto take = [&](int id) -> coro::detail::Coro {
+            co_await mutex.lock();
+            order.push_back(id);
+            mutex.unlock();
+        };
+        dstd::Vector<coro::detail::Coro> tasks;
+        tasks.push_back(hold());
+        for (int id = 0; id < 3; ++id) tasks.push_back(take(id));
+        for (const auto& task : tasks) task.handle().resume();
+        REQUIRE(order.empty());
+        mutex.unlock();
+        CHECK(order == dstd::Vector<int>{0, 1, 2});
+    }
+
+    TEST_CASE("an unlock returns while waiters keep taking the lock again") {
+        constexpr std::size_t MAX_TURNS = 10000;
+
+        coro::AsyncMutex mutex;
+        bool is_done = false;
+        std::size_t start_count = 0;
+        std::size_t waiter_count = 0;
+        std::size_t turn_count = 0;
+        std::size_t turns_in_unlock = 0;
+
+        // One thread, so the unlocker resumes the first waiter itself.
+        Runtime rt(1);
+        auto unlock_once = [&]() -> coro::CoroTask<void> {
+            waiter_count = start_count;
+            mutex.unlock();
+            turns_in_unlock = turn_count;
+            is_done = true;
+            co_return;
+        };
+        auto body = [&](coro::Scope&) -> coro::CoroTask<void> {
+            co_await mutex.lock();
+            // Both contenders queue before the unlocker starts.
+            dstd::Vector<coro::CoroTask<void>> tasks;
+            tasks.push_back(
+                contender(mutex, is_done, start_count, turn_count, MAX_TURNS));
+            tasks.push_back(
+                contender(mutex, is_done, start_count, turn_count, MAX_TURNS));
+            tasks.push_back(unlock_once());
+            co_await coro::when_all(std::move(tasks));
+        };
+        dftu_utils_test::ok(
+            rt.submit(coro::with_scope(body), "MutexTurns").wait());
+        rt.shutdown();
+
+        REQUIRE(waiter_count == 2);
+        CHECK(turns_in_unlock < MAX_TURNS);
     }
 }
