@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -215,7 +216,7 @@ struct GzipLineWriter::Impl {
     std::uint64_t part_c = 0;
     std::uint64_t part_uc = 0;
     std::uint64_t part_lines = 0;
-    dstd::Vector<dstd::Path> created;
+    dstd::Vector<parallel::OutputFile> created;
     WriteSummary summary;
     bool cleaned = false;
     bool closed = false;
@@ -265,20 +266,26 @@ struct GzipLineWriter::Impl {
         cur_path = opts.part_name
                        ? opts.part_name(part)
                        : gzip_part_path(base, static_cast<int>(part), multi());
-        created.push_back(cur_path);
         auto cw = parallel::make_writer_for_path(
             {cur_path, unordered() ? workers : 1, opts.member_size,
              BUFFER_HEADROOM_BYTES, opts.compress});
         writer = std::move(cw.writer);
         layout = cw.layout.layout;
         part_c = part_uc = part_lines = 0;
-        const auto open_rc = co_await writer->open(
-            cur_path, unordered() ? workers : 1, opts.compress, &scope);
+        int open_rc = 0;
+        {
+            // Also when a stop ends the open after it made a file.
+            const auto note = dstd::defer([&] {
+                for (auto& file : writer->output_files())
+                    created.push_back(std::move(file));
+            });
+            open_rc = co_await writer->open(cur_path, unordered() ? workers : 1,
+                                            opts.compress, &scope);
+        }
         if (open_rc != 0) {
             set_io_error("cannot open", open_rc, writer->failed_shard());
             co_return false;
         }
-        for (auto& p : writer->output_paths()) created.push_back(p);
         co_return co_await write_extra(opts.part_header, true);
     }
 
@@ -332,10 +339,17 @@ struct GzipLineWriter::Impl {
             set_io_error("cannot finish", rc, writer->failed_shard());
         } else if (wrote && layout == parallel::FileLayout::Sharded) {
             dstd::Path failed_shard;
-            auto merging = parallel::merge_shards(
-                cur_path, writer->output_paths(), &failed_shard);
+            parallel::OutputFile merged;
+            dstd::Vector<dstd::Path> shards;
+            for (auto& file : writer->output_files())
+                shards.push_back(std::move(file.path));
+            auto merging = parallel::merge_shards(cur_path, std::move(shards),
+                                                  &failed_shard, &merged);
             rc = co_await merging;
-            if (rc != 0) set_io_error("cannot finish", rc, failed_shard);
+            if (rc != 0)
+                set_io_error("cannot finish", rc, failed_shard);
+            else
+                created.push_back(std::move(merged));
         }
         writer.reset();
         if (!wrote || rc != 0) co_return false;
@@ -548,8 +562,7 @@ struct GzipLineWriter::Impl {
             cleaned = true;
             if (writer) co_await writer->close();
             writer.reset();
-            // Cleanup of a failed write, so a file already gone is fine.
-            for (auto& p : created) dstd::fs::remove(p).discard();
+            for (const auto& f : created) parallel::remove_partial_output(f);
         }
         if (!job_error) job_error = scope.take_error();
         if (job_error) {

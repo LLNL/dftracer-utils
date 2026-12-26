@@ -1371,6 +1371,7 @@ set(DFTRACER_UTILS_FILEIO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/fileio/gzip_line_writer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/fileio/parallel/layout.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/fileio/parallel/merge.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/fileio/parallel/output_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/fileio/parallel/padded_striped_writer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/fileio/parallel/sharded_writer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/fileio/parallel/striped_writer.cpp)

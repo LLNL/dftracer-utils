@@ -13,16 +13,21 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
+#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
+#include <dftracer/utils/fileio/parallel/merge.h>
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dirent.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
+#include <few_files.h>
 #include <fileio/gunzip.h>
 #include <small_files.h>
 #include <sys/stat.h>
@@ -896,6 +901,7 @@ TEST_CASE("GzipLineWriter - producer refused when ordered, close needs flush") {
         REQUIRE(wr.has_value());
         CHECK(!wr->producer().has_value());
         REQUIRE(co_await wr->close());
+        REQUIRE(dstd::fs::remove(path).value_or(false));
         GzipWriterOptions unordered;
         unordered.ordered = false;
         auto w2 = co_await GzipLineWriter::open(path, std::move(unordered));
@@ -1174,4 +1180,179 @@ TEST_CASE("gzip reports the cause of open and write failures") {
                   dstd::StringView::npos);
         }
     }
+}
+
+TEST_CASE("an open that fails keeps an older output") {
+    dftu_utils_test::TestEnvironment env(0);
+    const auto output = env.dir() / "out.jsonl";
+    const auto open = [&] {
+        GzipWriterOptions options;
+        options.compress = false;
+        options.ordered = false;
+        options.workers = 2;
+        return GzipLineWriterBlocking::open(output, std::move(options));
+    };
+    const auto layout =
+        parallel::make_writer_for_path({output, 2, 4096, 0, false})
+            .layout.layout;
+    auto older = open();
+    REQUIRE(older);
+    REQUIRE(older->close("older\n"));
+    if (layout == parallel::FileLayout::Sharded) {
+        REQUIRE(dstd::fs::create_directories(env.dir() / "out.jsonl.shard_1")
+                    .has_value());
+        CHECK_FALSE(open());
+        CHECK_FALSE(
+            dstd::fs::exists(env.dir() / "out.jsonl.shard_0").value_or(true));
+    } else {
+        const dftu_utils_test::FewFiles guard(0);
+        CHECK_FALSE(open());
+    }
+    CHECK(slurp(dstd::String(output.str())) == "older\n");
+}
+
+namespace {
+// Plain text whose write fails after the output is open and before its bytes.
+GzipWriterOptions make_failing_options() {
+    GzipWriterOptions options;
+    options.compress = false;
+    options.fold = [](const MemberRef&,
+                      dstd::StringView) -> dstd::Result<void> {
+        return common::make_error(common::ErrorCode::Internal, "no fold");
+    };
+    return options;
+}
+
+// The working directory of the process for the life of this object.
+class WorkingDirectory {
+   public:
+    explicit WorkingDirectory(const dstd::Path& path)
+        : before_(dstd::fs::current_path().value()) {
+        REQUIRE(::chdir(path.c_str()) == 0);
+    }
+    ~WorkingDirectory() { CHECK(::chdir(before_.c_str()) == 0); }
+    WorkingDirectory(const WorkingDirectory&) = delete;
+    WorkingDirectory& operator=(const WorkingDirectory&) = delete;
+
+   private:
+    dstd::Path before_;
+};
+}  // namespace
+
+TEST_CASE("a write that fails removes its own file from another directory") {
+    dftu_utils_test::TestEnvironment env(0);
+    const auto dir = dstd::fs::canonical(env.dir()).value();
+    for (const auto name : {"a", "b"})
+        REQUIRE(dstd::fs::create_directories(dir / name).has_value());
+    const WorkingDirectory in_a(dir / "a");
+    auto writer = GzipLineWriterBlocking::open(dstd::Path("out.jsonl"),
+                                               make_failing_options());
+    REQUIRE(writer);
+    const WorkingDirectory in_b(dir / "b");
+    for (const auto name : {"out.jsonl", "out.jsonl.shard_0"})
+        REQUIRE(dstd::fs::write_file(name, "older\n").has_value());
+    CHECK_FALSE(writer->close("line\n"));
+    for (const auto name : {"out.jsonl", "out.jsonl.shard_0"}) {
+        CHECK_FALSE(dstd::fs::exists(dir / "a" / name).value());
+        CHECK(slurp(dstd::String((dir / "b" / name).str())) == "older\n");
+    }
+}
+
+TEST_CASE("a write follows its directory to another name") {
+    dftu_utils_test::TestEnvironment env(0);
+    const auto dir = dstd::fs::canonical(env.dir()).value();
+    const auto work = dir / "run.tmp";
+    const auto done = dir / "run";
+    REQUIRE(dstd::fs::create_directories(work).has_value());
+    const WorkingDirectory in_work(work);
+    bool is_failing = false;
+    SUBCASE("a good write") {}
+    SUBCASE("a failed write") { is_failing = true; }
+    GzipWriterOptions options;
+    if (is_failing) options = make_failing_options();
+    options.compress = false;
+    auto writer = GzipLineWriterBlocking::open(dstd::Path("out.jsonl"),
+                                               std::move(options));
+    REQUIRE(writer);
+    REQUIRE(dstd::fs::rename(work, done).has_value());
+    // Another run takes the old name.
+    REQUIRE(dstd::fs::create_directories(work).has_value());
+    for (const auto name : {"out.jsonl", "out.jsonl.shard_0"})
+        REQUIRE(dstd::fs::write_file(work / name, "other\n").has_value());
+    CHECK(writer->close("line\n").has_value() == !is_failing);
+    CHECK(dstd::fs::exists(done / "out.jsonl").value() == !is_failing);
+    if (!is_failing)
+        CHECK(slurp(dstd::String((done / "out.jsonl").str())) == "line\n");
+    CHECK_FALSE(dstd::fs::exists(done / "out.jsonl.shard_0").value());
+    for (const auto name : {"out.jsonl", "out.jsonl.shard_0"})
+        CHECK(slurp(dstd::String((work / name).str())) == "other\n");
+}
+
+TEST_CASE("an output with no name leaves the files beside its directory") {
+    dftu_utils_test::TestEnvironment env(0);
+    const auto dir = dstd::fs::canonical(env.dir()).value();
+    const auto beside = dir / "work.shard_0";
+    REQUIRE(dstd::fs::create_directories(dir / "work").has_value());
+    REQUIRE(dstd::fs::write_file(beside, "older\n").has_value());
+    const WorkingDirectory in_work(dir / "work");
+    dstd::Vector<dstd::Path> shards;
+    shards.push_back(dir / "missing");
+    CHECK(parallel::merge_shards("", std::move(shards)).get().value() ==
+          -ENOENT);
+    auto writer =
+        GzipLineWriterBlocking::open(dstd::Path(), make_failing_options());
+    CHECK(slurp(dstd::String(beside.str())) == "older\n");
+    if (writer) CHECK_FALSE(writer->close("line\n"));
+    CHECK(slurp(dstd::String(beside.str())) == "older\n");
+}
+
+TEST_CASE("a write that fails keeps a pipe or a link and removes a file") {
+    dftu_utils_test::TestEnvironment env(0);
+    const auto output = env.dir() / "out.jsonl";
+    const auto layout =
+        parallel::make_writer_for_path({output, 1, 4096, 0, false})
+            .layout.layout;
+    const auto backing = layout == parallel::FileLayout::Sharded
+                             ? env.dir() / "out.jsonl.shard_0"
+                             : output;
+    const auto file = dstd::fs::canonical(env.dir()).value() / "file";
+    dstd::ScopedFd reader;
+    bool is_pipe = false;
+    SUBCASE("pipe") {
+        is_pipe = true;
+        REQUIRE(::mkfifo(file.c_str(), 0600) == 0);
+        // A pipe opens for writing only while it has a reader.
+        reader.reset(::open(file.c_str(), O_RDWR));
+        REQUIRE(reader.get() >= 0);
+    }
+    SUBCASE("file") {}
+    REQUIRE(::symlink(file.c_str(), backing.c_str()) == 0);
+    auto writer = GzipLineWriterBlocking::open(output, make_failing_options());
+    REQUIRE(writer);
+    CHECK(dstd::fs::exists(file).value());
+    CHECK_FALSE(writer->close("line\n"));
+    CHECK(dstd::fs::exists(file).value() == is_pipe);
+    char first;
+    CHECK(::readlink(backing.c_str(), &first, 1) == 1);
+}
+
+TEST_CASE("a merge that fails keeps a pipe or a link and removes a file") {
+    dftu_utils_test::TestEnvironment env(0);
+    const auto pipe = env.dir() / "pipe";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    // The merge can open a pipe for writing only while it has a reader.
+    const dstd::ScopedFd reader(::open(pipe.c_str(), O_RDWR));
+    REQUIRE(reader.get() >= 0);
+    const auto file = dstd::fs::canonical(env.dir()).value() / "file";
+    const auto link = env.dir() / "link";
+    REQUIRE(::symlink(file.c_str(), link.c_str()) == 0);
+    for (const auto& target : {pipe, file, link}) {
+        dstd::Vector<dstd::Path> shards;
+        shards.push_back(env.dir() / "missing");
+        CHECK(parallel::merge_shards(target, std::move(shards)).get().value() <
+              0);
+        CHECK(dstd::fs::exists(target).value() == (target == pipe));
+    }
+    char first;
+    CHECK(::readlink(link.c_str(), &first, 1) == 1);
 }

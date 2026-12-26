@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/parallel/merge.h>
@@ -66,7 +67,7 @@ coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard,
 
 coro::CoroTask<int> merge_shards(dstd::CStringView target,
                                  dstd::Vector<dstd::Path> shards,
-                                 dstd::Path* failed_shard) {
+                                 dstd::Path* failed_shard, OutputFile* merged) {
     if (shards.empty()) co_return 0;
 
     ssize_t out_fd = co_await ::dftracer::utils::runtime::io::open(
@@ -77,23 +78,28 @@ coro::CoroTask<int> merge_shards(dstd::CStringView target,
         co_return static_cast<int>(out_fd);
     }
 
+    auto file = make_output_file(dstd::Path(target), static_cast<int>(out_fd));
+    bool is_whole = false;
+    const auto drop_partial = dstd::defer([&] {
+        if (!is_whole) remove_partial_output(file);
+    });
+    int rc = 0;
     for (const auto& shard : shards) {
-        const auto stream_shard_to_fd_rc = co_await stream_shard_to_fd(
-            static_cast<int>(out_fd), shard, failed_shard);
-        if (stream_shard_to_fd_rc != 0) {
-            co_await ::dftracer::utils::runtime::io::close(
-                static_cast<int>(out_fd));
-            co_return stream_shard_to_fd_rc;
-        }
+        auto copying =
+            stream_shard_to_fd(static_cast<int>(out_fd), shard, failed_shard);
+        rc = co_await copying;
+        if (rc != 0) break;
     }
-
     const auto closed = co_await ::dftracer::utils::runtime::io::close(
         static_cast<int>(out_fd));
-    if (closed < 0) co_return static_cast<int>(closed);
+    if (rc == 0 && closed < 0) rc = static_cast<int>(closed);
+    if (rc != 0) co_return rc;
+    is_whole = true;
 
     for (const auto& shard : shards) {
         dstd::fs::remove(shard).discard();
     }
+    if (merged) *merged = std::move(file);
     co_return 0;
 }
 

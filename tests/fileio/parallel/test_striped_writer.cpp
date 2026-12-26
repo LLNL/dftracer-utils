@@ -65,7 +65,20 @@ TEST_CASE("StripedWriter - empty chunks are no-ops") {
     dstd::fs::remove(path).discard();
 }
 
-TEST_CASE("StripedWriter - output_paths returns single entry") {
+TEST_CASE("a striped writer that cannot open its file names no output") {
+    const dstd::Path directory = tmp_path("test_striped_directory");
+    REQUIRE(dstd::fs::create_directories(directory).has_value());
+    for (const bool is_padded : {false, true}) {
+        CAPTURE(is_padded);
+        const auto writer = is_padded ? make_padded_striped_writer(1 << 20)
+                                      : make_striped_writer();
+        CHECK(writer->open(directory, 1, false, nullptr).get().value() != 0);
+        CHECK(writer->output_files().empty());
+    }
+    dstd::fs::remove(directory).discard();
+}
+
+TEST_CASE("StripedWriter - output_files returns single entry") {
     dstd::Path path = tmp_path("test_striped_paths.txt");
     std::remove(path.c_str());
 
@@ -76,7 +89,7 @@ TEST_CASE("StripedWriter - output_paths returns single entry") {
         auto opening = w->open(dstd::Path(path), 4, false, nullptr);
         auto open_result = co_await opening;
         if (open_result != 0) co_return 1;
-        paths = w->output_paths();
+        for (const auto& file : w->output_files()) paths.push_back(file.path);
         co_await w->close();
         co_return 0;
     };

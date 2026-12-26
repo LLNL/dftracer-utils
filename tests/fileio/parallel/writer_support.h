@@ -56,7 +56,7 @@ struct Run {
     bool gzip = false;
     /// Whether open() gets the scope the run is in.
     bool scoped = false;
-    /// When set, receives output_paths() before the close.
+    /// When set, receives the paths of output_files() before the close.
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path>* paths = nullptr;
 };
 
@@ -94,7 +94,9 @@ int run_writes(Make make, dftracer::utils::dstd::PathView path, Run run,
                 co_return;
             }
         }
-        if (run.paths) *run.paths = w->output_paths();
+        if (run.paths)
+            for (const auto& file : w->output_files())
+                run.paths->push_back(file.path);
         auto close_result = co_await w->close();
         result = close_result == 0 ? 0 : static_cast<int>(writes.size()) + 2;
     };

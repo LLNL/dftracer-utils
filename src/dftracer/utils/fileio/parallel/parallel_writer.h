@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/parallel/layout.h>
+#include <dftracer/utils/fileio/parallel/output_file.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -55,8 +56,9 @@ class ParallelWriter {
         return {};
     }
 
-    /// One entry for striped; N entries (read order) for sharded.
-    virtual dstd::Vector<dstd::Path> output_paths() const = 0;
+    /// The files that open() made or cut to zero, so none for a file that it
+    /// could not open. One for striped, N (in read order) for sharded.
+    virtual dstd::Vector<OutputFile> output_files() const = 0;
 
     /// Per-write_chunk layout entry: byte offset + length of one independently
     /// decompressable gzip member (or raw chunk for non-gzip layouts).
