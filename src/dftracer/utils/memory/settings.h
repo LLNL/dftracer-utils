@@ -222,6 +222,8 @@ enum class CapProbe : std::uint8_t {
     ReapChecked,
     /// A reaper holds a closed pool's lock and has not taken the slot yet.
     ReapLocked,
+    /// A reaper took a closed slot and has not freed it for reuse yet.
+    ReapTaken,
     /// A claim took a closed slot and has not set it up yet.
     SlotTaken,
     /// The first use published the manager and has not returned it yet.

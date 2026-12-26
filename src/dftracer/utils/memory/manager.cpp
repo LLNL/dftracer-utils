@@ -56,6 +56,10 @@ constexpr std::uint32_t STATE_FREE = 0;
 constexpr std::uint32_t STATE_OPEN = 1;
 constexpr std::uint32_t STATE_CLOSED = 2;
 constexpr std::uint32_t STATE_BUSY = 3;
+// Its close still reads the slot, so no other pool may get it.
+constexpr std::uint32_t STATE_CLOSING = 4;
+// Open since before the fork that made this process.
+constexpr std::uint32_t STATE_INHERITED = 5;
 
 constexpr std::size_t MIB = std::size_t{1} << 20;
 constexpr std::size_t PATH_DEPTH = 64;
@@ -385,6 +389,7 @@ struct ManagerAccess {
     static ExternalEntry* claim_external(Manager& m) noexcept;
     static std::uint16_t pop_free(Manager& m) noexcept;
     static void push_free(Manager& m, Pool& p) noexcept;
+    static void repair_slots(Manager& m) noexcept;
     static Pool* claim(Manager& m) noexcept;
     static Pool* reap(Manager& m) noexcept;
     static Manager* create() noexcept;
@@ -431,7 +436,8 @@ struct PoolInternals {
                 p.blocks_.load(std::memory_order_acquire)};
     }
     static bool is_open(const Pool& p) noexcept {
-        return p.state_.load(std::memory_order_acquire) == STATE_OPEN;
+        const std::uint32_t state = p.state_.load(std::memory_order_acquire);
+        return state == STATE_OPEN || state == STATE_INHERITED;
     }
     static std::size_t peak_of(const Pool& p) noexcept {
         return clamp_size(p.peak_.load(std::memory_order_relaxed));
@@ -494,6 +500,7 @@ struct PoolInternals {
     static void retire(Manager& m, Pool& p) noexcept;
     static void unlock_after_fork() noexcept;
     static void close(Pool& p, std::uint32_t generation) noexcept;
+    static void report_leak(Manager& m, const Pool& p) noexcept;
     static std::size_t path(Manager& m, std::uint16_t id, char* out,
                             std::size_t capacity) noexcept;
 };
@@ -565,6 +572,44 @@ void ManagerAccess::push_free(Manager& m, Pool& p) noexcept {
     } while (!m.free_head_.compare_exchange_weak(
         old, (((old >> 16) + 1) << 16) | p.id_, std::memory_order_release,
         std::memory_order_relaxed));
+}
+
+// In a forked child, which has one thread. Another thread of the parent can
+// have held the lock of a slot, or been halfway through a claim, a close or a
+// reuse of one, and nobody ends that here. The states that are left give the
+// free slots and the children of each pool.
+void ManagerAccess::repair_slots(Manager& m) noexcept {
+    const auto add_one = [](std::atomic<std::uint32_t>& count) {
+        count.store(count.load(std::memory_order_relaxed) + 1,
+                    std::memory_order_relaxed);
+    };
+    const std::size_t n = slot_count(m);
+    for (std::size_t i = 0; i < n; ++i) {
+        Pool& p = m.table_[i];
+        p.reserved_.store(
+            p.reserved_.load(std::memory_order_relaxed) & ~POOL_LOCK,
+            std::memory_order_relaxed);
+        p.children_.store(0, std::memory_order_relaxed);
+        p.open_children_.store(0, std::memory_order_relaxed);
+    }
+    m.free_head_.fetch_and(~std::uint64_t{0xffff}, std::memory_order_relaxed);
+    for (std::size_t i = n; i-- > GENERAL_POOL_ID;) {
+        Pool& p = m.table_[i];
+        const std::uint32_t state = p.state_.load(std::memory_order_relaxed);
+        if (state == STATE_FREE || state == STATE_BUSY) {
+            p.state_.store(STATE_FREE, std::memory_order_relaxed);
+            push_free(m, *init_slot(m, i));
+            continue;
+        }
+        Pool& parent = m.table_[p.parent_];
+        add_one(parent.children_);
+        if (state == STATE_CLOSING) {
+            p.state_.store(STATE_CLOSED, std::memory_order_relaxed);
+        } else if (state != STATE_CLOSED) {
+            p.state_.store(STATE_INHERITED, std::memory_order_relaxed);
+            add_one(parent.open_children_);
+        }
+    }
 }
 
 Pool* ManagerAccess::reap(Manager& m) noexcept {
@@ -1783,7 +1828,7 @@ Counts PoolInternals::own_totals(Manager& m, std::uint16_t id) noexcept {
 // One count that moves during a read never hides a block. Two that move on
 // different threads can, so two reads in a row must agree on zero.
 bool PoolInternals::reapable(Manager& m, Pool& p) noexcept {
-    if (p.children_.load(std::memory_order_acquire) != 0 ||
+    if (p.children_.load(std::memory_order_seq_cst) != 0 ||
         (p.reserved_.load(std::memory_order_relaxed) & ~POOL_LOCK) != 0 ||
         p.reclaiming_.load(std::memory_order_relaxed) != 0 ||
         p.exported_.load(std::memory_order_relaxed) != 0) {
@@ -1824,7 +1869,10 @@ bool PoolInternals::take_closed(Manager& m, Pool& p) noexcept {
     unlock(p, cur);
     if (!taken) return false;
     ManagerAccess::slot(m, p.parent_)
-        .children_.fetch_sub(1, std::memory_order_release);
+        .children_.fetch_sub(1, std::memory_order_seq_cst);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::ReapTaken);
+#endif
     return true;
 }
 
@@ -1841,11 +1889,7 @@ void PoolInternals::unlock_after_fork() noexcept {
     if (m == nullptr) return;
     // Counted only where forget_waits() sets FORKED: a tag needs both.
     g_forks.fetch_add(1, std::memory_order_relaxed);
-    const std::size_t n = ManagerAccess::slot_count(*m);
-    for (std::size_t i = ROOT_POOL_ID + 1; i < n; ++i) {
-        ManagerAccess::slot(*m, i).reserved_.fetch_and(
-            ~POOL_LOCK, std::memory_order_relaxed);
-    }
+    ManagerAccess::repair_slots(*m);
     ManagerAccess::forget_waits(*m);
     for (auto& slot : g_fork_hooks) {
         void (*hook)() noexcept = slot.load(std::memory_order_acquire);
@@ -1878,19 +1922,32 @@ constexpr int CLOSE_READS = 200;
 constexpr timespec CLOSE_READ_WAIT{0, 500000};
 }  // namespace
 
+// STATE_CLOSING keeps the slot, and through its child count the pools above it,
+// until the report is done. After STATE_CLOSED another thread can take it.
 void PoolInternals::close(Pool& p, std::uint32_t generation) noexcept {
     if (p.generation_.load(std::memory_order_relaxed) != generation) return;
-    std::uint32_t expected = STATE_OPEN;
-    if (!p.state_.compare_exchange_strong(expected, STATE_CLOSED,
-                                          std::memory_order_acq_rel)) {
-        return;
-    }
+    if (!is_open(p)) return;
+    const bool inherited =
+        p.state_.load(std::memory_order_relaxed) == STATE_INHERITED;
+    // No other thread writes the state of an open pool.
+    p.state_.store(STATE_CLOSING, std::memory_order_relaxed);
     Manager& m = Manager::get();
     ManagerAccess::slot(m, p.parent_)
         .open_children_.fetch_sub(1, std::memory_order_relaxed);
 
     debug_drain();
     debug_drain_held(p.id_);
+    // Threads that a forked child does not have can hold the blocks and the
+    // children of an inherited pool, so they are no leak there.
+    if (!inherited) report_leak(m, p);
+    // seq_cst, as the child count and the state read in retire(): this thread
+    // sees the last child gone, or the one that retires it sees this pool
+    // closed.
+    p.state_.exchange(STATE_CLOSED, std::memory_order_seq_cst);
+    if (take_closed(m, p)) retire(m, p);
+}
+
+void PoolInternals::report_leak(Manager& m, const Pool& p) noexcept {
     char text[REPORT_BYTES];
     char where[REPORT_BYTES / 2];
     std::size_t where_size = path(m, p.id_, where, sizeof(where) - 1);
@@ -1931,7 +1988,6 @@ void PoolInternals::close(Pool& p, std::uint32_t generation) noexcept {
         report({text, std::min<std::size_t>(static_cast<std::size_t>(n),
                                             sizeof(text) - 1)});
     }
-    if (take_closed(m, p)) retire(m, p);
 }
 
 void PoolInternals::retire(Manager& m, Pool& p) noexcept {
@@ -1939,7 +1995,7 @@ void PoolInternals::retire(Manager& m, Pool& p) noexcept {
     p.state_.store(STATE_FREE, std::memory_order_release);
     ManagerAccess::push_free(m, p);
     if (parent.id_ > GENERAL_POOL_ID &&
-        parent.state_.load(std::memory_order_relaxed) == STATE_CLOSED &&
+        parent.state_.load(std::memory_order_seq_cst) == STATE_CLOSED &&
         take_closed(m, parent)) {
         retire(m, parent);
     }

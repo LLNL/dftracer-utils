@@ -7,17 +7,21 @@
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <memory/child.h>
 #include <memory/fresh_process.h>
+#include <pthread.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace dftracer::utils;
@@ -160,6 +164,66 @@ struct CountMove {
             go_to(t_next_step);
     }
 };
+
+/// Runs a function on another thread and stops it at its first @p point, until
+/// finish().
+class StoppedAt {
+   public:
+    template <class Body>
+    StoppedAt(CapProbe point, Body body) {
+        stop_point = point;
+        is_stopped.store(false);
+        may_go.store(false);
+        set_cap_probe(on_probe);
+        thread_ = std::thread([body = std::move(body)]() mutable {
+            t_will_stop = true;
+            body();
+            CHECK_FALSE(t_will_stop);
+            is_stopped.store(true, std::memory_order_release);
+        });
+        while (!is_stopped.load(std::memory_order_acquire))
+            std::this_thread::yield();
+    }
+    ~StoppedAt() { finish(); }
+    StoppedAt(const StoppedAt&) = delete;
+    StoppedAt& operator=(const StoppedAt&) = delete;
+
+    void finish() {
+        if (!thread_.joinable()) return;
+        may_go.store(true, std::memory_order_release);
+        thread_.join();
+        set_cap_probe(nullptr);
+    }
+
+   private:
+    static void on_probe(CapProbe point) noexcept {
+        if (!t_will_stop || point != stop_point) return;
+        t_will_stop = false;
+        is_stopped.store(true, std::memory_order_release);
+        while (!may_go.load(std::memory_order_acquire))
+            std::this_thread::yield();
+    }
+
+    static inline CapProbe stop_point{};
+    static inline std::atomic<bool> is_stopped{false};
+    static inline std::atomic<bool> may_go{false};
+    static inline thread_local bool t_will_stop = false;
+    std::thread thread_;
+};
+
+/// Opens pools in a forked child until the table is full, and ends it with
+/// status 2 when one of the slots @p first and @p second was never free.
+void take_every_slot(std::uint16_t first, std::uint16_t second) {
+    static PoolHandle taken[std::size_t{1} << 16];
+    int found = 0;
+    for (PoolHandle& pool : taken) {
+        pool = root().child("taken");
+        if (!pool) break;
+        const std::uint16_t id = PoolAccess::id(*pool);
+        if (id == first || id == second) ++found;
+    }
+    if (found != 2) ::_exit(2);
+}
 
 /// A thread can take over the cache of one that ended, with counts that wait
 /// there for a flush.
@@ -504,7 +568,189 @@ TEST_CASE("pools closed while a count moves" * doctest::skip()) {
 TEST_CASE("a pool closed while a count moves keeps and reports a live block") {
     CHECK(fresh_process::run("pools closed while a count moves", 120000).ok());
 }
+
+TEST_CASE("a pool that closes keeps its slot until its report is done") {
+    PoolHandle outer = root().child("outer", PoolKind::Results);
+    PoolHandle inner = outer->child("inner");
+    const std::uint16_t id = PoolAccess::id(*outer);
+    g_report_count = 0;
+    const Reporter previous =
+        set_reporter([](auto) noexcept { ++g_report_count; });
+    {
+        StoppedAt closing(CapProbe::CountRead, [&] { outer.close(); });
+        // The last child of a closed pool gives the slot of that pool back.
+        inner.close();
+        const PoolHandle first = root().child("first");
+        const PoolHandle second = root().child("second");
+        CHECK(PoolAccess::id(*first) != id);
+        CHECK(PoolAccess::id(*second) != id);
+        const PoolHandle below_first = first->child("below");
+        const PoolHandle below_second = second->child("below");
+        closing.finish();
+        CHECK(PoolAccess::id(*root().child("next")) == id);
+    }
+    set_reporter(previous);
+    CHECK(g_report_count == 0);
+    CHECK_FALSE(Manager::get().leaked());
+}
+
+TEST_CASE("a forked child can use the slot of a close that the fork cut") {
+    static PoolHandle outer;
+    static PoolHandle inner;
+    static std::uint16_t outer_id;
+    static std::uint16_t inner_id;
+    for (const CapProbe point : {CapProbe::CountRead, CapProbe::ReapTaken}) {
+        CAPTURE(static_cast<int>(point));
+        outer = root().child("outer", PoolKind::Results);
+        inner = outer->child("inner", PoolKind::Results);
+        outer_id = PoolAccess::id(*outer);
+        inner_id = PoolAccess::id(*inner);
+        int status = -1;
+        {
+            StoppedAt closing(point, [] { inner.close(); });
+            status = memory_test::run_in_child(
+                [] {
+                    outer.close();
+                    take_every_slot(outer_id, inner_id);
+                },
+                60);
+        }
+        outer.close();
+        CHECK(status == 0);
+    }
+}
 #endif
+
+namespace {
+
+// Another thread holds a block of the pool until give_back(). Neither a
+// std::thread nor its stack holds the last pointer: a forked child would leak
+// the state and the block, which Valgrind turns into a failed exit.
+class HeldBlock {
+   public:
+    explicit HeldBlock(Pool& pool) : pool_(pool) {
+        REQUIRE(::pthread_create(&thread_, nullptr, &HeldBlock::hold, this) ==
+                0);
+        while (!is_held_.load(std::memory_order_acquire))
+            std::this_thread::yield();
+    }
+    ~HeldBlock() { give_back(); }
+    HeldBlock(const HeldBlock&) = delete;
+    HeldBlock& operator=(const HeldBlock&) = delete;
+
+    void give_back() {
+        if (may_free_.exchange(true, std::memory_order_acq_rel)) return;
+        ::pthread_join(thread_, nullptr);
+    }
+
+   private:
+    static void* hold(void* self) {
+        auto* held = static_cast<HeldBlock*>(self);
+        {
+            const Scope scope{held->pool_};
+            held->block_ = allocate(4 * KIB, 16);
+        }
+        held->is_held_.store(true, std::memory_order_release);
+        while (!held->may_free_.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        deallocate(held->block_, 4 * KIB);
+        return nullptr;
+    }
+
+    Pool& pool_;
+    void* block_ = nullptr;
+    std::atomic<bool> is_held_{false};
+    std::atomic<bool> may_free_{false};
+    pthread_t thread_{};
+};
+
+}  // namespace
+
+TEST_CASE("a handle that ends in a forked child reports no leak there") {
+    static PoolHandle pool;
+    static PoolHandle sibling;
+    static PoolHandle above;
+    static int report_count;
+    static bool own_reported;
+    above = root().child("above");
+    pool = above->child("forked");
+    sibling = above->child("sibling");
+    HeldBlock held{*pool};
+    int status = memory_test::run_in_child(
+        [] {
+            set_reporter([](auto text) noexcept {
+                ++report_count;
+                own_reported =
+                    text.find("root/own closed with 1 open children") !=
+                    text.npos;
+            });
+            pool.close();
+            if (report_count != 0) ::_exit(2);
+            // The sibling that no thread closes here is no leak either.
+            above.close();
+            if (report_count != 0) ::_exit(3);
+            if (Manager::get().leaked()) ::_exit(4);
+            // A pool of the child itself still reports its leak.
+            PoolHandle own = root().child("own");
+            const PoolHandle left = own->child("left");
+            own.close();
+            if (!own_reported) ::_exit(5);
+        },
+        30);
+    held.give_back();
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    pool.close();
+    sibling.close();
+    above.close();
+    CHECK_FALSE(Manager::get().leaked());
+}
+
+TEST_CASE("a pool closed beside its last child" * doctest::skip()) {
+    fresh_process::announce();
+    constexpr int ROUNDS = 2000;
+    // The root and the general pool hold the first two slots, and no more than
+    // four other pools are open at once.
+    constexpr std::uint16_t LAST_ID = 5;
+    static_cast<void>(Manager::get());
+    // Each round closes a pool that can have an open child.
+    set_exit_check(false);
+    const Reporter previous = set_reporter([](auto) noexcept {});
+    PoolHandle inner;
+    std::atomic<int> opened{0};
+    std::atomic<int> closed{0};
+    std::thread other([&] {
+        for (int round = 1; round <= ROUNDS; ++round) {
+            while (opened.load(std::memory_order_acquire) != round)
+                std::this_thread::yield();
+            inner.close();
+            {
+                const PoolHandle later = root().child("later");
+                const PoolHandle below = later->child("below");
+                CHECK(PoolAccess::id(*later) <= LAST_ID);
+                CHECK(PoolAccess::id(*below) <= LAST_ID);
+            }
+            closed.store(round, std::memory_order_release);
+        }
+    });
+    for (int round = 1; round <= ROUNDS; ++round) {
+        PoolHandle outer = root().child("outer", PoolKind::Results);
+        inner = outer->child("inner", PoolKind::Results);
+        CHECK(PoolAccess::id(*outer) <= LAST_ID);
+        CHECK(PoolAccess::id(*inner) <= LAST_ID);
+        opened.store(round, std::memory_order_release);
+        outer.close();
+        while (closed.load(std::memory_order_acquire) != round)
+            std::this_thread::yield();
+    }
+    other.join();
+    set_reporter(previous);
+}
+
+TEST_CASE("a pool closed beside its last child gives both slots back") {
+    CHECK(
+        fresh_process::run("a pool closed beside its last child", 120000).ok());
+}
 
 // Blocks freed on another thread leave a charge in the cache of each thread.
 // The owners flush those charges while the pool closes, and the close must not
