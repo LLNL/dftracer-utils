@@ -1844,8 +1844,10 @@ TEST_CASE("a join leaves its probe room after rounding the build charge") {
             ++seen;
             spilled |= folder.entries() != 0;
         }));
-    const auto right = LazyFrame::scan(dstd::make_shared<Hooked>(
-        1, 5 * MIB / (2 * 3 * sizeof(std::int64_t)), nullptr));
+    // Three columns, then a hash, a null flag, a link and a slot of the index.
+    constexpr std::uint64_t ROW_BYTES = 6 * sizeof(std::int64_t) + 1;
+    const auto right = LazyFrame::scan(
+        dstd::make_shared<Hooked>(1, 5 * MIB / (2 * ROW_BYTES), nullptr));
     const auto plan = left.group_by("p", {GroupAgg{Agg::Sum, "v", "s"},
                                           GroupAgg{Agg::First, "k", "first"}})
                           .join(right, {"p"}, {"v"}, JoinHow::Inner)

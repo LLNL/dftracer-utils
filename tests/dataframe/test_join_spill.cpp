@@ -7,8 +7,10 @@
 #include <dataframe/cap_guard.h>
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/hooked_source.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/peak_sampler.h>
+#include <dataframe/selection_over.h>
 #include <dataframe/series_reprs.h>
 #include <dataframe/spill_slot.h>
 #include <dftracer/utils/coro/task.h>
@@ -22,6 +24,7 @@
 #include <dftracer/utils/dataframe/internal/reshape.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/join.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/ops/group_by.h>
@@ -417,6 +420,64 @@ class UndeclaredParts : public Source {
     bool declares_last_;
 };
 
+// Gives each frame as one morsel, and declares its columns with no type.
+class UntypedParts : public UndeclaredParts {
+   public:
+    using UndeclaredParts::UndeclaredParts;
+    Schema schema() const override {
+        Schema s = UndeclaredParts::schema();
+        for (Field& f : s.fields) f.type = DataType{};
+        return s;
+    }
+    bool undeclared_columns() const override { return false; }
+};
+
+// `parts` morsels of 16 keys, each with a list of 8 KiB.
+class ListParts : public UndeclaredParts {
+   public:
+    explicit ListParts(std::int64_t parts)
+        : UndeclaredParts(first(), true), parts_(parts) {}
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ScanResult r;
+        r.cursor = dstd::make_unique<Rows>(parts_);
+        r.filters.assign(req.filters.size(), Pushed::No);
+        return r;
+    }
+
+   private:
+    static dstd::Vector<DataFrame> first() {
+        dstd::Vector<DataFrame> out;
+        out.push_back(part(0));
+        return out;
+    }
+    static DataFrame part(std::int64_t at) {
+        constexpr std::int32_t ROWS = 16;
+        constexpr std::int32_t ITEMS = 1024;
+        dstd::Vector<std::int32_t> offsets;
+        for (std::int32_t i = 0; i <= ROWS; ++i) offsets.push_back(i * ITEMS);
+        return test_types::frame(
+            {"k", "v"}, row_numbers(ROWS, at * ROWS),
+            Series::list(offsets, row_numbers(ROWS * ITEMS, at)));
+    }
+    class Rows : public Cursor {
+       public:
+        explicit Rows(std::int64_t parts) : parts_(parts) {}
+        coro::CoroTask<MorselResult> next(std::int64_t) override {
+            if (at_ >= parts_) co_return MorselResult(dstd::nullopt);
+            Morsel m;
+            m.columns = part(at_++).columns;
+            m.rows = m.columns.front().length();
+            co_return MorselResult(std::move(m));
+        }
+
+       private:
+        std::int64_t parts_;
+        std::int64_t at_ = 0;
+    };
+
+    std::int64_t parts_;
+};
+
 // Gives each frame as one morsel, its row id from `ids`, or none for -1. A
 // scan that asks for the order gets the frames by their ids when each has one,
 // and raises `ordered`.
@@ -784,7 +845,671 @@ struct SortedParts {
 
 }  // namespace
 
+// The rows of a plan whose join must write parts to disk.
+static DataFrame collected_from_disk(const LazyFrame& plan) {
+#if DFTRACER_UTILS_TEST_PROBES
+    const auto before = g_grace_disk_part_count.load();
+#endif
+    DataFrame got = collected(plan);
+#if DFTRACER_UTILS_TEST_PROBES
+    CHECK(g_grace_disk_part_count.load() > before);
+#endif
+    return got;
+}
+
 TEST_SUITE("join spill") {
+    TEST_CASE("a spill stores a repeated text view once per part") {
+        dstd::Vector<DataFrame> parts;
+        for (const char fill : {'a', 'b'}) {
+            const dstd::Vector<dstd::String> text(16, dstd::String(952, fill));
+            parts.push_back(test_types::frame({"v"}, Series::strings(text)));
+        }
+        const auto views = dftu_utils_test::ok(merge_morsels(parts));
+        REQUIRE(views.columns[0].encoding() == Encoding::View);
+        const auto before = test_types::spill_slot_bytes();
+        exec::PartHolder held(1);
+        for (int i : {0, 0, 16})
+            dftu_utils_test::ok(held.add(views.slice(i, 16)));
+        const auto bytes = test_types::spill_slot_bytes() - before;
+        CHECK(bytes >= 952);
+        // Three parts at most, each with its text and 16 bytes a row.
+        CHECK(bytes < 3 * 2 * 952);
+        const auto got = dftu_utils_test::ok(exec::join_parts_now(held.take()));
+        REQUIRE(got.num_rows() == 48);
+        const auto twice = dftu_utils_test::ok(
+            concat(dstd::Vector<const DataFrame*>{&got, &got}));
+        REQUIRE(twice.num_rows() == 96);
+        const Series piece = got.columns[0].slice(20, 20);
+        for (int i = 0; i < 48; ++i) {
+            const auto want = views.columns[0].string_at(i < 16 ? i : i - 16);
+            CHECK(got.columns[0].string_at(i) == want);
+            CHECK(twice.columns[0].string_at(i) == want);
+            CHECK(twice.columns[0].string_at(i + 48) == want);
+            if (i >= 20 && i < 40) CHECK(piece.string_at(i - 20) == want);
+        }
+    }
+
+    TEST_CASE("a join that spills gives its right keys one number type") {
+        constexpr std::int64_t ROWS = 1024;
+        dstd::Vector<DataFrame> parts;
+        for (std::int64_t from : {std::int64_t{0}, ROWS / 2})
+            parts.push_back(
+                test_types::frame({"k"}, row_numbers(ROWS / 2, from)));
+        // One row, so most partitions hold Int64 keys only.
+        parts.push_back(test_types::frame(
+            {"k"}, row_numbers(1, ROWS).cast(TypeId::Float64)));
+        const LazyFrame right =
+            LazyFrame::scan(dstd::make_shared<UntypedParts>(std::move(parts)));
+        const DataFrame left = test_types::frame(
+            {"k"}, row_numbers(ROWS, ROWS / 2).cast(TypeId::Float64));
+        for (const JoinHow how : HOWS) {
+            CAPTURE(static_cast<int>(how));
+            const LazyFrame plan = left.lazy().join(right, {"k"}, how);
+            const auto want =
+                collected(plan.memory_budget(memory::NO_SPILL_BUDGET));
+            const auto got = collected_from_disk(plan.memory_budget(32 << 10));
+            CHECK(sorted_texts_of(got) == sorted_texts_of(want));
+        }
+    }
+
+    TEST_CASE("a join counts a dictionary that its right parts share once") {
+        constexpr std::int64_t ROWS = 4096;
+        dstd::Vector<dstd::String> values;
+        for (std::int64_t i = 0; i < ROWS; ++i)
+            values.push_back(
+                dstd::fmt<"{}{}">(dstd::String(1024, 'x'), i % 256));
+        const DataFrame right =
+            test_types::frame({"k", "v"}, row_numbers(ROWS, 0),
+                              Series::strings(values).dictionary_encode());
+        REQUIRE(right.columns[1].encoding() == Encoding::Dictionary);
+        const DataFrame left = test_types::frame({"k"}, row_numbers(64, 0));
+        const auto before = test_types::spill_slot_bytes();
+        auto parts = test_types::morsels(
+            left.lazy().memory_budget(MIB).join(right.lazy(), {"k"},
+                                                JoinHow::Inner),
+            128, [&] { CHECK(test_types::spill_slot_bytes() == before); });
+        const auto got =
+            dftu_utils_test::ok(exec::join_parts_now(std::move(parts)));
+        CHECK(rows_of(got) == rows_of(right.slice(0, 64)));
+    }
+
+    TEST_CASE("a join counts the picked rows of a selection, not its column") {
+        constexpr std::int64_t ROWS = 8192;
+        dstd::Vector<std::int64_t> down(ROWS);
+        std::iota(down.rbegin(), down.rend(), std::int64_t{0});
+        const DataFrame right = test_types::frame(
+            {"k"}, selection_over(row_numbers(ROWS, 0), down));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(64, 0));
+        const auto before = test_types::spill_slot_bytes();
+        std::int64_t rows = 0;
+        for (const auto& part : test_types::morsels(
+                 left.lazy().memory_budget(2 * MIB).join(right.lazy(), {"k"},
+                                                         JoinHow::Inner),
+                 128, [&] { CHECK(test_types::spill_slot_bytes() == before); }))
+            rows += part.num_rows();
+        CHECK(rows == 64);
+    }
+
+    TEST_CASE("a spilled semi or anti join matches a null key when asked") {
+        constexpr std::int64_t N = 4096;
+        Series with_nulls = row_numbers(N, 0);
+        const dstd::Vector<std::uint8_t> valid(N / 8, 0x7F);
+        test_types::set_validity(with_nulls.handle(), valid.data(), N);
+        const auto many = dstd::Vector<std::int64_t>(4 * N, N - 1);
+        const DataFrame right = test_types::frame({"k"}, with_nulls.take(many));
+        const DataFrame left = test_types::frame({"k"}, with_nulls.share());
+        for (const JoinHow how : {JoinHow::Semi, JoinHow::Anti})
+            for (const bool nulls_equal : {false, true}) {
+                CAPTURE(static_cast<int>(how));
+                CAPTURE(nulls_equal);
+                const auto plan = left.lazy().join(right.lazy(), {"k"}, how,
+                                                   "_right", nulls_equal);
+                const auto want =
+                    collected(plan.memory_budget(memory::NO_SPILL_BUDGET));
+                const auto got = collected_from_disk(plan.memory_budget(16384));
+                CHECK(sorted_texts_of(got) == sorted_texts_of(want));
+                const std::int64_t found = nulls_equal ? N / 8 : 0;
+                CHECK(got.num_rows() ==
+                      (how == JoinHow::Semi ? found : N - found));
+            }
+    }
+
+    TEST_CASE("a spilled anti join splits keys that have a null part") {
+        constexpr std::int64_t N = 32768;
+        const dstd::Vector<std::uint8_t> none(N / 8, 0);
+        Series tenant = row_numbers(N, 0);
+        test_types::set_validity(tenant.handle(), none.data(), N);
+        const DataFrame right = test_types::frame(
+            {"tenant", "id"}, std::move(tenant), row_numbers(N, 0));
+        const DataFrame left = right.slice(0, 1);
+        const auto plan = left.lazy().memory_budget(64 << 10).join(
+            right.lazy(), {"tenant", "id"}, JoinHow::Anti, "_right", true);
+        const std::uint64_t blocks = grace_join_blocks();
+        CHECK(collected_from_disk(plan).num_rows() == 0);
+        // A part that no split cuts goes block by block.
+        CHECK(grace_join_blocks() == blocks);
+    }
+
+    TEST_CASE("a spilled join matches plain text to JSON of the same text") {
+        constexpr std::int64_t N = 8192;
+        test_types::Cells ids;
+        for (std::int64_t i = 0; i < N; ++i)
+            ids.push_back(dstd::to_string(1000 + i));
+        const Series id = test_types::make_string(ids);
+        const auto side = [&](Series key) {
+            const dstd::Vector<std::uint8_t> none(N / 8, 0);
+            Series tenant = row_numbers(N, 0);
+            test_types::set_validity(tenant.handle(), none.data(), N);
+            return test_types::frame({"tenant", "id"}, std::move(tenant),
+                                     std::move(key));
+        };
+        const DataFrame plain = side(id.share());
+        const DataFrame json = side(id.as_json());
+        for (const bool with_null : {false, true})
+            for (const bool json_right : {false, true})
+                for (const JoinHow how :
+                     {JoinHow::Inner, JoinHow::Semi, JoinHow::Anti}) {
+                    CAPTURE(with_null);
+                    CAPTURE(json_right);
+                    CAPTURE(static_cast<int>(how));
+                    const DataFrame& left = json_right ? plain : json;
+                    const DataFrame& right = json_right ? json : plain;
+                    dstd::Vector<dstd::String> keys;
+                    if (with_null) keys.emplace_back("tenant");
+                    keys.emplace_back("id");
+                    const auto plan = left.lazy().memory_budget(64 << 10).join(
+                        right.lazy(), std::move(keys), how, "_right",
+                        with_null);
+                    CHECK(collected_from_disk(plan).num_rows() ==
+                          (how == JoinHow::Anti ? 0 : N));
+                }
+    }
+
+    TEST_CASE("a spilled lookup or nest compares keys as in memory") {
+        constexpr std::int64_t N = 8192;
+        const auto check = [](const DataFrame& left, const LazyFrame& right) {
+            for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
+                CAPTURE(static_cast<int>(how));
+                const auto plan = left.lazy().join(right, {"k"}, how, "m");
+                const auto run = [&](std::uint64_t budget) {
+                    return default_runtime()
+                        .submit(plan.memory_budget(budget).collect(1024))
+                        .get();
+                };
+                const auto want = run(memory::NO_SPILL_BUDGET);
+                const auto got = run(32 << 10);
+                REQUIRE(got.has_value() == want.has_value());
+                if (!want) {
+                    CHECK(got.error().message() == want.error().message());
+                    continue;
+                }
+                CHECK(sorted_texts_of(*got) == sorted_texts_of(*want));
+            }
+        };
+        const auto keyed = [](test_types::Cells keys, auto value_of) {
+            dstd::Vector<std::int64_t> values(keys.size());
+            for (std::size_t i = 0; i < values.size(); ++i)
+                values[i] = value_of(static_cast<std::int64_t>(i));
+            return test_types::frame(
+                {"k", "v"}, test_types::make_string(keys).as_json(),
+                Series::flat_i64(values.data(),
+                                 static_cast<std::int64_t>(values.size())));
+        };
+        SUBCASE("ids as text, JSON and numbers") {
+            test_types::Cells ids;
+            for (std::int64_t i = 0; i < N; ++i)
+                ids.push_back(dstd::to_string(1000 + i));
+            const DataFrame json = keyed(ids, [](std::int64_t i) { return i; });
+            const Series plain = test_types::make_string(ids);
+            check(test_types::frame({"k"}, plain.share()), json.lazy());
+            check(test_types::frame({"k"}, row_numbers(N, 1000)), json.lazy());
+            check(
+                test_types::frame({"k"}, json.columns[0].share()),
+                test_types::frame({"k", "v"}, plain.share(), row_numbers(N, 0))
+                    .lazy());
+        }
+        SUBCASE("one number in two texts") {
+            test_types::Cells keys;
+            for (std::int64_t i = 0; i < N; ++i)
+                keys.push_back(i % 2 ? "1.0" : "1");
+            const DataFrame right =
+                keyed(keys, [](std::int64_t i) { return i % 2; });
+            check(test_types::frame(
+                      {"k"}, test_types::make_string({"1", "1.0"}).as_json()),
+                  right.lazy());
+            // By value the two texts are one key, and their values differ.
+            check(test_types::frame({"k"}, row_numbers(2, 1)), right.lazy());
+        }
+        SUBCASE("a plain key before the same key as JSON") {
+            dstd::Vector<DataFrame> parts;
+            const auto fives = [](std::int64_t) { return std::int64_t{5}; };
+            parts.push_back(test_types::frame(
+                {"k", "v"}, test_types::make_string(test_types::Cells(N, "a")),
+                keyed(test_types::Cells(N, "1"), fives).columns[1].share()));
+            parts.push_back(keyed(test_types::Cells(N, "\"a\""), fives));
+            parts.push_back(
+                keyed(test_types::Cells(N, "\"a\""),
+                      [](std::int64_t) { return std::int64_t{6}; }));
+            check(test_types::frame(
+                      {"k"}, test_types::make_string({"\"a\""}).as_json()),
+                  LazyFrame::scan(
+                      dstd::make_shared<UntypedParts>(std::move(parts))));
+        }
+    }
+
+    TEST_CASE("a nest of undeclared columns holds its lists within a budget") {
+        constexpr std::int64_t PARTS = 128;
+        const LazyFrame right =
+            LazyFrame::scan(dstd::make_shared<ListParts>(PARTS));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(4, 0));
+        const auto plan = left.lazy().memory_budget(MIB).join(
+            right, {"k"}, JoinHow::Nest, "m");
+        DataFrame got;
+        const std::size_t peak =
+            dftu_utils_test::peak_of([&] { got = collected(plan); });
+        CAPTURE(peak);
+        CHECK(peak < 8 * MIB);
+        const auto want =
+            collected(plan.memory_budget(memory::NO_SPILL_BUDGET));
+        CHECK(sorted_texts_of(got) == sorted_texts_of(want));
+    }
+
+    TEST_CASE("a skewed anti join keeps no state for each left row") {
+        constexpr std::int64_t MORSELS = 512;
+        constexpr std::int64_t ROWS = 8192;
+        LazyFrame left =
+            LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
+                MORSELS, ROWS, std::initializer_list<dstd::StringView>{"k"},
+                [](std::int64_t, std::int64_t) { return std::int64_t{3}; },
+                test_types::HookedSource::Hook{}));
+        const dstd::Vector<std::int64_t> threes(16384, 3);
+        DataFrame right =
+            test_types::frame({"k"}, Series::flat_i64(threes.data(), 16384));
+        bool nulls_equal = false;
+        SUBCASE("nulls differ") {}
+        SUBCASE("nulls match") { nulls_equal = true; }
+        SUBCASE("JSON keys") {
+            const auto json = [](std::int64_t rows) {
+                return test_types::frame(
+                    {"k"}, test_types::make_string(test_types::Cells(rows, "3"))
+                               .as_json());
+            };
+            const DataFrame part = json(ROWS);
+            dstd::Vector<DataFrame> parts;
+            for (std::int64_t i = 0; i < MORSELS; ++i)
+                parts.push_back(part.slice(0, ROWS));
+            left = LazyFrame::scan(
+                dstd::make_shared<UntypedParts>(std::move(parts)));
+            right = json(16384);
+        }
+        const auto plan = left.memory_budget(64 << 10).join(
+            right.lazy(), {"k"}, JoinHow::Anti, "_right", nulls_equal);
+        const std::uint64_t blocks = grace_join_blocks();
+        DataFrame got;
+        const std::size_t peak =
+            dftu_utils_test::peak_of([&] { got = collected(plan); });
+        CAPTURE(peak);
+        CHECK(got.num_rows() == 0);
+        CHECK(grace_join_blocks() > blocks);
+        CHECK(peak < MORSELS * ROWS / 2);
+    }
+
+    TEST_CASE("a spilled join keeps no state for left rows with a null key") {
+        constexpr std::int64_t MORSELS = 512;
+        constexpr std::int64_t ROWS = 8192;
+        constexpr std::int64_t MATCHED = 1024;
+        const auto keys = [](std::int64_t rows) {
+            Series out = row_numbers(rows, 0);
+            dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(rows / 8),
+                                             0);
+            std::fill_n(valid.begin(), MATCHED / 8, 0xFF);
+            test_types::set_validity(out.handle(), valid.data(), rows);
+            return out;
+        };
+        const DataFrame right =
+            test_types::frame({"k", "v"}, keys(5 * MATCHED),
+                              row_numbers(5 * MATCHED, 0).cast(TypeId::Int32));
+        const DataFrame part = test_types::frame({"k"}, keys(ROWS));
+        dstd::Vector<DataFrame> parts;
+        for (std::int64_t i = 0; i < MORSELS; ++i)
+            parts.push_back(part.slice(0, ROWS));
+        JoinHow how = JoinHow::Left;
+        std::int64_t unmatched_right = 0;
+        SUBCASE("left") {}
+        SUBCASE("outer") {
+            how = JoinHow::Outer;
+            unmatched_right = 4 * MATCHED;
+        }
+        const auto plan =
+            LazyFrame::scan(dstd::make_shared<UntypedParts>(std::move(parts)))
+                .memory_budget(64 << 10)
+                .join(right.lazy(), {"k"}, how)
+                .group_by(dstd::Vector<dstd::String>{},
+                          {GroupAgg{Agg::Count, "", "rows"},
+                           GroupAgg{Agg::CountValid, "v", "with_v"}});
+        DataFrame got;
+        const std::size_t peak =
+            dftu_utils_test::peak_of([&] { got = collected(plan); });
+        CAPTURE(peak);
+        CHECK(test_types::ints(got.column("rows").materialize()) ==
+              dstd::Vector<std::int64_t>{MORSELS * ROWS + unmatched_right});
+        CHECK(test_types::ints(got.column("with_v").materialize()) ==
+              dstd::Vector<std::int64_t>{MORSELS * MATCHED + unmatched_right});
+        CHECK(peak < 3 * MIB);
+    }
+
+    TEST_CASE("a spilled join refuses a list key when no left row is there") {
+        constexpr std::int64_t N = 4096;
+        dstd::Vector<std::int32_t> offsets(N + 1);
+        std::iota(offsets.begin(), offsets.end(), 0);
+        const DataFrame right =
+            test_types::frame({"k"}, Series::list(offsets, row_numbers(N, 0)));
+        const DataFrame left = right.slice(0, 0);
+        const auto plan = left.lazy().join(right.lazy(), {"k"}, JoinHow::Left);
+        for (const std::uint64_t budget :
+             {memory::NO_SPILL_BUDGET, std::uint64_t{16 << 10}}) {
+            CAPTURE(budget);
+            const auto got = plan.memory_budget(budget).collect().get();
+            REQUIRE_FALSE(got.has_value());
+            CHECK(got.error().is(dstd::Condition::InvalidArgument));
+        }
+    }
+
+    TEST_CASE("a spilled join refuses a list key in a later right batch") {
+        constexpr std::int64_t N = 4096;
+        dstd::Vector<DataFrame> parts;
+        parts.push_back(test_types::frame({"k"}, row_numbers(N, 0)));
+        const std::int32_t offsets[] = {0, 1};
+        parts.push_back(
+            test_types::frame({"k"}, Series::list(offsets, row_numbers(1, 7))));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(1, 7));
+        const auto got =
+            left.lazy()
+                .join(LazyFrame::scan(
+                          dstd::make_shared<UntypedParts>(std::move(parts))),
+                      {"k"}, JoinHow::Left)
+                .memory_budget(16 << 10)
+                .collect()
+                .get();
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().is(dstd::Condition::InvalidArgument));
+    }
+
+    TEST_CASE(
+        "a join accepts changing undeclared right fields under a budget") {
+        dstd::Vector<DataFrame> parts;
+        for (int p = 0; p < 2; ++p)
+            parts.push_back(test_types::frame({"k", p ? "y" : "x"},
+                                              row_numbers(128, 0),
+                                              row_numbers(128, 1000 * p)));
+        parts.push_back(
+            test_types::frame({"k", "x"}, row_numbers(128, 0),
+                              row_numbers(128, 2000).cast(TypeId::Float64)));
+        const LazyFrame right = LazyFrame::scan(
+            dstd::make_shared<UndeclaredParts>(std::move(parts)));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(3, -1));
+        for (const JoinHow how :
+             {JoinHow::Semi, JoinHow::Anti, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            const LazyFrame plan = left.lazy().join(right, {"k"}, how);
+            const auto want =
+                collected(plan.memory_budget(memory::NO_SPILL_BUDGET));
+            for (const std::uint64_t budget : {8192, 512}) {
+                CAPTURE(budget);
+                const auto result = collected(plan.memory_budget(budget));
+                CHECK(sorted_texts_of(result) == sorted_texts_of(want));
+            }
+        }
+    }
+
+    TEST_CASE("a spilled join lines up right batches of other column types") {
+        constexpr std::int64_t N = 512;
+        dstd::Vector<DataFrame> parts;
+        const auto same_as_in_memory = [&](const LazyFrame& plan,
+                                           std::uint64_t budget = 8192) {
+            const auto want =
+                collected(plan.memory_budget(memory::NO_SPILL_BUDGET));
+            const auto got = collected_from_disk(plan.memory_budget(budget));
+            CHECK(sorted_texts_of(got) == sorted_texts_of(want));
+        };
+        const auto nested = [&] {
+            const DataFrame left = test_types::frame({"k"}, row_numbers(4, -1));
+            same_as_in_memory(left.lazy().join(
+                LazyFrame::scan(
+                    dstd::make_shared<UndeclaredParts>(std::move(parts))),
+                {"k"}, JoinHow::Nest));
+        };
+        SUBCASE("a list that only a later batch has") {
+            dstd::Vector<std::int32_t> offsets(N + 1);
+            std::iota(offsets.begin(), offsets.end(), 0);
+            parts.push_back(test_types::frame({"k"}, row_numbers(N, 0)));
+            parts.push_back(
+                test_types::frame({"k", "items"}, row_numbers(N, 0),
+                                  Series::list(offsets, row_numbers(N, 0))));
+            nested();
+        }
+        SUBCASE("a key and text with no value before a time") {
+            Series no_key = row_numbers(N, 0);
+            const dstd::Vector<std::uint8_t> all_null(N / 8, 0);
+            test_types::set_validity(no_key.handle(), all_null.data(), N);
+            parts.push_back(test_types::frame(
+                {"k", "v"}, std::move(no_key),
+                test_types::make_string(test_types::Cells(N, dstd::nullopt))));
+            // Two batches of one key, so that the partition goes to disk.
+            const dstd::Vector<std::int64_t> ones(N, 1);
+            for (int i = 0; i < 2; ++i)
+                parts.push_back(test_types::frame(
+                    {"k", "v"}, Series::flat_i64(ones.data(), N),
+                    test_types::make_timestamp(
+                        dstd::Vector<std::int64_t>(N, 7))));
+            nested();
+        }
+        SUBCASE("a plain key before a JSON key") {
+            parts.push_back(test_types::frame(
+                {"k"}, test_types::make_string(test_types::Cells(N, "a"))));
+            parts.push_back(test_types::frame(
+                {"k"}, test_types::make_string(test_types::Cells(N, "\"a\""))
+                           .as_json()));
+            const DataFrame left = test_types::frame(
+                {"k"}, test_types::make_string({"\"a\"", "\"b\""}).as_json());
+            const LazyFrame plan = left.lazy().join(
+                LazyFrame::scan(
+                    dstd::make_shared<UntypedParts>(std::move(parts))),
+                {"k"}, JoinHow::Anti);
+            same_as_in_memory(plan);
+            // The first batch spills alone.
+            same_as_in_memory(plan, 2048);
+        }
+        SUBCASE("null keys of two number types") {
+            const auto nulls = [](Series c) {
+                const dstd::Vector<std::uint8_t> none(N / 8, 0);
+                test_types::set_validity(c.handle(), none.data(), c.length());
+                return test_types::frame({"k"}, std::move(c));
+            };
+            parts.push_back(nulls(row_numbers(N, 0)));
+            parts.push_back(nulls(row_numbers(N, 0).cast(TypeId::Float64)));
+            DataFrame left = nulls(row_numbers(8, 0).cast(TypeId::Float64));
+            std::uint64_t budget = 8192;
+            // The last batch gives the type.
+            SUBCASE("two batches") {}
+            SUBCASE("three batches") {
+                budget = 16384;
+                parts.push_back(nulls(row_numbers(N, 0)));
+                left = nulls(row_numbers(8, 0));
+            }
+            same_as_in_memory(
+                left.lazy().join(
+                    LazyFrame::scan(
+                        dstd::make_shared<UntypedParts>(std::move(parts))),
+                    {"k"}, JoinHow::Anti, "_right", true),
+                budget);
+        }
+    }
+
+    TEST_CASE(
+        "a join counts each retained text buffer up to its largest extent") {
+        const DataFrame left = test_types::frame({"k"}, row_numbers(1, 1));
+        const auto check = [&](const LazyFrame& right, std::uint64_t budget,
+                               std::int64_t rows, bool should_spill) {
+            const auto before = test_types::spill_slot_bytes();
+            std::size_t most = before;
+            auto out = test_types::morsels(
+                left.lazy().memory_budget(budget).join(right, {"k"},
+                                                       JoinHow::Left),
+                rows,
+                [&] { most = std::max(most, test_types::spill_slot_bytes()); });
+            CHECK((most > before) == should_spill);
+            REQUIRE(out.size() == 1);
+            CHECK(out.front().column("v").string_at(0).size() == 1024);
+        };
+        const DataFrame text = wide_rows(8192, 0, 1, 1024, "v");
+        check(text.lazy(), 4 * MIB, 128, true);
+        dstd::Vector<DataFrame> parts;
+        for (int i : {0, 4096})
+            parts.push_back(wide_rows(4096, i, 1, 1024, "v"));
+        const DataFrame views = dftu_utils_test::ok(merge_morsels(parts));
+        REQUIRE(views.columns[1].encoding() == Encoding::View);
+        check(views.lazy(), 4 * MIB, 128, true);
+        check(views.lazy(), 12 * MIB, 128, false);
+        for (const DataFrame* frame : {&text, &views}) {
+            const auto before = test_types::spill_slot_bytes();
+            exec::PartHolder held(4 * MIB);
+            for (int i = 0; i < 8192; i += 1024)
+                dftu_utils_test::ok(held.add(frame->slice(i, 1024)));
+            CHECK(test_types::spill_slot_bytes() > before);
+        }
+        check(LazyFrame::scan(
+                  dstd::make_shared<UndeclaredParts>(std::move(parts), true)),
+              12 * MIB, 4096, false);
+    }
+
+    TEST_CASE("a join keeps filtered text views when the strings fit once") {
+        const DataFrame base = wide_rows(30'000, 0, 1, 200, "v");
+        dstd::Vector<DataFrame> parts;
+        for (int i = 0; i < 2; ++i)
+            parts.push_back(
+                test_types::frame({"rk"}, base.column("v").share()));
+        const DataFrame views = dftu_utils_test::ok(merge_morsels(parts));
+        DataFrame right;
+        right.names = views.names;
+        right.columns = select_rows(views.columns, row_numbers(60'000, 0));
+        REQUIRE(views.columns[0].encoding() == Encoding::View);
+        REQUIRE(right.columns[0].encoding() == Encoding::Selection);
+        const DataFrame left =
+            test_types::frame({"lk"}, text_column(1, 1, 'z'));
+        const auto before = test_types::spill_slot_bytes();
+        auto got = test_types::morsels(
+            make_join_plan(left, right, JoinHow::Left, 16 * MIB, ""), 4096,
+            [&] { CHECK(test_types::spill_slot_bytes() == before); });
+        REQUIRE(got.size() == 1);
+        CHECK(got.front().column("rk").is_null(0));
+    }
+
+    TEST_CASE(
+        "a join counts the build index of one repeated key and the optional "
+        "filter") {
+        constexpr std::int64_t ROWS = 1 << 20;
+        const DataFrame left = test_types::frame({"lk"}, row_numbers(2, 0));
+        const dstd::Vector<std::int64_t> zeros(ROWS, 0);
+        for (const bool is_skewed : {true, false}) {
+            CAPTURE(is_skewed);
+            const DataFrame right = test_types::frame(
+                {"rk"}, is_skewed ? Series::flat_i64(zeros.data(), ROWS)
+                                  : row_numbers(ROWS, 0));
+            // The build takes 34 MiB, and a quarter of the budget stays free
+            // for the output.
+            const std::size_t budget = (is_skewed ? 16 : 48) * MIB;
+            const auto plan =
+                make_join_plan(left, right, JoinHow::Semi, budget, "");
+            dstd::Vector<DataFrame> out;
+            const auto before = test_types::spill_slot_bytes();
+            std::size_t most = before;
+            const auto peak = dftu_utils_test::peak_of([&] {
+                out = test_types::morsels(plan, 1 << 14, [&] {
+                    most = std::max(most, test_types::spill_slot_bytes());
+                });
+            });
+            CAPTURE(peak);
+            CHECK((most > before) == is_skewed);
+            CHECK(peak < (is_skewed ? 16 : 36) * MIB);
+            const auto got =
+                dftu_utils_test::ok(exec::join_parts_now(std::move(out)));
+            CHECK(rows_of(got) == rows_of(left.slice(0, is_skewed ? 1 : 2)));
+        }
+    }
+
+    TEST_CASE("a join counts the build index against its memory budget") {
+        constexpr std::size_t BUDGET = 16 * MIB;
+        constexpr std::int64_t ROWS = 1 << 20;
+        const DataFrame left = test_types::frame({"lk"}, row_numbers(64, 0));
+        const DataFrame right =
+            test_types::frame({"rk"}, row_numbers(ROWS, -1));
+        REQUIRE(spill::columns_bytes(right.columns) < BUDGET);
+        const LazyFrame plan =
+            make_join_plan(left, right, JoinHow::Inner, BUDGET, "");
+        const std::size_t before = test_types::spill_slot_bytes();
+        std::size_t most = before;
+        dstd::Vector<DataFrame> parts;
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            parts = test_types::morsels(plan, 1 << 14, [&] {
+                most = std::max(most, test_types::spill_slot_bytes());
+            });
+        });
+        CAPTURE(peak);
+        CHECK(most > before);
+        CHECK(peak < BUDGET);
+        const auto got =
+            dftu_utils_test::ok(exec::join_parts_now(std::move(parts)));
+        CHECK(rows_of(got) == rows_of(join(left, right, JoinHow::Inner,
+                                           memory::NO_SPILL_BUDGET)));
+    }
+
+    TEST_CASE("a join spills only when the right rows and index do not fit") {
+        constexpr std::int64_t ROWS = 2048;
+        constexpr std::size_t BUDGET = 36 * ROWS;
+        const DataFrame left = test_types::frame(
+            {"lk", "lv"}, row_numbers(128, -64), row_numbers(128, 1));
+        const DataFrame right = test_types::frame(
+            {"rk", "rv"}, row_numbers(ROWS, 0), row_numbers(ROWS, 1));
+        REQUIRE(spill::columns_bytes(right.columns) < BUDGET);
+        for (const JoinHow how : HOWS) {
+            CAPTURE(static_cast<int>(how));
+            const auto want =
+                rows_of(join(left, right, how, memory::NO_SPILL_BUDGET));
+            const bool is_keys_only =
+                how == JoinHow::Semi || how == JoinHow::Anti;
+            const auto below = is_keys_only ? 32 * ROWS : BUDGET;
+            const auto above = is_keys_only ? BUDGET : 44 * ROWS;
+            CHECK(rows_of(streamed_join(left, right, how, below)) == want);
+            const std::size_t before = test_types::spill_slot_bytes();
+            auto parts = test_types::morsels(
+                make_join_plan(left, right, how, above, ""), 128,
+                [&] { CHECK(test_types::spill_slot_bytes() == before); });
+            CHECK(rows_of(dftu_utils_test::ok(
+                      exec::join_parts_now(std::move(parts)))) == want);
+        }
+    }
+
+    TEST_CASE("a join counts the expanded keys of a text dictionary") {
+        constexpr std::size_t BUDGET = 160 << 10;
+        dstd::Vector<dstd::String> keys;
+        for (int i = 0; i < 2048; ++i)
+            keys.push_back(dstd::fmt<"{}{}">(dstd::String(64, 'x'), i % 64));
+        const Series text = Series::strings(keys);
+        const DataFrame left = test_types::frame({"lk"}, text.slice(0, 64));
+        const DataFrame right =
+            test_types::frame({"rk"}, text.dictionary_encode());
+        REQUIRE(right.columns[0].encoding() == Encoding::Dictionary);
+        REQUIRE(spill::columns_bytes(right.columns) < BUDGET);
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            const auto want =
+                join(left, right, how, memory::NO_SPILL_BUDGET, "m");
+            const auto got = streamed_join(left, right, how, BUDGET, "m");
+            CHECK(sorted_texts_of(got) == sorted_texts_of(want));
+        }
+    }
+
     TEST_CASE("a spilled join equals the nested loop and the in-memory join") {
         Rng rng{11};
         const Table l = random_table(rng, RIGHT_ROWS * 4 / 3, 60, 8, 1);
@@ -1442,6 +2167,7 @@ TEST_SUITE("join spill") {
         };
         const auto want = plain(dftracer::utils::memory::NO_SPILL_BUDGET);
         CHECK(want.size() == 600);
+        CHECK(rows_of(streamed_join(l, r, JoinHow::Lookup, 32 << 10)) == want);
         CHECK(plain(300) == want);
     }
 

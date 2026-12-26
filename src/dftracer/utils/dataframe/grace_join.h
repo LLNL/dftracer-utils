@@ -54,29 +54,31 @@ extern std::atomic<std::uint64_t> g_grace_disk_part_count;
 /// in memory with a HashJoin, so the rows and columns equal the in-memory
 /// join's. Rows with equal keys meet in one partition, including keys of
 /// different number types (the partition is a hash of the value key), and a
-/// row with a null key part goes to partition 0 on both sides. The output
+/// row with a null key part goes to partition 0 on both sides, or where the
+/// hash of its key with the null in it says when nulls match. The output
 /// order is by partition. A partition whose right side is still over the
 /// budget is split again with another seed, up to a depth limit; one that a
 /// split cannot cut (one key holds its rows) is joined block by block: its
 /// right side is read in blocks that fit the budget and the whole left
 /// partition is probed against each, with the left rows that no block matched
-/// emitted once at the end. A Lookup join reads such a partition's right side
-/// in blocks too, and keeps per key only its first right row and the first
-/// value column in which a later row differs (the conflict), then probes the
-/// left partition once against those first rows, so it gives the error
-/// the in-memory join gives. That state is held in memory: it is one row and
-/// the key text per distinct key of the partition, and a partition that no
-/// split could cut holds few keys. A Nest join reads the right side once to
-/// total the bytes of its rows by a hash of their key, and packs the keys into
-/// groups of about a block. A few groups of wide rows are read out of the right
-/// side one by one. Others are written to files first, so each reads only its
-/// rows. Each group is one pass over the left partition: a left row whose key
-/// is in it leaves with its list, the others at the end with an empty list. A
-/// list holds the key's right rows in their right order, as in memory. One key
-/// whose rows pass the budget is a group alone, and its one list passes it,
-/// since a list cell is as large as its key's rows. A probe takes as many left
-/// rows as the output share allows from what the last ones made, and stops when
-/// the share is full, to go on from there at the next call.
+/// emitted once at the end. A Lookup, Semi or Anti join reads such a
+/// partition's right side in blocks too, and keeps per key only its first right
+/// row and, for Lookup, the first value column in which a later row differs
+/// (the conflict), then probes the left partition once against those first
+/// rows, so it gives the rows and the error the in-memory join gives. That
+/// state is held in memory: it is one row and the key text per distinct key of
+/// the partition, and a partition that no split could cut holds few keys. A
+/// Nest join reads the right side once to total the bytes of its rows by a hash
+/// of their key, and packs the keys into groups of about a block. A few groups
+/// of wide rows are read out of the right side one by one. Others are written
+/// to files first, so each reads only its rows. Each group is one pass over the
+/// left partition: a left row whose key is in it leaves with its list, the
+/// others at the end with an empty list. A list holds the key's right rows in
+/// their right order, as in memory. One key whose rows pass the budget is a
+/// group alone, and its one list passes it, since a list cell is as large as
+/// its key's rows. A probe takes as many left rows as the output share allows
+/// from what the last ones made, and stops when the share is full, to go on
+/// from there at the next call.
 ///
 /// Call add_right() for every right morsel, add_left() for every left
 /// morsel, start(), then next() until it gives nothing. Not thread-safe.
@@ -202,10 +204,11 @@ class GraceJoin {
                              Parts& into);
     coro::CoroTask<dstd::Result<void>> split_part(Work work,
                                                   std::int64_t max_rows);
-    coro::CoroTask<dstd::Result<DataFrame>> right_rows(Part& part,
-                                                       std::int64_t max_rows);
+    coro::CoroTask<FrameResult> right_rows(Part& part, std::int64_t max_rows,
+                                           JoinIndex& index);
     DataFrame empty_right() const;
     coro::CoroTask<FrameResult> right_block(std::int64_t max_rows);
+    bool reads_heads() const;
     coro::CoroTask<dstd::Result<DataFrame>> lookup_heads(
         dstd::Vector<std::int64_t>& conflicts, std::int64_t max_rows);
     dstd::Result<dstd::UniquePtr<Cursor>> open_run() const;
@@ -216,7 +219,8 @@ class GraceJoin {
                                                        std::int64_t max_rows);
     coro::CoroTask<FrameResult> next_group(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<bool>> next_block(std::int64_t max_rows);
-    dstd::Result<void> start_join(DataFrame right);
+    dstd::Result<void> start_join(DataFrame right,
+                                  dstd::Optional<JoinIndex> index = {});
     dstd::Result<void> start_deferred();
     coro::CoroTask<FrameResult> probe_left(std::int64_t max_rows);
     coro::CoroTask<FrameResult> deferred_left(std::int64_t max_rows);
@@ -237,6 +241,7 @@ class GraceJoin {
     dstd::Optional<Current> cur_;
     dstd::Optional<DataFrame> right_template_;
     dstd::Vector<Series> left_templates_;
+    dstd::Vector<Field> left_fields_;
 };
 
 }  // namespace dftracer::utils::dataframe

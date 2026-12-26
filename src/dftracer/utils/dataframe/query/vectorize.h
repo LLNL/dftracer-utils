@@ -111,6 +111,10 @@ dataframe::Series call_column(const duql::Term& t,
                               const dataframe::DataType& type,
                               std::int64_t rows);
 
+/// The key of a JSON scalar, as a typed column of its value would key it; false
+/// for an object, an array, a null and text that is not JSON.
+bool append_json_key(dstd::String& out, dstd::StringView text);
+
 /// The key of row `r` of the FLAT column `s`; false when it has none.
 bool append_cell_key(dstd::String& out, const dataframe::Series& s,
                      std::int64_t r);

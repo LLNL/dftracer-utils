@@ -96,6 +96,9 @@ extern std::atomic<std::uint64_t> g_join_pairs_listed;
 extern std::atomic<std::uint64_t> g_join_list_bytes;
 #endif
 
+/// An InvalidArgument error for a key type with no value for each row.
+dstd::Result<void> check_join_key(TypeId type);
+
 /// Room for `bytes` of rows under the hard cap the caller set, an empty
 /// reservation when there is no such cap, or the OutOfMemory error. Release it
 /// once the bytes are taken, or they count twice.
@@ -124,6 +127,19 @@ struct RowSpread {
     std::size_t mean = 0;
 };
 
+// Zero slots selects the hash map.
+struct JoinIndex {
+    std::uint64_t base = 0;
+    std::size_t slots = 0;
+};
+
+std::size_t join_build_peak(dstd::Span<const DataFrame> parts,
+                            std::size_t column_bytes,
+                            dstd::Span<const Field> left_fields,
+                            dstd::Span<const dstd::String> left_on,
+                            dstd::Span<const dstd::String> right_on,
+                            JoinHow how, bool nulls_equal, JoinIndex& index);
+
 /// The build side of a hash join, probed by one or more left chunks. The
 /// right frame is hashed once on `right_on`; each probe() joins one left chunk
 /// against it and returns that chunk's output rows in left order. A
@@ -141,7 +157,8 @@ class HashJoin {
                                        dstd::Vector<dstd::String> left_on,
                                        dstd::Vector<dstd::String> right_on,
                                        JoinHow how, dstd::String suffix,
-                                       bool nulls_equal = false);
+                                       bool nulls_equal = false,
+                                       dstd::Optional<JoinIndex> index = {});
 
     /// join_out_names over this build side's column names.
     dstd::Result<dstd::Vector<dstd::String>> out_names(
@@ -209,7 +226,7 @@ class HashJoin {
              dstd::String suffix, bool nulls_equal);
     /// Copies the right keys flat where needed and indexes the right rows.
     /// An OutOfMemory error when a hard cap the caller set has no room.
-    dstd::Result<void> build_index();
+    dstd::Result<void> build_index(JoinIndex index);
     template <class Name>
     dstd::Result<dstd::Vector<std::int64_t>> left_key_indices(
         dstd::Span<const Name> left_names) const;
@@ -256,6 +273,10 @@ class HashJoin {
     /// Lookup: sets `out`, per first row of a group of equal keys -1, or a
     /// value column in which some row of the group differs from the first.
     void find_conflicts(bool typed, dstd::Vector<std::int64_t>& out);
+    // Gives the first right row of each key the conflict that `given` has for
+    // any row of the key, where `out` has none.
+    void add_conflicts(bool typed, dstd::Span<const std::int64_t> given,
+                       dstd::Vector<std::int64_t>& out) const;
     /// The key position whose right key shares the name of left column `li`,
     /// or -1.
     template <class Name>

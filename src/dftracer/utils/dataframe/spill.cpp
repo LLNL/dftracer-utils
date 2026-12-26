@@ -16,6 +16,7 @@
 #include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -114,25 +115,28 @@ dstd::Vector<std::uint8_t> validity_bitmap(const Series& s) {
 }  // namespace
 
 namespace {
-void add_new_bytes(const dftu_series* c,
-                   dstd::HashSet<const void*, dstd::PtrHash>& seen,
+void add_new_bytes(const dftu_series* c, BufferExtents& seen,
                    std::size_t& total) {
     auto add = [&](const BufferView& b) {
-        if (b.block() && seen.insert(b.data()).second) total += b.size();
+        if (!b.block()) return;
+        auto& extent = seen[b.data()];
+        if (b.size() <= extent) return;
+        total = dstd::bits::add_sat(total, b.size() - extent);
+        extent = b.size();
     };
     add(c->data);
     add(c->offsets);
     add(c->validity);
-    // A view column's data buffers are not counted: for a scan they are the
-    // string table's blocks, shared by every part and freed by no spill, and
-    // walking their list per part slows a collect.
+    // Slices share an immutable list of data buffers. Walk it once.
+    if (c->blobs && seen.try_emplace(c->blobs.get(), 0).second)
+        for (const auto& b : *c->blobs) add(b);
     for (const auto& n : c->nested)
         if (n.series) add_new_bytes(n.series.get(), seen, total);
 }
 }  // namespace
 
 std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
-                             dstd::HashSet<const void*, dstd::PtrHash>& seen) {
+                             BufferExtents& seen) {
     std::size_t total = 0;
     for (const Series& c : cols)
         if (c.valid()) add_new_bytes(c.handle(), seen, total);
@@ -632,7 +636,7 @@ struct ColumnPlan {
     Series flat;
     // Whether the values behind the rows of `flat` stay in memory.
     bool is_shared = false;
-    Piece validity, offsets, data;
+    Piece text, validity, offsets, data;
     BufferView rebased_offsets;
 };
 
@@ -653,6 +657,27 @@ Series repeated_views(const Series& c) {
     if (!is_selection) rows.handle()->set_fixed_size(VIEW_BYTES);
     rows.handle()->data = h.data;
     return rows;
+}
+
+bool is_one_text(const Series& c) {
+    if (c.encoding() != Encoding::View || c.length() < 2 || c.null_count() != 0)
+        return false;
+    const auto first = c.string_at(0);
+    std::int64_t row = 1;
+    while (row < c.length() && c.string_at(row) == first) ++row;
+    return row == c.length();
+}
+
+// The rows of `c`, all one text, as views of one copy of it.
+Series views_of_one_text(const Series& c) {
+    const Series one = c.slice(0, 1).materialize();
+    ViewBuilder views;
+    views.reserve(c.length());
+    for (std::int64_t i = 0; i < c.length(); ++i)
+        views.append_row(*one.handle(), 0);
+    Series out = views.finish(c.type(), c.is_json());
+    adopt_type_from(*out.handle(), *c.handle());
+    return out;
 }
 
 }  // namespace
@@ -688,6 +713,7 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
     dstd::Span<const Series> cols) {
     dstd::Vector<ColumnPlan> plans(cols.size());
     std::size_t at = 0;
+    bool has_one_text = false;
     const auto place = [&at](Piece& p, const void* src, std::size_t bytes) {
         p.src = src;
         p.bytes = bytes;
@@ -700,6 +726,16 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         if (is_nested(c.type()) || c.length() == 0 ||
             c.encoding() == Encoding::Constant)
             continue;
+        if (is_one_text(c)) {
+            cp.flat = views_of_one_text(c);
+            has_one_text = true;
+            const dftu_series& views = *cp.flat.handle();
+            if (!views.blobs->empty())
+                place(cp.text, views.blobs->front().data(),
+                      views.blobs->front().size());
+            place(cp.data, views.data.data(), views.data.size());
+            continue;
+        }
         if (c.encoding() == Encoding::Dictionary)
             cp.flat = Series{dftu_series_dictionary_codes(c.handle())};
         else
@@ -752,18 +788,21 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
     const long page_size = ::sysconf(_SC_PAGESIZE);
     const std::size_t page =
         page_size > 0 ? static_cast<std::size_t>(page_size) : 4096;
-    const std::size_t region_bytes = dstd::bits::align_up(at, page);
+    // Padding each compact part to a whole page can exceed the file limit.
+    const std::size_t alignment = has_one_text ? REGION_ALIGN : page;
+    const std::size_t region_bytes = dstd::bits::align_up(at, alignment);
     dstd::Vector<Series> out;
     out.reserve(cols.size());
     if (region_bytes == 0) {
         for (const Series& c : cols) out.push_back(c.share());
         return out;
     }
-    const std::uint64_t base = file_->reserve(region_bytes, page);
+    const std::uint64_t base = file_->reserve(region_bytes, alignment);
     {
         coro::BlockingRegion blocking;
         for (const ColumnPlan& cp : plans)
-            for (const Piece* p : {&cp.validity, &cp.offsets, &cp.data})
+            for (const Piece* p :
+                 {&cp.text, &cp.validity, &cp.offsets, &cp.data})
                 if (p->bytes != 0) {
                     const auto wrote =
                         file_->write_at(base + p->at, p->src, p->bytes);
@@ -775,18 +814,21 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
             return common::spill_error("extend a file in", file_->dir(),
                                        resized.error());
     }
-    void* map = ::mmap(nullptr, region_bytes, PROT_READ, MAP_SHARED,
-                       file_->file().native_handle(), static_cast<off_t>(base));
+    const std::size_t prefix = has_one_text ? base % page : 0;
+    const std::size_t mapped_bytes = prefix + region_bytes;
+    void* map = ::mmap(nullptr, mapped_bytes, PROT_READ, MAP_SHARED,
+                       file_->file().native_handle(),
+                       static_cast<off_t>(base - prefix));
     if (map == MAP_FAILED)
         return common::spill_error("map a file in", file_->dir(),
                                    dstd::internal::errno_error(errno, "mmap"));
-    Mapping* mapping = new Mapping{{}, map, region_bytes};
+    Mapping* mapping = new Mapping{{}, map, mapped_bytes};
     memory::BlockRef region =
-        memory::Block::borrow(map, region_bytes, unmap, mapping);
+        memory::Block::borrow(map, mapped_bytes, unmap, mapping);
     const BufferView whole(std::move(region));
     const auto window = [&](const Piece& p) -> BufferView {
         if (p.bytes == 0) return new_buffer(0);
-        return whole.slice(p.at, p.bytes);
+        return whole.slice(prefix + p.at, p.bytes);
     };
     for (std::size_t i = 0; i < cols.size(); ++i) {
         const ColumnPlan& cp = plans[i];
@@ -797,8 +839,11 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         const dftu_series& h = *cp.flat.handle();
         auto* col = new dftu_series();
         col->type = h.type;
-        col->encoding = Encoding::Flat;
         col->length = h.length;
+        col->encoding = h.encoding;
+        if (h.blobs)
+            col->blobs = dstd::make_shared<const dstd::Vector<BufferView>>(
+                h.blobs->size(), window(cp.text));
         col->null_count = h.null_count;
         col->params = h.params;
         col->data = window(cp.data);

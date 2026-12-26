@@ -35,6 +35,7 @@ namespace {
 
 constexpr std::size_t MIN_PARTS = 2;
 constexpr std::size_t MAX_PARTS = 32;
+constexpr std::size_t UNMATCHABLE_PARTS = 2;
 constexpr int MAX_LEVEL = 4;
 // Left rows probed before the first probe has shown how many a row makes.
 constexpr std::int64_t FIRST_PROBE_ROWS = 8;
@@ -53,7 +54,12 @@ std::atomic<std::uint64_t> g_blocks{0};
 // The joins whose left rows that no block matched leave once, at the end.
 bool defers_left(JoinHow how) {
     return how == JoinHow::Left || how == JoinHow::Outer ||
-           how == JoinHow::Semi || how == JoinHow::Anti || how == JoinHow::Nest;
+           how == JoinHow::Nest;
+}
+
+// The joins that give the right rows no key matches.
+bool keeps_right(JoinHow how) {
+    return how == JoinHow::Right || how == JoinHow::Outer;
 }
 
 dstd::Result<std::size_t> index_of(dstd::Span<const dstd::String> names,
@@ -107,14 +113,43 @@ std::size_t flat_key_bytes(const DataFrame& f,
     return need;
 }
 
+// Whether `text` can be a JSON string, number or bool, by how it starts.
+bool starts_as_scalar(dstd::StringView text) {
+    const std::size_t at = text.find_first_not_of(" \t\n\r");
+    if (at == dstd::StringView::npos) return false;
+    const dstd::StringView from = text.substr(at);
+    return from[0] == '"' || from[0] == '-' ||
+           (from[0] >= '0' && from[0] <= '9') || from.starts_with("true") ||
+           from.starts_with("false");
+}
+
+// Appends the key that splits a text cell, JSON or not. A probe can compare it
+// by its bytes, by its JSON value, or as a JSON string of it, so all cells that
+// one of these finds equal get one key: the value inside of the quotes.
+void append_text_key(dstd::String& out, dstd::StringView cell) {
+    dstd::String held;
+    dstd::String key;
+    while (starts_as_scalar(cell)) {
+        key.clear();
+        if (!dataframe::query::append_json_key(key, cell)) break;
+        const auto text = duql::string_key_text(key);
+        if (!text) {
+            out += key;
+            return;
+        }
+        held.assign(*text);
+        cell = held;
+    }
+    duql::append_string_key(out, cell);
+}
+
 // The keys of a side's rows, equal where a probe finds two rows equal: a probe
 // of two columns of one type compares the values, any other one the value keys.
-// JSON text against plain text is the exception.
 class RowKeys {
    public:
-    // `columns` are FLAT.
-    explicit RowKeys(dstd::Vector<Series> columns)
-        : columns_(std::move(columns)) {
+    // `columns` are FLAT. With `nulls_match` a null is a key of its own.
+    explicit RowKeys(dstd::Vector<Series> columns, bool nulls_match = false)
+        : columns_(std::move(columns)), nulls_match_(nulls_match) {
         for (const Series& c : columns_) {
             const TypeId t = c.type();
             const bool is_float = t == TypeId::Float16 ||
@@ -140,8 +175,23 @@ class RowKeys {
     bool put(std::int64_t r, bool whole) {
         text_.clear();
         for (std::size_t c = 0; c < columns_.size(); ++c) {
-            if (dataframe::query::append_cell_key(text_, columns_[c], r))
+            const TypeId t = columns_[c].type();
+            const bool is_text =
+                (t == TypeId::String || t == TypeId::LargeString) &&
+                !columns_[c].is_null(r);
+            if (is_text && !whole) {
+                append_text_key(text_, columns_[c].string_at(r));
                 continue;
+            }
+            // JSON values that are equal can have different texts.
+            const bool is_exact = is_text && columns_[c].is_json();
+            if (!is_exact &&
+                dataframe::query::append_cell_key(text_, columns_[c], r))
+                continue;
+            if (nulls_match_ && columns_[c].is_null(r)) {
+                text_ += "null:";
+                continue;
+            }
             const auto& view = views_[c];
             if (!view || view->is_null(r)) return false;
             const bool fixed = view->kind == KeyView::Fixed;
@@ -151,7 +201,8 @@ class RowKeys {
                                 static_cast<std::size_t>(r) * view->width,
                             view->width)
                       : view->bytes(r);
-            text_ += dstd::fmt<"b{}:">(cell.size());
+            text_ += is_exact ? 'j' : 'b';
+            text_ += dstd::fmt<"{}:">(cell.size());
             if (whole || cell.size() <= sizeof(std::uint64_t)) {
                 text_ += cell;
             } else {
@@ -163,6 +214,7 @@ class RowKeys {
     }
 
     dstd::Vector<Series> columns_;
+    bool nulls_match_;
     dstd::Vector<dstd::Optional<KeyView>> views_;
     dstd::String text_;
 };
@@ -357,23 +409,40 @@ dstd::Result<void> GraceJoin::split(const DataFrame& rows, bool right_side,
     dstd::Vector<Series> flats;
     flats.reserve(rows.columns.size());
     for (const Series& c : rows.columns) flats.push_back(flat(c));
-    static_assert(MAX_PARTS <= std::numeric_limits<std::uint8_t>::max());
+    static_assert(MAX_PARTS + UNMATCHABLE_PARTS <
+                  std::numeric_limits<std::uint8_t>::max());
+    constexpr std::uint8_t NO_PART = std::numeric_limits<std::uint8_t>::max();
+    const bool drops_unmatchable = right_side && !keeps_right(how_);
+    // The last two first partitions hold the rows that no key matches, one
+    // side in each, so that these rows never meet.
+    const bool is_first = level == 0;
+    const std::size_t hashed_count =
+        is_first ? into.size() - UNMATCHABLE_PARTS : into.size();
+    const std::size_t unmatchable =
+        is_first ? hashed_count + (right_side ? 1 : 0) : 0;
     dstd::Vector<std::uint8_t> part(static_cast<std::size_t>(n));
     dstd::Vector<std::size_t> counts(into.size());
     dstd::Vector<Series> key_columns;
     for (const std::size_t k : key) key_columns.push_back(flats[k].share());
-    RowKeys keys(std::move(key_columns));
+    RowKeys keys(std::move(key_columns), nulls_equal_);
     for (std::int64_t r = 0; r < n; ++r) {
         const auto hash = keys.hash(r);
+        if (!hash && drops_unmatchable) {
+            part[static_cast<std::size_t>(r)] = NO_PART;
+            continue;
+        }
         const std::size_t p =
-            hash ? dstd::hash::partition_of(*hash, into.size(), level) : 0;
+            hash ? dstd::hash::partition_of(*hash, hashed_count, level)
+                 : unmatchable;
         part[static_cast<std::size_t>(r)] = static_cast<std::uint8_t>(p);
         ++counts[p];
     }
     dstd::Vector<dstd::Vector<std::int64_t>> picks(into.size());
     for (std::size_t p = 0; p < into.size(); ++p) picks[p].reserve(counts[p]);
     for (std::int64_t r = 0; r < n; ++r)
-        picks[part[static_cast<std::size_t>(r)]].push_back(r);
+        if (const std::uint8_t p = part[static_cast<std::size_t>(r)];
+            p != NO_PART)
+            picks[p].push_back(r);
     part = dstd::Vector<std::uint8_t>{};
     room->release();
     for (std::size_t p = 0; p < into.size(); ++p) {
@@ -401,7 +470,9 @@ dstd::Result<void> GraceJoin::add_right(const DataFrame& right) {
         return invalid_argument<
             "join: a right side whose columns change between morsels cannot "
             "spill">();
-    if (top_.empty()) top_ = make_parts(MAX_PARTS);
+    if (top_.empty()) top_ = make_parts(MAX_PARTS + UNMATCHABLE_PARTS);
+    for (const std::size_t k : right_key_)
+        DFTRACER_UTILS_TRY_VOID(check_join_key(right.columns[k].type()));
     if (!right_template_) {
         DataFrame t;
         t.names = right_names_;
@@ -418,6 +489,10 @@ dstd::Result<void> GraceJoin::add_left(const DataFrame& left) {
 
 void GraceJoin::start(dstd::Vector<Series> left_templates) {
     left_templates_ = std::move(left_templates);
+    if (how_ == JoinHow::Nest || how_ == JoinHow::Lookup)
+        for (std::size_t i = 0; i < left_key_.size(); ++i)
+            left_fields_.push_back(Field{
+                left_on_[i], left_templates_[left_key_[i]].data_type(), true});
 #if DFTRACER_UTILS_TEST_PROBES
     for (const auto& p : top_)
         if (p->left.total_bytes() > p->left.memory_bytes() ||
@@ -428,8 +503,11 @@ void GraceJoin::start(dstd::Vector<Series> left_templates) {
     top_.clear();
 }
 
-coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::right_rows(
-    Part& part, std::int64_t max_rows) {
+coro::CoroTask<FrameResult> GraceJoin::right_rows(Part& part,
+                                                  std::int64_t max_rows,
+                                                  JoinIndex& index) {
+    const auto bytes = part.right.total_bytes();
+    if (part.right_rows > 1 && bytes > budget_) co_return dstd::nullopt;
     dstd::Vector<DataFrame> parts;
     auto collect = [&](DataFrame f) -> dstd::Result<void> {
         parts.push_back(std::move(f));
@@ -439,8 +517,13 @@ coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::right_rows(
         for_each_morsel(part.right.reader(), right_names_, max_rows, collect);
     auto read_ok = co_await std::move(reading);
     if (!read_ok) co_return read_ok.error();
-    if (parts.empty()) co_return empty_right();
-    co_return join_rows(parts);
+    if (parts.empty()) co_return dstd::Optional<DataFrame>(empty_right());
+    const auto peak = join_build_peak(parts, bytes, left_fields_, left_on_,
+                                      right_on_, how_, nulls_equal_, index);
+    if (part.right_rows > 1 && peak > budget_) co_return dstd::nullopt;
+    auto joined = join_rows(parts);
+    if (!joined) co_return joined.error();
+    co_return dstd::Optional<DataFrame>(std::move(*joined));
 }
 
 DataFrame GraceJoin::empty_right() const {
@@ -499,10 +582,16 @@ coro::CoroTask<FrameResult> GraceJoin::right_block(std::int64_t max_rows) {
     co_return dstd::Optional<DataFrame>(std::move(*merged));
 }
 
-// Lookup over a partition joined block by block: the first right row of each
-// key, as one frame in order of first appearance, and in `conflicts` per row
-// of it the first value column in which a later row of its key differs (-1
-// for none), found across blocks as the in-memory join finds it.
+// Whether one right row of each key gives the join.
+bool GraceJoin::reads_heads() const {
+    return how_ == JoinHow::Lookup || how_ == JoinHow::Semi ||
+           how_ == JoinHow::Anti;
+}
+
+// For reads_heads(): the first right row of each key, as one frame in order of
+// first appearance, and in `conflicts` per row of it the first value column in
+// which a later row of its key differs (-1 for none), found across blocks as
+// the in-memory join finds it.
 coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::lookup_heads(
     dstd::Vector<std::int64_t>& conflicts, std::int64_t max_rows) {
     struct Head {
@@ -521,7 +610,7 @@ coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::lookup_heads(
         auto block_task = right_block(max_rows);
         auto block = co_await std::move(block_task).or_fail();
         if (!block) break;
-        RowKeys keys(flat_keys(*block, right_key_));
+        RowKeys keys(flat_keys(*block, right_key_), nulls_equal_);
         const std::int64_t n = block->num_rows();
         const std::size_t part = frames.size();
         dstd::Vector<std::int64_t> picks;
@@ -814,10 +903,11 @@ coro::CoroTask<FrameResult> GraceJoin::next_group(std::int64_t max_rows) {
     }
 }
 
-dstd::Result<void> GraceJoin::start_join(DataFrame right) {
+dstd::Result<void> GraceJoin::start_join(DataFrame right,
+                                         dstd::Optional<JoinIndex> index) {
     cur_->join.reset();
     auto joined = HashJoin::make(std::move(right), left_on_, right_on_, how_,
-                                 suffix_, nulls_equal_);
+                                 suffix_, nulls_equal_, index);
     if (!joined) return joined.error();
     cur_->join.emplace(std::move(*joined));
     auto left = cur_->part->left.reader();
@@ -908,12 +998,11 @@ coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
     co_return dstd::Optional<DataFrame>(std::move(out));
 }
 
-// After the last block: the left rows that leave on no match anywhere (Left,
-// Outer and Anti), or on a match in some block (Semi), one left morsel at a
-// time, joined against an empty right side for the join's output layout.
+// After the last block: the left rows with no match in any block, one left
+// morsel at a time, joined against an empty right side for the join's output
+// layout.
 coro::CoroTask<FrameResult> GraceJoin::deferred_left(std::int64_t max_rows) {
     Current& c = *cur_;
-    const std::uint8_t keep = how_ == JoinHow::Semi ? 1 : 0;
     for (;;) {
         auto task = c.left->next(max_rows);
         auto m = co_await std::move(task).or_fail();
@@ -923,15 +1012,15 @@ coro::CoroTask<FrameResult> GraceJoin::deferred_left(std::int64_t max_rows) {
         const auto flags = dstd::Span<const std::uint8_t>(c.matched).subspan(
             static_cast<std::size_t>(c.left_base), static_cast<std::size_t>(n));
         c.left_base += n;
-        const auto kept = static_cast<std::size_t>(
-            std::count(flags.begin(), flags.end(), keep));
+        const auto kept =
+            static_cast<std::size_t>(std::count(flags.begin(), flags.end(), 0));
         if (kept == 0) continue;
         auto room = join_room(kept * sizeof(std::int64_t));
         if (!room) co_return room.error();
         dstd::Vector<std::int64_t> picks;
         picks.reserve(kept);
         for (std::int64_t i = 0; i < n; ++i)
-            if (flags[static_cast<std::size_t>(i)] == keep) picks.push_back(i);
+            if (flags[static_cast<std::size_t>(i)] == 0) picks.push_back(i);
         room->release();
         auto rows = take_rows(f.columns, picks);
         if (!rows) co_return rows.error();
@@ -944,18 +1033,10 @@ coro::CoroTask<FrameResult> GraceJoin::deferred_left(std::int64_t max_rows) {
 }
 
 // An empty right side gives the output layout: every row a probe sees is
-// unmatched, and an Anti join keeps them all.
+// unmatched.
 dstd::Result<void> GraceJoin::start_deferred() {
-    cur_->join.reset();
-    auto joined = HashJoin::make(empty_right(), left_on_, right_on_,
-                                 how_ == JoinHow::Semi ? JoinHow::Anti : how_,
-                                 suffix_, nulls_equal_);
-    if (!joined) return joined.error();
-    cur_->join.emplace(std::move(*joined));
-    auto left = cur_->part->left.reader();
-    if (!left) return left.error();
-    cur_->left = std::move(*left);
-    cur_->left_base = 0;
+    auto started = start_join(empty_right());
+    if (!started) return started.error();
     cur_->last_pass = true;
     return {};
 }
@@ -968,8 +1049,10 @@ coro::CoroTask<FrameResult> GraceJoin::next(std::int64_t max_rows) {
             queue_.pop_front();
             Part& p = *work.part;
             if (p.right_rows == 0 && p.left_rows == 0) continue;
-            const bool over =
-                p.right.total_bytes() > budget_ && p.right_rows > 1;
+            JoinIndex index;
+            auto right_task = right_rows(p, max_rows, index);
+            auto ready = co_await std::move(right_task).or_fail();
+            const bool over = !ready;
             if (over && !work.blocks && work.level < MAX_LEVEL) {
                 auto splitting = split_part(std::move(work), max_rows);
                 auto split_ok = co_await std::move(splitting);
@@ -978,22 +1061,17 @@ coro::CoroTask<FrameResult> GraceJoin::next(std::int64_t max_rows) {
             }
             cur_.emplace();
             cur_->part = std::move(work.part);
-            if (over && how_ == JoinHow::Lookup) {
+            if (over && reads_heads()) {
                 auto right = cur_->part->right.reader();
                 if (!right) co_return right.error();
                 cur_->right = std::move(*right);
                 dstd::Vector<std::int64_t> conflicts;
                 auto heads_task = lookup_heads(conflicts, max_rows);
                 DataFrame heads = co_await std::move(heads_task).or_fail();
-                auto joined =
-                    HashJoin::make(std::move(heads), left_on_, right_on_, how_,
-                                   suffix_, nulls_equal_);
-                if (!joined) co_return joined.error();
-                cur_->join.emplace(std::move(*joined));
-                cur_->join->set_lookup_conflicts(std::move(conflicts));
-                auto left = cur_->part->left.reader();
-                if (!left) co_return left.error();
-                cur_->left = std::move(*left);
+                auto started = start_join(std::move(heads));
+                if (!started) co_return started.error();
+                if (how_ == JoinHow::Lookup)
+                    cur_->join->set_lookup_conflicts(std::move(conflicts));
             } else if (over) {
                 cur_->blocks = true;
                 auto right = cur_->part->right.reader();
@@ -1016,9 +1094,7 @@ coro::CoroTask<FrameResult> GraceJoin::next(std::int64_t max_rows) {
                     if (!deferred) co_return deferred.error();
                 }
             } else {
-                auto right_task = right_rows(*cur_->part, max_rows);
-                DataFrame right = co_await std::move(right_task).or_fail();
-                auto started = start_join(std::move(right));
+                auto started = start_join(std::move(*ready), index);
                 if (!started) co_return started.error();
             }
         }

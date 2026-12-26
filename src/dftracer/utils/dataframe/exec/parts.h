@@ -5,10 +5,8 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
-#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/pool.h>
@@ -32,7 +30,7 @@ class PartHolder {
     dstd::Vector<DataFrame> parts_;
     dstd::UniquePtr<spill::PartFile> file_;
     std::uint64_t held_ = 0;
-    dstd::HashSet<const void*, dstd::PtrHash> seen_;
+    spill::BufferExtents seen_;
 };
 
 /// The join of the parts of one result, a chunk of each column for each part.
