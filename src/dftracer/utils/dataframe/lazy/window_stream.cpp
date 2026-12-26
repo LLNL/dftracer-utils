@@ -1233,8 +1233,10 @@ class WindowStreamCursor : public EndingCursor {
         const auto own = static_cast<std::ptrdiff_t>(sch_.size());
         dstd::Vector<WindowSpecInfo> infos;
         for (const SpecState& s : specs_) infos.push_back(s.info);
-        auto large = make_spilled_partition(sch_, order_, std::move(infos),
-                                            name_, op_, args_, budget_);
+        auto large = make_in_pool(gov_.run(), [&] {
+            return make_spilled_partition(sch_, order_, std::move(infos), name_,
+                                          op_, args_, budget_);
+        });
         rows.columns.erase(rows.columns.begin() + own, rows.columns.end());
         auto added = large->add(rows);
         if (!added) co_return added;

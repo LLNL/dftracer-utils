@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/hooked_source.h>
+#include <dataframe/morsel_stream.h>
+#include <dataframe/peak_sampler.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/memory_config.h>
+#include <dftracer/utils/coro/async_event.h>
+#include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
@@ -1699,4 +1704,259 @@ TEST_CASE("a refused holder with nothing to give does not trim on each check") {
     CHECK(spills <= 8);
     // The try that fails before each spill and one of what stays after it.
     CHECK(spilling <= 2 * spills + 1);
+}
+
+TEST_CASE("one budget covers the group by, join and sort of a query") {
+    using dftu_utils_test::ok;
+    using dftu_utils_test::run_here;
+    std::size_t reserved = 0;
+    const auto sample = [&](std::int64_t) {
+        reserved = std::max(reserved, memory::root_pool().reserved());
+    };
+    const LazyFrame left =
+        LazyFrame::scan(dstd::make_shared<Hooked>(MORSELS, ROWS, sample));
+    const LazyFrame right =
+        LazyFrame::scan(dstd::make_shared<Hooked>(10, 16 * ROWS, sample));
+    const auto plan = left.group_by("k", {GroupAgg{Agg::Sum, "v", "s"}})
+                          .join(right, {"k"}, {"v"}, JoinHow::Inner)
+                          .sort_by("k");
+    const DataFrame want = ok(run_here(plan.collect()));
+    REQUIRE(want.num_rows() == KEYS);
+    const LazyFrame limited = plan.memory_budget(BUDGET);
+    reserved = 0;
+    dstd::Vector<DataFrame> got;
+    std::size_t expected = 1;
+    const std::size_t peak = dftu_utils_test::peak_of([&] {
+        SUBCASE("collect") { got.push_back(ok(run_here(limited.collect()))); }
+        SUBCASE("collect_all") {
+            expected = 2;
+            dstd::Vector<LazyFrame> plans{limited,
+                                          plan.memory_budget(2 * BUDGET)};
+            got = ok(run_here(collect_all(std::move(plans))));
+        }
+        SUBCASE("stream") {
+            got.push_back(ok(exec::join_parts_now(
+                run_here(test_types::stream_all(limited, ROWS, {})))));
+        }
+        SUBCASE("open_cursor") {
+            auto cursor = ok(limited.open_cursor());
+            dstd::Vector<DataFrame> parts;
+            while (auto part = ok(run_here(cursor->next(ROWS))))
+                parts.push_back(
+                    DataFrame{want.names, std::move(part->columns)});
+            got.push_back(ok(exec::join_parts_now(std::move(parts))));
+        }
+    });
+    MESSAGE("peak live " << peak << " reserved " << reserved);
+    CHECK(reserved > 0);
+    CHECK(reserved <= BUDGET);
+    CHECK(peak < 2 * BUDGET);
+    CHECK(memory::root_pool().reserved() == 0);
+    REQUIRE(got.size() == expected);
+    for (const DataFrame& frame : got) {
+        CHECK(frame.names == want.names);
+        CHECK(rows_of(frame, false) == rows_of(want, false));
+    }
+}
+
+TEST_CASE("a plan with no budget keeps its room beside one with a budget") {
+    using dftu_utils_test::ok;
+    using dftu_utils_test::run_here;
+    dstd::Vector<std::int64_t> values(3 * MIB);
+    std::iota(values.begin(), values.end(), std::int64_t{0});
+    DataFrame frame;
+    frame.names.emplace_back("k");
+    frame.columns.push_back(Series::flat_i64(
+        values.data(), static_cast<std::int64_t>(values.size())));
+    const LazyFrame one = defer_frame(
+        frame.lazy().filter(expr_cmp(CmpOp::Eq, col(0), i64(7))), "keep",
+        [](DataFrame in) -> dstd::Result<DataFrame> { return in; },
+        dstd::Vector<dstd::String>{"k"});
+    dstd::Vector<LazyFrame> plans{one,
+                                  frame.lazy().head(1).memory_budget(2 * MIB)};
+    const auto got = ok(run_here(collect_all(std::move(plans))));
+    REQUIRE(got.size() == 2);
+    REQUIRE(got[0].num_rows() == 1);
+    CHECK(got[0].columns[0].data<std::int64_t>()[0] == 7);
+    CHECK(got[1].num_rows() == 1);
+}
+
+TEST_CASE("a full query spills its sort but a query in its scan still fits") {
+    using dftu_utils_test::ok;
+    using dftu_utils_test::run_here;
+    Budget budget(64 * MIB);
+    const SpillFolder folder;
+    const auto inner = LazyFrame::scan(dstd::make_shared<Hooked>(
+                                           4, ROWS,
+                                           [&](std::int64_t i) {
+                                               if (i == 3)
+                                                   CHECK(folder.entries() == 0);
+                                           }))
+                           .sort_by("v")
+                           .memory_budget(BUDGET);
+    memory::Reservation held;
+    DataFrame nested;
+    bool spilled = false;
+    const auto source = dstd::make_shared<Hooked>(4, ROWS, [&](std::int64_t i) {
+        if (i == 0) {
+            held = memory::detail::current_pool().try_reserve(BUDGET);
+            REQUIRE(held);
+            nested = ok(run_here(inner.collect()));
+        }
+        if (i == 3) {
+            spilled = folder.entries() > 0;
+            held.release();
+        }
+    });
+    const auto plan = LazyFrame::scan(source).sort_by("v");
+    const auto first = ok(run_here(plan.collect()));
+    CHECK_FALSE(spilled);
+    const auto got = ok(run_here(plan.memory_budget(BUDGET).collect()));
+    CHECK(spilled);
+    REQUIRE(got.num_rows() == 4 * ROWS);
+    CHECK(rows_of(got, false) == rows_of(first, false));
+    CHECK(rows_of(nested, false) == rows_of(first, false));
+}
+
+TEST_CASE("a full query leaves room for a nested whole-frame filter") {
+    const auto inner =
+        Hooked(1, 2, nullptr).whole().lazy().filter(col(1) > std::int64_t{0});
+    bool filtered = false;
+    auto source = dstd::make_shared<Hooked>(1, 1, [&](std::int64_t) {
+        auto held = memory::detail::current_pool().try_reserve(BUDGET);
+        CHECK(held);
+        if (!held) return;
+        auto got = dftu_utils_test::run_here(inner.collect());
+        filtered = got && got->num_rows() == 1;
+    });
+    const auto plan = LazyFrame::scan(source).memory_budget(BUDGET);
+    CHECK(dftu_utils_test::ok(dftu_utils_test::run_here(plan.collect()))
+              .num_rows() == 1);
+    CHECK(filtered);
+}
+
+TEST_CASE("a join leaves its probe room after rounding the build charge") {
+    const SpillFolder folder;
+    std::int64_t seen = 0;
+    bool spilled = false;
+    auto left =
+        LazyFrame::scan(dstd::make_shared<Hooked>(32, ROWS, [&](std::int64_t) {
+            ++seen;
+            spilled |= folder.entries() != 0;
+        }));
+    const auto right = LazyFrame::scan(dstd::make_shared<Hooked>(
+        1, 5 * MIB / (2 * 3 * sizeof(std::int64_t)), nullptr));
+    const auto plan = left.group_by("p", {GroupAgg{Agg::Sum, "v", "s"},
+                                          GroupAgg{Agg::First, "k", "first"}})
+                          .join(right, {"p"}, {"v"}, JoinHow::Inner)
+                          .memory_budget(BUDGET);
+    const auto got =
+        dftu_utils_test::ok(dftu_utils_test::run_here(plan.collect()));
+    CHECK(got.num_rows() == 4);
+    CHECK(seen == 32);
+    CHECK_FALSE(spilled);
+}
+
+TEST_CASE("a group built on first pull charges the query under a hard cap") {
+    memory::Config capped;
+    capped.hard_cap = memory::detail::backed_total() + 512 * MIB;
+    Budget budget(capped);
+    bool charged = false;
+    const auto source = dstd::make_shared<Hooked>(8, ROWS, [&](std::int64_t) {
+        const auto runs = pools_named("root/query");
+        CHECK(runs.size() == 1);
+        if (runs.size() != 1) return;
+        charged |= runs.front().reserved > 0;
+        CHECK(runs.front().reserved <= BUDGET);
+    });
+    const auto scan = LazyFrame::scan(source);
+    const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::Sum, "v", "s"},
+                                      GroupAgg{Agg::First, "k", "first"}};
+    dstd::Optional<LazyFrame> plan;
+    std::int64_t rows = 4;
+    SUBCASE("group_by") { plan = scan.group_by("p", aggs); }
+    SUBCASE("group_by_dynamic") {
+        rows = 8;
+        plan = scan.group_by_dynamic("v", ROWS, ROWS, aggs);
+    }
+    const auto got = dftu_utils_test::ok(
+        dftu_utils_test::run_here(plan->memory_budget(BUDGET).collect()));
+    CHECK(got.num_rows() == rows);
+    CHECK(charged);
+}
+
+TEST_CASE("only holders below the refusing pool can help a grow") {
+    Budget budget(64 * MIB);
+    QueryPool other;
+    Governor outside("outside");
+    REQUIRE(outside.check(4 * MIB) == 0);
+    std::size_t extra = 0;
+    SUBCASE("a full query asks its sibling") {}
+    SUBCASE("half a quantum free cannot fit the next charge") {
+        extra = MIB / 2;
+    }
+    auto run = memory::root_pool().child("limited", memory::PoolKind::Results,
+                                         {2 * MIB + extra});
+    REQUIRE(run);
+    memory::detail::Scope scope{*run};
+    Governor idle("idle");
+    Governor growing("growing");
+    REQUIRE(idle.check(MIB / 4) == 0);
+    REQUIRE(growing.check(MIB / 2, 0) == 0);
+    CHECK(growing.check(MIB + 1, 0) > 0);
+    CHECK(outside.check(4 * MIB) == 0);
+    CHECK(idle.check(MIB / 4) > 0);
+    idle.spilled(0);
+    REQUIRE(outside.check(8 * MIB) == 0);
+    CHECK(growing.check(MIB + 1, 0) == 0);
+    CHECK(growing.reserved() >= MIB + 1);
+}
+
+TEST_CASE("cancelling collect_all keeps the query open for a paused sort") {
+    struct Paused : Hooked {
+        Paused() : Hooked(1, ROWS, nullptr) {}
+        mutable coro::AsyncEvent started, release, finished;
+        mutable bool resumed = false;
+        struct Rows : Cursor {
+            Rows(const Paused& owner, dstd::UniquePtr<Cursor> input)
+                : source(owner), in(std::move(input)) {}
+            ~Rows() override { source.finished.set(); }
+            coro::CoroTask<MorselResult> next(std::int64_t n) override {
+                source.started.set();
+                co_await source.release.wait();
+                source.resumed = true;
+                co_return co_await in->next(n);
+            }
+            const Paused& source;
+            dstd::UniquePtr<Cursor> in;
+        };
+        dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+            auto result = Hooked::scan(req);
+            if (result)
+                result->cursor =
+                    dstd::make_unique<Rows>(*this, std::move(result->cursor));
+            return result;
+        }
+    };
+    const auto source = dstd::make_shared<Paused>();
+    Runtime rt(1);
+    auto run = [&]() -> coro::CoroTask<void> {
+        coro::Scope scope;
+        dstd::Vector<LazyFrame> plans{
+            LazyFrame::scan(source).sort_by("v").memory_budget(BUDGET)};
+        auto future = scope.spawn_future(collect_all(std::move(plans)));
+        co_await source->started.wait();
+        future.cancel();
+        auto settled = co_await coro::settle_in_place(future);
+        CHECK(settled.stopped);
+        co_await scope.join();
+        CHECK(pools_named("root/query").size() == 1);
+        source->release.set();
+        co_await source->finished.wait();
+    };
+    dftu_utils_test::ok(rt.block_on(run()));
+    rt.shutdown();
+    CHECK(source->resumed);
+    CHECK(pools_named("root/query").empty());
+    CHECK(memory::root_pool().reserved() == 0);
 }

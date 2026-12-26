@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -236,6 +237,7 @@ class GroupByDynamicCursor : public EndingCursor {
         };
         // Two periods, so a stage opens after the one before it is done.
         spec.range = {every_, dstd::bits::add_sat(period_, period_)};
+        memory::detail::Scope scope{run_};
         auto op =
             ops::GroupByOp::bind(std::move(spec), budget_,
                                  static_cast<std::int64_t>(MAX_SLICE_PAIRS));
@@ -682,6 +684,7 @@ class GroupByDynamicCursor : public EndingCursor {
     std::int64_t origin_;
     bool origin_min_;
     std::uint64_t budget_;
+    memory::Pool& run_ = memory::detail::current_pool();
     std::uint64_t slice_bytes_;
 
     // The morsel in hand, with the place of the next pair: a row and the

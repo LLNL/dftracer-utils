@@ -1576,11 +1576,13 @@ class TopkCursor : public EndingCursor {
                     best = DataFrame{};
                 }
                 gov_.spilled(0);
-                auto merged =
-                    make_sort_merge(dstd::make_unique<ReplayCursor>(
-                                        std::move(first), std::move(in_)),
-                                    sch_, dstd::Vector<dstd::String>{name_},
-                                    dstd::Vector<bool>{largest_}, budget_);
+                auto merged = make_in_pool(gov_.run(), [&] {
+                    return make_sort_merge(
+                        dstd::make_unique<ReplayCursor>(std::move(first),
+                                                        std::move(in_)),
+                        sch_, dstd::Vector<dstd::String>{name_},
+                        dstd::Vector<bool>{largest_}, budget_);
+                });
                 if (!merged) co_return merged.error();
                 sorted_ = dstd::make_unique<SliceCursor>(std::move(*merged), 0,
                                                          k_, false);
@@ -2262,6 +2264,7 @@ class IsDupCursor : public EndingCursor {
             auto keyed = dstd::make_unique<RowKeyCursor>(std::move(*spooled));
             auto numbered =
                 dstd::make_unique<WithRowIndexCursor>(std::move(keyed));
+            memory::detail::Scope scope{gov_.run()};
             auto by_key = make_sort_merge(
                 std::move(numbered),
                 dstd::Vector<dstd::String>{"row_index", "key"},
@@ -2655,11 +2658,11 @@ RowPick frame_pick(RowPick need) {
 
 // The plan `other` as a cursor whose morsels end in a rest column when
 // `rest`, and carry none when not, for a reader that finds its rows by `pick`.
-CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick);
+CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick,
+                         memory::Pool& run);
 
-// The frames of plan `other`, with its scan handing the rows out in order.
-coro::AsyncGenerator<dstd::Result<DataFrame>> stream_ordered(
-    const LazyFrame& other, std::int64_t rows);
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_side(
+    const LazyFrame& other, std::int64_t rows, RowPick pick, memory::Pool& run);
 
 // The right side's rest column while it passes through a join, apart from
 // the left one's.
@@ -2869,14 +2872,11 @@ class JoinCursor : public EndingCursor {
     // scan hands them out in order too.
     coro::AsyncGenerator<dstd::Result<DataFrame>> right_frames(
         std::int64_t max_rows) const {
-        if (!right_rest_) {
-            return ordered_right_ ? stream_ordered(*other_, max_rows)
-                                  : other_->stream(max_rows);
-        }
+        const RowPick pick = ordered_right_ ? RowPick::ByPlace : RowPick::Any;
+        if (!right_rest_) return stream_side(*other_, max_rows, pick, run_);
         dstd::Vector<dstd::String> names = other_->schema();
         names.emplace_back(RIGHT_REST_COLUMN);
-        auto side = concat_side(
-            *other_, true, ordered_right_ ? RowPick::ByPlace : RowPick::Any);
+        auto side = concat_side(*other_, true, pick, run_);
         if (!side) return failed_stream(side.error());
         return named_frames(std::move(*side), dstd::make_shared_strings(names),
                             max_rows);
@@ -2976,6 +2976,11 @@ class JoinCursor : public EndingCursor {
         }
         const bool spill =
             budget_ != memory::NO_SPILL_BUDGET && how_ != JoinHow::Cross;
+        // The build stays resident through the probe. Leave its output share
+        // free, or even a single group on the left can never get room.
+        const std::uint64_t limit = run_.limit();
+        const std::uint64_t build_limit =
+            limit == 0 ? 0 : limit - output_share(limit);
         dstd::Vector<DataFrame> parts;
         std::uint64_t bytes = 0;
         auto gen = right_frames(max_rows);
@@ -2991,7 +2996,8 @@ class JoinCursor : public EndingCursor {
             }
             bytes += spill::columns_bytes(flat_columns(*df));
             parts.push_back(std::move(*df));
-            if (!spill || (bytes <= budget_ && governor_.check(bytes) == 0))
+            if (!spill || (bytes <= budget_ &&
+                           governor_.check(bytes, bytes, build_limit) == 0))
                 continue;
             dstd::Vector<dstd::String> left_names = sch_;
             dstd::Vector<dstd::String> right_names =
@@ -3311,6 +3317,7 @@ class JoinCursor : public EndingCursor {
             dstd::Vector<dstd::String> keys{left_row_};
             if (numbers_right()) keys.push_back(right_row_);
             const std::size_t n = keys.size();
+            memory::detail::Scope scope{run_};
             auto made = make_sort_merge(
                 dstd::make_unique<GraceRows>(std::move(*first), *grace_),
                 dstd::to_strings(sorted_names_), std::move(keys),
@@ -3477,6 +3484,7 @@ class JoinCursor : public EndingCursor {
     std::uint64_t budget_;
     std::uint64_t probe_share_;
     ExpansionGovernor gov_;
+    memory::Pool& run_ = memory::detail::current_pool();
     Governor governor_{"join"};
     MorselFeed feed_;
     // A piece of the unmatched right rows, and where the next one starts.
@@ -3620,7 +3628,7 @@ class ConcatCursor : public EndingCursor {
         plan_ = std::move(sides_.back().plan);
         stats_ = sides_.back().stats;
         sides_.pop_back();
-        auto opened = concat_side(*plan_, rest_, pick_);
+        auto opened = concat_side(*plan_, rest_, pick_, run_);
         if (!opened) return opened.error();
         in_ = std::move(*opened);
         if (auto* inner = mergeable(in_.get())) {
@@ -3641,6 +3649,7 @@ class ConcatCursor : public EndingCursor {
         end_ = std::max(end_, m.row_id() + m.rows);
     }
 
+    memory::Pool& run_ = memory::detail::current_pool();
     // The plan and the stats of the side being read, none for the input. The
     // plan is before `in_`, to go after it: it holds the source of that cursor.
     dstd::Optional<LazyFrame> plan_;
@@ -8169,6 +8178,17 @@ struct CursorChain {
     // The query run's Results pool, when the chain is a run. Declared first so
     // it closes after every cursor.
     memory::PoolHandle pool;
+    memory::Pool* run = nullptr;
+
+    // Governors reserve in the run. Mandatory batch storage checks the
+    // process hard cap independently of what the governors already hold.
+    memory::Pool& pull_pool() const {
+        if (!run) return memory::detail::current_pool();
+        if (run->limit() && memory::explicit_hard_cap())
+            return memory::detail::Manager::get().general();
+        return *run;
+    }
+
     // The run's budget bound on idle heap memory, for as long as the chain
     // runs.
     dstd::Optional<memory::JobBudgetScope> idle_budget;
@@ -8688,23 +8708,37 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> drive_cursor_chain(
 
 namespace {
 
-// The chain of `plan` under a pool of its own, which the chain keeps. The pool
-// is the scope while the chain is built and of every coroutine the driver
-// makes. It has no limit, as the plan's budget stays with the fraction triggers
-// and the governor answers to the process budget.
+memory::PoolHandle make_query_pool(std::uint64_t budget) {
+    // A producer and its consumer can each hold a single row at once.
+    // Each child charges at least one MiB. Operators keep their exact budget.
+    const memory::Limits limits{
+        has_cap(budget)
+            ? std::max<std::uint64_t>(2 * memory::detail::quantize(1), budget)
+            : 0};
+    return memory::root_pool().child("query", memory::PoolKind::Results,
+                                     limits);
+}
+
+// Only a standalone chain owns its pool. A phase borrows the terminal's pool.
 dstd::Result<CursorChain> open_pooled_chain(
-    PlanParts plan, std::uint64_t budget,
+    PlanParts plan, std::uint64_t memory_budget,
     const dstd::SharedPtr<RunCounters>& counters, AnalyzeRun* analyzed,
-    bool whole, RowPick after) {
-    memory::PoolHandle pool = memory::detail::Manager::get().root().child(
-        "query", memory::PoolKind::Results);
-    memory::detail::Scope scope{pool ? *pool : memory::detail::current_pool()};
+    bool whole, RowPick after, memory::Pool* run = nullptr) {
+    memory::PoolHandle pool;
+    if (!run) {
+        pool = make_query_pool(memory_budget);
+        run = pool.get();
+    }
+    memory::detail::Scope scope{run ? *run : memory::detail::current_pool()};
+    const std::uint64_t budget = memory::resolve_spill_budget(memory_budget);
     auto lowered =
         lower_cursor_chain(std::move(plan.source), std::move(plan.ops), budget,
                            counters, analyzed, whole, after);
     if (!lowered) return lowered.error();
     CursorChain chain = std::move(*lowered);
     chain.pool = std::move(pool);
+    chain.run = run;
+    chain.idle_budget.emplace(budget);
     return chain;
 }
 
@@ -8714,20 +8748,17 @@ dstd::Result<CursorChain> open_pooled_chain(
 dstd::Result<CursorChain> open_run_chain(
     PlanParts plan, std::uint64_t memory_budget,
     const dstd::SharedPtr<RunCounters>& counters, bool whole, RowPick after,
-    dstd::Vector<dstd::String>* rest_tail, AnalyzeRun* analyzed = nullptr) {
-    // 0 resolves to auto (~1/3 RAM), same policy as View.
-    const std::uint64_t budget = memory::resolve_spill_budget(memory_budget);
-    auto opened = open_pooled_chain(std::move(plan), budget, counters, analyzed,
-                                    whole, after);
+    dstd::Vector<dstd::String>* rest_tail, AnalyzeRun* analyzed = nullptr,
+    memory::Pool* run = nullptr) {
+    auto opened = open_pooled_chain(std::move(plan), memory_budget, counters,
+                                    analyzed, whole, after, run);
     if (!opened) return opened;
     CursorChain& chain = *opened;
-    memory::detail::Scope scope{chain.pool ? *chain.pool
-                                           : memory::detail::current_pool()};
+    memory::detail::Scope scope{chain.pull_pool()};
     if (rest_tail && has_rest(chain.schema))
         rest_tail->assign(
             chain.schema.begin() + static_cast<std::ptrdiff_t>(chain.rest_at),
             chain.schema.end() - 1);
-    chain.idle_budget.emplace(budget);
     return opened;
 }
 
@@ -8738,15 +8769,15 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_plan(
     const dstd::SharedPtr<RunCounters>& counters,
     dstd::Optional<LazyFrame> empty = dstd::nullopt, bool whole = false,
     dstd::Vector<dstd::String>* rest_tail = nullptr,
-    RowPick after = RowPick::Any, AnalyzeRun* analyzed = nullptr) {
+    RowPick after = RowPick::Any, AnalyzeRun* analyzed = nullptr,
+    memory::Pool* run = nullptr) {
     const std::int64_t eff_rows =
         batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE;
     auto opened = open_run_chain(std::move(plan), memory_budget, counters,
-                                 whole, after, rest_tail, analyzed);
+                                 whole, after, rest_tail, analyzed, run);
     if (!opened) return failed_stream(opened.error());
     CursorChain chain = std::move(*opened);
-    memory::detail::Scope scope{chain.pool ? *chain.pool
-                                           : memory::detail::current_pool()};
+    memory::detail::Scope scope{chain.pull_pool()};
     // Returned, not re-yielded through: an extra coroutine layer around a
     // parallel drain has miscompiled frames before (project_coro_threadlocal_
     // parser_pitfall), and it would delay the chain's destruction past the
@@ -8822,14 +8853,12 @@ coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(LazyFrame lf,
                                                              RowPick after);
 coro::CoroTask<dstd::Result<DataFrame>> collect_owned(
     LazyFrame plan, std::uint64_t budget, std::int64_t batch_size,
-    RowPick after = RowPick::Any);
+    RowPick after = RowPick::Any, memory::Pool* run = nullptr);
 
 // collect_owned(), or collect_analyzed() when `text` takes its report.
-coro::CoroTask<dstd::Result<DataFrame>> collect_part(LazyFrame part,
-                                                     std::uint64_t budget,
-                                                     std::int64_t rows,
-                                                     RowPick after,
-                                                     dstd::String* text) {
+coro::CoroTask<dstd::Result<DataFrame>> collect_part(
+    LazyFrame part, std::uint64_t budget, std::int64_t rows, RowPick after,
+    dstd::String* text, memory::Pool* run) {
     if (text) {
         auto analyzing = collect_analyzed(std::move(part), rows, after);
         auto analyzed = co_await std::move(analyzing);
@@ -8838,7 +8867,7 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_part(LazyFrame part,
         co_return std::move(analyzed->frame);
     }
     if (auto kept = part.status(); !kept) co_return kept.error();
-    auto collecting = collect_owned(std::move(part), budget, rows, after);
+    auto collecting = collect_owned(std::move(part), budget, rows, after, run);
     co_return co_await std::move(collecting);
 }
 
@@ -8848,7 +8877,7 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_part(LazyFrame part,
 // adds its section.
 coro::CoroTask<dstd::Result<LazyFrame>> collect_others(
     LazyFrame lf, std::int64_t rows, dstd::Vector<dstd::String>* report,
-    RowPick after) {
+    RowPick after, memory::Pool* run) {
     using detail::PlanAccess;
     dstd::Vector<dstd::SharedPtr<const LazyOp>> ops = PlanAccess::ops(lf);
     const dstd::Vector<RowPick> picks = output_picks(ops, after);
@@ -8871,7 +8900,7 @@ coro::CoroTask<dstd::Result<LazyFrame>> collect_others(
             const std::uint64_t side_budget = PlanAccess::memory_budget(side);
             dstd::String text;
             auto collecting = collect_part(std::move(side), side_budget, rows,
-                                           pick, report ? &text : nullptr);
+                                           pick, report ? &text : nullptr, run);
             auto frame = co_await std::move(collecting);
             if (!frame) co_return frame.error();
             if (report)
@@ -9076,15 +9105,15 @@ dstd::Optional<LazyFrame> over_index(const LazyFrame& in, const LazyOp& op) {
 // find them.
 coro::CoroTask<dstd::Result<LazyFrame>> run_first(
     LazyFrame lf, std::int64_t rows,
-    dstd::Vector<dstd::String>* report = nullptr,
-    RowPick after = RowPick::Any) {
+    dstd::Vector<dstd::String>* report = nullptr, RowPick after = RowPick::Any,
+    memory::Pool* run = nullptr) {
     using detail::PlanAccess;
     std::int64_t head_rows = rows;
     for (;;) {
         const std::size_t at = first_waiting_op(lf);
         if (at == PlanAccess::ops(lf).size()) {
             auto collecting_others =
-                collect_others(std::move(lf), rows, report, after);
+                collect_others(std::move(lf), rows, report, after, run);
             auto others = co_await std::move(collecting_others);
             co_return others;
         }
@@ -9106,8 +9135,9 @@ coro::CoroTask<dstd::Result<LazyFrame>> run_first(
             dstd::Span<const dstd::SharedPtr<const LazyOp>>(ops).subspan(at);
         const RowPick head_pick = frame_pick(row_pick(waiting, after));
         dstd::String text;
-        auto collecting = collect_part(std::move(before), budget, head_rows,
-                                       head_pick, report ? &text : nullptr);
+        auto collecting =
+            collect_part(std::move(before), budget, head_rows, head_pick,
+                         report ? &text : nullptr, run);
         auto frame = co_await std::move(collecting);
         if (!frame) co_return frame.error();
         if (report)
@@ -9122,7 +9152,7 @@ coro::CoroTask<dstd::Result<LazyFrame>> run_first(
                 frame_pick(row_pick(waiting.subspan(1), after));
             auto collecting_right =
                 collect_part(std::move(side), side_budget, rows, pick,
-                             report ? &text : nullptr);
+                             report ? &text : nullptr, run);
             auto right = co_await std::move(collecting_right);
             if (!right) co_return right.error();
             if (report)
@@ -9256,8 +9286,10 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_when_ready(
         co_yield dstd::Result<DataFrame>(ready.error());
         co_return;
     }
+    auto pool = make_query_pool(lf.memory_budget());
     if (needs_run_first(lf)) {
-        auto running = run_first(std::move(lf), batch_size);
+        auto running = run_first(std::move(lf), batch_size, nullptr,
+                                 RowPick::Any, pool.get());
         auto ran = co_await std::move(running);
         if (ran) lf = std::move(*ran);
         if (auto kept = ran ? lf.status() : ran.error(); !kept) {
@@ -9267,8 +9299,8 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_when_ready(
     }
     auto frames = stream_plan(
         optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf)),
-        PlanAccess::memory_budget(lf), batch_size,
-        PlanAccess::run_counters(lf));
+        PlanAccess::memory_budget(lf), batch_size, PlanAccess::run_counters(lf),
+        dstd::nullopt, false, nullptr, RowPick::Any, nullptr, pool.get());
     for (;;) {
         auto df = co_await frames.next();
         if (!df) break;
@@ -9304,17 +9336,15 @@ coro::CoroTask<dstd::Result<void>> drain_analyzed(CursorChain chain,
 dstd::Result<CursorChain> open_analyzed(PlanParts plan,
                                         std::uint64_t memory_budget,
                                         AnalyzeRun& run, bool whole = false) {
-    return open_pooled_chain(std::move(plan),
-                             memory::resolve_spill_budget(memory_budget),
-                             run.counters, &run, whole, RowPick::Any);
+    return open_pooled_chain(std::move(plan), memory_budget, run.counters, &run,
+                             whole, RowPick::Any);
 }
 
 // drain_analyzed() as a coroutine of the chain's pool, so what the cursors make
 // at a pull is charged to the query.
 coro::CoroTask<dstd::Result<void>> drain_in_pool(CursorChain chain,
                                                  std::int64_t rows) {
-    memory::detail::Scope scope{chain.pool ? *chain.pool
-                                           : memory::detail::current_pool()};
+    memory::detail::Scope scope{chain.pull_pool()};
     return drain_analyzed(std::move(chain), rows);
 }
 
@@ -9419,7 +9449,7 @@ dstd::Result<CursorChain> open_chain(const LazyFrame& lf,
         detail::PlanAccess::run_counters(lf), nullptr, false, after);
 }
 
-CursorResult without_rest_column(CursorChain chain) {
+dstd::UniquePtr<Cursor> without_rest_column(CursorChain& chain) {
     if (!has_rest(chain.schema)) return std::move(chain.cursor);
     dstd::Vector<int> idx(chain.schema.size() - 1);
     std::iota(idx.begin(), idx.end(), 0);
@@ -9427,26 +9457,66 @@ CursorResult without_rest_column(CursorChain chain) {
                                            std::move(idx));
 }
 
-coro::AsyncGenerator<dstd::Result<DataFrame>> stream_ordered(
-    const LazyFrame& other, std::int64_t rows) {
-    if (auto kept = other.status(); !kept) return failed_stream(kept.error());
-    return stream_plan(
-        optimize_parts(detail::PlanAccess::source_ptr(other),
-                       detail::PlanAccess::ops(other), RowPick::ByPlace),
-        detail::PlanAccess::memory_budget(other), rows,
-        detail::PlanAccess::run_counters(other), dstd::nullopt, false, nullptr,
-        RowPick::ByPlace);
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_side(
+    const LazyFrame& other, std::int64_t rows, RowPick pick,
+    memory::Pool& run) {
+    if (auto kept = ready_to_run(other); !kept)
+        return failed_stream(kept.error());
+    return stream_plan(optimize_parts(detail::PlanAccess::source_ptr(other),
+                                      detail::PlanAccess::ops(other), pick),
+                       detail::PlanAccess::memory_budget(other), rows,
+                       detail::PlanAccess::run_counters(other), dstd::nullopt,
+                       false, nullptr, pick, nullptr, &run);
 }
 
-CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick) {
+CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick,
+                         memory::Pool& run) {
+    memory::detail::Scope scope{run};
     auto opened = open_chain(other, pick);
     if (!opened) return opened.error();
     CursorChain chain = std::move(*opened);
-    if (!rest) return without_rest_column(std::move(chain));
+    if (!rest) return without_rest_column(chain);
     if (has_rest(chain.schema)) return std::move(chain.cursor);
     return dstd::make_unique<AlignCursor>(std::move(chain.cursor),
                                           other.output_schema().fields, true);
 }
+
+// A public cursor can outlive both the plan and the thread that opened it.
+class QueryCursor final : public Cursor {
+   public:
+    explicit QueryCursor(CursorChain chain) : chain_(std::move(chain)) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t rows) override {
+        memory::detail::Scope scope{chain_.pull_pool()};
+        return chain_.cursor->next(rows);
+    }
+
+    bool try_next(std::int64_t rows, MorselResult& out) override {
+        memory::detail::Scope scope{chain_.pull_pool()};
+        return chain_.cursor->try_next(rows, out);
+    }
+
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return chain_.cursor->out_names();
+    }
+
+    std::uint64_t resident_bytes() const override {
+        return chain_.cursor->resident_bytes();
+    }
+
+    coro::CoroTask<bool> narrow(const Expr& predicate) override {
+        memory::detail::Scope scope{chain_.pull_pool()};
+        return chain_.cursor->narrow(predicate);
+    }
+
+    coro::CoroTask<std::uint64_t> reclaim(std::uint64_t want) override {
+        memory::detail::Scope scope{chain_.pull_pool()};
+        return chain_.cursor->reclaim(want);
+    }
+
+   private:
+    CursorChain chain_;
+};
 
 }  // namespace
 
@@ -9458,9 +9528,11 @@ dstd::Result<dstd::UniquePtr<Cursor>> LazyFrame::open_cursor() const {
                    "collects to; collect() it first">()
             .error();
     if (auto ready = ready_to_run(*this); !ready) return ready.error();
-    auto opened = open_chain(*this);
+    auto opened = open_run_chain(optimize_parts(source_, ops_), memory_budget_,
+                                 run_counters_, false, RowPick::Any, nullptr);
     if (!opened) return opened.error();
-    return without_rest_column(std::move(*opened));
+    opened->cursor = without_rest_column(*opened);
+    return dstd::make_unique<QueryCursor>(std::move(*opened));
 }
 
 namespace {
@@ -9576,7 +9648,10 @@ std::atomic<std::uint64_t> group_by_streams_{0};
 coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
     PlanParts plan, std::uint64_t memory_budget, std::int64_t batch_size,
     dstd::SharedPtr<RunCounters> counters, dstd::Optional<LazyFrame> empty,
-    AnalyzeRun* analyzed = nullptr, RowPick after = RowPick::Any) {
+    AnalyzeRun* analyzed = nullptr, RowPick after = RowPick::Any,
+    memory::Pool* run = nullptr,
+    dstd::SharedPtr<memory::PoolHandle> owner = {}) {
+    if (owner) run = owner->get();
     const bool ends_in_group = ends_in_group_by(plan);
     if (!analyzed)
         if (const DataFrame* f =
@@ -9585,9 +9660,12 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
             // whole frame streams instead. Any other plan's result is as large
             // as what it streams, so it keeps the error.
             const bool spills = ends_in_group;
-            auto running = detail::PlanAccess::run_in_memory(
-                share_frame(*f), spills ? plan.ops : std::move(plan.ops),
-                spills);
+            auto running = make_in_pool(
+                run ? *run : memory::detail::Manager::get().general(), [&] {
+                    return detail::PlanAccess::run_in_memory(
+                        share_frame(*f),
+                        spills ? plan.ops : std::move(plan.ops), spills);
+                });
             auto out = co_await std::move(running);
             if (out || !spills ||
                 out.error().condition() != dstd::Condition::OutOfMemory)
@@ -9605,7 +9683,7 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
     dstd::Vector<dstd::String> tail;
     auto draining = drain_stream(
         stream_plan(std::move(plan), memory_budget, batch_size, counters,
-                    std::move(empty), whole, &tail, after, analyzed),
+                    std::move(empty), whole, &tail, after, analyzed, run),
         budget);
     auto out = co_await std::move(draining);
     if (out && !tail.empty()) columns_to_back(*out, tail);
@@ -10094,16 +10172,22 @@ namespace {
 coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
                                                       std::uint64_t budget,
                                                       std::int64_t batch_size,
-                                                      RowPick after) {
+                                                      RowPick after,
+                                                      memory::Pool* run) {
+    memory::PoolHandle pool;
+    if (!run) {
+        pool = make_query_pool(budget);
+        run = pool.get();
+    }
     if (needs_run_first(plan)) {
-        auto running = run_first(plan, batch_size, nullptr, after);
+        auto running = run_first(plan, batch_size, nullptr, after, run);
         auto ran = co_await std::move(running);
         if (!ran) co_return ran.error();
         // The rest of the plan runs over frames that are resident now: as
         // whole frames, which is how the eager ops give a zero-row result.
         // Its index is that of the replayed plan: a deferred op sets its own,
         // which the index of the plan as it was planned cannot know.
-        auto collecting = collect_owned(std::move(*ran), budget, 0, after);
+        auto collecting = collect_owned(std::move(*ran), budget, 0, after, run);
         auto collected = co_await std::move(collecting);
         co_return collected;
     }
@@ -10118,7 +10202,7 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
     }
     auto collecting = collect_plan(
         finish_tree(std::move(tree)), budget, batch_size,
-        detail::PlanAccess::run_counters(plan), plan, nullptr, after);
+        detail::PlanAccess::run_counters(plan), plan, nullptr, after, run);
     auto collected = co_await std::move(collecting);
     if (collected) apply_index_names(index, *collected);
     co_return collected;
@@ -10197,9 +10281,26 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
         if (auto built = lf.status(); !built) co_return built.error();
     for (const LazyFrame& lf : plans)
         if (auto ready = ready_to_run(lf); !ready) co_return ready.error();
-    for (LazyFrame& lf : plans) {
+    std::uint64_t limit = memory::NO_SPILL_BUDGET;
+    for (const LazyFrame& lf : plans)
+        if (has_cap(lf.memory_budget()))
+            limit = std::min(limit, lf.memory_budget());
+    // A when_all child can outlive the cancelled parent. A plan with no budget
+    // of its own may hold a whole frame, so it stays outside the shared limit.
+    const auto limited =
+        dstd::make_shared<memory::PoolHandle>(make_query_pool(limit));
+    const auto unlimited = has_cap(limit)
+                               ? dstd::make_shared<memory::PoolHandle>(
+                                     make_query_pool(memory::NO_SPILL_BUDGET))
+                               : limited;
+    dstd::Vector<dstd::SharedPtr<memory::PoolHandle>> pools;
+    pools.reserve(plans.size());
+    for (const LazyFrame& lf : plans)
+        pools.push_back(has_cap(lf.memory_budget()) ? limited : unlimited);
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+        LazyFrame& lf = plans[i];
         if (!needs_run_first(lf)) continue;
-        auto running = run_first(lf, 0);
+        auto running = run_first(lf, 0, nullptr, RowPick::Any, pools[i]->get());
         auto ran = co_await std::move(running);
         if (!ran) co_return ran.error();
         lf = std::move(*ran);
@@ -10231,7 +10332,8 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
         const std::uint64_t budget =
             common::share_spill_budget(t.front().memory_budget, trees.size());
         runs.push_back(collect_plan(finish_tree(std::move(t)), budget, 0,
-                                    nullptr, plans[i]));
+                                    nullptr, plans[i], nullptr, RowPick::Any,
+                                    nullptr, pools[i]));
     }
     auto results = co_await coro::when_all(std::move(runs));
     dstd::Vector<DataFrame> frames;
@@ -10313,8 +10415,7 @@ dstd::Result<void> agg_accumulate_chunk(
 // The next pull of `chain` as a coroutine of its pool.
 static coro::CoroTask<MorselResult> next_in_pool(CursorChain& chain,
                                                  std::int64_t rows) {
-    memory::detail::Scope scope{chain.pool ? *chain.pool
-                                           : memory::detail::current_pool()};
+    memory::detail::Scope scope{chain.pull_pool()};
     return chain.cursor->next(rows);
 }
 

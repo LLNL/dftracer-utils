@@ -5,12 +5,20 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
 namespace dftracer::utils::dataframe {
+
+// Only construction runs in the query pool. Leave it before any await.
+template <class Make>
+auto make_in_pool(memory::Pool& pool, Make make) {
+    memory::detail::Scope scope{pool};
+    return make();
+}
 
 // Governor state of a stateful cursor. It holds a Scratch pool below the
 // query run's pool, a Reservation following the resident state and a
@@ -19,7 +27,7 @@ namespace dftracer::utils::dataframe {
 class Governor final : public memory::detail::Reclaimer {
    public:
     explicit Governor(dstd::StringView name) {
-        pool_ = memory::detail::current_pool().child(name);
+        pool_ = run_.child(name);
         if (!pool_) return;
         reservation_ = memory::detail::PoolAccess::reserve(*pool_, 0);
         slot_ = memory::detail::PoolAccess::attach(*pool_, *this);
@@ -38,9 +46,12 @@ class Governor final : public memory::detail::Reclaimer {
     // zero, the state is reserved but never offered, and the call returns
     // nonzero only when the grow is refused, once for each refusal. While a
     // refusal stands, each quarter of growth that still does not fit orders a
-    // spill of what can leave.
-    std::uint64_t check(std::uint64_t resident,
-                        std::uint64_t spillable) noexcept {
+    // spill of what can leave. A nonzero charge_limit bounds the rounded
+    // charge, including any growth ahead of the resident bytes.
+    std::uint64_t check(std::uint64_t resident, std::uint64_t spillable,
+                        std::uint64_t charge_limit = 0) noexcept {
+        if (charge_limit && memory::detail::quantize(resident) > charge_limit)
+            return resident;
         if (!slot_) return 0;
         offer(resident, spillable, reservation_.bytes());
         // An order that no spill followed is dropped.
@@ -51,7 +62,8 @@ class Governor final : public memory::detail::Reclaimer {
         denied_at_ = std::min(denied_at_, resident);
         // The spill for a request comes first; the next check grows.
         if (asked != 0 || resident <= reservation_.bytes()) return asked;
-        const std::uint64_t refused = grow_to(resident, spillable);
+        const std::uint64_t refused =
+            grow_to(resident, spillable, charge_limit);
         offer(resident, spillable, reservation_.bytes());
         return refused;
     }
@@ -98,6 +110,7 @@ class Governor final : public memory::detail::Reclaimer {
     /// The Scratch pool, for state that never leaves the cursor. Null when
     /// the pool table was full.
     memory::Pool* pool() const noexcept { return pool_.get(); }
+    memory::Pool& run() const noexcept { return run_; }
 
     // Nothing calls reclaim(), as the cursor spills from check() on its own
     // thread.
@@ -107,22 +120,24 @@ class Governor final : public memory::detail::Reclaimer {
    private:
     // Reserves all of `resident`. Returns zero, or `resident` when the caller
     // must spill.
-    std::uint64_t grow_to(std::uint64_t resident,
-                          std::uint64_t spillable) noexcept {
+    std::uint64_t grow_to(std::uint64_t resident, std::uint64_t spillable,
+                          std::uint64_t charge_limit) noexcept {
         const std::uint64_t need = resident - reservation_.bytes();
         if (denied_at_ != 0) {
             // A failed try can trim the heap, so a refused grow is tried again
-            // only when the state grew by a quarter or when the reserved bytes
-            // of the process with this need are fewer than at the last try.
+            // after a quarter of growth or when the process or query has room.
             const bool grew = grew_a_quarter(resident, denied_at_);
             const std::uint64_t total = root_reserved() + need;
-            if (!grew && total >= denied_total_) return 0;
+            const auto local = run_.reserved();
+            if (!grew && total >= denied_total_ && local >= denied_run_)
+                return 0;
             if (try_grow(need)) {
                 denied_at_ = 0;
                 step_denied_at_ = 0;
                 return 0;
             }
             denied_total_ = std::max(total, root_reserved() + need);
+            denied_run_ = std::max(local, run_.reserved());
             if (!grew) return 0;
             denied_at_ = resident;
             return spillable == 0 ? 0 : resident;
@@ -131,18 +146,24 @@ class Governor final : public memory::detail::Reclaimer {
         // reserves once per quarter, not once per morsel. Only the exact need
         // below asks other holders to spill.
         if (grew_a_quarter(resident, step_denied_at_)) {
-            if (try_grow(need + resident / 4)) return 0;
+            if ((!charge_limit ||
+                 memory::detail::quantize(resident + resident / 4) <=
+                     charge_limit) &&
+                try_grow(need + resident / 4))
+                return 0;
             step_denied_at_ = resident;
         }
         // Read before and after the grow: bytes given back while it is refused,
         // or after a reserve that came in between, count as room that came
         // back.
         const std::uint64_t total = root_reserved() + need;
+        const auto local = run_.reserved();
         if (memory::detail::PoolAccess::grow(reservation_, need, slot_) ==
             memory::Status::Ok)
             return 0;
         denied_at_ = resident;
         denied_total_ = std::max(total, root_reserved() + need);
+        denied_run_ = std::max(local, run_.reserved());
         return resident;
     }
     // A spill gives back what is `held` past the part that stays.
@@ -164,6 +185,7 @@ class Governor final : public memory::detail::Reclaimer {
                memory::Status::Ok;
     }
 
+    memory::Pool& run_ = memory::detail::current_pool();
     memory::PoolHandle pool_;
     memory::Reservation reservation_;
     memory::detail::ReclaimSlot slot_;
@@ -173,6 +195,7 @@ class Governor final : public memory::detail::Reclaimer {
     // have made.
     std::uint64_t denied_at_ = 0;
     std::uint64_t denied_total_ = 0;
+    std::uint64_t denied_run_ = 0;
     // The request that the last check() returned, until its spill.
     std::uint64_t ordered_ = 0;
     // The resident size of the last refused step ahead.

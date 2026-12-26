@@ -3,11 +3,25 @@
 #define DFTRACER_UTILS_MEMORY_SETTINGS_H
 
 #include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <cstddef>
 #include <cstdint>
 
 namespace dftracer::utils::memory::detail {
+
+// Nondecreasing in @p total, which the update with no lock inside one step
+// relies on.
+constexpr std::size_t quantize(std::size_t total) noexcept {
+    constexpr std::size_t MIB = std::size_t{1} << 20;
+    if (total == 0) return 0;
+    const std::size_t q = total < 16 * MIB   ? MIB
+                          : total < 64 * MIB ? 4 * MIB
+                                             : RESERVE_QUANTUM_MAX;
+    // Rounds up to the power-of-two step with no sum past the result, so a
+    // total at the bound is safe.
+    return ((total - 1) | (q - 1)) + 1;
+}
 
 /// The settings the allocator itself reads. config() resolves the manager as
 /// well and must not run on an allocation path.
