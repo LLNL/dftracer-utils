@@ -628,6 +628,27 @@ TEST_SUITE("chunked nested export") {
         }
     }
 
+    TEST_CASE("a lazy concat keeps int64 dictionary indices across batches") {
+        const Cells head{dstd::String("x"), dstd::String("y")};
+        const Cells tail{dstd::String("a"), Opt{}, dstd::String("a"),
+                         dstd::String("b")};
+        const auto first = framed("s", make_few_used_by_int64(head)).lazy();
+        for (bool is_encoded : {false, true}) {
+            auto batches = stream_lazy(first.concat(
+                framed("s", is_encoded ? make_few_used_entries(tail)
+                                       : make_string(tail))
+                    .lazy()));
+            REQUIRE(batches.size() == 2);
+            const auto second = batches.back().child(0);
+            REQUIRE(second.encoding() == Encoding::Selection);
+            REQUIRE(second.length() == 4);
+            CHECK(second.string_at(0) == "a");
+            CHECK(second.is_null(1));
+            CHECK(second.string_at(2) == "a");
+            CHECK(second.string_at(3) == "b");
+        }
+    }
+
     TEST_CASE("a lazy concat of dictionary and plain struct and list fields") {
         const dstd::Vector<std::int32_t> off{0, 1, 2};
         auto dictionary = [] {
