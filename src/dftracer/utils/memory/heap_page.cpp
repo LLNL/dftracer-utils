@@ -756,7 +756,11 @@ void after_fork_child() noexcept {
     g_giving.word.store(t_giving != 0 ? 1 : 0, std::memory_order_relaxed);
     g_room_asks.store(0, std::memory_order_relaxed);
     g_owned_heaps.store(own != nullptr ? 1 : 0, std::memory_order_relaxed);
-    for (Cache& c : g_caches) c.busy.store(false, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < CACHE_COUNT; ++i) {
+        if (g_caches[i].busy.exchange(false, std::memory_order_relaxed))
+            g_cache_live.fetch_or(std::uint64_t{1} << i,
+                                  std::memory_order_relaxed);
+    }
     for (Heap* h = g_all_heaps.load(std::memory_order_acquire); h != nullptr;
          h = h->all_next) {
         if (h == own) continue;
@@ -1169,6 +1173,41 @@ void decay_step(Heap& h) noexcept {
     decay_live_caches(now, delay, CACHE_ENTRIES_PER_CALL);
 }
 
+// A fresh head can hide idle spans. Relist both groups before any purge
+// so a fork during the purge still sees the rest of the spans.
+void relieve_spans(std::uint64_t now) noexcept {
+    Cache& c = g_caches[0];
+    if (c.busy.exchange(true, std::memory_order_acquire)) return;
+    const GivingBack giving;
+    SpanHeader* idle = nullptr;
+    SpanHeader* fresh = nullptr;
+    SpanHeader* idle_last = nullptr;
+    SpanHeader* fresh_last = nullptr;
+    for (auto* stack : {&c.young, &c.old}) {
+        SpanHeader* s = stack_take_all(*stack);
+        while (s != nullptr) {
+            SpanHeader* next = s->cache_next.load(std::memory_order_relaxed);
+            const bool is_idle =
+                now >=
+                s->cached_since.load(std::memory_order_relaxed) + RELIEF_AGE_MS;
+            SpanHeader*& last = is_idle ? idle_last : fresh_last;
+            if (last != nullptr)
+                last->cache_next.store(s, std::memory_order_relaxed);
+            else
+                (is_idle ? idle : fresh) = s;
+            last = s;
+            s = next;
+        }
+    }
+    if (fresh_last != nullptr)
+        fresh_last->cache_next.store(nullptr, std::memory_order_relaxed);
+    if (idle_last != nullptr)
+        idle_last->cache_next.store(fresh, std::memory_order_relaxed);
+    stack_install(c.old, idle != nullptr ? idle : fresh);
+    c.busy.store(false, std::memory_order_release);
+    decay_cache(0, now, RELIEF_AGE_MS, UNLIMITED);
+}
+
 // Past the cap, purge this heap's idle pages and then every cache entry that
 // has sat idle for RELIEF_AGE_MS, at most once per RELIEF_INTERVAL_MS, so pages
 // that a busy heap frees and takes again are not purged and faulted back.
@@ -1180,7 +1219,7 @@ void relieve_idle(Heap& h) noexcept {
     h.relief_next = now + RELIEF_INTERVAL_MS;
     purge_heap(h, now, room_asked() ? 0 : RELIEF_AGE_MS, UNLIMITED);
     // Cached large runs have their own cap, so only the span cache gives here.
-    if (idle_over_cap()) decay_cache(0, now, RELIEF_AGE_MS, UNLIMITED);
+    if (idle_over_cap()) relieve_spans(now);
 }
 
 void stamp_free_pages(SpanHeader* s, std::size_t index, std::size_t n,

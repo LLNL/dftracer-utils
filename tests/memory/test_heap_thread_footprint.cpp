@@ -2,7 +2,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <memory/child.h>
 
 #include <atomic>
 #include <chrono>
@@ -17,6 +19,10 @@ using namespace dftracer::utils::memory::detail;
 namespace {
 
 constexpr std::size_t MIB = std::size_t{1} << 20;
+
+void age_idle_pages() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+}
 
 // What a pipeline stage does on a worker: blocks of many sizes held together,
 // then all freed, and the thread goes idle without freeing again.
@@ -42,7 +48,7 @@ std::size_t idle_after(unsigned threads) {
             burst();
             // A busy thread keeps freeing; one small free later is what lets
             // its heap give back what has sat idle.
-            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            age_idle_pages();
             page_deallocate(page_allocate(128 * 1024, 16));
             done.fetch_add(1);
             while (!release.load()) std::this_thread::yield();
@@ -133,7 +139,7 @@ TEST_CASE("a job budget lowers the freed memory the heap keeps backed") {
         std::size_t idle = 0;
         std::thread worker([&] {
             burst();
-            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            age_idle_pages();
             page_deallocate(page_allocate(128 * 1024, 16));
             idle = page_idle_backed();
         });
@@ -210,4 +216,42 @@ TEST_CASE("a trim gives back an empty page behind a page in use") {
     });
     worker.join();
     CHECK(before >= after + HEAP_PAGE_SIZE);
+}
+
+TEST_CASE("a freshly cached span does not hide idle spans from the cap") {
+    page_trim(Mode::All);
+    constexpr std::size_t PER_SPAN =
+        (HEAP_SPAN_SIZE - HEAP_PAGE_SIZE) / MEDIUM_MAX;
+    std::vector<void*> blocks(4 * PER_SPAN);
+    for (void*& p : blocks) p = page_allocate(MEDIUM_MAX, 16);
+    // A fifth span keeps the fourth from staying on the thread's heap.
+    void* live = page_allocate(MEDIUM_MAX, 16);
+    void* last = blocks.back();
+    blocks.pop_back();
+    for (void* p : blocks) page_deallocate(p);
+    CHECK(page_idle_backed() > IDLE_BACKED_MIN);
+    age_idle_pages();
+
+    const dftracer::utils::memory::JobBudgetScope job(4 * IDLE_BACKED_MIN);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    static int child_status;
+    child_status = -1;
+    set_cap_probe([](CapProbe point) noexcept {
+        if (point != CapProbe::Relisted) return;
+        set_cap_probe(nullptr);
+        child_status = memory_test::run_in_child([] {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(decay_ms() + 50));
+            page_trim(Mode::Decayed);
+            if (page_idle_backed() > IDLE_BACKED_MIN) ::_exit(1);
+        });
+    });
+#endif
+    page_deallocate(last);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    set_cap_probe(nullptr);
+    CHECK(child_status == 0);
+#endif
+    CHECK(page_idle_backed() <= IDLE_BACKED_MIN);
+    page_deallocate(live);
 }
