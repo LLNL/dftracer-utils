@@ -33,6 +33,7 @@ class GzipStream : public StreamBase {
     bool is_finished_;
     bool decompression_initialized_;
     bool use_member_;
+    bool small_window_ = false;
     /// The stream starts at a restart piece whose first byte is inside a line.
     bool mid_line_start_ = false;
 
@@ -78,6 +79,8 @@ class GzipStream : public StreamBase {
     }
 
     bool done() const override { return is_finished_; }
+
+    void set_small_window(bool v) { small_window_ = v; }
 
     coro::CoroTask<dstd::Result<dstd::Span<const char>>> read_async() override =
         0;
@@ -189,14 +192,15 @@ class GzipStream : public StreamBase {
         // Share member decodes across concurrent readers when a process-level
         // cache is configured (server). Keyed by a stable per-path token so
         // different fds to the same file coalesce.
-        if (auto *cache = global_member_decode_cache()) {
+        if (auto *cache =
+                small_window_ ? nullptr : global_member_decode_cache()) {
             inflater_.set_cache(
                 cache, dstd::Hash<dstd::StringView>{}(current_gz_path_.str()));
         }
 
         if (indexer_) {
-            inflater_.set_member_bound(static_cast<std::size_t>(
-                std::max<std::uint64_t>(indexer_->checkpoint_size(), 1)));
+            inflater_.set_member_bound(
+                small_window_ ? 0 : indexer_->checkpoint_size());
             inflater_.set_index_hint(indexer_->piece_heads());
             inflater_.set_file_end(indexer_->compressed_end());
         }

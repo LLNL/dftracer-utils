@@ -12,8 +12,10 @@
 #include <dftracer/utils/fileio/compress/gzip_rechunker.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/trace/agg_query.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
+#include <dftracer/utils/trace/reader/internal/reader_factory.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
@@ -21,6 +23,7 @@
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
 #include <trace/reader/member_cache_helpers.h>
+#include <trace/views/indexed_files_helpers.h>
 
 #include <cstdint>
 
@@ -112,6 +115,31 @@ TEST_SUITE("member_cache_integration") {
         CHECK(reqs > 0);
         CHECK(decs < reqs);
         CHECK(decs * 2 < reqs);
+
+        const auto large = at.dir / "large.pfw.gz";
+        gzip_member_helpers::write_single_member(large, make_trace(40000));
+        const dstd::Vector<dstd::Path> files{src, large};
+        trace::index::IndexerOptions opts;
+        opts.index_dir = at.dir / "other-index";
+        opts.checkpoint_size = 8u << 20;
+        const auto index = indexed_files_helpers::index_files(files, opts);
+        trace::AggQuery query;
+        query.config = opts.aggregation;
+        query.by_file = true;
+        query.sources.push_back({index, files, {}, {}});
+        const auto initial = cache->stats();
+        const auto result = dftu_utils_test::ok(
+            default_runtime().submit(trace::run_agg_query(query)).get());
+        REQUIRE(result.stats.chunks_reread == 2);
+        CHECK(cache->stats().requests == initial.requests);
+        for (int i = 0; i < 2; ++i) {
+            auto reader = dftu_utils_test::ok(
+                trace::reader::internal::ReaderFactory::create(large, index));
+            char byte = 0;
+            REQUIRE(dftu_utils_test::ok(reader->read(0, 1, &byte, 1)) == 1);
+            CHECK(byte == '[');
+        }
+        CHECK(cache->stats().hits == initial.hits + 1);
 
         dstd::fs::remove_all(at.dir).discard();
     }

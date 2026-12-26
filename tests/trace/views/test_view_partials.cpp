@@ -4,6 +4,7 @@
 // every result still equals the raw scan taken before.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/peak_sampler.h>
 #include <dftracer/utils/domains/analysis/statistics/stats_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
@@ -12,6 +13,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/trace/agg_query.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
@@ -198,9 +200,165 @@ dataframe::DataFrame scan_events(const Fixture& fx, dstd::Vector<GroupKey> keys,
     return full_scan_frame(views::detail::scan::agg(p, specs()));
 }
 
+// Indexes a file of `gz` and answers one row a file from a reread.
+AggQueryResult reread_by_file(dstd::Span<const std::uint8_t> gz) {
+    TestEnvironment env(10);
+    const auto path = env.dir() / "t.pfw.gz";
+    REQUIRE(dstd::fs::write_file(
+                path, dstd::StringView(reinterpret_cast<const char*>(gz.data()),
+                                       gz.size()))
+                .has_value());
+    trace::index::IndexerOptions opts;
+    opts.index_dir = env.dir() / "idx";
+    const dstd::Vector<dstd::Path> files{path};
+    AggQuery q;
+    q.config = opts.aggregation;
+    q.sources.push_back(
+        {indexed_files_helpers::index_files(files, opts), files, {}, {}});
+    q.by_file = true;
+    auto result = run_query(q);
+    CHECK(result.stats.chunks_reread > 0);
+    return result;
+}
+
 }  // namespace
 
 TEST_SUITE("ViewPartials") {
+    TEST_CASE("a reread finds the event before empty gzip members") {
+        dstd::Vector<std::uint8_t> bytes;
+        append_gzip_member(bytes,
+                           R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
+                           R"("tid":1,"ts":1000,"dur":7,"args":{}})");
+        append_gzip_member(bytes, "");
+        append_gzip_member(bytes, "");
+        append_gzip_member(bytes, "\n");
+        const auto result = reread_by_file(bytes);
+        CHECK(result.stats.events_read == 1);
+        REQUIRE(result.rows.size() == 1);
+        CHECK(result.rows.begin()->second.duration.sum == 7);
+    }
+
+    TEST_CASE(
+        "a reread keeps the whole lines of a member cut before indexing") {
+        constexpr std::uint64_t EVENTS = 3000;
+        const dstd::String event =
+            dstd::String(R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
+                         R"("tid":1,"ts":1000,"dur":7)") +
+            dstd::String(1000, ' ') + R"(,"args":{}})";
+        dstd::String text;
+        for (std::uint64_t i = 0; i < EVENTS; ++i) text += event + "\n";
+        dstd::Vector<std::uint8_t> bytes;
+        append_gzip_member(bytes, text + event);
+        bytes.resize(bytes.size() - 8);
+        const auto result = reread_by_file(bytes);
+        CHECK(result.stats.events_read == EVENTS);
+        REQUIRE(result.rows.size() == 1);
+        CHECK(result.rows.begin()->second.duration.sum == 7 * EVENTS);
+    }
+
+    TEST_CASE("indexed rereads bound live bytes across large gzip members") {
+        constexpr auto MIB = 1u << 20;
+        constexpr auto BUDGET = 8 * MIB;
+        constexpr int FILE_COUNT = 8;
+        constexpr int EVENTS = 6144;
+        TestEnvironment env(10);
+        REQUIRE(env.is_valid());
+        indexed_files_helpers::IndexedFiles fx;
+        const dstd::String pad(2048, ' ');
+        for (int i = 0; i < FILE_COUNT; ++i) {
+            fx.gz.push_back(indexed_files_helpers::write_gz_file(
+                env, i, 0, [&](FileOut& out) {
+                    const int count = i == 0 ? 4 * EVENTS : EVENTS;
+                    for (int j = 0; j < count; ++j) {
+                        out << R"({"ph":1,"name":"read","cat":"POSIX","pid":)"
+                            << i + 1 << R"(,"tid":1,"ts":)" << BASE_TS + j
+                            << R"(,"dur":)" << j + 1 << pad
+                            << R"(,"args":{"fhash":"0123456789abcdef"}})"
+                            << "\n";
+                    }
+                }));
+        }
+        trace::index::IndexerOptions opts;
+        opts.index_dir = env.dir() / "idx";
+        opts.checkpoint_size = 64 * MIB;
+        fx.index_path = indexed_files_helpers::index_files(fx.gz, opts);
+        const dstd::Vector<GroupKey> keys{GroupKey::pid(), GroupKey::fhash()};
+        const dstd::Vector<AggSpec> metrics{{AggOp::Count, "", "n"},
+                                            {AggOp::Sum, "dur", "total"}};
+        auto plan = views::detail::scan::from_files(fx.files());
+        plan = views::detail::scan::group_by(plan, keys);
+        const auto expected =
+            full_scan_frame(views::detail::scan::agg(plan, metrics));
+        REQUIRE(expected.num_rows() == FILE_COUNT);
+
+        for (auto budget : {0u, BUDGET}) {
+            auto view =
+                fx.view().memory_budget(budget).group_by(keys).agg(metrics);
+            IndexRecords result;
+            const auto peak = peak_of([&] {
+                result = ok(default_runtime()
+                                .submit(view.collect_index_records())
+                                .get());
+            });
+            MESSAGE("view budget ", budget, ", process budget ",
+                    memory::config().budget, ", peak bytes ", peak);
+            same_rows(result.regular, expected, {"pid", "fhash"});
+            CHECK(peak > 0);
+            CHECK(peak <= (budget || memory::config().budget <= BUDGET
+                               ? BUDGET
+                               : FILE_COUNT * BUDGET));
+        }
+
+        AggQuery q;
+        q.config = opts.aggregation;
+        q.sources.push_back({fx.index_path, fx.gz, {}, {}});
+        q.by_pid = q.by_file = true;
+        q.workers = 1;
+        AggQueryResult serial;
+        const auto peak = peak_of([&] { serial = run_query(q); });
+        CHECK(peak <= BUDGET);
+        CHECK(serial.stats.partials_reread > 0);
+        CHECK(serial.stats.chunks_reread == FILE_COUNT);
+        CHECK(serial.stats.events_read == (FILE_COUNT + 3) * EVENTS);
+        CHECK(serial.stats.dropped_lines == 0);
+        q.sources.front().files.resize(1);
+        int polls = 0;
+        q.cancelled = dstd::make_shared<dstd::Function<bool()>>(
+            [&] { return ++polls >= 6; });
+        const auto stopped = run_query(q);
+        CHECK(stopped.stats.events_read > 0);
+        CHECK(stopped.stats.events_read < 4 * EVENTS);
+        REQUIRE(stopped.rows.size() == 1);
+        CHECK(stopped.rows.begin()->second.count == stopped.stats.events_read);
+    }
+
+    TEST_CASE("indexed rereads keep an event longer than a decode part") {
+        TestEnvironment env(10);
+        const auto file =
+            indexed_files_helpers::write_gz_file(env, 0, 0, [](FileOut& out) {
+                for (int i = 1; i <= 3; ++i) {
+                    out << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
+                        << R"("tid":1,"ts":)" << BASE_TS + i;
+                    if (i == 2) out << dstd::String(3u << 20, ' ');
+                    out << R"(,"dur":)" << i << R"(,"args":{}})" << "\n";
+                }
+            });
+        trace::index::IndexerOptions opts;
+        opts.index_dir = env.dir() / "idx";
+        opts.checkpoint_size = 16u << 20;
+        const dstd::Vector<dstd::Path> files{file};
+        AggQuery q;
+        q.config = opts.aggregation;
+        q.sources.push_back(
+            {indexed_files_helpers::index_files(files, opts), files, {}, {}});
+        q.by_file = true;
+        const auto result = run_query(q);
+        CHECK(result.stats.events_read == 3);
+        CHECK(result.stats.dropped_lines == 0);
+        REQUIRE(result.rows.size() == 1);
+        CHECK(result.rows.begin()->second.duration.sum == 6);
+    }
+
     TEST_CASE("aggregates answer from the partials with the traces deleted") {
         Fixture fx;
         const dstd::Vector<dstd::Vector<GroupKey>> groupings{
