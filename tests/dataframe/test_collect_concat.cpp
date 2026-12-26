@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/columns_match.h>
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
@@ -128,6 +129,17 @@ Series words(std::int64_t base, std::int64_t n) {
     return Series::strings(v);
 }
 
+/// Parts whose columns get their type from the data.
+struct UntypedSource : PartsSource {
+    using PartsSource::PartsSource;
+    Schema schema() const override {
+        Schema untyped = PartsSource::schema();
+        for (Field& field : untyped.fields)
+            field.type = scalar(TypeId::Unknown);
+        return untyped;
+    }
+};
+
 dstd::Vector<DataFrame> equal_parts() {
     dstd::Vector<DataFrame> parts;
     std::int64_t base = 0;
@@ -162,6 +174,53 @@ dstd::Vector<DataFrame> ragged_parts() {
 }
 
 }  // namespace
+
+TEST_CASE("a spilled sort refuses a key that compares in two ways") {
+    const auto sorted = [](Series first, Series second, bool is_spilled) {
+        const DataFrame parts[] = {
+            test_types::frame({"price"}, std::move(first)),
+            test_types::frame({"price"}, std::move(second))};
+        return LazyFrame::scan(dstd::make_shared<UntypedSource>(parts, 1))
+            .sort_by("price")
+            .memory_budget(is_spilled ? 1 : 4096)
+            .collect()
+            .get();
+    };
+    const auto check_refused = [&](Series second, dstd::StringView type) {
+        CAPTURE(type);
+        const auto refused =
+            sorted(test_types::i64s({4, -1}), std::move(second), true);
+        REQUIRE_FALSE(refused);
+        CHECK(common::errorcode_of(refused.error()) ==
+              common::ErrorCode::InvalidArgument);
+        const dstd::String message = refused.error().c_str();
+        CAPTURE(message);
+        for (const dstd::StringView part :
+             {dstd::StringView("price"), dstd::StringView("'int64'"), type})
+            CHECK(message.find(part) != dstd::String::npos);
+    };
+    check_refused(test_types::f64s({1.5, -2.5}), "'float64'");
+    check_refused(words(0, 2), "'string'");
+    check_refused(test_types::i64s({1, 2}).cast(TypeId::Uint64), "'uint64'");
+
+    const DataFrame held = dftu_utils_test::ok(sorted(
+        test_types::i64s({4, -1}), test_types::f64s({1.5, -2.5}), false));
+    const double want[] = {-2.5, -1.0, 1.5, 4.0};
+    const Series prices = held.columns[0].materialize();
+    REQUIRE(prices.length() == 4);
+    for (std::size_t i = 0; i < 4; ++i)
+        CHECK(prices.data<double>()[i] == want[i]);
+
+    // Nulls compare with values of any type.
+    const DataFrame with_nulls = dftu_utils_test::ok(sorted(
+        Series::nulls(TypeId::Int64, 2), test_types::f64s({1.5, -2.5}), true));
+    const Series rows = with_nulls.columns[0].materialize();
+    REQUIRE(rows.length() == 4);
+    CHECK(rows.data<double>()[0] == -2.5);
+    CHECK(rows.data<double>()[1] == 1.5);
+    CHECK(rows.is_null(2));
+    CHECK(rows.is_null(3));
+}
 
 TEST_CASE("a collect of many equal-schema parts equals the serial concat") {
     const auto parts = equal_parts();
