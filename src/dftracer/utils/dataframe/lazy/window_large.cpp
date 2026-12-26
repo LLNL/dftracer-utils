@@ -1382,10 +1382,12 @@ class LargePartition : public SpilledPartition {
 
         // The results come before a rest column.
         const std::size_t width = sch.size() - (has_rest(sch) ? 1 : 0);
-        dstd::UniquePtr<Cursor> window =
-            cutting_window(dstd::make_unique<ZipCursor>(std::move(in)),
-                           std::move(sch), std::move(order), std::move(specs),
-                           name_, op_, std::move(*owned), first, memory);
+        auto window = make_in_pool(gov_.run(), [&] {
+            return cutting_window(dstd::make_unique<ZipCursor>(std::move(in)),
+                                  std::move(sch), std::move(order),
+                                  std::move(specs), name_, op_,
+                                  std::move(*owned), first, memory);
+        });
         if (!window) co_return false;
         for (;;) {
             auto task = window->next(batch);
@@ -1593,10 +1595,12 @@ class LargePartition : public SpilledPartition {
     coro::CoroTask<dstd::Result<void>> neighbours(int c, spill::Spool& to) {
         auto reader = column(c).reader();
         if (!reader) co_return reader.error();
-        auto sorting = make_sort_merge(
-            dstd::make_unique<NumberedCursor>(std::move(*reader)),
-            {"value", "row"}, {"value", "row"}, {false, false},
-            budget_ / share::SORT_RUN);
+        auto sorting = make_in_pool(gov_.run(), [&] {
+            return make_sort_merge(
+                dstd::make_unique<NumberedCursor>(std::move(*reader)),
+                {"value", "row"}, {"value", "row"}, {false, false},
+                budget_ / share::SORT_RUN);
+        });
         if (!sorting) co_return sorting.error();
         Lane sorted;
         sorted.open(std::move(*sorting),

@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -82,9 +83,12 @@ class GroupByCursor : public EndingCursor {
 
    private:
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
-        auto op = ops::GroupByOp::bind(std::move(spec_), budget_, max_rows);
-        if (!op) co_return op.error();
-        op_ = std::move(*op);
+        {
+            memory::detail::Scope scope{run_};
+            auto op = ops::GroupByOp::bind(std::move(spec_), budget_, max_rows);
+            if (!op) co_return op.error();
+            op_ = std::move(*op);
+        }
         SlicedRows sliced(*in_, *op_);
         auto running =
             exec::run_sink(sliced, *op_, max_rows, MAX_ACCUMULATE_BATCH);
@@ -96,6 +100,7 @@ class GroupByCursor : public EndingCursor {
     dstd::UniquePtr<Cursor> in_;
     ops::GroupBySpec spec_;
     std::uint64_t budget_;
+    memory::Pool& run_ = memory::detail::current_pool();
     dstd::UniquePtr<ops::GroupByOp> op_;
     dstd::Optional<dstd::Vector<dstd::String>> out_names_;
     ResultChunks chunks_;

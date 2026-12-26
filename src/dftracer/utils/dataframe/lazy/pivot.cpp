@@ -385,6 +385,7 @@ class PivotCursor : public EndingCursor {
         first_only_ = agg_ == "first";
         dstd::UniquePtr<Cursor> cells = std::move(*reader);
         dstd::Vector<dstd::String> cell_names{i_name, o_name, v_name};
+        memory::detail::Scope scope{gov_.run()};
         if (!first_only_ && agg_ != "last") {
             auto agg = agg_from_string(agg_);
             if (!agg) co_return agg.error();

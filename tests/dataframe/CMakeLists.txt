@@ -131,7 +131,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     set(peak_cases "window - one large partition*" "window - a stream dropped*"
                    "window - a wide value that*" "window - hundreds of results*")
   elseif(bin_exec STREQUAL "test_governor")
-    set(peak_cases "the rows a refused unique spools*")
+    set(peak_cases "the rows a refused unique spools*" "one budget covers*")
   elseif(bin_exec STREQUAL "test_lazy_finished_steps")
     set(peak_cases "unique and head_by drop their keys*")
   endif()

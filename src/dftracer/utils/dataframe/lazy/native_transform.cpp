@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <algorithm>
 #include <array>
@@ -997,6 +998,7 @@ class NativeTransformCursor : public EndingCursor {
         sort_keys.push_back(row_column);
         auto reader = spool.reader();
         if (!reader) co_return reader.error();
+        memory::detail::Scope scope{run_};
         auto sorted = make_sort_merge(
             std::move(*reader), names, sort_keys,
             dstd::Vector<bool>(sort_keys.size(), false), budget_);
@@ -1026,6 +1028,7 @@ class NativeTransformCursor : public EndingCursor {
     dstd::Vector<TypeId> declared_;
     dstd::Vector<dstd::String> out_names_;
     std::uint64_t budget_;
+    memory::Pool& run_ = memory::detail::current_pool();
     dstd::SharedPtr<spill::Spool> spool_;
     dstd::UniquePtr<Cursor> tail_;
     bool sorted_ = false;

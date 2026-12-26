@@ -61,7 +61,6 @@ constexpr std::uint32_t STATE_CLOSING = 4;
 // Open since before the fork that made this process.
 constexpr std::uint32_t STATE_INHERITED = 5;
 
-constexpr std::size_t MIB = std::size_t{1} << 20;
 constexpr std::size_t PATH_DEPTH = 64;
 constexpr std::size_t REPORT_BYTES = 1024;
 constexpr std::size_t TABLE_ALIGN = std::size_t{16} << 10;
@@ -79,6 +78,7 @@ struct Admit {
     // An OverCap the pool tree would admit: other requests hold the cap room,
     // and a release gives it back.
     bool transient = false;
+    std::uint16_t refused_by = ROOT_POOL_ID;
 };
 
 constexpr std::size_t POOL_LOCK = std::size_t{1} << 63;
@@ -202,17 +202,6 @@ void report(std::string_view text) noexcept {
     }
 }
 
-// Nondecreasing in @p total, which the update with no lock inside one step
-// relies on.
-constexpr std::size_t quantize(std::size_t total) noexcept {
-    if (total == 0) return 0;
-    const std::size_t q = total < 16 * MIB   ? MIB
-                          : total < 64 * MIB ? 4 * MIB
-                                             : RESERVE_QUANTUM_MAX;
-    // Rounds up to the power-of-two step with no sum past the result, so a
-    // total at the bound is safe.
-    return ((total - 1) | (q - 1)) + 1;
-}
 static_assert((RESERVE_QUANTUM_MAX & (RESERVE_QUANTUM_MAX - 1)) == 0);
 static_assert(quantize(MAX_RESERVED) == MAX_RESERVED);
 
@@ -381,9 +370,10 @@ struct ManagerAccess {
     static std::size_t limit(Manager& m) noexcept;
     static void refresh(Manager& m, bool read_process) noexcept;
     static void apply(Manager& m, const Config& config) noexcept;
-    static std::uint16_t top_of(Manager& m, std::uint16_t id) noexcept;
+    static std::uint16_t top_of(Manager& m, std::uint16_t id,
+                                std::uint16_t stop_at = ROOT_POOL_ID) noexcept;
     static std::size_t post_requests(Manager& m, const Pool& caller,
-                                     std::size_t shortfall,
+                                     const Admit& admit,
                                      const ReclaimEntry* own) noexcept;
     static ReclaimEntry* claim_reclaimer(Manager& m) noexcept;
     static ExternalEntry* claim_external(Manager& m) noexcept;
@@ -1559,7 +1549,7 @@ Admit PoolInternals::grow(Manager& m, Pool& p, std::size_t n,
     if (Status fits = level_fits(m, p, Bound{}, cur, n, slack, shortfall);
         fits != Status::Ok) {
         unlock(p, cur);
-        return {fits, shortfall};
+        return {fits, shortfall, false, p.id_};
     }
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     cap_probe(CapProbe::PoolAdmit);
@@ -1670,7 +1660,7 @@ Admit PoolInternals::pool_verdict(Manager& m, const Pool& p, std::size_t bytes,
         if (Status fits = level_fits(m, *a, Bound{is_root, budget}, cur, n,
                                      slack, shortfall);
             fits != Status::Ok)
-            return {fits, shortfall};
+            return {fits, shortfall, false, a->id_};
         if (is_root) return {Status::Ok, 0};
         n = quantize(cur + n) - quantize(cur);
         if (n == 0) return {Status::Ok, 0};
@@ -1734,7 +1724,7 @@ Admit PoolInternals::reserve(Manager& m, Pool& p, std::size_t bytes,
     }
     std::size_t posted = 0;
     if (admit.shortfall != 0 && !reclaiming)
-        posted = ManagerAccess::post_requests(m, p, admit.shortfall, own);
+        posted = ManagerAccess::post_requests(m, p, admit, own);
     m.trim(Mode::All);
     admit = attempt(m, p, bytes);
     if (admit.status != Status::Ok && admit.shortfall != 0 && posted != 0)
@@ -2379,9 +2369,11 @@ std::vector<PoolStats> pool_stats() {
     return out;
 }
 
-std::uint16_t ManagerAccess::top_of(Manager& m, std::uint16_t id) noexcept {
+std::uint16_t ManagerAccess::top_of(Manager& m, std::uint16_t id,
+                                    std::uint16_t stop_at) noexcept {
     for (std::size_t depth = 0; id != ROOT_POOL_ID && depth < PATH_DEPTH;
          ++depth) {
+        if (id == stop_at) return id;
         std::uint16_t parent = m.table_[id].parent_;
         if (parent == ROOT_POOL_ID) return id;
         id = parent;
@@ -2392,7 +2384,7 @@ std::uint16_t ManagerAccess::top_of(Manager& m, std::uint16_t id) noexcept {
 // The bytes @p own, the caller's slot, can give are part of the result, and
 // nothing is asked of it.
 std::size_t ManagerAccess::post_requests(Manager& m, const Pool& caller,
-                                         std::size_t shortfall,
+                                         const Admit& admit,
                                          const ReclaimEntry* own) noexcept {
     const auto give_of = [](const ReclaimEntry& e) noexcept {
         // Pairs with request(), answer() and detach(): who sees a request
@@ -2401,7 +2393,9 @@ std::size_t ManagerAccess::post_requests(Manager& m, const Pool& caller,
         const std::size_t have = e.reclaimable.load(std::memory_order_relaxed);
         return have > asked ? have - asked : 0;
     };
-    std::uint16_t home = top_of(m, caller.id_);
+    const auto shortfall = admit.shortfall;
+    const bool is_local = admit.refused_by != ROOT_POOL_ID;
+    const auto home = is_local ? admit.refused_by : top_of(m, caller.id_);
     std::uint64_t picked[RECLAIMER_SLOTS / 64] = {};
     std::size_t posted =
         own != nullptr ? std::min(give_of(*own), shortfall) : 0;
@@ -2419,8 +2413,10 @@ std::size_t ManagerAccess::post_requests(Manager& m, const Pool& caller,
             }
             const std::size_t give = give_of(e);
             if (give == 0) continue;
-            bool is_home =
-                top_of(m, e.pool_id.load(std::memory_order_relaxed)) == home;
+            const bool is_home =
+                top_of(m, e.pool_id.load(std::memory_order_relaxed),
+                       admit.refused_by) == home;
+            if (is_local && !is_home) continue;
             if (best == RECLAIMER_SLOTS || (is_home && !best_home) ||
                 (is_home == best_home && give > best_give)) {
                 best = i;
