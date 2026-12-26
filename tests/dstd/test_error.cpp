@@ -184,6 +184,40 @@ TEST_CASE("an empty format has no message and a format with holes allocates") {
     CHECK(root().live() == base);
 }
 
+TEST_CASE("an attachment goes with the last copy of its error") {
+    struct Counted : dstd::ErrorAttachment {
+        int count = 0;
+    };
+    const auto count = [](dstd::ErrorAttachment* self) noexcept {
+        ++static_cast<Counted*>(self)->count;
+    };
+    Counted first{{count}};
+    Counted second{{count}};
+    {
+        dstd::Error error{TestError::NotFound, "missing thing"};
+        CHECK(error.attachment() == nullptr);
+        CHECK(error.attach(&first));
+        CHECK_FALSE(error.attach(&second));
+        const dstd::Error copy = error;
+        CHECK(copy.attachment() == &first);
+        {
+            const dstd::Error moved = std::move(error);
+            CHECK(moved.attachment() == &first);
+        }
+        CHECK(first.count == 0);
+    }
+    CHECK(first.count == 1);
+    CHECK(second.count == 0);
+
+    dstd::Error bare{TestError::NotFound};
+    CHECK_FALSE(bare.attach(&second));
+    dstd::Error constant =
+        dstd::Error::from_format<"constant text">(TestError::NotFound);
+    CHECK_FALSE(constant.attach(&second));
+    CHECK(constant.attachment() == nullptr);
+    CHECK(second.count == 0);
+}
+
 TEST_CASE("Error formats like the legacy error") {
     const dstd::Error err{TestError::NotFound, "missing thing"};
     CHECK(err.format() == "test#42 NOT_FOUND: missing thing");

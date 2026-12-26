@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -357,6 +358,19 @@ TEST_CASE("ipc: a bad batch in a later file fails the scan") {
     auto collected = collect_files(paths);
     REQUIRE(!collected);
     CHECK(collected.error().is(dstd::Condition::Parse));
+}
+
+TEST_CASE("ipc: a scan reports one of many bad files and drops the rest") {
+    dstd::Vector<dstd::Path> paths;
+    for (int i = 0; i < 8; ++i) {
+        paths.push_back(temp_path(dstd::fmt<"ipc_garbage_{}.arrow">(i)));
+        REQUIRE(write_block_file(paths.back(), true));
+    }
+    for (int round = 0; round < 50; ++round) {
+        auto collected = collect_files(paths);
+        REQUIRE(!collected);
+        CHECK(collected.error().is(dstd::Condition::Parse));
+    }
 }
 
 TEST_CASE("ipc: a typed frame round trips through a buffer") {

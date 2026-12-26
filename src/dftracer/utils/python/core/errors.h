@@ -55,16 +55,20 @@ void set_py_error(const dftracer::utils::dstd::Error &error);
 /// it was (its own type, KeyboardInterrupt and SystemExit as themselves, its
 /// traceback) when this error, or a copy of it, reaches Python; each exception
 /// is raised once. An owner that outlives the error claims it with
-/// @ref OwnedException. Of the exceptions that nobody claims, the 32 newest are
-/// kept. `fallback` is the message of an exception that has none to read. The
-/// GIL must be held.
+/// @ref OwnedException. An exception that nobody claims goes with the last copy
+/// of its error. `fallback` is the message of an exception that has none to
+/// read. The GIL must be held.
 dftracer::utils::dstd::Error take_py_exception(
     dftracer::utils::dstd::StringView fallback);
 
+/// Lets go of the exceptions whose error went before anything raised them. The
+/// interpreter calls it soon after such an error went, and the exit hook calls
+/// it last. The GIL must be held.
+void free_dropped_exceptions();
+
 /// The Python exception that one owner keeps for an error that
-/// @ref take_py_exception made: it is moved out of the shared list, so the cap
-/// of that list does not reach it, and it lives as long as its owner. The
-/// owner raises the same exception object as often as it likes.
+/// @ref take_py_exception made: it leaves the error and lives as long as its
+/// owner. The owner raises the same exception object as often as it likes.
 class OwnedException {
    public:
     OwnedException() = default;
@@ -74,8 +78,8 @@ class OwnedException {
     /// stay until the process ends.
     ~OwnedException() = default;
 
-    /// Takes the exception that `error`, or a copy of it, stands for out of the
-    /// shared list. False when it stands for none. Call it once on an empty
+    /// Takes the exception that `error`, or a copy of it, stands for out of it.
+    /// False when it stands for none. Call it once on an empty
     /// object. It needs no GIL, and it does not touch a reference count.
     bool claim(const dftracer::utils::dstd::Error &error);
     bool empty() const { return type_ == nullptr; }
@@ -99,7 +103,7 @@ class OwnedException {
 };
 
 /// Like @ref set_py_error, but raises the exception that `owned` holds in
-/// place of the one in the shared list. An empty `owned` changes nothing.
+/// place of the one that `error` stands for. An empty `owned` changes nothing.
 void set_py_error(const dftracer::utils::dstd::Error &error,
                   const OwnedException &owned);
 

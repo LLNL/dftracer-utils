@@ -108,6 +108,13 @@ template <FixedString S>
 inline constexpr StaticMessage STATIC_FORMAT_MESSAGE{
     fmt_detail::PIECES<S>.total, fmt_detail::PIECES<S>.text};
 
+/// Something that lives as long as the message of an @ref Error, such as the
+/// Python exception behind it. `release` gets it when the last copy of the
+/// error goes, on the thread that drops that copy.
+struct ErrorAttachment {
+    void (*release)(ErrorAttachment* self) noexcept;
+};
+
 class [[nodiscard]] Error {
    public:
     Error() noexcept;
@@ -172,6 +179,14 @@ class [[nodiscard]] Error {
     /// The message with a terminating NUL, "" when there is none.
     const char* c_str() const noexcept;
     String format() const;
+
+    /// Ties `attachment` to the message, for this error and each copy of it.
+    /// False, and nothing is tied, when the message has no block of its own
+    /// (no message, or constant text) or has an attachment already. Call it
+    /// before the error is copied: it does not lock.
+    bool attach(ErrorAttachment* attachment) noexcept;
+    /// What @ref attach tied to the message, null when there is nothing.
+    ErrorAttachment* attachment() const noexcept;
 
    private:
     struct Context;

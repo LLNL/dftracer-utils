@@ -350,6 +350,13 @@ namespace {
 /// One message a read-ahead task sends its cursor: a decoded batch of file
 /// `file`, or the marker that ends that file.
 struct IpcItem {
+    IpcItem() = default;
+    IpcItem(IpcItem&&) = default;
+    IpcItem& operator=(IpcItem&&) = default;
+    // One that the scan does not take, as when another file failed first, is
+    // dropped on purpose.
+    ~IpcItem() { frame.discard(); }
+
     std::size_t file = 0;
     bool done = false;
     dstd::Result<DataFrame> frame;

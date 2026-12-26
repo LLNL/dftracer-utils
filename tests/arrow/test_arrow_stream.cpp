@@ -556,6 +556,30 @@ TEST_CASE("arrow stream: a failing batch is an error that sticks") {
           dstd::StringView{message});
 }
 
+TEST_CASE("arrow stream: a stream can go before it reads its error") {
+    Schema schema;
+    schema.fields.push_back(Field{dstd::String{"a"}, scalar(TypeId::Int64)});
+    schema.fields.push_back(Field{dstd::String{"b"}, scalar(TypeId::Float64)});
+    int delivered = 0;
+    // The error is queued, refused or not made yet when its stream goes.
+    for (int round = 0; round < 200; ++round) {
+        dstd::Vector<DataFrame> frames;
+        frames.push_back(sample_frame(2));
+        LazyFrame plan =
+            LazyFrame::scan(dstd::make_shared<const ScriptedSource>(
+                schema, std::move(frames), 2));
+        StreamGuard out;
+        REQUIRE(to_arrow_stream(std::move(plan), default_runtime(), &out.stream)
+                    .has_value());
+        ArrowArray first{};
+        if (out.stream.get_next(&out.stream, &first) != 0) continue;
+        REQUIRE(first.release != nullptr);
+        first.release(&first);
+        ++delivered;
+    }
+    CHECK(delivered == 200);
+}
+
 TEST_CASE("arrow stream: a column added mid-stream goes to _extra") {
     Schema schema;
     schema.fields.push_back(Field{dstd::String{"a"}, scalar(TypeId::Int64)});
