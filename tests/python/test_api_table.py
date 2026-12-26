@@ -456,7 +456,7 @@ def test_duplicate_code_does_not_grow():
     # usage error, so it did not run.
     assert run.returncode != 32, f"pylint usage error:\n{run.stderr}"
     assert re.search(r"rated at \d+\.\d+/10", run.stdout), (
-        f"pylint printed no rating:\n{run.stdout}"
+        f"pylint printed no rating:\n{run.stdout}\n{run.stderr}"
     )
     found = len(re.findall(r"R0801", run.stdout))
     assert found <= _DUPLICATE_CODE_FINDINGS, (

@@ -3,6 +3,9 @@ name: Valgrind
 on:
   workflow_call:
 
+env:
+  UV_HTTP_RETRIES: 6
+
 jobs:
   valgrind-cpp-warm:
     permissions:

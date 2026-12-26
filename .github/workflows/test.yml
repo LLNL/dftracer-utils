@@ -13,6 +13,9 @@ on:
         type: number
         required: true
 
+env:
+  UV_HTTP_RETRIES: 6
+
 jobs:
   # One build per OS; the shards below download it and only run tests, so
   # the changed files compile once instead of once per shard.
