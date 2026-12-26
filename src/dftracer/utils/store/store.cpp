@@ -1382,6 +1382,7 @@ struct internal::StoreAccess {
         void* context);
 
     static void close_all_at_exit();
+    static std::size_t live_stores();
 
     /// Forgets the states of the parent in the child of a fork. The caller
     /// holds the registry mutex.
@@ -4416,6 +4417,11 @@ void internal::StoreAccess::close_all_at_exit() {
     Store::State::close_all_at_exit();
 }
 
+std::size_t internal::StoreAccess::live_stores() {
+    std::lock_guard<std::mutex> lock(registry_mutex());
+    return Store::State::registry().size();
+}
+
 void internal::StoreAccess::renew_registry_in_child() {
     std::construct_at(&Store::State::registry());
 }
@@ -5871,6 +5877,10 @@ std::uint64_t internal::lane_seals() noexcept {
 
 void internal::close_all_at_exit() noexcept {
     internal::StoreAccess::close_all_at_exit();
+}
+
+std::size_t internal::live_stores() noexcept {
+    return internal::StoreAccess::live_stores();
 }
 
 void internal::set_lock_errno(int error, std::uint32_t times) noexcept {

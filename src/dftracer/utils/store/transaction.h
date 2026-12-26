@@ -420,6 +420,8 @@ std::uint64_t lane_seals() noexcept;
 /// The close of every live store that runs at exit, with the discard of a
 /// writer that cannot close.
 void close_all_at_exit() noexcept;
+/// The count of stores of this process that did not end yet.
+std::size_t live_stores() noexcept;
 #endif
 
 }  // namespace dftracer::utils::store::internal

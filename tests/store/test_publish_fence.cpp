@@ -5,6 +5,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -136,6 +137,27 @@ dstd::Vector<dstd::String> names_in(dstd::PathView dir) {
         names.push_back(dstd::String(entry.name));
     }
     return names;
+}
+
+/// Waits until no store of an earlier test is open. A task of a store can hold
+/// it after the test dropped it, and its close would then pass the points that
+/// this test pauses.
+void wait_stores_closed() {
+#if DFTRACER_UTILS_TEST_PROBES
+    const auto until = dstd::steady_now() + std::chrono::seconds(60);
+    while (internal::live_stores() != 0 && dstd::steady_now() < until) {
+        ::usleep(1000);
+    }
+    REQUIRE(internal::live_stores() == 0);
+#endif
+}
+
+/// The first store of a test.
+Store open_store(dstd::PathView dir) {
+    wait_stores_closed();
+    auto opened = Store::open(dir);
+    REQUIRE(opened.has_value());
+    return std::move(*opened);
 }
 
 #if DFTRACER_UTILS_TEST_PROBES
@@ -695,9 +717,7 @@ TEST_SUITE("store private copy keys") {
         "an index stamp is read from the current copy and pack keeps it "
         "there") {
         dftu_utils_test::ScopedTestDir root("fence_private_key");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.idx.fence.stamp");
         const ScopeKey unstamped = ScopeKey::file("/unstamped");
         const ScopeKey restamped = ScopeKey::file("/restamped");
@@ -745,9 +765,7 @@ TEST_SUITE("store private copy keys") {
 
     TEST_CASE("pack keeps keys that start with 0xFE in a general namespace") {
         dftu_utils_test::ScopedTestDir root("fence_raw_fe");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.raw_fe");
         const ScopeKey scope = ScopeKey::file("/s");
         const dstd::String raw_fe(
@@ -784,9 +802,7 @@ TEST_SUITE("store publish fence") {
         "a file system without flock refuses a publish of several "
         "writers") {
         dftu_utils_test::ScopedTestDir root("fence_no_flock");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.stamp");
         const ScopeKey scope = ScopeKey::file("/s");
         const std::uint64_t build = Store::new_build();
@@ -823,9 +839,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a full lock table is tried again, then is a busy error") {
         dftu_utils_test::ScopedTestDir root("fence_no_locks_left");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.stamp");
         const ScopeKey first = ScopeKey::file("/first");
         const ScopeKey second = ScopeKey::file("/second");
@@ -864,9 +878,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a fenced change after a local close reads the directory again") {
         dftu_utils_test::ScopedTestDir root("fence_view_epoch");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         NamespaceSpec spec;
         spec.name = "dftu.fence.epoch";
         auto ns = store.ns(spec);
@@ -1300,9 +1312,7 @@ TEST_SUITE("store publish fence") {
     TEST_CASE("a writer whose root was removed closes and lets go") {
         dftu_utils_test::ScopedTestDir root("fence_close_gone");
         const dstd::Path dir = root.file("gone");
-        auto opened = Store::open(dir);
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(dir);
         const Namespace ns = make_ns(store, "dftu.fence.gone");
         Batch batch = store.batch(ns, ScopeKey::file("/g"));
         batch.put(view_of("k"), view_of("v"));
@@ -1320,9 +1330,7 @@ TEST_SUITE("store publish fence") {
         dftu_utils_test::ScopedTestDir root("fence_close_linked");
         const dstd::Path dir = root.file("gone");
         const dstd::Path kept = root.file("kept.lock");
-        auto opened = Store::open(dir);
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(dir);
         const Namespace ns = make_ns(store, "dftu.fence.linked");
         Batch batch = store.batch(ns, ScopeKey::file("/g"));
         batch.put(view_of("k"), view_of("v"));
@@ -1959,6 +1967,7 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE("store aliases in one process share one fence without flock") {
+        wait_stores_closed();
         dftu_utils_test::ScopedTestDir root("fence_alias_local");
         const dstd::Path real = root.file("real");
         const dstd::Path alias = root.file("alias");
@@ -2018,6 +2027,7 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE("close_all reports a failure when two closes cannot fence") {
+        wait_stores_closed();
         dftu_utils_test::ScopedTestDir root("fence_close_all_fail");
         auto one = Store::open(root.file("one"));
         auto two = Store::open(root.file("two"));
@@ -2544,6 +2554,7 @@ TEST_SUITE("store publish fence") {
     TEST_CASE(
         "a remove without flock waits for an in-process publisher in the "
         "fence") {
+        wait_stores_closed();
         dftu_utils_test::ScopedTestDir root("fence_remove_no_flock");
         const dstd::Path dir = root.file("live");
         ::setenv(common::constants::store::STORE_SINGLE_WRITER_ENV, "1", 1);
@@ -2610,9 +2621,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a flush that waits for a record that fails returns its error") {
         dftu_utils_test::ScopedTestDir root("fence_latched_wait");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.latchwait");
         REQUIRE(publish_one(store, ns, "/a"));
         Batch batch = store.batch(ns, ScopeKey::file("/b"));
@@ -2674,9 +2683,7 @@ TEST_SUITE("store publish fence") {
     TEST_CASE(
         "a flush with nothing to show returns the error a record latched") {
         dftu_utils_test::ScopedTestDir root("fence_latched_error");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.latched");
         REQUIRE(publish_one(store, ns, "/a"));
         Batch batch = store.batch(ns, ScopeKey::file("/b"));
@@ -2697,9 +2704,7 @@ TEST_SUITE("store publish fence") {
     TEST_CASE(
         "a flush that finds the record of another flush unsynced syncs it") {
         dftu_utils_test::ScopedTestDir root("fence_ticket_join");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = durable_ns(store);
         put_one(store, ns, "/d", "first", "v");
         // Flush A wrote its record inside the fence and let the fence go,
@@ -2718,9 +2723,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a flush whose file closes between its record and its sync") {
         dftu_utils_test::ScopedTestDir root("fence_ticket_close");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = durable_ns(store);
         put_one(store, ns, "/d", "first", "v");
         OwnFlush first;
@@ -2736,9 +2739,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("the release of a data file waits for the sync of a flush") {
         dftu_utils_test::ScopedTestDir root("fence_ticket_release");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = durable_ns(store);
         put_one(store, ns, "/d", "first", "v");
         // Flush A holds the sync lock and has not synced.
@@ -2758,9 +2759,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a close whose data sync fails shows none of its batches") {
         dftu_utils_test::ScopedTestDir root("fence_prepare_fails");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = durable_ns(store);
         put_one(store, ns, "/s", "a", "1");
         REQUIRE(run(store.flush()).has_value());
@@ -2999,9 +2998,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a durable erase syncs its record after the fence") {
         dftu_utils_test::ScopedTestDir root("fence_erase_sync_after");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace durable = durable_ns(store);
         put_one(store, durable, "/e", "k", "v");
         REQUIRE(run(store.flush()).has_value());
@@ -3038,9 +3035,7 @@ TEST_SUITE("store publish fence") {
     TEST_CASE(
         "a durable plain batch that enters the fence syncs after the fence") {
         dftu_utils_test::ScopedTestDir root("fence_plain_durable");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace durable = durable_ns(store);
         put_one(store, durable, "/p", "a", "1");
         REQUIRE(run(store.flush()).has_value());
@@ -3078,9 +3073,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a flush that finds the writer taken by a close waits for it") {
         dftu_utils_test::ScopedTestDir root("fence_flush_joins_close");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace durable = durable_ns(store);
         put_one(store, durable, "/s", "a", "1");
         arm_pause(internal::FencePoint::CloseLastRecord);
@@ -3105,9 +3098,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a close whose floor read fails changes nothing") {
         dftu_utils_test::ScopedTestDir root("fence_floor_read_fails");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/a", "k", "first");
         REQUIRE(run(store.flush()).has_value());
@@ -3129,9 +3120,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a flush reads the floor of each new copy once") {
         dftu_utils_test::ScopedTestDir root("fence_floor_read_once");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/a", "k", "1");
         put_one(store, ns, "/b", "k", "2");
@@ -3148,9 +3137,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a batch with an erase whose floor read fails changes nothing") {
         dftu_utils_test::ScopedTestDir root("fence_plain_floor_fails");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/a", "k", "first");
         REQUIRE(run(store.flush()).has_value());
@@ -3176,9 +3163,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("an erase whose floor read fails changes nothing") {
         dftu_utils_test::ScopedTestDir root("fence_erase_floor_fails");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/a", "k", "first");
         REQUIRE(run(store.flush()).has_value());
@@ -3277,9 +3262,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a teardown close discards only the writer it closed") {
         dftu_utils_test::ScopedTestDir root("fence_teardown_discard");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/s", "a", "1");
         engine::CommitterTestHook::reset();
@@ -3303,9 +3286,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a teardown leaves the writer of a later close in its scope") {
         dftu_utils_test::ScopedTestDir root("fence_teardown_identity");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/s", "a", "1");
         // Close A of writer 1 wrote its last record and its footer blocks.
@@ -3336,9 +3317,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a flush whose writer a close takes after it read it joins") {
         dftu_utils_test::ScopedTestDir root("fence_flush_detach");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace durable = durable_ns(store);
         put_one(store, durable, "/s", "a", "1");
         arm_pause(internal::FencePoint::FlushTook);
@@ -3358,9 +3337,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a flush during a close of its writer joins that close") {
         dftu_utils_test::ScopedTestDir root("fence_flush_close_attached");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace durable = durable_ns(store);
         put_one(store, durable, "/s", "a", "1");
         // The close runs and still holds the writer on the state.
@@ -3384,9 +3361,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a fence that ends leaves the floors of the next one") {
         dftu_utils_test::ScopedTestDir root("fence_floors_fence_local");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/a", "k", "1");
         // Flush A let its fence go and has not returned.
@@ -3421,9 +3396,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a publish leaves a durable batch that came after its floors") {
         dftu_utils_test::ScopedTestDir root("fence_publish_late_durable");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         const Namespace durable = durable_ns(store);
         REQUIRE(publish_one(store, ns, "/old"));
@@ -3470,9 +3443,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a close of a quiet writer counts its record and its footer") {
         dftu_utils_test::ScopedTestDir root("fence_close_counts");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/s", "a", "1");
         REQUIRE(run(store.flush()).has_value());
@@ -3493,9 +3464,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a retiring publish reads its floors from the view it checked") {
         dftu_utils_test::ScopedTestDir root("fence_retire_floor_view");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         REQUIRE(publish_one(store, ns, "/old"));
         // A new copy whose generation the publish's record decides.
@@ -3516,9 +3485,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a publish leaves a copy that came after its floor reads") {
         dftu_utils_test::ScopedTestDir root("fence_floor_view_late");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         REQUIRE(publish_one(store, ns, "/old"));
         put_one(store, ns, "/f", "k", "v");
@@ -4690,9 +4657,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a flush finds the close of its writer after a later close") {
         dftu_utils_test::ScopedTestDir root("fence_flush_two_closes");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace durable = durable_ns(store);
         put_one(store, durable, "/s", "a", "1");
         arm_pause(internal::FencePoint::FlushTook);
@@ -4719,9 +4684,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a flush of a new writer waits for the close of the last one") {
         dftu_utils_test::ScopedTestDir root("fence_flush_new_writer");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace durable = durable_ns(store);
         put_one(store, durable, "/s", "a", "1");
         // The close detached writer 1 and has not synced its last record.
@@ -4746,9 +4709,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a teardown discards each writer whose close failed") {
         dftu_utils_test::ScopedTestDir root("fence_teardown_two_failed");
-        auto opened = Store::open(root.path());
-        REQUIRE(opened.has_value());
-        Store store = std::move(*opened);
+        Store store = open_store(root.path());
         const Namespace ns = make_ns(store, "dftu.fence.shared");
         put_one(store, ns, "/s", "a", "1");
         arm_pause(internal::FencePoint::CloseRecorded);
@@ -4804,6 +4765,7 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE("a retire scan keeps a store whose last handle goes meanwhile") {
+        wait_stores_closed();
         dftu_utils_test::ScopedTestDir root("fence_scan_keeps");
         const dstd::Path src = root.file("src");
         auto other_opened = Store::open(root.file("a_other"));
