@@ -7,7 +7,7 @@ Reads C++ method names from the Doxygen XML the docs build emits
 tells a declaration from a comment or a disabled #if branch. Not wired into
 the default build or ctest: this needs docs/doxygen/xml to already exist,
 which `cmake --build --preset tests` does not generate. Run it after
-`doxygen docs/Doxyfile` (or from a docs CI job):
+`sphinx-build docs/source docs/build/html`:
 
     scripts/check_op_parity_doxygen.py docs/doxygen/xml \\
         build/build-tests/lib/libdftracer_utils_dataframe.dylib
@@ -35,13 +35,12 @@ import argparse
 import ctypes
 import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-CLASSES = {
-    "Series": "classdftracer_1_1utils_1_1dataframe_1_1_series.xml",
-    "DataFrame": "structdftracer_1_1utils_1_1dataframe_1_1_data_frame.xml",
-    "LazyFrame": "classdftracer_1_1utils_1_1dataframe_1_1_lazy_frame.xml",
-}
+if TYPE_CHECKING:
+    from dftracer.utils._aliases import Alias
 
 # Which registry bucket (see dftu_op_kind in dataframe/c_api.h) backs each class.
 REGISTRY_BUCKET = {"Series": "series", "DataFrame": "frame", "LazyFrame": "lazy"}
@@ -709,7 +708,7 @@ REACHED_AS = {
 }
 
 
-def _alias_rows():
+def _alias_rows() -> tuple[Alias, ...]:
     """The rows of the alias tables, python/dftracer/utils/_aliases.py."""
     import importlib.util
 
@@ -722,7 +721,7 @@ def _alias_rows():
     return module.ALIASES
 
 
-def python_surface():
+def python_surface() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """(class name -> public method names, registry leaves by bucket) from the
     installed dftracer.utils extension. A wrapper forwards unknown attributes
     to its native handle, so the surface is the union of both."""
@@ -881,9 +880,19 @@ def main() -> int:
     registered = registry_leaf_names(args.dataframe_library)
     every_leaf = set().union(*registered.values())
 
+    index = args.doxygen_xml_dir / "index.xml"
+    if not index.is_file():
+        print(f"missing {index}", file=sys.stderr)
+        return 1
+    compounds = ET.parse(index).getroot()
     failed = False
-    for class_name, xml_name in CLASSES.items():
-        xml_path = args.doxygen_xml_dir / xml_name
+    for class_name in REGISTRY_BUCKET:
+        qualified = f"dftracer::utils::dataframe::{class_name}"
+        compound = compounds.find(f"compound[name='{qualified}']")
+        if compound is None or not compound.get("refid"):
+            print(f"missing {qualified} in {index}", file=sys.stderr)
+            return 1
+        xml_path = args.doxygen_xml_dir / f"{compound.attrib['refid']}.xml"
         if not xml_path.is_file():
             print(f"missing {xml_path}", file=sys.stderr)
             return 1

@@ -7,6 +7,7 @@ methods and runs from the docs build instead."""
 
 import importlib.util
 import pathlib
+import sys
 
 import pytest
 
@@ -33,3 +34,31 @@ def test_python_only_debt_is_measured():
     module = _load_script()
     total = sum(len(v) for v in module.PYTHON_ONLY_DEBT.values())
     assert total == 0, "PYTHON_ONLY_DEBT grew; land the op instead of listing it"
+
+
+@pytest.mark.parametrize("case_sensitive", [True, False])
+def test_doxygen_checks_the_methods_in_each_compound(tmp_path, monkeypatch, capsys, case_sensitive):
+    module = _load_script()
+    compounds = []
+    for name, kind, folded in (
+        ("Series", "class", "_series"),
+        ("DataFrame", "struct", "_data_frame"),
+        ("LazyFrame", "class", "_lazy_frame"),
+    ):
+        ref = f"{kind}dftracer_1_1utils_1_1dataframe_1_1{name if case_sensitive else folded}"
+        compounds.append(
+            f'<compound refid="{ref}" kind="{kind}">'
+            f"<name>dftracer::utils::dataframe::{name}</name></compound>"
+        )
+        (tmp_path / f"{ref}.xml").write_text(
+            f'<memberdef kind="function" prot="public"><name>unregistered_{name}</name></memberdef>'
+        )
+    (tmp_path / "index.xml").write_text(f"<doxygenindex>{''.join(compounds)}</doxygenindex>")
+    monkeypatch.setattr(sys, "argv", [str(_SCRIPT), str(tmp_path), "library"])
+    monkeypatch.setattr(
+        module, "registry_leaf_names", lambda _: {"series": set(), "frame": set(), "lazy": set()}
+    )
+    assert module.main() == 1
+    output = capsys.readouterr().out
+    for name in ("Series", "DataFrame", "LazyFrame"):
+        assert f"DRIFT: unregistered_{name}" in output
