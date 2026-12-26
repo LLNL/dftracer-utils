@@ -24,6 +24,7 @@
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
+#include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <unistd.h>
 
@@ -486,10 +487,16 @@ static int run_comparator(const ComparatorArgParse* cli) {
 
     ComparatorState state(config, filters, agg_plans);
 
-    auto baseline_index_path = trace::internal::determine_index_path(
-        config.baseline, config.baseline_index_dir);
-    auto variant_index_path = trace::internal::determine_index_path(
-        config.variant, config.variant_index_dir);
+    const auto index_of = [](dstd::PathView path, dstd::PathView dir) {
+        if (!dir.empty()) return trace::index::index_root_in(dir);
+        if (common::input_is_directory(path))
+            return trace::index::index_root_in(path);
+        return trace::internal::determine_index_path(path);
+    };
+    auto baseline_index_path =
+        index_of(config.baseline, config.baseline_index_dir);
+    auto variant_index_path =
+        index_of(config.variant, config.variant_index_dir);
     const bool shared_index = baseline_index_path == variant_index_path;
     const bool same_files = shared_index && config.baseline == config.variant;
 

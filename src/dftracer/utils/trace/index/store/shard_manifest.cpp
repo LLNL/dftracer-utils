@@ -123,7 +123,7 @@ dstd::Result<dstd::Optional<IndexShardManifest>> read_shard_manifest(
 
 dstd::Path resolve_shard_set_root(dstd::PathView target) {
     if (target.empty()) return {};
-    dstd::Path root = normalize_index_root(target);
+    dstd::Path root = index_root_in(target);
     const auto found = dstd::fs::exists(shard_manifest_path(root));
     if (!found.has_value() || !*found) return {};
     return root;

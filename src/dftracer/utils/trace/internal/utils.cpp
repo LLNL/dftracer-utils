@@ -31,26 +31,15 @@ bool is_directory_input(dstd::PathView path) {
 
 dstd::Path determine_index_path(dstd::PathView input,
                                 dstd::PathView index_dir) {
+    if (!index_dir.empty()) return index::index_root_in(index_dir);
     const dstd::StringView path = input.str();
-    const auto is_separator = [](char c) {
-        return dstd::path_detail::is_separator(c, dstd::HOST_PATH_STYLE);
-    };
+    const bool is_slashed =
+        !path.empty() &&
+        dstd::path_detail::is_separator(path.back(), dstd::HOST_PATH_STYLE);
     // A trace file name needs no stat to tell it from a directory.
-    dstd::StringView root = index_dir.str();
-    if (index_dir.empty()) {
-        if (!is_input_file_name(input) && is_directory_input(input)) {
-            root = path;
-        } else if (!path.empty() && is_separator(path.back())) {
-            // The parent of "a/b/" is "a/b", where PathView would give "a".
-            root = path;
-            while (root.size() > 1 && is_separator(root.back())) {
-                root.remove_suffix(1);
-            }
-        } else {
-            root = input.parent().str();
-        }
-    }
-    return dftracer::utils::trace::index::normalize_index_root(root);
+    if (is_slashed || (!is_input_file_name(input) && is_directory_input(input)))
+        return index::index_root_in(input);
+    return index::index_root_in(input.parent());
 }
 
 dstd::StringView to_lower_ascii(dstd::StringView s, dstd::String& storage) {

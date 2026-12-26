@@ -106,8 +106,7 @@ dstd::Vector<dstd::Path> distinct_shards(
     distinct.reserve(shard_dirs.size());
     dstd::Set<dstd::Path> seen;
     for (const auto& dir : shard_dirs) {
-        if (seen.insert(real_path(trace::index::normalize_index_root(dir)))
-                .second)
+        if (seen.insert(real_path(trace::index::index_root_in(dir))).second)
             distinct.push_back(dir);
     }
     return distinct;
@@ -244,7 +243,7 @@ dstd::Path path_below(dstd::PathView path, dstd::PathView base) {
 // folder of its traces.
 dstd::Path root_of_shard(dstd::PathView root,
                          const trace::index::store::IndexShardEntry& shard) {
-    return real_path(trace::index::normalize_index_root(root / shard.path));
+    return real_path(trace::index::index_root_in(root / shard.path));
 }
 
 // The caller holds the lock of the set.
@@ -270,7 +269,7 @@ dstd::Result<IndexShardManifest> catalog_shards(
         // a folder of traces.
         if (entry.path.empty() ||
             root_of_shard(root, entry) !=
-                real_path(trace::index::normalize_index_root(dir))) {
+                real_path(trace::index::index_root_in(dir))) {
             auto full = dstd::fs::absolute(dir);
             if (!full) return full.error();
             entry.path = dstd::String(full->str());
@@ -293,7 +292,7 @@ dstd::Result<dstd::Set<dstd::String>> named_folders(dstd::PathView root,
     if (!*manifest) return names;
     for (const auto& shard : (*manifest)->shards) {
         const auto real = dstd::fs::weakly_canonical(
-            trace::index::normalize_index_root(root / shard.path));
+            trace::index::index_root_in(root / shard.path));
         if (!real) return real.error();
         const dstd::Path below = path_below(*real, shards);
         if (!below.empty())
@@ -721,7 +720,7 @@ dstd::Result<std::size_t> consolidate_shard_set(
     left.reserve(shard_dirs.size());
     for (const auto& dir : shard_dirs) {
         const dstd::Path shard_root =
-            real_path(trace::index::normalize_index_root(dir));
+            real_path(trace::index::index_root_in(dir));
         const auto held = dstd::fs::exists(trace::index::store_dir(shard_root));
         if (!held.has_value()) return held.error();
         if (*held) {

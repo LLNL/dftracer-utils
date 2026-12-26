@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -9,8 +10,11 @@ namespace dftracer::utils::trace::index {
 
 dstd::Path store_dir(dstd::PathView root) { return root / STORE_DIR; }
 
-dstd::Path normalize_index_root(dstd::PathView path) {
-    if (auto nested = nested_root_of(path)) return std::move(*nested);
+namespace {
+
+// The root that the text of `path` alone gives.
+dstd::Optional<dstd::Path> spelled_root(dstd::PathView path) {
+    if (auto nested = nested_root_of(path)) return nested;
     // A trailing separator leaves the last component empty, so it is neither
     // the index directory nor a file with an extension.
     const dstd::StringView text = path.str();
@@ -30,8 +34,23 @@ dstd::Path normalize_index_root(dstd::PathView path) {
     if (path.parent().filename() == INDEX_ROOT_NAME) {
         return dstd::Path(path.parent());
     }
-    if (!path.extension().empty()) return path.parent() / INDEX_ROOT_NAME;
+    return dstd::nullopt;
+}
+
+}  // namespace
+
+dstd::Path normalize_index_root(dstd::PathView path) {
+    if (auto root = spelled_root(path)) return std::move(*root);
+    if (!path.extension().empty() &&
+        !dstd::fs::is_directory(path).value_or(true)) {
+        return path.parent() / INDEX_ROOT_NAME;
+    }
     return path / INDEX_ROOT_NAME;
+}
+
+dstd::Path index_root_in(dstd::PathView directory) {
+    if (auto root = spelled_root(directory)) return std::move(*root);
+    return directory / INDEX_ROOT_NAME;
 }
 
 dstd::Path store_of(dstd::PathView path) {

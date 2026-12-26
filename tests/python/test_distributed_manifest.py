@@ -88,6 +88,15 @@ def test_batch_without_destination_builds_each_folder(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(not DASK_AVAILABLE, reason="Dask not available")
 class TestDistributedIndexUnified:
+    def test_dotted_destination(self):
+        with Environment(lines=20) as env:
+            files = [env.create_dft_trace_file_with_pid(f"g{p}/a.pfw.gz", p) for p in (1, 2)]
+            dest = os.path.join(env.temp_dir, "cache.v1")
+            for _ in range(2):
+                distributed_index(files=files, index_dir=dest)
+                assert os.path.isdir(os.path.join(dest, ".dftindex", "store"))
+                assert not os.path.exists(os.path.join(env.temp_dir, ".dftindex"))
+
     def test_no_manifest_left_behind(self):
         with Environment(lines=50) as env:
             _, index_path, _ = _build_distributed(env, pids=[1, 2])

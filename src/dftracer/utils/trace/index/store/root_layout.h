@@ -25,7 +25,11 @@ inline constexpr dstd::StringView SPILL_DIR = "spill";
 
 // The index root `path` names: the `.dftindex` directory itself, the one beside
 // a file or inside a directory, or the enclosing view or shard root.
+// It looks at the disk only for a path with an extension.
 dstd::Path normalize_index_root(dstd::PathView path);
+// The same for a path that is known to name a directory, which may not exist
+// yet. It never looks at the disk.
+dstd::Path index_root_in(dstd::PathView directory);
 dstd::Path store_dir(dstd::PathView root);
 // The store directory under the root `path` names, normalized first, so a plain
 // directory names its own `.dftindex`. Empty `path` names nothing.

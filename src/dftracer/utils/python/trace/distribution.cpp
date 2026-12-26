@@ -236,8 +236,7 @@ static PyObject *serving_aggregation_config_fn(PyObject * /*self*/,
     if (!run_blocking([&] {
             const auto snapshot = dftracer::utils::python::core::py_unwrap(
                 dftracer::utils::trace::index::plan::open_snapshot(
-                    dftracer::utils::trace::index::normalize_index_root(
-                        index_dir)));
+                    dftracer::utils::trace::index::index_root_in(index_dir)));
             const auto serving = dftracer::utils::python::core::py_unwrap(
                 agg::tier::serving_config(snapshot, *want));
             record = dftracer::utils::python::core::py_unwrap(
@@ -320,7 +319,7 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
     // A fresh build of the whole root stages on node-local scratch when the
     // destination is a slow filesystem, then publishes the store across.
     const dftracer::utils::dstd::Path final_root =
-        dftracer::utils::trace::index::normalize_index_root(index_dir);
+        dftracer::utils::trace::index::index_root_in(index_dir);
     dftracer::utils::dstd::Optional<dftracer::utils::common::ScratchSession>
         scratch;
     dftracer::utils::dstd::Path build_dir{
@@ -422,8 +421,7 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
         if (!run_blocking_r(
                 [&] {
                     const auto staged_root =
-                        dftracer::utils::trace::index::normalize_index_root(
-                            build_dir);
+                        dftracer::utils::trace::index::index_root_in(build_dir);
                     dftracer::utils::trace::index::release_root(staged_root);
                     dftracer::utils::trace::index::release_root(final_root);
                     return dftracer::utils::python::core::py_unwrap(
@@ -451,7 +449,7 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
 static PyObject *index_root_fn(PyObject * /*self*/, PyObject *args) {
     const char *path;
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
-    const auto root = dftracer::utils::trace::index::normalize_index_root(path);
+    const auto root = dftracer::utils::trace::index::index_root_in(path);
     return PyUnicode_FromStringAndSize(
         root.str().data(), static_cast<Py_ssize_t>(root.str().size()));
 }
@@ -466,8 +464,7 @@ static PyObject *close_index_root_fn(PyObject * /*self*/, PyObject *args) {
                 rt->block_on(dftracer::utils::coro::named(
                     "index close",
                     dftracer::utils::trace::index::close_root(
-                        dftracer::utils::trace::index::normalize_index_root(
-                            root)))));
+                        dftracer::utils::trace::index::index_root_in(root)))));
         }))
         return NULL;
     Py_RETURN_NONE;
@@ -484,7 +481,7 @@ static PyObject *write_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     if (!run_blocking([&] {
             dftracer::utils::python::core::py_unwrap(
                 dftracer::utils::trace::views::write_shard_set(
-                    dftracer::utils::trace::index::normalize_index_root(root),
+                    dftracer::utils::trace::index::index_root_in(root),
                     shard_dirs));
         }))
         return NULL;
@@ -505,7 +502,7 @@ static PyObject *consolidate_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     if (!run_blocking_r(
             [&]() -> std::size_t {
                 const auto normalized_root =
-                    dftracer::utils::trace::index::normalize_index_root(root);
+                    dftracer::utils::trace::index::index_root_in(root);
                 return dftracer::utils::python::core::py_unwrap(
                     has_dirs
                         ? dftracer::utils::trace::views::consolidate_shard_set(
@@ -524,7 +521,7 @@ static PyObject *discard_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     if (!run_blocking([&] {
             dftracer::utils::python::core::py_unwrap(
                 dftracer::utils::trace::views::discard_shard_set(
-                    dftracer::utils::trace::index::normalize_index_root(root)));
+                    dftracer::utils::trace::index::index_root_in(root)));
         }))
         return NULL;
     Py_RETURN_NONE;
@@ -539,8 +536,8 @@ static PyObject *discard_shard_run_fn(PyObject * /*self*/, PyObject *args) {
     if (!run_blocking([&] {
             dftracer::utils::python::core::py_unwrap(
                 dftracer::utils::trace::views::discard_shard_run(
-                    dftracer::utils::trace::index::normalize_index_root(root),
-                    run_dir, writers_ended != 0));
+                    dftracer::utils::trace::index::index_root_in(root), run_dir,
+                    writers_ended != 0));
         }))
         return NULL;
     Py_RETURN_NONE;
@@ -553,7 +550,7 @@ static PyObject *start_shard_run_fn(PyObject * /*self*/, PyObject *args) {
     if (!run_blocking([&] {
             run = dftracer::utils::python::core::py_unwrap(
                 dftracer::utils::trace::views::start_shard_run(
-                    dftracer::utils::trace::index::normalize_index_root(root)));
+                    dftracer::utils::trace::index::index_root_in(root)));
         }))
         return NULL;
     PyObject *out = Py_BuildValue("(s#i)", run.dir.str().data(),

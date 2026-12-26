@@ -25,7 +25,6 @@
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/source.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
-#include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view_plan.h>
 #include <simdjson.h>
 
@@ -425,11 +424,10 @@ void touch_last_used(dstd::PathView dir) {
 dstd::Expected<void, dstd::Error> remove_view(dstd::PathView dir) {
     release_root(dir);
     dstd::Vector<dstd::Path> roots;
-    roots.push_back(normalize_index_root(dir));
+    roots.push_back(index_root_in(dir));
     for (const dstd::Path& sub : list_kind(trace::index::view_parts_dir(dir),
                                            dstd::fs::FileKind::Directory)) {
-        dstd::Path root =
-            normalize_index_root(trace::internal::determine_index_path(sub));
+        dstd::Path root = index_root_in(sub);
         // A part subdir whose index is outside the view keeps it.
         const dstd::StringView named = root.str();
         const dstd::StringView inside = dir.str();
@@ -529,13 +527,13 @@ trace::views::ViewFile view_file(dstd::Path file, dstd::Path index) {
 // the same view root inside the index root and to its own root elsewhere.
 dstd::Vector<trace::views::ViewFile> gather_view_files(dstd::PathView dir) {
     dstd::Vector<trace::views::ViewFile> out;
-    const dstd::Path view_idx = trace::internal::determine_index_path(dir);
+    const dstd::Path view_idx = index_root_in(dir);
     const dstd::Path parts = trace::index::view_parts_dir(dir);
     for (const auto& t : view_trace_files(parts))
         out.push_back(view_file(t, view_idx));
     for (const dstd::Path& sub :
          list_kind(parts, dstd::fs::FileKind::Directory)) {
-        const dstd::Path sidx = trace::internal::determine_index_path(sub);
+        const dstd::Path sidx = index_root_in(sub);
         for (const auto& t : view_trace_files(sub))
             out.push_back(view_file(t, sidx));
     }
