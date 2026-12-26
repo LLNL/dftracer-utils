@@ -1347,6 +1347,7 @@ struct TwoRoots {
     std::mutex mutex;
     std::condition_variable changed;
     dstd::Thread::Id committer;
+    dstd::Thread::Id adopter;
     bool held = false;
     bool go_held = false;
     bool admitted = false;
@@ -1384,6 +1385,9 @@ void on_two_roots(internal::FencePoint point) {
             steps.land_wait = true;
             break;
         case internal::FencePoint::LocalWait:
+            // Another task of the store can wait for the same fence, before
+            // the adopt holds its lifecycle locks.
+            if (dstd::Thread::current_id() != steps.adopter) return;
             steps.local_wait = true;
             break;
         case internal::FencePoint::LifecycleWait:
@@ -1504,6 +1508,16 @@ TEST_SUITE("store open on one worker") {
                         .has_value());
         }
         TwoRoots& steps = two_roots();
+        // Not at the end: a task of the store can still be in the probe then,
+        // and would stop at a cleared step.
+        {
+            std::lock_guard<std::mutex> lock(steps.mutex);
+            steps.committer = dstd::Thread::Id();
+            steps.adopter = dstd::Thread::Id();
+            steps.held = steps.go_held = false;
+            steps.admitted = steps.released = steps.land_wait = false;
+            steps.local_wait = steps.lifecycle_wait = false;
+        }
         internal::set_fence_probe(&on_two_roots);
         // The publish settles and holds the fence of the root.
         const OwnedPublish target{
@@ -1544,6 +1558,10 @@ TEST_SUITE("store open on one worker") {
         // under the fence the adopt refuses it.
         std::atomic<int> adopted{-1};
         dstd::Thread adopter([&] {
+            {
+                std::lock_guard<std::mutex> lock(steps.mutex);
+                steps.adopter = dstd::Thread::current_id();
+            }
             auto result = internal::adopt_retire(from.view(), into.view());
             const bool refused = !result.has_value() &&
                                  result.error().message().find(
@@ -1588,13 +1606,6 @@ TEST_SUITE("store open on one worker") {
         auto open_result = opening.get();
         REQUIRE(open_result.has_value());
         CHECK(*open_result);
-        {
-            std::lock_guard<std::mutex> lock(steps.mutex);
-            steps.committer = dstd::Thread::Id();
-            steps.held = steps.go_held = false;
-            steps.admitted = steps.released = steps.land_wait = false;
-            steps.local_wait = steps.lifecycle_wait = false;
-        }
     }
 
     TEST_CASE(
