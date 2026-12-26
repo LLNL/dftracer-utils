@@ -5845,6 +5845,7 @@ dstd::Vector<dstd::SharedPtr<const LazyOp>> pushdown_projections(
 struct PlanParts {
     dstd::SharedPtr<const Source> source;
     dstd::Vector<dstd::SharedPtr<const LazyOp>> ops;
+    bool has_replay = false;
 };
 
 // The plan of `ops` over `source`, for a reader that finds its rows by `after`.
@@ -9859,10 +9860,13 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
     // before it lack; the merge puts them last, so the plan's columns after
     // the fields move back behind them.
     dstd::Vector<dstd::String> tail;
+    const auto output_room =
+        plan.has_replay ? common::share_spill_budget(budget, share::SPILL_STATE)
+                        : budget;
     auto draining = drain_stream(
         stream_plan(std::move(plan), memory_budget, batch_size, counters,
                     std::move(empty), whole, &tail, after, analyzed, run),
-        budget);
+        output_room);
     auto out = co_await std::move(draining);
     if (out && !tail.empty()) columns_to_back(*out, tail);
     co_return out;
@@ -10009,6 +10013,8 @@ namespace {
 struct PlannedNode {
     PlanParts parts;
     std::uint64_t memory_budget = 0;
+    // Set for a plan that must not spill, also from the plan it is in.
+    bool is_resident = false;
     // How the reader of the plan finds its rows.
     RowPick after = RowPick::Any;
     dstd::Vector<dstd::Pair<std::size_t, dstd::Vector<std::size_t>>> children;
@@ -10025,15 +10031,20 @@ PlannedTree plan_tree(const LazyFrame& lf, RowPick after = RowPick::Any) {
     struct Pending {
         LazyFrame plan;
         RowPick after;
+        bool is_resident;
         std::size_t parent, child, slot;
     };
     PlannedTree tree;
     dstd::Vector<Pending> pending;
-    const auto add = [&](const LazyFrame& plan, RowPick pick_after) {
+    const auto add = [&](const LazyFrame& plan, RowPick pick_after,
+                         bool in_resident) {
         const std::uint64_t budget = PlanAccess::memory_budget(plan);
+        const bool is_resident =
+            budget == memory::NO_SPILL_BUDGET || (budget == 0 && in_resident);
         PlannedNode node{optimize_parts(PlanAccess::source_ptr(plan),
                                         PlanAccess::ops(plan), pick_after),
                          budget,
+                         is_resident,
                          pick_after,
                          {}};
         const auto& ops = node.parts.ops;
@@ -10046,18 +10057,19 @@ PlannedTree plan_tree(const LazyFrame& lf, RowPick after = RowPick::Any) {
             const RowPick pick = operand_pick(*ops[i], picks[i]);
             for (std::size_t k = operands.size(); k-- > 0;)
                 pending.push_back({within_budget(*operands[k], budget), pick,
-                                   tree.size(), node.children.size(), k});
+                                   is_resident, tree.size(),
+                                   node.children.size(), k});
             node.children.emplace_back(
                 i, dstd::Vector<std::size_t>(operands.size()));
         }
         tree.push_back(std::move(node));
     };
-    add(lf, after);
+    add(lf, after, false);
     while (!pending.empty()) {
         const Pending next = std::move(pending.back());
         pending.pop_back();
         tree[next.parent].children[next.child].second[next.slot] = tree.size();
-        add(next.plan, next.after);
+        add(next.plan, next.after, next.is_resident);
     }
     return tree;
 }
@@ -10109,6 +10121,116 @@ class OpenedSource final : public Source {
     mutable std::mutex mu_;
     mutable dstd::UniquePtr<Cursor> cursor_;
     bool undeclared_;
+};
+
+// A join or concat can leave one branch untouched until another ends.
+// Drain both while the scan runs, then replay each in source order.
+class BatchReplay final : public Cursor {
+    struct Part {
+        Morsel morsel;
+        dstd::UniquePtr<spill::Spool> disk;
+    };
+
+   public:
+    static coro::CoroTask<CursorResult> drain(dstd::UniquePtr<Cursor> cursor,
+                                              std::uint64_t room) {
+        GuardCursor in(std::move(cursor));
+        auto out = dstd::make_unique<BatchReplay>();
+        dstd::SharedPtr<spill::RunFiles> files;
+        for (;;) {
+            auto read = co_await in.next(0);
+            if (!read) co_return read.error();
+            if (!*read) break;
+            Part part{std::move(**read), nullptr};
+            const auto bytes = spill::columns_bytes(part.morsel.columns);
+            if (bytes <= room) {
+                room -= bytes;
+            } else {
+                if (!files) {
+                    auto dir = spill::Dir::create();
+                    if (!dir) co_return dir.error();
+                    files = dstd::make_shared<spill::RunFiles>(std::move(*dir),
+                                                               1, 0);
+                }
+                // Only the columns go to disk. The ids and column names
+                // stay with the offset of this part in the shared file.
+                part.disk = dstd::make_unique<spill::Spool>(0, files);
+                auto wrote = part.disk->add(std::move(part.morsel.columns),
+                                            part.morsel.rows);
+                if (!wrote) co_return wrote.error();
+            }
+            out->parts_.push_back(std::move(part));
+        }
+        dstd::stable_sort(out->parts_.begin(), out->parts_.end(),
+                          [](const Part& a, const Part& b) {
+                              return a.morsel.row_id() < b.morsel.row_id();
+                          });
+        co_return dstd::UniquePtr<Cursor>(std::move(out));
+    }
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (chunks_.empty()) {
+            if (!reader_) {
+                if (at_ == parts_.size()) co_return dstd::nullopt;
+                part_ = std::move(parts_[at_++]);
+                read_ = 0;
+                if (part_.disk) {
+                    auto reader = part_.disk->reader();
+                    if (!reader) co_return reader.error();
+                    reader_ = std::move(*reader);
+                }
+            }
+            Morsel morsel;
+            if (reader_) {
+                auto piece = co_await read_piece(max_rows);
+                if (!piece) co_return piece.error();
+                morsel = std::move(*piece);
+            } else {
+                morsel = std::move(part_.morsel);
+            }
+            if (max_rows <= 0 || max_rows >= morsel.rows)
+                co_return std::move(morsel);
+            chunks_.set(std::move(morsel));
+        }
+        co_return chunks_.next(
+            max_rows > 0 ? max_rows : std::numeric_limits<std::int64_t>::max(),
+            memory::NO_SPILL_BUDGET);
+    }
+
+   private:
+    // A write that found no room for a whole part left it in several pieces.
+    coro::CoroTask<dstd::Result<Morsel>> read_piece(std::int64_t max_rows) {
+        const Morsel& whole = part_.morsel;
+        auto read = co_await reader_->next(max_rows);
+        if (!read) co_return read.error();
+        const std::int64_t left = whole.rows - read_;
+        if (!*read || (**read).rows > left || ((**read).rows == 0 && left != 0))
+            co_return common::make_error<"short read of a batch part">(
+                common::ErrorCode::Io);
+        Morsel out;
+        out.columns = std::move((**read).columns);
+        out.rows = (**read).rows;
+        out.batch_index = whole.batch_index;
+        if (whole.numbered) out.set_row_id(whole.row_id() + read_);
+        out.ordering = whole.ordering;
+        out.ordered_descending = whole.ordered_descending;
+        out.ordered_column = whole.ordered_column;
+        if (whole.dyn) out.dyn_state() = *whole.dyn;
+        read_ += out.rows;
+        if (read_ == whole.rows) {
+            reader_.reset();
+            part_.disk.reset();
+        }
+        co_return out;
+    }
+
+    dstd::Vector<Part> parts_;
+    // The part being given out, and the reader of its file, which goes first.
+    Part part_;
+    dstd::UniquePtr<Cursor> reader_;
+    ResultChunks chunks_;
+    std::size_t at_ = 0;
+    std::int64_t read_ = 0;
 };
 
 // A frame a source with undeclared columns collected for a batch: the
@@ -10209,12 +10331,8 @@ PlanParts finish_tree(PlannedTree tree) {
     return std::move(tree.front().parts);
 }
 
-// Leaves whose sources share a batch key (within one source type) read their
-// data once. The top-level plans (`roots`) of a group that can stream stream
-// through Source::open_batch() when the source supports it, so the caller must
-// then drain those roots concurrently; the rest of the group reads through
-// Source::collect_batch(), each leaf then scanning its result from memory.
-// Either way a leaf keeps its remaining ops above its source.
+// Roots can drain an opened batch together. Nested plans that discover
+// columns while scanning replay their morsels instead of collecting frames.
 coro::CoroTask<dstd::Result<void>> batch_leaves(
     dstd::Vector<PlannedNode*> leaves, dstd::Vector<PlannedNode*> roots = {}) {
     struct Group {
@@ -10262,8 +10380,6 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
         else
             it->members.push_back(leaf);
     }
-    // A member streams when it is a root: the opened source projects its
-    // leading projection itself.
     auto sources_of = [](dstd::Span<PlannedNode* const> members) {
         dstd::Vector<dstd::SharedPtr<const Source>> out;
         out.reserve(members.size());
@@ -10292,20 +10408,38 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
                     : dstd::make_shared<InMemorySource>(std::move(frames[k]));
         co_return dstd::Result<void>{};
     };
-    // Members that stream share one opened read; the rest of their group
-    // share a buffered one. Fewer than two that stream read the whole group
-    // buffered, as one read. Every buffered read runs before any opened read
-    // starts: an opened read waits on cursors that nobody drains until the
-    // caller starts draining, and a buffered read never waits on a cursor.
-    dstd::Vector<dstd::Vector<PlannedNode*>> to_open;
+    struct Read {
+        dstd::Vector<PlannedNode*> members;
+        bool should_replay;
+    };
+    dstd::Vector<Read> to_open;
     for (Group& g : groups) {
         if (g.members.size() < 2) continue;
+        bool has_nested = false;
+        bool has_dynamic = false;
+        bool has_budget = false;
+        bool has_output = false;
+        for (const PlannedNode* m : g.members) {
+            has_nested |= !is_root(m);
+            has_output |= m->parts.source->has_output();
+            if (!m->parts.source->undeclared_columns() ||
+                !m->parts.source->streams_in_batch())
+                continue;
+            has_dynamic = true;
+            has_budget |= has_cap(m->memory_budget);
+        }
+        const bool should_replay = has_nested && has_dynamic && !has_output;
         dstd::Vector<PlannedNode*> stream, buffered;
         for (PlannedNode* m : g.members)
-            (is_root(m) && m->parts.source->streams_in_batch() ? stream
-                                                               : buffered)
+            ((should_replay || is_root(m)) &&
+                     m->parts.source->streams_in_batch()
+                 ? stream
+                 : buffered)
                 .push_back(m);
-        if (stream.size() < 2) {
+        // One read holds the rows of a lone streaming member whole. Read them
+        // apart only for a query that set a budget and has no output, as an
+        // output is written once per read.
+        if (stream.size() < 2 && (!has_budget || has_output)) {
             buffered = g.members;
             stream.clear();
         }
@@ -10314,15 +10448,25 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
             auto buffered_ok = co_await std::move(buffering);
             if (!buffered_ok) co_return buffered_ok;
         }
-        if (!stream.empty()) to_open.push_back(std::move(stream));
+        if (stream.size() >= 2)
+            to_open.push_back({std::move(stream), should_replay});
     }
-    for (dstd::Vector<PlannedNode*>& members : to_open) {
+    // Finish the replays before opening any queue that waits on the caller.
+    dstd::stable_sort(to_open.begin(), to_open.end(),
+                      [](const Read& a, const Read& b) {
+                          return a.should_replay && !b.should_replay;
+                      });
+    for (auto& [members, should_replay] : to_open) {
         auto sources = sources_of(members);
         std::uint64_t budget = memory::NO_SPILL_BUDGET;
         for (const PlannedNode* m : members)
-            budget = std::min(budget,
-                              memory::resolve_spill_budget(m->memory_budget));
-        auto opened = sources.front()->open_batch(sources, budget);
+            if (!m->is_resident)
+                budget = std::min(
+                    budget, memory::resolve_spill_budget(m->memory_budget));
+        auto opened = sources.front()->open_batch(
+            sources, should_replay
+                         ? common::share_spill_budget(budget, share::CHUNK)
+                         : budget);
         if (!opened) co_return opened.error();
         if (*opened) {
             auto& cursors = **opened;
@@ -10330,6 +10474,50 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
                 dstd::fatal(
                     "Source::open_batch returned a cursor count that differs "
                     "from its member count");
+            if (should_replay) {
+                const auto room = common::share_spill_budget(
+                    common::share_spill_budget(budget, share::SPOOL),
+                    members.size());
+                dstd::Optional<dstd::Error> error;
+                // The scope ends the drains of a stopped query before it
+                // returns.
+                const auto body =
+                    [&cursors, &members, &error,
+                     room](coro::Scope& scope) -> coro::CoroTask<void> {
+                    dstd::Vector<coro::SpawnFuture<CursorResult>> drains;
+                    drains.reserve(cursors.size());
+                    for (std::size_t k = 0; k < cursors.size(); ++k) {
+                        const auto own = members[k]->is_resident
+                                             ? memory::NO_SPILL_BUDGET
+                                             : room;
+                        drains.push_back(
+                            scope.spawn_future([&cursor = cursors[k], own] {
+                                return BatchReplay::drain(std::move(cursor),
+                                                          own);
+                            }));
+                    }
+                    for (std::size_t k = 0; k < drains.size(); ++k) {
+                        auto drained = co_await drains[k];
+                        if (drained)
+                            cursors[k] = std::move(*drained);
+                        else if (!error)
+                            error = drained.error();
+                        else
+                            drained.discard();
+                    }
+                };
+                auto draining = coro::with_scope(body);
+                co_await std::move(draining);
+                if (error) co_return *error;
+                // Half for the consumer, a quarter each for the replay
+                // and the collected output.
+                for (PlannedNode* m : members) {
+                    m->parts.has_replay = true;
+                    if (!m->is_resident)
+                        m->memory_budget = common::share_spill_budget(
+                            m->memory_budget, share::SPILL_STATE);
+                }
+            }
             for (std::size_t k = 0; k < members.size(); ++k)
                 members[k]->parts.source = dstd::make_shared<OpenedSource>(
                     sources[k]->schema(), std::move(cursors[k]),
@@ -10372,11 +10560,13 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
     const IndexList index = plan_index(plan);
     PlannedTree tree = plan_tree(plan, after);
     if (tree.size() > 1) {
+        tree.front().memory_budget = budget;
         dstd::Vector<PlannedNode*> leaves;
         add_nodes(tree, leaves);
         auto batching = batch_leaves(std::move(leaves));
         auto batched = co_await std::move(batching);
         if (!batched) co_return batched.error();
+        budget = tree.front().memory_budget;
     }
     auto collecting = collect_plan(
         finish_tree(std::move(tree)), budget, batch_size,
@@ -10517,7 +10707,10 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
     dstd::Vector<DataFrame> frames;
     frames.reserve(results.size());
     for (std::size_t i = 0; i < results.size(); ++i) {
-        if (!results[i]) co_return results[i].error();
+        if (!results[i]) {
+            for (const auto& other : results) other.discard();
+            co_return results[i].error();
+        }
         apply_index_names(indexes[i], *results[i]);
         frames.push_back(std::move(*results[i]));
     }

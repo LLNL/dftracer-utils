@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -10,12 +11,14 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/trace/views/view_plan.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_source.h>
@@ -1921,6 +1924,87 @@ TEST_SUITE("View - batched row plans") {
             left.lazy().join(right, {"ts"}, {"ts"}, dataframe::JoinHow::Inner));
         same(left.lazy().select({"dur"}).describe().concat(
             left.lazy().select({"dur"}).describe()));
+    }
+
+    TEST_CASE("three views join in trace order across files") {
+        TestEnvironment env(10);
+        auto counter = dstd::make_shared<ScanCounter>();
+        const View t = batch_viewer(env.dir(), counter);
+        const auto left = t.select({"ts", "args.size"}).lazy();
+        const auto joined = left.join(t.select({"ts", "name"}).lazy(), {"ts"})
+                                .join(t.select({"ts", "pid"}).lazy(), {"ts"})
+                                .with_row_index("i");
+        run(left.collect());
+        counter->events_scanned = 0;
+        run(left.collect());
+        const auto scanned = counter->events_scanned.exchange(0);
+        const auto rows = run(joined.memory_budget(8ULL << 20).collect());
+        CHECK(scanned > 0);
+        CHECK(counter->events_scanned.load() == scanned);
+        constexpr int PER_FILE = BATCH_MEMBERS * BATCH_PER_MEMBER;
+        REQUIRE(rows.num_rows() == BATCH_FILES * PER_FILE);
+        for (int file = 0; file < BATCH_FILES; ++file) {
+            for (int i : {file * PER_FILE, (file + 1) * PER_FILE - 1}) {
+                CHECK(bnum(rows, i, "args.size") == i);
+                CHECK(bnum(rows, i, "pid") == 1 + i % 5);
+                CHECK(bstr(rows, i, "name") == (i % 4 == 0 ? "read" : "close"));
+            }
+        }
+    }
+
+    TEST_CASE("a tiny budget preserves both concat arms and a self join") {
+        TestEnvironment env(10);
+        const auto t =
+            batch_viewer(env.dir(), dstd::make_shared<ScanCounter>());
+        const auto rows = t.select({"ts", "dur"}).lazy();
+        const auto doubled = rows.concat(rows).with_row_index("i");
+        const auto want = run(doubled.collect());
+        check_same_rows(run(doubled.memory_budget(TINY_BUDGET).collect()),
+                        want);
+#if DFTRACER_UTILS_TEST_PROBES
+        {
+            // Each part goes to disk in pieces, as with no room for it whole.
+            const auto splits = dataframe::spill::g_spool_split_count.load();
+            const auto limit = dataframe::spill::g_spool_row_limit.exchange(3);
+            const auto restore = dstd::defer(
+                [limit] { dataframe::spill::g_spool_row_limit = limit; });
+            check_same_rows(run(doubled.memory_budget(TINY_BUDGET).collect()),
+                            want);
+            CHECK(dataframe::spill::g_spool_split_count.load() > splits);
+
+            // A plan inside with a budget puts none on the plan it is in.
+            const auto held = dataframe::spill::g_spool_split_count.load();
+            const auto mixed = rows.concat(t.duql("dur < 0 | select ts, dur")
+                                               .lazy()
+                                               .memory_budget(TINY_BUDGET))
+                                   .memory_budget(memory::NO_SPILL_BUDGET);
+            CHECK(sorted_rows(run(mixed.collect())) ==
+                  sorted_rows(run(rows.collect())));
+            CHECK(dataframe::spill::g_spool_split_count.load() == held);
+        }
+#endif
+
+        const auto self = rows.join(rows, {"ts"}).memory_budget(TINY_BUDGET);
+        const auto both = run(dataframe::collect_all(
+            {self, t.select({"ts"}).lazy().memory_budget(TINY_BUDGET)}));
+        REQUIRE(both.size() == 2);
+        REQUIRE(both[0].num_rows() == want.num_rows() / 2);
+        CHECK(both[1].num_rows() == both[0].num_rows());
+        CHECK(sorted_rows(both[0]) ==
+              sorted_rows(run(rows.join(rows, {"ts"}).collect())));
+    }
+
+    TEST_CASE("a join reports a missing middle file once") {
+        TestEnvironment env(10);
+        const auto t =
+            batch_viewer(env.dir(), dstd::make_shared<ScanCounter>());
+        const auto rows = t.select({"ts"}).lazy();
+        const auto plan = rows.join(rows, {"ts"}).memory_budget(TINY_BUDGET);
+        REQUIRE(plan.status().has_value());
+        const auto missing = env.dir() / "b1.pfw.gz";
+        REQUIRE(ok(dstd::fs::remove(missing)));
+        const auto result = default_runtime().submit(plan.collect()).get();
+        expect_refused(result, missing.str(), common::ErrorCode::NotFound);
     }
 
     TEST_CASE("a join loads a buffered right side once") {
