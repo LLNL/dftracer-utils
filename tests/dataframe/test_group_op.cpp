@@ -3069,6 +3069,29 @@ TEST_CASE("a large group with text of each layout is sorted on disk") {
     }
 }
 
+TEST_CASE("a one-byte group-by leaves no empty files between pulls") {
+    const std::int64_t keys[] = {0, 1, 2, 3};
+    const DataFrame in = keys_only(keys, 1.0);
+    const dstd::Vector<GroupAgg> sums{agg(Agg::Sum, "v", "s")};
+    const SpillDir dir;
+    auto op = group_op(in, sums, 1);
+    sink_rows(*op, in, 0, in.num_rows());
+    REQUIRE(ok(op->spill()));
+    dstd::Vector<DataFrame> parts;
+    while (auto part = ok(op->finish_next(1))) {
+        parts.push_back(std::move(*part));
+        std::size_t empty_count = 0;
+        for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path()))
+            if (e.kind == dstd::fs::FileKind::File && e.size == 0)
+                ++empty_count;
+        CHECK(empty_count == 0);
+    }
+    REQUIRE(parts.size() > 1);
+    check_parts(parts, eager(in, sums));
+    op.reset();
+    CHECK(dir.empty());
+}
+
 TEST_CASE(
     "integer means return an error when the budget cannot hold the output") {
     constexpr std::int64_t GROUPS = 100'000;
