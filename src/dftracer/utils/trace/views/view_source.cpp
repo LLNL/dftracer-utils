@@ -8,6 +8,8 @@
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/detail/coro.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/coro/when_any.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>  // expr_fingerprint
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
@@ -22,6 +24,7 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -45,6 +48,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -320,20 +324,18 @@ dstd::Optional<Pushable> translate_pred(const dataframe::Expr& e,
 using MorselChannel =
     dstd::SharedPtr<coro::UnboundedChannel<dftracer::utils::dataframe::Morsel>>;
 
-// The channels a producer feeds, in the frame of that producer. A pool that
-// stops can destroy the frame before it runs, and its reader then finds a
-// closed channel and the error of the producer.
+// Publish the result before the last producer releases the reader, even
+// if the executor refuses the task before it starts.
 struct ProducerEnd {
-    dstd::Vector<MorselChannel> channels;
+    dstd::Vector<coro::UnboundedChannel<dataframe::Morsel>::ProducerGuard>
+        guards;
     dftracer::utils::detail::TaskPromise<dstd::Result<void>> done;
 
     ProducerEnd(dstd::Vector<MorselChannel> c,
                 dftracer::utils::detail::TaskPromise<dstd::Result<void>> d)
-        : channels(std::move(c)), done(std::move(d)) {}
-    ProducerEnd(ProducerEnd&&) noexcept = default;
-    ProducerEnd& operator=(ProducerEnd&&) = delete;
-    ~ProducerEnd() {
-        for (const MorselChannel& ch : channels) ch->close();
+        : done(std::move(d)) {
+        guards.reserve(c.size());
+        for (auto& ch : c) guards.push_back(ch->producer().guard());
     }
 };
 
@@ -355,16 +357,13 @@ coro::detail::Coro run_detached(coro::CoroTask<dstd::Result<void>> task,
     }
 }
 
-// Enqueues onto Executor::current() rather than default_runtime(), so the
-// producer shares whatever is pulling the cursor - a real pool, or the ad hoc
-// coro::RunLoop a bare CoroTask::get() stands up, which cannot wait across
-// pools. The process runtime can be stopped already, so a thread with no
-// executor hands it the producer in the way that refuses one.
+// A blocking get can own a RunLoop for just one pull. A detached producer
+// needs a pool that can still wake it after that pull returns.
 dstd::SharedFuture<dstd::Result<void>> spawn_on_current_executor(
     coro::CoroTask<dstd::Result<void>> task,
     dstd::Vector<MorselChannel> channels) {
-    dftracer::utils::coro::Executor* const current =
-        dftracer::utils::coro::Executor::current();
+    auto* current = coro::Executor::current();
+    if (current && !current->runs_remote_wakeups()) current = nullptr;
     dftracer::utils::TaskExecutor* const pool =
         current ? nullptr : dftracer::utils::default_runtime().executor();
     dftracer::utils::coro::Executor* const exec = current ? current : pool;
@@ -432,24 +431,7 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
           gate_(std::move(gate)),
           read_as_(read_as) {}
 
-    // Abandoning the cursor must stop the scan behind it: the producer holds
-    // its own channel registration, so nothing else ends it, and the byte
-    // budget is released only here - a producer that outlives the cursor parks
-    // in acquire() forever. Setting the flag alone cannot wake a parked
-    // producer (the semaphore has no shutdown), so release enough permits for
-    // it to run to its next is_cancelled() check and unwind. Closing the
-    // channel wakes a producer parked on a full one the same way; left open,
-    // it would hold every frame and morsel behind it until the process ends.
-    ~StreamViewCursor() override {
-        stop_->store(true, std::memory_order_relaxed);
-        channel_->close();
-        budget_->release(std::numeric_limits<std::uint32_t>::max());
-        if (gate_) {
-            for (auto& turn : gate_->turns) turn.set();
-            gate_->head.release(1);
-            gate_->units.release(gate_->turns.size());
-        }
-    }
+    ~StreamViewCursor() override { close(); }
 
     // The fold behind `channel_` fans out across scan workers (see
     // ViewSource::open_stream / run_folds), so morsels land here in the order
@@ -462,8 +444,13 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         const auto ordering =
             gate_ ? dftracer::utils::dataframe::Ordering::Sequence
                   : dftracer::utils::dataframe::Ordering::Unordered;
+        // A pull that was stopped leaves gaps, so its cursor gives no more
+        // rows.
+        if (stop_->load()) co_await coro::stop_here();
         if (!pending_) {
+            auto cancelled = dstd::defer([this] { close(); });
             auto item = co_await receive(pending_bytes_);
+            cancelled.release();
             if (!item) {
                 const auto& ended = producer_.get();
                 if (!ended) {
@@ -569,6 +556,18 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
 
    private:
     using Morsel = dftracer::utils::dataframe::Morsel;
+
+    void close() {
+        if (stop_->exchange(true)) return;
+        channel_->close();
+        if (gate_) gate_->stop.set();
+        held_.clear();
+        // A shared branch can give back only its own queued rows.
+        if (pending_ && !gate_) hand_off();
+        Morsel item;
+        while (channel_->try_receive(item))
+            if (!gate_) budget_->release(detail::morsel_bytes(item));
+    }
 
     void hand_off() {
         if (gate_ && !pending_bytes_)
@@ -1159,9 +1158,6 @@ dataframe::DataFrame declared(dataframe::DataFrame f,
     return out;
 }
 
-// The shared scan every open_batch cursor reads from. Holding each channel's
-// producer slot until it ends means every channel closes, even when the scan
-// fails before its folds exist.
 coro::CoroTask<dstd::Result<void>> run_open_batch(
     dstd::SharedPtr<ViewSession> session,
     dstd::Vector<dstd::Function<dataframe::DataFrame(const ExportStats&)>>
@@ -1170,15 +1166,6 @@ coro::CoroTask<dstd::Result<void>> run_open_batch(
     dstd::Vector<dstd::SharedPtr<coro::UnboundedChannel<dataframe::Morsel>>>
         channels,
     dstd::Vector<dstd::SharedPtr<coro::AsyncSemaphore>> budgets) {
-    dstd::Vector<dstd::UniquePtr<
-        coro::UnboundedChannel<dataframe::Morsel>::ProducerGuard>>
-        guards;
-    guards.reserve(channels.size());
-    for (auto& ch : channels)
-        guards.push_back(
-            dstd::make_unique<
-                coro::UnboundedChannel<dataframe::Morsel>::ProducerGuard>(
-                ch.get()));
     auto executed = session->execute();
     auto ran = co_await std::move(executed);
     if (!ran) co_return ran.error();
@@ -1220,11 +1207,11 @@ ViewSource::open_batch(
         channels;
     dstd::Vector<dstd::SharedPtr<coro::AsyncSemaphore>> budgets;
     dstd::Vector<dstd::SharedPtr<std::atomic<bool>>> dropped;
+    const auto share = common::share_spill_budget(memory_budget, views.size());
     dstd::Vector<std::uint8_t> streamed(views.size(), 0);
     for (std::size_t i = 0; i < views.size(); ++i) {
         channels.push_back(coro::make_unbounded_channel<dataframe::Morsel>());
-        budgets.push_back(
-            dstd::make_shared<coro::AsyncSemaphore>(memory_budget));
+        budgets.push_back(dstd::make_shared<coro::AsyncSemaphore>(share));
         dropped.push_back(dstd::make_shared<std::atomic<bool>>(false));
         const ViewSource& v = *views[i];
         if (v.can_stream_rows()) {
@@ -1609,15 +1596,6 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
     // started can still prune units it has not claimed yet.
     auto dyn_prune = dstd::make_shared<detail::DynamicPrune>();
 
-    // The cursor's early-out: fuse polls the plan's cancel predicate per unit
-    // and per batch, so the flag is composed into it rather than added beside
-    // it. Composed, never overwritten, so a caller's own cancel_when survives.
-    auto stop = dstd::make_shared<std::atomic<bool>>(false);
-    detail::ScanPlan scan_view =
-        detail::scan::cancel_when(v, [stop, prev = v->cancelled] {
-            return stop->load(std::memory_order_relaxed) || (prev && (*prev)());
-        });
-
     // Empty select: each batch discovers its own columns from the actual
     // scanned events, so morsels can differ batch to batch; name_ids lets
     // drain_to_frame reconcile them. A non-empty select instead fixes every
@@ -1630,6 +1608,18 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
             ? dstd::make_shared<detail::ScanWindow>(
                   2 * std::max<std::size_t>(1, common::available_parallelism()))
             : nullptr;
+    // The cursor's early-out: fuse polls the plan's cancel predicate per unit
+    // and per batch, so the flag is composed into it rather than added beside
+    // it. Composed, never overwritten, so a caller's own cancel_when survives.
+    auto stop = dstd::make_shared<std::atomic<bool>>(false);
+    detail::ScanPlan scan_view =
+        detail::scan::cancel_when(v, [stop, gate, prev = v->cancelled] {
+            if (stop->load() || (gate && gate->stop.is_set())) return true;
+            if (!prev || !(*prev)()) return false;
+            if (gate) gate->stop.set();
+            return true;
+        });
+
     auto task =
         [](detail::ScanPlan vv, double ts,
            dstd::SharedPtr<
@@ -1638,14 +1628,10 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
            dstd::SharedPtr<coro::AsyncSemaphore> sem,
            dstd::SharedPtr<dftracer::utils::dstd::StringIntern> iv,
            dstd::SharedPtr<detail::DynamicPrune> dp, bool emit_dyn,
-           dstd::SharedPtr<detail::ScanWindow> gt)
-        -> coro::CoroTask<dstd::Result<void>> {
+           dstd::SharedPtr<detail::ScanWindow> gt,
+           bool poll) -> coro::CoroTask<dstd::Result<void>> {
         auto json = detail::scan::json_columns(*vv);
-        // No fold holds the channel yet, so the cursor would wait on it.
-        if (!json) {
-            ch->close();
-            co_return json.error();
-        }
+        if (!json) co_return json.error();
         dstd::Vector<dstd::String> named;
         for (const dftracer::utils::dataframe::Field& f : vv->named_columns)
             named.push_back(f.name);
@@ -1654,13 +1640,41 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
             nullptr, nullptr, detail::plan_by_path(*vv), gt != nullptr,
             std::move(*json), std::move(named), vv->scalar_columns, gt.get());
         std::array<detail::Fold*, 1> folds{&fold};
-        auto ran = detail::scan::run_folds(vv, folds, *iv, dp.get(),
-                                           gt ? &gt->units : nullptr);
+        if (gt) {
+            auto ordered =
+                [&](coro::Scope& scope) -> coro::CoroTask<dstd::Result<void>> {
+                auto scan = scope.spawn_future(detail::scan::run_folds(
+                    vv, folds, *iv, dp.get(), &gt->units));
+                scope.spawn([&]() -> coro::CoroTask<void> {
+                    if (poll) {
+                        // A user predicate has no wake of its own.
+                        constexpr std::chrono::milliseconds POLL_INTERVAL{10};
+                        while (!detail::is_cancelled(*vv))
+                            co_await coro::timeout(POLL_INTERVAL,
+                                                   scope.executor()->timers());
+                    } else {
+                        co_await gt->stop.wait();
+                    }
+                    scope.request_stop();
+                });
+                auto result = co_await coro::settle_in_place(scan);
+                scope.request_stop();
+                if (result.error) co_return *result.error;
+                if (result.stopped) {
+                    if (!gt->stop.is_set()) co_await coro::stop_here();
+                } else if (!*result.value) {
+                    co_return result.value->error();
+                }
+                co_return dstd::Result<void>{};
+            };
+            co_return co_await coro::with_scope(ordered);
+        }
+        auto ran = detail::scan::run_folds(vv, folds, *iv, dp.get());
         auto stats = co_await std::move(ran);
         if (!stats) co_return stats.error();
         co_return dstd::Result<void>{};
     }(scan_view, time_scale, channel, budget, intern, dyn_prune, emit_dyn_,
-        gate);
+                      gate, v->cancelled != nullptr);
 
     dstd::SharedFuture<dstd::Result<void>> producer =
         spawn_on_current_executor(std::move(task), {channel});
