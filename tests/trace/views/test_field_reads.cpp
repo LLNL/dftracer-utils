@@ -6,6 +6,7 @@
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/views/plain_cell_text.h>
+#include <dftracer/utils/trace/views/view_source.h>
 #include <trace/index/prune_candidates.h>
 #include <trace/views/test_view_common.h>
 
@@ -216,6 +217,95 @@ void check_asks(dstd::Span<const dstd::StringView> fields,
 }  // namespace
 
 TEST_SUITE("trace fields held at the root and in the args") {
+    TEST_CASE("a scan can only filter on the value of its column") {
+        using namespace trace::views::detail;
+        for (const bool has_index : {false, true}) {
+            CAPTURE(has_index);
+            TestEnvironment env;
+            const dstd::Path pfw = env.dir() / "columns.pfw";
+            REQUIRE(
+                dstd::fs::write_file(
+                    pfw,
+                    R"({"ph":"X","name":"read","cat":"POSIX","pid":2,"tid":1,"ts":10,"dur":5})"
+                    "\n")
+                    .has_value());
+            const dstd::Path gz =
+                has_index ? gzip_pfw_and_index(pfw) : gzip_pfw(pfw);
+            auto plan = dstd::make_shared<ViewPlan>(*scan::from_file(gz));
+            if (!has_index) {
+                plan->files[0].index_path = dstd::Path();
+                plan->files[0].uncompressed_size = 1024 * 1024;
+                plan->files[0].checkpoint_count = 1;
+            }
+            const auto check = [&](dstd::String name, dataframe::Expr pred) {
+                CAPTURE(name);
+                const auto selected = scan::select(plan, {name});
+                const auto filtered = scan::collect(selected).filter(pred);
+                CHECK(run(filtered.collect()).num_rows() == 1);
+                dstd::Vector<dataframe::LazyFrame> plans{
+                    scan::collect(selected), filtered};
+                CHECK(run(dataframe::collect_all(std::move(plans)))[1]
+                          .num_rows() == 1);
+                ViewSource src(selected);
+                dataframe::ScanRequest req;
+                req.filters.push_back(pred);
+                auto result = ok(src.scan(req));
+                CHECK(result.filters[0] == dataframe::Pushed::No);
+                CHECK_FALSE(run(result.cursor->narrow(pred)));
+                const auto batch = run(result.cursor->next(8));
+                REQUIRE(batch.has_value());
+                CHECK(batch->rows == 1);
+            };
+            check("ph", dataframe::col(0) > std::int64_t{0});
+            check("io_cat", dataframe::col(0) >= std::int64_t{0});
+            check("acc_pat",
+                  dataframe::expr_str_pred(dataframe::StrPredOp::Like,
+                                           dataframe::col(0), "0"));
+            const View v = View::from_file(gz);
+            CHECK(cells(flat_frame(v.duql(R"(where ph == "X" | select ts)"))) ==
+                  "10");
+            CHECK(cells(flat_frame(v.duql(
+                      "derive y = 1 | where ph == 1 | select ts"))) == "10");
+        }
+    }
+
+    TEST_CASE("a trace select can follow a filter on a fixed column") {
+        for (const bool has_index : {false, true}) {
+            CAPTURE(has_index);
+            TestEnvironment env;
+            for (const auto name : {"a.pfw", "b.pfw"}) {
+                const dstd::Path pfw = env.dir() / name;
+                FileOut out(pfw);
+                out << PLAIN << "\n"
+                    << R"({"ph":1,"name":"write","cat":"POSIX","pid":2,"tid":1,"ts":6,"dur":5,"b":5,"args":{"b":1}})"
+                    << "\n";
+                out.close();
+                const auto gz =
+                    has_index ? gzip_pfw_and_index(pfw) : gzip_pfw(pfw);
+                REQUIRE(ok(dstd::fs::exists(
+                            trace::internal::determine_index_path(gz))) ==
+                        has_index);
+            }
+            const auto v = run(View::from_directory(env.dir()))
+                               .select({"name", "cat", "pid", "ts"});
+            const auto pred = dataframe::expr_cmp(
+                dataframe::CmpOp::Eq, dataframe::col(2), dataframe::i64(2));
+            CHECK(cells(flat_frame(v.filter(pred).select({"ts"}))) == "6;6");
+            const auto phase = dataframe::expr_cmp(
+                dataframe::CmpOp::Eq, dataframe::col(0), dataframe::i64(1));
+            CHECK(cells(flat_frame(run(View::from_directory(env.dir()))
+                                       .select({"ph", "ts"})
+                                       .filter(phase)
+                                       .select({"ts"}))) == "1;6;1;6");
+            const auto both = run(View::from_directory(env.dir()))
+                                  .select({"ph", "b"})
+                                  .filter(phase);
+            CHECK(cells(flat_frame(both.select({"b"}))) == "null;5;null;5");
+            CHECK_FALSE(both.select({"args.b"}).status());
+            CHECK_FALSE(both.select({"ph", "args.b"}).status());
+        }
+    }
+
     TEST_CASE("each name reads its own value") {
         const Case cases[] = {
             {"number",

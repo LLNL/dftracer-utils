@@ -703,6 +703,7 @@ View View::reshape(
     detail::ScanPlan next = step(plan_);
     if (next->error) return failed(*next->error);
     if (dstd::StringView(builder) == "time_scale" ||
+        next->select != plan_->select ||
         ViewSource(next).names() != ViewSource(plan_).names())
         return refuse(
             dstd::fmt<"cannot follow '{}': the trace scan cannot evaluate "
@@ -1196,13 +1197,41 @@ dstd::Result<void> View::register_materialized(dstd::PathView dir) const {
 }
 
 View View::select(dstd::Vector<dstd::String> names) const {
+    // The columns that `names` have when a filter stays above the scan, as it
+    // reads the columns it was given. A name that reads another value than the
+    // column shows has none.
+    const auto kept_columns =
+        [&]() -> dstd::Optional<dstd::Vector<dstd::String>> {
+        if (!lf_.status() || !dataframe::detail::first_op(lf_) ||
+            !dataframe::detail::first_op(dataframe::detail::optimize_plan(lf_)))
+            return dstd::nullopt;
+        const bool by_path = detail::plan_by_path(*plan_);
+        const auto have = lf_.schema();
+        dstd::Vector<dstd::String> columns;
+        for (const dstd::String& name : names) {
+            auto column = detail::canonical_row_column_name(name, by_path);
+            const auto read =
+                std::find_if(plan_->select.begin(), plan_->select.end(),
+                             [&](dstd::StringView r) {
+                                 return detail::canonical_row_column_name(
+                                            r, by_path) == column;
+                             });
+            if (name != (read == plan_->select.end() ? column : *read) ||
+                std::find(have.begin(), have.end(), column) == have.end())
+                return dstd::nullopt;
+            columns.push_back(std::move(column));
+        }
+        return columns;
+    };
     if (detail::is_row_query(*plan_) &&
-        !dataframe::detail::first_non_filter_op(lf_))
+        !dataframe::detail::first_non_filter_op(lf_)) {
+        if (auto columns = kept_columns())
+            return LazyOps<View>::select(std::move(*columns));
         return reshape("select", [&](const detail::scan::ScanPlan& v) {
             return detail::scan::select(v, std::move(names));
         });
-    return LazyOps<View>::select(
-        dstd::Vector<dstd::String>(names.begin(), names.end()));
+    }
+    return LazyOps<View>::select(std::move(names));
 }
 
 View View::filter(Query q) const {
