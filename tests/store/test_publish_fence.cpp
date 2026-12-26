@@ -194,6 +194,15 @@ struct AliasProbe {
     bool held = false;
     bool waited = false;
     bool released = false;
+
+    void arm() {
+        mutex.lock();
+        held = false;
+        waited = false;
+        released = false;
+        pause_next.store(true);
+        mutex.unlock();
+    }
 };
 
 AliasProbe& alias_probe() {
@@ -1985,7 +1994,7 @@ TEST_SUITE("store publish fence") {
             const Namespace ns_first = make_ns(first, "dftu.fence.alias");
             const Namespace ns_second = make_ns(second, "dftu.fence.alias");
             AliasProbe& probe = alias_probe();
-            probe.pause_next.store(true);
+            probe.arm();
             internal::set_fence_probe(&on_alias_point);
             std::atomic<bool> first_ok{false};
             std::atomic<bool> second_ok{false};
@@ -2565,13 +2574,7 @@ TEST_SUITE("store publish fence") {
             Store store = std::move(*opened);
             const Namespace ns = make_ns(store, "dftu.fence.remove");
             AliasProbe& probe = alias_probe();
-            {
-                std::lock_guard<std::mutex> lock(probe.mutex);
-                probe.held = false;
-                probe.waited = false;
-                probe.released = false;
-            }
-            probe.pause_next.store(true);
+            probe.arm();
             internal::set_fence_probe(&on_alias_point);
             std::atomic<bool> published{false};
             dstd::Thread holder(
@@ -2628,13 +2631,7 @@ TEST_SUITE("store publish fence") {
         batch.put(view_of("k"), view_of("v"));
         REQUIRE(run(store.commit(std::move(batch))).has_value());
         AliasProbe& probe = alias_probe();
-        {
-            std::lock_guard<std::mutex> lock(probe.mutex);
-            probe.held = false;
-            probe.waited = false;
-            probe.released = false;
-        }
-        probe.pause_next.store(true);
+        probe.arm();
         engine::CommitterTestHook::fail_next_record(true);
         internal::set_fence_probe(&on_alias_point);
         std::atomic<bool> first_failed{false};
