@@ -66,10 +66,10 @@ class AsyncMutex {
     /// Out of line to keep the uncontended unlock() a few inline instructions.
     [[gnu::noinline]] inline void unlock_contended();
 
-    /// Waiters that a same-thread unlock handed the lock to while an outer
-    /// unlock on this thread was still resuming one. The outer unlock resumes
-    /// them in order after its waiter returns, so a chain of hand-offs keeps
-    /// a fixed stack depth.
+    /// Waiters with no executor that a same-thread unlock handed the lock to
+    /// while an outer unlock on this thread was still resuming one. The outer
+    /// unlock resumes them in order after its waiter returns, so a chain of
+    /// hand-offs keeps a fixed stack depth.
     static inline thread_local AsyncMutexLockOperation* t_handoff_head =
         nullptr;
     static inline thread_local AsyncMutexLockOperation* t_handoff_tail =
@@ -264,8 +264,11 @@ void AsyncMutex::unlock_contended() {
     }
 
     // The waiter may belong to a RunLoop on another thread, which only that
-    // thread can drive.
-    if (next->executor_ != nullptr && next->executor_ != Executor::current()) {
+    // thread can drive. A waiter of this executor is posted too while an outer
+    // unlock resumes one, else that unlock would not return as long as new
+    // waiters come.
+    if (next->executor_ != nullptr &&
+        (t_handing_off || next->executor_ != Executor::current())) {
         detail::post_resumption(next->executor_, next->awaiter_);
         return;
     }
