@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_file.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dataframe/agg.h>        // AggState, AggStatePtr
 #include <dftracer/utils/dataframe/lazyframe.h>  // Cursor, Morsel
 #include <dftracer/utils/dataframe/series.h>
@@ -13,6 +14,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/result.h>
@@ -344,6 +346,11 @@ class RunFiles {
     dstd::Vector<File> files_;
 };
 
+#if DFTRACER_UTILS_TEST_PROBES
+inline std::atomic<std::int64_t> g_spool_row_limit{0};
+inline std::atomic<std::uint64_t> g_spool_split_count{0};
+#endif
+
 /// A replayable copy of a morsel stream: keeps morsels in memory up to `budget`
 /// bytes, spilling the overflow to a temp run. Lets a two-pass sink read its
 /// upstream once (feed via add) and re-scan it (reader) with bounded memory,
@@ -362,13 +369,16 @@ class Spool {
     /// when the run file cannot be made or written. Adding after a reader is
     /// fatal.
     dstd::Result<void> add(dstd::Vector<Series> columns, std::int64_t rows);
-    /// A fresh cursor replaying every added morsel, in order. Call after all
-    /// add()s; may be called more than once. An Io error when the run cannot
-    /// be closed or opened.
+    /// Replay the rows in order. A morsel can arrive in several pieces.
+    /// Call after all adds, as often as needed. Returns an Io error if the
+    /// run cannot be closed or opened.
     dstd::Result<dstd::UniquePtr<Cursor>> reader();
-    /// A cursor replaying every added morsel from the last to the first; the
-    /// rows of one morsel stay in their order. The same rules as reader().
-    dstd::Result<dstd::UniquePtr<Cursor>> reverse_reader();
+    enum class Reverse { Blocks, Pieces };
+    /// Replay the last block first. By default the rows of each block stay
+    /// in order. Use Reverse::Pieces to walk backwards through the rows of
+    /// each piece. The same rules as reader().
+    dstd::Result<dstd::UniquePtr<Cursor>> reverse_reader(
+        Reverse order = Reverse::Blocks);
     /// Move the morsels held in memory to disk, and every later one with them,
     /// and return the bytes freed. Does nothing after a reader or on RunFiles.
     /// The errors of @ref add.
@@ -387,6 +397,8 @@ class Spool {
     std::uint64_t total_bytes() const noexcept { return total_bytes_; }
 
    private:
+    dstd::Result<void> write(Writer& writer, dstd::Span<const Series> columns,
+                             std::int64_t rows);
     dstd::Result<void> open_run();
     dstd::Result<void> close_run();
     // Closes the run and opens a reader on it, or none when nothing spilled.
@@ -399,6 +411,7 @@ class Spool {
     bool read_ = false;  // reader() ran: the spool no longer takes morsels
     dstd::Vector<Morsel> mem_;
     dstd::Vector<std::uint64_t> offsets_;  // where each spilled morsel starts
+    dstd::Vector<dstd::Pair<std::size_t, std::size_t>> splits_;
     dstd::SharedPtr<Dir> dir_;
     common::RunFile run_;  // its bytes are set when it is closed
     dstd::UniquePtr<Writer> writer_;

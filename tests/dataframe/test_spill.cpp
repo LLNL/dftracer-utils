@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
-#include <dataframe/cap_guard.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/coro/task.h>
@@ -19,7 +19,9 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -1027,6 +1029,86 @@ TEST_SUITE("spill errors") {
             CHECK(dftu_utils_test::ok(spool.spill()) == 0);
         }
     }
+
+    TEST_CASE("a spool splits a write that cannot reserve a whole block") {
+        constexpr std::int64_t ROWS = (1 << 17) + 1;
+        dstd::Vector<double> values(2 * ROWS);
+        for (std::int64_t i = 0; i < 2 * ROWS; ++i)
+            values[i] = static_cast<double>(i);
+        const auto both = Series::flat_f64(values.data(), 2 * ROWS);
+        for (const std::uint64_t budget : {1, 2 << 20}) {
+            spill::Spool spool(budget);
+            const auto add = [&](std::int64_t start) {
+                dstd::Vector<Series> cols;
+                cols.push_back(both.slice(start, ROWS));
+                dftu_utils_test::ok(spool.add(std::move(cols), ROWS));
+            };
+            add(0);
+            {
+                const CapGuard cap(cap_with(5 << 19));
+                REQUIRE(dftu_utils_test::ok(spool.spill()) > 0);
+                add(ROWS);
+            }
+            using Reverse = spill::Spool::Reverse;
+            const auto check = [&](bool is_reverse, Reverse order) {
+                auto reader = dftu_utils_test::ok(
+                    is_reverse ? spool.reverse_reader(order) : spool.reader());
+                std::int64_t row_count = 0;
+                while (auto part = run(reader->next(0))) {
+                    REQUIRE(part->rows > 0);
+                    REQUIRE(part->rows < ROWS);
+                    const auto* data = part->columns.front().data<double>();
+                    std::int64_t i = 0;
+                    for (; i < part->rows; ++i) {
+                        const auto at = row_count + i;
+                        if (order == Reverse::Pieces) {
+                            if (data[part->rows - i - 1] !=
+                                static_cast<double>(2 * ROWS - 1 - at))
+                                break;
+                        } else {
+                            const auto want =
+                                is_reverse ? (at + ROWS) % (2 * ROWS) : at;
+                            if (data[i] != static_cast<double>(want)) break;
+                        }
+                    }
+                    REQUIRE(i == part->rows);
+                    row_count += part->rows;
+                }
+                CHECK(row_count == 2 * ROWS);
+            };
+            check(false, Reverse::Blocks);
+            check(true, Reverse::Blocks);
+            check(true, Reverse::Pieces);
+        }
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a spool splits a column whose labels cannot be sliced") {
+        const auto limit = spill::g_spool_row_limit.exchange(1);
+        const auto restore =
+            dstd::defer([limit] { spill::g_spool_row_limit = limit; });
+        const dstd::Vector<dstd::Pair<dstd::String, std::int64_t>> maps[] = {
+            {{"a", 1}}, {{"b", 2}}};
+        const dstd::StringView names[] = {"m"};
+        const Series levels[] = {test_types::make_map_string_i64(maps)};
+        const std::int64_t values[] = {5, 6};
+        const auto labelled =
+            Series::flat_i64(values, 2).with_index(names, levels);
+        REQUIRE(labelled.has_index());
+        spill::Spool spool(1 << 20);
+        dstd::Vector<Series> columns;
+        columns.push_back(labelled.share());
+        dftu_utils_test::ok(spool.add(std::move(columns), 2));
+        REQUIRE(dftu_utils_test::ok(spool.spill()) > 0);
+        const auto reader = dftu_utils_test::ok(spool.reader());
+        for (const std::int64_t value : values) {
+            const auto part = run(reader->next(0));
+            REQUIRE(part.has_value());
+            REQUIRE(part->rows == 1);
+            CHECK(part->columns.front().data<std::int64_t>()[0] == value);
+        }
+    }
+#endif
 
     TEST_CASE("spilling a spool releases its prefix after overflow") {
         spill::Spool spool(1);
