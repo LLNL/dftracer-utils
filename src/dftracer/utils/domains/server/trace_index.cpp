@@ -633,9 +633,8 @@ dftracer::utils::store::NamespaceSpec viz_result_namespace() {
 }
 
 dstd::Path viz_store_path(const TraceIndex& index) {
-    return dftracer::utils::trace::index::store_of(
-        dftracer::utils::trace::internal::determine_index_path(
-            index.directory(), index.index_dir()));
+    return trace::index::store_dir(trace::index::index_root_in(
+        index.index_dir().empty() ? index.directory() : index.index_dir()));
 }
 
 // One scope per folder, in both namespaces, so a file added to or removed from

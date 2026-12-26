@@ -36,6 +36,7 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/store/store_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
+#include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
 #include <sys/wait.h>
 #include <task_result.h>
@@ -2218,6 +2219,33 @@ TEST_CASE("column types come from the path catalog of a file") {
     CHECK(types[0].second == trace::index::store::ColumnType::String);
     CHECK(str(types[1].first) == "args.mhost");
     CHECK(types[1].second == trace::index::store::ColumnType::Float64);
+}
+
+TEST_CASE("a dotted trace directory keeps its index separate from its parent") {
+    for (const auto name : {"cd.xyz", "day.gz"}) {
+        CAPTURE(name);
+        dftu_utils_test::TestEnvironment env;
+        REQUIRE(env.is_valid());
+        const auto dir = env.dir() / name;
+        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        const auto parent = env.dir() / ".dftindex";
+        auto old = take(Index::open(parent));
+        commit_members(old, "/traces/a.pfw.gz", stat_of(1, 10, 1), 2, 2);
+
+        const auto root =
+            trace::internal::determine_index_path(dir / "b.pfw.gz");
+        REQUIRE(root == dir / ".dftindex");
+        CHECK(trace::index::normalize_index_root(dir) == root);
+        CHECK(trace::index::index_root_in(dir) == root);
+        CHECK(trace::internal::determine_index_path("a.pfw.gz", dir / "v.1") ==
+              dir / "v.1" / ".dftindex");
+        auto local = take(Index::open(root));
+        CHECK(take(take(local.snapshot()).files()).empty());
+        commit_members(local, "/traces/b.pfw.gz", stat_of(2, 20, 1), 2, 2);
+        const auto snapshot = take(old.snapshot());
+        CHECK(snapshot.file("/traces/a.pfw.gz").has_value());
+        CHECK_FALSE(snapshot.file("/traces/b.pfw.gz").has_value());
+    }
 }
 
 TEST_CASE("a legacy index path normalizes to the root-local .dftindex") {

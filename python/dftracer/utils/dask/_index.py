@@ -256,7 +256,7 @@ def distributed_index(
     if not _log.handlers:
         _log.setLevel(logging.INFO)
 
-    index_dir = index_dir.rstrip("/")
+    index_dir = index_dir.rstrip("/") or "/"
     root = index_root(index_dir)
     if not force and consolidate_shard_set(root, []):
         _log.info("distributed_index: finished the merge of an earlier call")
@@ -294,7 +294,7 @@ def distributed_index(
     if not force:
         with Indexer(
             files=all_paths,
-            index_dir=index_dir,
+            index_dir=root,
             require_checkpoint=True,
             require_bloom=True,
             aggregation_config=agg_config,

@@ -109,7 +109,7 @@ int Index_init(IndexObject *self, PyObject *args, PyObject *kwds) {
                 return dstd::make_unique<trace::index::Index>(
                     dftracer::utils::python::core::py_unwrap(
                         trace::index::Index::open(
-                            trace::index::normalize_index_root(index_path))));
+                            trace::index::index_root_in(index_path))));
             },
             opened))
         return -1;
