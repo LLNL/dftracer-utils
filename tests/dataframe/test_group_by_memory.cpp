@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/int128.h>
@@ -745,4 +747,24 @@ TEST_CASE("group_by reports a computed value that does not evaluate") {
     const Expr keys[1] = {expr_col(0)};
     const dstd::String key_names[1] = {dstd::String("g")};
     CHECK_FALSE(group_agg_expr(keys, specs, inputs, key_names).has_value());
+}
+
+TEST_CASE("the median of equal values fits beside one copy of them") {
+    constexpr std::size_t COUNT = std::size_t{1} << 20;
+    const CapGuard guard(cap_with(std::size_t{512} << 20));
+    for (const bool is_mixed : {false, true}) {
+        CAPTURE(is_mixed);
+        dstd::Vector<double> data(COUNT, 1.0);
+        if (is_mixed)
+            for (std::size_t i = 0; i < data.size(); i += 2)
+                data[i] = static_cast<double>(i);
+        dstd::Vector<double> sorted = data;
+        std::sort(sorted.begin(), sorted.end());
+        double got = 0.0;
+        CHECK(dftu_utils_test::peak_of([&] {
+                  got = select_quantile(data, 0.5, Interpolation::Midpoint,
+                                        QuantileForm::Numpy);
+              }) <= std::size_t{2} << 20);
+        CHECK(got == (sorted[COUNT / 2 - 1] + sorted[COUNT / 2]) / 2);
+    }
 }

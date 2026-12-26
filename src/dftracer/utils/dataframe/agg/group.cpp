@@ -899,17 +899,20 @@ dstd::Result<void> load_window(dstd::Span<const Series* const> keys,
     return {};
 }
 
+dstd::Unexpected<dstd::Error> table_out_of_memory(std::size_t bytes) {
+    return dstd::Unexpected(
+        dstd::Error::from_format<"group by: no memory for {} bytes of group "
+                                 "tables">(dstd::Condition::OutOfMemory,
+                                           bytes));
+}
+
 // Under a hard cap, room for `bytes` of group tables before they grow; with no
 // cap, an empty room.
 dstd::Result<memory::Reservation> admit_tables(std::size_t bytes) {
     if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
     memory::Reservation room =
         memory::detail::current_pool().try_reserve(bytes);
-    if (!room)
-        return dstd::Unexpected(
-            dstd::Error::from_format<"group by: no memory for {} bytes of "
-                                     "group tables">(
-                dstd::Condition::OutOfMemory, bytes));
+    if (!room) return table_out_of_memory(bytes);
     return room;
 }
 
@@ -1256,7 +1259,7 @@ dstd::Unexpected<dstd::Error> by_ids_out_of_memory(std::size_t bytes) {
 // Partition results (disjoint groups) joined, the groups back in the order the
 // frame first shows them; `first[p]` holds the original first row of each of
 // partition p's groups. Nullopt when no partition has a group.
-dstd::Optional<DataFrame> stitch_in_first_seen_order(
+dstd::Result<dstd::Optional<DataFrame>> stitch_in_first_seen_order(
     dstd::Vector<DataFrame>& parts,
     dstd::Vector<dstd::Vector<std::int64_t>>& first, std::size_t drop_keys) {
     // A pass whose caller already has the key columns leaves them out: they
@@ -1281,6 +1284,8 @@ dstd::Optional<DataFrame> stitch_in_first_seen_order(
     if (live.empty()) return dstd::nullopt;
     const Series first_col = Series::flat_i64(
         first_all.data(), static_cast<std::int64_t>(first_all.size()));
+    first.clear();
+    dstd::Vector<std::int64_t>().swap(first_all);
     const Series order = argsort(first_col, false);
     // One column at a time: the partitions' copies of it joined and put in
     // order, then dropped, so what is held beside the result is a column or
@@ -1309,16 +1314,12 @@ dstd::Optional<DataFrame> stitch_in_first_seen_order(
             for (const DataFrame& one : ones)
                 cols.push_back(&one.columns.front());
             dstd::Result<Series> flat = concat_flat_columns(cols);
-            if (!flat)
-                dstd::fatal("group_by: partition columns differ in type",
-                            flat.error().c_str());
+            if (!flat) return flat.error();
             cat.names.push_back(ones.front().names.front());
             cat.columns.push_back(std::move(*flat));
         } else {
             auto joined = concat(ptrs, ConcatHow::Vertical);
-            if (!joined)
-                dstd::fatal("group_by: partition columns differ in type",
-                            joined.error().c_str());
+            if (!joined) return joined.error();
             cat = std::move(*joined);
         }
         ones.clear();
@@ -1381,6 +1382,66 @@ KeyKind key_kind(const AggState& st, std::size_t k) {
     return KeyKind::None;
 }
 
+constexpr std::size_t GROUP_BOOK_BYTES = 4 * sizeof(std::int64_t);
+
+// A group's output cells: a column a spec and a key, written in parts and
+// then joined.
+std::size_t output_group_bytes(std::size_t specs, std::size_t keys) {
+    return ops::FINALIZE_COPIES * sizeof(std::int64_t) * (specs + keys);
+}
+
+// Each piece finishes one group of one spec at a time. Histogram columns
+// stay live across pieces, but only simultaneous pieces need scratch.
+dstd::Result<memory::Reservation> admit_finish(
+    dstd::Span<const AggStatePtr> states, std::size_t output,
+    std::size_t order = 0, std::size_t minimum = 0) {
+    if (!memory::explicit_hard_cap()) return memory::Reservation{};
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    std::size_t largest = 0, total = 0, bins = 0, variable = 0;
+    for (const auto& part : states) {
+        if (!part || !part->ngroups()) continue;
+        const AggState& st = *part;
+        std::size_t scratch = 0;
+        for (const auto& values : st.qv)
+            scratch = std::max(scratch, mul_sat(values.size(), sizeof(double)));
+        for (const auto& deltas : st.occ_deltas)
+            scratch = std::max(
+                scratch,
+                mul_sat(deltas.size(),
+                        sizeof(dstd::Pair<std::uint64_t, std::int64_t>)));
+        for (const auto& u : st.udafs) {
+            if (u.binding && !byte_width(u.binding->result_type().id)) {
+                variable = add_sat(variable, st.udaf_bytes());
+                break;
+            }
+        }
+        for (std::size_t s = 0; st.has_sketch && s < st.nspecs(); ++s) {
+            const int fi = st.spec_field[s];
+            if (st.specs[s].op != AggOp::Hist || fi < 0) continue;
+            const auto slot = static_cast<std::size_t>(
+                st.field_sketch[static_cast<std::size_t>(fi)]);
+            // bins() grows one temporary vector, including a separate zero bin.
+            constexpr std::size_t BIN_BUFFER =
+                (DDSketch::MAX_BINS + 1) * 3 * sizeof(HistogramBin);
+            const auto room = admit_tables(BIN_BUFFER);
+            if (!room) return room.error();
+            scratch = std::max(scratch, BIN_BUFFER);
+            for (std::size_t i = slot; i < st.sketches.size(); i += st.n_sketch)
+                bins = add_sat(bins, st.sketches[i].bins().size());
+        }
+        largest = std::max(largest, scratch);
+        total = add_sat(total, scratch);
+    }
+    output = add_sat(output, mul_sat(ops::FINALIZE_COPIES, variable));
+    // Three growing arrays and the flat columns copied from them.
+    output = add_sat(
+        output, mul_sat(bins, (AGG_GROWTH_COPIES + 1) * sizeof(HistogramBin)));
+    const auto scratch = std::min(total, mul_sat(largest, parallel_threads()));
+    return admit_tables(
+        add_sat(order, std::max(minimum, add_sat(output, scratch))));
+}
+
 // The partition results written straight into the output. Every partition
 // holds disjoint groups, so once all have folded, each group's final row is
 // known (its rank by first row); the output columns are allocated once at full
@@ -1391,7 +1452,7 @@ KeyKind key_kind(const AggState& st, std::size_t k) {
 // from the same code, only their destination differs. Nullopt, with the
 // states untouched, for a shape it does not write: a key that is not text
 // or a plain integer, a column that is not a flat number, dynamic columns.
-dstd::Optional<DataFrame> finalize_in_place(
+dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
     dstd::Vector<AggStatePtr>& states, dstd::Span<const dstd::String> key_names,
     std::size_t drop_keys) {
     if constexpr (std::endian::native != std::endian::little)
@@ -1413,9 +1474,15 @@ dstd::Optional<DataFrame> finalize_in_place(
     }
     if (live.empty() || G > INT32_MAX) return dstd::nullopt;
     const AggState& s0 = *states[live[0]];
+    if (s0.has_sketch)
+        for (const auto& spec : s0.specs)
+            if (spec.op == AggOp::Hist) return dstd::nullopt;
 
     // Keys: the same kind in every partition, and a string column's bytes
     // must fit 32-bit offsets.
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    std::size_t text = 0;
     dstd::Vector<KeyKind> kinds;
     if (drop_keys == 0) {
         if (s0.nkeys != key_names.size()) return dstd::nullopt;
@@ -1433,10 +1500,18 @@ dstd::Optional<DataFrame> finalize_in_place(
             }
             if (bytes > static_cast<std::uint64_t>(INT32_MAX))
                 return dstd::nullopt;
+            text = add_sat(text, static_cast<std::size_t>(bytes));
             kinds.push_back(kk);
         }
     }
 
+    // The first rows, partition ids, order and two packed sort buffers.
+    const bool capped = memory::explicit_hard_cap() != 0;
+    const auto groups = static_cast<std::size_t>(G);
+    auto sort_room = admit_finish(
+        {&states[live[0]], 1}, 0, mul_sat(groups, GROUP_BOOK_BYTES),
+        capped ? mul_sat(ops::FINALIZE_COPIES, agg_approx_bytes(s0)) : 0);
+    if (!sort_room) return sort_room.error();
     const dstd::Vector<TypeId> key_types(
         s0.key_type.begin(),
         s0.key_type.begin() + static_cast<std::ptrdiff_t>(kinds.size()));
@@ -1506,7 +1581,41 @@ dstd::Optional<DataFrame> finalize_in_place(
     for (std::int64_t i = 0; i < G; ++i)
         rank[static_cast<std::size_t>(order[static_cast<std::size_t>(i)])] =
             static_cast<std::int32_t>(i);
-    first_all = {};
+    dstd::Vector<std::int64_t>().swap(first_all);
+    sort_room->release();
+
+    // The fold reserved each partition's cells from a group estimate; give
+    // back the rows no group took before the output columns are allocated.
+    parallel_for(
+        static_cast<std::int64_t>(live.size()), 1,
+        [&](std::int64_t l0, std::int64_t l1) {
+            for (std::int64_t li = l0; li < l1; ++li) {
+                AggState& st = *states[live[li]];
+                memory::Reservation copy;
+                if (capped) {
+                    const auto bytes =
+                        std::max(st.light.size() * sizeof(std::uint64_t),
+                                 st.fstats.size() * sizeof(FieldStat));
+                    copy = memory::detail::current_pool().try_reserve(bytes);
+                    if (!copy) continue;
+                }
+                dstd::shrink_to_fit(st.light);
+                dstd::shrink_to_fit(st.fstats);
+            }
+        });
+
+    // The heap now counts the order and the first piece. Ask for the keys,
+    // values and validity of the result and the pieces still to be made.
+    const auto words = static_cast<std::size_t>((G + 63) / 64);
+    // Without a key column the two copies leave no room for the
+    // temporary values that are copied into each piece.
+    const auto extra = drop_keys ? sizeof(double) : 0;
+    const std::size_t need =
+        add_sat(text, mul_sat(groups + words,
+                              output_group_bytes(ncols, kinds.size()) + extra));
+    const auto output_room = admit_finish(
+        dstd::Span<const AggStatePtr>(states).subspan(live[0] + 1), need);
+    if (!output_room) return output_room.error();
 
     DataFrame out;
     // A validity bitmap for output rows, all valid, with `clear` marking nulls.
@@ -1516,7 +1625,7 @@ dstd::Optional<DataFrame> finalize_in_place(
         auto* h = new dftu_series();
         Series col{h};
         h->length = G;
-        dstd::Vector<std::uint8_t> null_row;  // output row is a null key
+        std::uint8_t* null_row = nullptr;
         std::int64_t nulls = 0;
         auto resolve = [&](std::int64_t i, const AggState*& st,
                            std::int64_t& g) {
@@ -1527,8 +1636,8 @@ dstd::Optional<DataFrame> finalize_in_place(
         };
         if (is_text_key(kinds[k])) {
             h->type = TypeId::String;
-            h->offsets = new_buffer(static_cast<std::size_t>(G + 1) *
-                                    sizeof(std::int32_t));
+            h->offsets = try_new_buffer((groups + 1) * sizeof(std::int32_t));
+            if (!h->offsets.block()) return table_out_of_memory(need);
             auto* off = reinterpret_cast<std::int32_t*>(writable(h->offsets));
             std::int64_t total = 0;
             off[0] = 0;
@@ -1541,7 +1650,8 @@ dstd::Optional<DataFrame> finalize_in_place(
                 Series::check_string_bytes(static_cast<std::size_t>(total));
                 off[i + 1] = static_cast<std::int32_t>(total);
             }
-            h->data = new_buffer(static_cast<std::size_t>(total));
+            h->data = try_new_buffer(static_cast<std::size_t>(total));
+            if (!h->data.block()) return table_out_of_memory(need);
             std::uint8_t* bytes = writable(h->data);
             parallel_for(G, 1 << 14, [&](std::int64_t b, std::int64_t e) {
                 for (std::int64_t i = b; i < e; ++i) {
@@ -1556,7 +1666,8 @@ dstd::Optional<DataFrame> finalize_in_place(
             });
         } else {
             h->type = kinds[k] == KeyKind::U64 ? TypeId::Uint64 : TypeId::Int64;
-            h->data = new_buffer(static_cast<std::size_t>(G) * 8);
+            h->data = try_new_buffer(groups * 8);
+            if (!h->data.block()) return table_out_of_memory(need);
             auto* dst = reinterpret_cast<std::int64_t*>(writable(h->data));
             parallel_for(G, 1 << 14, [&](std::int64_t b, std::int64_t e) {
                 for (std::int64_t i = b; i < e; ++i) {
@@ -1573,36 +1684,26 @@ dstd::Optional<DataFrame> finalize_in_place(
             std::int64_t g;
             resolve(i, st, g);
             if (st->nkey_cols[k][static_cast<std::size_t>(g)] == 0) continue;
-            if (null_row.empty()) null_row.assign(validity_bytes, 0xFF);
+            if (!null_row) {
+                h->validity = try_new_buffer(validity_bytes);
+                if (!h->validity.block()) return table_out_of_memory(need);
+                null_row = writable(h->validity);
+                std::memset(null_row, 0xFF, validity_bytes);
+            }
             null_row[static_cast<std::size_t>(i >> 3)] &=
                 static_cast<std::uint8_t>(~(1u << (i & 7)));
             ++nulls;
         }
-        if (nulls > 0) {
-            h->validity = new_buffer(validity_bytes);
-            std::memcpy(writable(h->validity), null_row.data(), validity_bytes);
-            h->null_count = nulls;
-        }
+        h->null_count = nulls;
         out.names.push_back(dstd::SharedString{key_names[k]});
         out.columns.push_back(kinds[k] == KeyKind::LargeStr
                                   ? col.cast(TypeId::LargeString)
                                   : std::move(col));
     }
 
-    // The fold reserved each partition's cells from a group estimate; give
-    // back the rows no group took before the output columns are allocated.
-    parallel_for(static_cast<std::int64_t>(live.size()), 1,
-                 [&](std::int64_t l0, std::int64_t l1) {
-                     for (std::int64_t li = l0; li < l1; ++li) {
-                         AggState& st = *states[live[li]];
-                         dstd::shrink_to_fit(st.light);
-                         dstd::shrink_to_fit(st.fstats);
-                     }
-                 });
     // Aggregate columns: allocated once, filled partition by partition.
     dstd::Vector<dftu_series*> handle(ncols);
     dstd::Vector<std::uint8_t*> dst(ncols);
-    const auto words = static_cast<std::size_t>((G + 63) / 64);
     dstd::Vector<std::atomic<std::uint64_t*>> vbits(ncols);
     dstd::Vector<std::mutex> vmu(ncols);
     dstd::Vector<std::atomic<std::int64_t>> nulls_of(ncols);
@@ -1611,7 +1712,8 @@ dstd::Optional<DataFrame> finalize_in_place(
         Series col{h};
         h->type = ctype[c];
         h->length = G;
-        h->data = new_buffer(static_cast<std::size_t>(G) * width[c]);
+        h->data = try_new_buffer(groups * width[c]);
+        if (!h->data.block()) return table_out_of_memory(need);
         handle[c] = h;
         dst[c] = writable(h->data);
         vbits[c].store(nullptr);
@@ -1619,13 +1721,18 @@ dstd::Optional<DataFrame> finalize_in_place(
         out.names.push_back(piece0.names[c]);
         out.columns.push_back(std::move(col));
     }
+    std::atomic<bool> has_failed{false};
     auto validity_of = [&](std::size_t c) {
         std::uint64_t* b = vbits[c].load(std::memory_order_acquire);
         if (b != nullptr) return b;
         const std::lock_guard<std::mutex> lock(vmu[c]);
         b = vbits[c].load(std::memory_order_relaxed);
         if (b == nullptr) {
-            handle[c]->validity = new_buffer(words * 8);
+            handle[c]->validity = try_new_buffer(words * 8);
+            if (!handle[c]->validity.block()) {
+                has_failed.store(true);
+                return b;
+            }
             std::memset(writable(handle[c]->validity), 0xFF, words * 8);
             b = reinterpret_cast<std::uint64_t*>(writable(handle[c]->validity));
             vbits[c].store(b, std::memory_order_release);
@@ -1663,6 +1770,7 @@ dstd::Optional<DataFrame> finalize_in_place(
             }
             if (!ph->validity.block()) continue;
             std::uint64_t* bits = validity_of(c);
+            if (!bits) return;
             const std::uint8_t* pv = ph->validity.data();
             std::int64_t nulls = 0;
             for (std::int64_t g = 0; g < ng; ++g) {
@@ -1680,18 +1788,21 @@ dstd::Optional<DataFrame> finalize_in_place(
         }
     };
     scatter(0, piece0);
+    if (has_failed.load()) return table_out_of_memory(need);
     piece0 = DataFrame{};
     states[live[0]].reset();  // frees the settled moments
     parallel_for(static_cast<std::int64_t>(live.size()), 1,
                  [&](std::int64_t l0, std::int64_t l1) {
                      for (std::int64_t li = l0; li < l1; ++li) {
                          if (li == 0) continue;
+                         if (has_failed.load()) return;
                          DataFrame piece =
                              agg_finalize_values(*states[live[li]]);
                          scatter(static_cast<std::size_t>(li), piece);
                          states[live[li]].reset();
                      }
                  });
+    if (has_failed.load()) return table_out_of_memory(need);
     for (std::size_t c = 0; c < ncols; ++c) {
         const std::int64_t nulls = nulls_of[c].load();
         if (nulls == 0)
@@ -1914,13 +2025,6 @@ dstd::Result<bool> layout_ok(dstd::Span<const Series* const> keys,
     return agg_accumulate(*st, w.keys, w.values).has_value();
 }
 
-// A group's output cells: a column a spec and a key, written in parts and
-// then joined.
-std::size_t output_group_bytes(std::size_t specs, std::size_t keys) {
-    constexpr std::size_t OUTPUT_COPIES = 2;
-    return OUTPUT_COPIES * sizeof(std::int64_t) * (specs + keys);
-}
-
 // A group in a table: the specs' arrays, its count, first row, chain link and
 // hash slot and a key cell a key, as the arrays hold them while they grow,
 // and a growing sketch's store at its full size, which moves, not copies.
@@ -1962,10 +2066,16 @@ struct RoomPlan {
     std::size_t output_group = 0;
     // A fresh state's own bytes, with the table of each UDAF spec.
     std::size_t state = 0;
-    // The groups' copies of the key text, and their output.
     std::size_t key_text = 0;
-    // The groups' copies of the values they keep, and their output.
     std::size_t kept = 0;
+
+    // The heap already counts the tables when the result is made.
+    std::size_t output(std::size_t count) const {
+        using dstd::bits::add_sat;
+        using dstd::bits::mul_sat;
+        return add_sat(mul_sat(count, output_group),
+                       mul_sat(ops::FINALIZE_COPIES, add_sat(key_text, kept)));
+    }
 
     // The groups a route holds: a group a row unless the keys bound them, as
     // a late burst of keys can pass a probe's estimate.
@@ -1977,9 +2087,12 @@ struct RoomPlan {
                      std::size_t out) const {
         using dstd::bits::add_sat;
         using dstd::bits::mul_sat;
+        // The fold keeps one copy of each value and up to one and a half
+        // copies of the key text while the lanes merge.
+        const auto text = add_sat(kept, add_sat(key_text, key_text / 2));
         return add_sat(
-            add_sat(mul_sat(tables, table_group), mul_sat(out, output_group)),
-            add_sat(mul_sat(states, state), add_sat(key_text, kept)));
+            add_sat(mul_sat(tables, table_group), mul_sat(states, state)),
+            add_sat(output(out), text));
     }
 
     std::size_t by_key(std::size_t groups_seen, std::size_t partitions,
@@ -2031,11 +2144,46 @@ dstd::Result<memory::Reservation> admit(std::size_t bytes) {
     return room;
 }
 
+dstd::Result<dstd::Optional<DataFrame>> finalize_partitions(
+    dstd::Vector<AggStatePtr>& states, dstd::Span<const dstd::String> key_names,
+    std::size_t drop_keys, const RoomPlan* plan) {
+    auto out = finalize_in_place(states, key_names, drop_keys);
+    if (!out || *out) return out;
+    std::size_t groups = 0;
+    for (const auto& st : states) {
+        if (!st->inited || st->ngroups() == 0) continue;
+        if (!agg_first_rows_known(*st)) return dstd::nullopt;
+        groups += static_cast<std::size_t>(st->ngroups());
+    }
+    // First rows, two packed sort arrays and bucket indices.
+    constexpr std::size_t STITCH_BYTES = 6 * sizeof(std::int64_t);
+    const auto room = admit_finish(states, plan ? plan->output(groups) : 0,
+                                   dstd::bits::mul_sat(groups, STITCH_BYTES));
+    if (!room) return room.error();
+    FirstError failed;
+    dstd::Vector<DataFrame> parts(states.size());
+    dstd::Vector<dstd::Vector<std::int64_t>> first(states.size());
+    parallel_for(static_cast<std::int64_t>(states.size()), 1,
+                 [&](std::int64_t p0, std::int64_t p1) {
+                     for (std::int64_t p = p0; p < p1; ++p) {
+                         const auto pi = static_cast<std::size_t>(p);
+                         AggState& st = *states[pi];
+                         if (!st.inited || st.ngroups() == 0) continue;
+                         first[pi] = st.group_first_row;
+                         parts[pi] = agg_finalize(st, key_names);
+                         failed.note(agg_check(st));
+                         states[pi].reset();  // frees the settled moments
+                     }
+                 });
+    if (failed.error) return *failed.error;
+    return stitch_in_first_seen_order(parts, first, drop_keys);
+}
+
 // Many groups on a string key: packers scatter rows by hash into a page per
 // partition and queue full pages for the partition's holder to fold. A packer
 // holds a page a partition and as many wait queued. The groups keep first-seen
 // order. Nullopt when it does not pack, the groups are few or no room admits.
-dstd::Optional<DataFrame> group_agg_partitioned(
+dstd::Result<dstd::Optional<DataFrame>> group_agg_partitioned(
     dstd::Span<const Series* const> in_keys,
     dstd::Span<const Series* const> in_values, dstd::Span<const AggSpec> specs,
     dstd::Span<const dstd::String> key_names, std::size_t drop_keys,
@@ -2071,8 +2219,7 @@ dstd::Optional<DataFrame> group_agg_partitioned(
     const dstd::Vector<const Series*> values = flat(in_values, false);
     // A state of the specs over zero rows reads the layout the pages take. A
     // rejected layout is reported by the plain driver, which runs next.
-    const dstd::Result<memory::Reservation> layout_room =
-        admit(agg_empty_bytes(specs));
+    auto layout_room = admit(agg_empty_bytes(specs));
     if (!layout_room) return dstd::nullopt;
     AggPacked shape;
     AggStatePtr layout =
@@ -2080,6 +2227,7 @@ dstd::Optional<DataFrame> group_agg_partitioned(
     // Integer keys have the direct table, which the scatter cannot beat.
     if (!agg_pack_shape(*layout, keys, values, shape) || !shape.strings)
         return dstd::nullopt;
+    layout_room->release();
     const dstd::Result<dstd::Optional<KeyProbe>> probed =
         probe_keys(keys, AGG_GRAIN / 4);
     if (!probed || !*probed ||
@@ -2219,22 +2367,8 @@ dstd::Optional<DataFrame> group_agg_partitioned(
                      }
                  });
     pool.clear();
-    if (dstd::Optional<DataFrame> out =
-            finalize_in_place(states, key_names, drop_keys))
-        return out;
-    dstd::Vector<DataFrame> parts(PARTITIONS);
-    dstd::Vector<dstd::Vector<std::int64_t>> first(PARTITIONS);
-    parallel_for(static_cast<std::int64_t>(PARTITIONS), 1,
-                 [&](std::int64_t p0, std::int64_t p1) {
-                     for (std::int64_t p = p0; p < p1; ++p) {
-                         const auto pi = static_cast<std::size_t>(p);
-                         if (states[pi]->ngroups() == 0) continue;
-                         first[pi] = states[pi]->group_first_row;
-                         parts[pi] = agg_finalize(*states[pi], key_names);
-                         states[pi].reset();  // frees the settled moments
-                     }
-                 });
-    return stitch_in_first_seen_order(parts, first, drop_keys);
+    room.release();
+    return finalize_partitions(states, key_names, drop_keys, plan);
 }
 
 // Many groups on a key the packed driver cannot hold: each row goes by its
@@ -2574,31 +2708,11 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
             });
         if (failed.error) return *failed.error;
     }
-    if (dstd::Optional<DataFrame> out =
-            finalize_in_place(states, key_names, drop_keys))
-        return Maybe(std::move(out));
-    dstd::Vector<DataFrame> parts(PARTITIONS);
-    dstd::Vector<dstd::Vector<std::int64_t>> first(PARTITIONS);
-    std::atomic<bool> ok{true};
-    parallel_for(static_cast<std::int64_t>(PARTITIONS), 1,
-                 [&](std::int64_t p0, std::int64_t p1) {
-                     for (std::int64_t p = p0; p < p1; ++p) {
-                         const auto pi = static_cast<std::size_t>(p);
-                         AggState& st = *states[pi];
-                         if (!st.inited || st.ngroups() == 0) continue;
-                         if (!agg_first_rows_known(st)) {
-                             ok.store(false, std::memory_order_relaxed);
-                             continue;
-                         }
-                         first[pi] = st.group_first_row;
-                         parts[pi] = agg_finalize(st, key_names);
-                         failed.note(agg_check(st));
-                         states[pi].reset();  // frees the settled moments
-                     }
-                 });
-    if (failed.error) return *failed.error;
-    if (!ok.load()) return none();
-    return Maybe(stitch_in_first_seen_order(parts, first, drop_keys));
+    win.clear();
+    made.clear();
+    held.clear();
+    table_room.release();
+    return finalize_partitions(states, key_names, drop_keys, plan);
 }
 
 // `drop_keys` leaves the first columns (the keys) out of the result: a column
@@ -2615,10 +2729,12 @@ dstd::Result<DataFrame> group_agg_whole(
     // The packed driver reads whole columns; computed values go to the
     // drivers below, which evaluate them a window at a time. Each driver
     // admits its own room from the plan.
-    if (!cw.any())
-        if (dstd::Optional<DataFrame> out = group_agg_partitioned(
-                keys, values, specs, key_names, drop_keys, plan))
-            return std::move(*out);
+    if (!cw.any()) {
+        auto packed = group_agg_partitioned(keys, values, specs, key_names,
+                                            drop_keys, plan);
+        if (!packed) return packed.error();
+        if (*packed) return std::move(**packed);
+    }
     // A frame the lanes can hold folds in lanes when the keys of its first
     // rows show few groups; many go to the by-key driver with those counts.
     // The keys alone decide, so no fold starts that is then dropped.
@@ -2654,6 +2770,11 @@ dstd::Result<DataFrame> group_agg_whole(
     dstd::Result<AggStatePtr> state =
         group_agg_lanes(keys, values, std::move(specs), &cw);
     if (!state) return state.error();
+    lane_room.release();
+    const auto out_room = admit_finish(
+        {&*state, 1},
+        plan ? plan->output(static_cast<std::size_t>((*state)->ngroups())) : 0);
+    if (!out_room) return out_room.error();
     DataFrame whole = agg_finalize(**state, key_names);
     if (dstd::Result<void> checked = agg_check(**state); !checked)
         return checked.error();
@@ -3503,9 +3624,6 @@ dstd::Result<std::size_t> computed_kept_bytes(
 dstd::Result<RoomPlan> RoomPlan::with_specs(
     dstd::Span<const AggSpec> specs, dstd::Span<const Series* const> values,
     const AggComputed* computed) const {
-    // Kept text takes the groups' copies, a size class up to a quarter over,
-    // and the output in parts and joined.
-    constexpr std::size_t KEPT_VALUE_COPIES = 3;
     const dstd::Result<std::size_t> made =
         computed_kept_bytes(specs, values, computed);
     if (!made) return made.error();
@@ -3513,9 +3631,7 @@ dstd::Result<RoomPlan> RoomPlan::with_specs(
     out.table_group = table_group_bytes(specs, keys);
     out.output_group = output_group_bytes(specs.size(), keys);
     out.state = agg_empty_bytes(specs);
-    out.kept = dstd::bits::mul_sat(
-        dstd::bits::add_sat(kept_value_bytes(specs, values), *made),
-        KEPT_VALUE_COPIES);
+    out.kept = dstd::bits::add_sat(kept_value_bytes(specs, values), *made);
     return out;
 }
 
@@ -3524,9 +3640,6 @@ dstd::Result<RoomPlan> room_plan(dstd::Span<const Series* const> keys,
                                  dstd::Span<const Series* const> values,
                                  dstd::Span<const AggSpec> specs,
                                  const AggComputed* computed) {
-    // The groups' copies of the key text and their output; the lanes keep
-    // their keys while they merge. Text keys count in half copies.
-    constexpr std::size_t TEXT_KEY_HALF_COPIES = 7;
     RoomPlan p;
     p.keys = keys.size();
     p.rows = !keys.empty() && keys.front()
@@ -3540,8 +3653,7 @@ dstd::Result<RoomPlan> room_plan(dstd::Span<const Series* const> keys,
                               : dstd::bits::mul_sat(most, values_of);
     }
     p.groups_most = most;
-    p.key_text =
-        dstd::bits::mul_sat(text_key_bytes(keys), TEXT_KEY_HALF_COPIES) / 2;
+    p.key_text = text_key_bytes(keys);
     return p.with_specs(specs, values, computed);
 }
 
@@ -3600,7 +3712,6 @@ std::size_t by_ids_room(std::size_t rows, std::size_t groups,
                         std::size_t keys) {
     using dstd::bits::add_sat;
     using dstd::bits::mul_sat;
-    constexpr std::size_t GROUP_BOOK_BYTES = 4 * sizeof(std::int64_t);
     constexpr std::size_t TABLE_CELL_BYTES =
         2 * sizeof(std::int64_t) + sizeof(CoStat);
     return add_sat(
@@ -4174,7 +4285,8 @@ dstd::Result<DataFrame> group_agg_by_window(
         nullptr, true);
     if (!state) return state.error();
     // The output, and the copy a column of it may be joined from.
-    const dstd::Result<memory::Reservation> room = admit_tables(
+    const dstd::Result<memory::Reservation> room = admit_finish(
+        {&*state, 1}, 0, 0,
         memory::explicit_hard_cap() == 0
             ? 0
             : dstd::bits::mul_sat(agg_approx_bytes(**state), std::size_t{2}));

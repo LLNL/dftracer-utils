@@ -21,6 +21,8 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
 #include <array>
@@ -556,7 +558,15 @@ double quantile_ranked(dstd::Vector<double>& x, double q, Interpolation interp,
     const std::size_t at = slot.one.value_or(slot.lo);
     // The selection keys a NaN above every number and gives up when a rank
     // falls among the NaN cells, so it needs no scan for one.
+    memory::Reservation room;
     if (n > (std::size_t{1} << 18) && parallel_backend_installed()) {
+        // It can hold every value twice, and the sample. The sort after it
+        // holds one more copy.
+        if (memory::explicit_hard_cap() != 0) {
+            room = memory::detail::current_pool().try_reserve(
+                dstd::bits::mul_sat(n, 3 * sizeof(double)));
+            if (!room) return select_quantile(x, q, interp, form);
+        }
         auto [a, b] =
             two_order_statistics(x.data(), n, nullptr, at, sortable_key);
         if (!std::isnan(a))
@@ -593,11 +603,18 @@ namespace {
 // Ranks `t` and, when `two`, `t + 1` of the `m` numbers at `b` (no NaN) into
 // `a` and `c`, leaving `b` reordered. A sample brackets the ranks, one pass
 // counts the values below the bracket and keeps the few inside it, and only
-// those are selected; a bracket that misses the ranks selects in place.
+// those are selected; a bracket that misses the ranks selects in place. Under a
+// hard cap the kept values stay within the room they asked for.
 void select_ranks(double* b, std::size_t m, std::size_t t, bool two, double& a,
                   double& c) {
     constexpr std::size_t SMALL = 2048, SAMPLE = 256, REACH = 8;
-    if (m >= SMALL) {
+    const std::size_t kept = m / 8 + 64;
+    const bool is_capped = memory::explicit_hard_cap() != 0;
+    memory::Reservation room;
+    if (m >= SMALL && is_capped)
+        room =
+            memory::detail::current_pool().try_reserve(kept * sizeof(double));
+    if (m >= SMALL && (room || !is_capped)) {
         std::array<double, SAMPLE> sample;
         for (std::size_t i = 0; i < SAMPLE; ++i)
             sample[i] = b[i * (m / SAMPLE)];
@@ -606,15 +623,19 @@ void select_ranks(double* b, std::size_t m, std::size_t t, bool two, double& a,
         const double low = sample[at > REACH ? at - REACH : 0];
         const double high = sample[std::min(SAMPLE - 1, at + REACH)];
         dstd::Vector<double> inside;
-        inside.reserve(m / 8 + 64);
+        inside.reserve(kept);
         std::size_t below = 0;
+        bool fits = true;
         for (std::size_t i = 0; i < m; ++i) {
             const double v = b[i];
             below += v < low;
-            if (v >= low && v <= high) inside.push_back(v);
+            if (v < low || v > high) continue;
+            fits = !is_capped || inside.size() < kept;
+            if (!fits) break;
+            inside.push_back(v);
         }
         const std::size_t last = t + (two ? 1 : 0);
-        if (below <= t && last < below + inside.size()) {
+        if (fits && below <= t && last < below + inside.size()) {
             double* const h = inside.data();
             const std::size_t k = t - below;
             std::nth_element(h, h + k, h + inside.size());

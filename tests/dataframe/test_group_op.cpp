@@ -80,7 +80,9 @@ struct Threads {
             [](void* self, std::int64_t n, std::int64_t grain,
                void (*body)(void*, std::int64_t, std::int64_t), void* ctx) {
                 const std::int64_t step = std::max<std::int64_t>(1, grain);
-                const std::size_t want = static_cast<Threads*>(self)->count;
+                auto& backend = *static_cast<Threads*>(self);
+                if (backend.on_pass) backend.on_pass(n);
+                const std::size_t want = backend.count;
                 std::atomic<std::int64_t> next{0};
                 auto work = [&] {
                     const bool before = t_in_pool;
@@ -104,6 +106,7 @@ struct Threads {
     Threads(const Threads&) = delete;
     Threads& operator=(const Threads&) = delete;
     std::size_t count;
+    dstd::Function<void(std::int64_t)> on_pass;
 };
 
 // The system heap takes no hard cap, so nothing is refused on it.
@@ -482,6 +485,8 @@ struct OneThreadSum {
     static constexpr UdafFlag FLAGS = UdafFlag::None;
     struct State {
         std::int64_t total = 0;
+        // A state larger than the other cells of its group.
+        std::array<std::int64_t, 8> spare{};
     };
     static dstd::Result<dstd::UniquePtr<OneThreadSum>> bind(UdfBind& bind) {
         bind.result(TypeId::Int64);
@@ -3062,4 +3067,195 @@ TEST_CASE("a large group with text of each layout is sorted on disk") {
         const CapGuard guard(cap_with(1024 * MIB));
         check(plan.memory_budget(MIB));
     }
+}
+
+TEST_CASE(
+    "integer means return an error when the budget cannot hold the output") {
+    constexpr std::int64_t GROUPS = 100'000;
+    dstd::Vector<std::int64_t> rows(2 * GROUPS);
+    for (std::int64_t i = 0; i < 2 * GROUPS; ++i)
+        rows[static_cast<std::size_t>(i)] = i % GROUPS;
+    const Series key = Series::flat_i64(rows.data(), 2 * GROUPS);
+    const Series* values[] = {&key};
+    const auto run = [&] {
+        return group_agg(key, values, {AggSpec{AggOp::Mean, 0, "m"}}, "k");
+    };
+    const CapGuard guard(cap_with(256 * MIB));
+    Threads pool(1);
+    REQUIRE(ok(run()).num_rows() == GROUPS);
+    // The input has twice as many rows. A pass over the groups sees a
+    // budget one byte short of the keys and their means.
+    const auto bytes = GROUPS * (sizeof(std::int64_t) + sizeof(double));
+    pool.on_pass = [&](std::int64_t n) {
+        if (n == GROUPS)
+            memory::configure(
+                CapGuard::with(memory::explicit_hard_cap(), bytes - 1));
+    };
+    const auto got = run();
+    REQUIRE(memory::config().budget == bytes - 1);
+    dftu_utils_test::expect_condition(got, dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("group-by needs room for the median copy and histogram bins") {
+    constexpr std::int64_t GROUPS = 1024;
+    constexpr std::int64_t ROWS = 192 * GROUPS;
+    dstd::Vector<std::int64_t> keys(ROWS);
+    dstd::Vector<double> data(ROWS);
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        keys[i] = i % GROUPS;
+        data[i] = 16 + static_cast<double>((i / GROUPS) % 32);
+    }
+    const Series value = Series::flat_f64(data.data(), ROWS);
+    const Series* values[] = {&value};
+    const CapGuard guard(cap_with(512 * MIB));
+    Threads pool(1);
+    for (const auto op : {AggOp::Quantile, AggOp::Hist}) {
+        CAPTURE(op);
+        const bool is_hist = op == AggOp::Hist;
+        const dstd::Vector<std::uint8_t> bits(ROWS / 8, 0);
+        const Series key = is_hist
+                               ? Series::flat_i64(keys.data(), ROWS)
+                               : Series::flat(TypeId::Bool, bits.data(), ROWS);
+        const auto run = [&] {
+            return group_agg(key, values, {AggSpec{op, 0, "v", 0.5}}, "k");
+        };
+        const auto out = ok(run());
+        REQUIRE(out.num_rows() == (is_hist ? GROUPS : 1));
+        if (is_hist)
+            REQUIRE(out.columns[1].child(0).length() == GROUPS * 32);
+        else
+            REQUIRE(out.columns[1].data<double>()[0] == 31.5);
+        const auto before = agg_lane_starts();
+        const auto config = memory::config();
+        const std::size_t budget = MIB;
+        pool.on_pass = [&](std::int64_t) {
+            if (agg_lane_starts() > before)
+                memory::configure(CapGuard::with(config.hard_cap, budget));
+        };
+        const auto got = run();
+        pool.on_pass = nullptr;
+        REQUIRE(memory::config().budget == budget);
+        memory::configure(config);
+        CHECK_FALSE(got.has_value());
+        if (!got) CHECK(got.error().is(dstd::Condition::OutOfMemory));
+    }
+}
+
+TEST_CASE("the median of a large group needs room for one copy of it") {
+    constexpr std::int64_t ROWS = std::int64_t{1} << 20;
+    dstd::Vector<double> data(ROWS);
+    std::iota(data.begin(), data.end(), 0.0);
+    const dstd::Vector<std::uint8_t> bits(ROWS / 8, 0);
+    const Series key = Series::flat(TypeId::Bool, bits.data(), ROWS);
+    const Series value = Series::flat_f64(data.data(), ROWS);
+    const Series* values[] = {&value};
+    const CapGuard guard(cap_with(512 * MIB));
+    Threads pool(1);
+    const auto before = agg_lane_starts();
+    const std::size_t budget = 20 * MIB;
+    pool.on_pass = [&](std::int64_t) {
+        if (agg_lane_starts() > before)
+            memory::configure(
+                CapGuard::with(memory::explicit_hard_cap(), budget));
+    };
+    const auto got = ok(
+        group_agg(key, values, {AggSpec{AggOp::Quantile, 0, "v", 0.5}}, "k"));
+    REQUIRE(memory::config().budget == budget);
+    REQUIRE(got.num_rows() == 1);
+    CHECK(got.columns[1].data<double>()[0] == 524287.5);
+}
+
+TEST_CASE("a LargeString group key fits with one copy of its text") {
+    constexpr std::int64_t GROUPS = 80'000;
+    dstd::Vector<dstd::String> rows;
+    for (std::int64_t i = 0; i < 2 * GROUPS; ++i) {
+        rows.push_back(dstd::fmt<"{}">(i % GROUPS));
+        rows.back().resize(192, 'x');
+    }
+    const Series key = Series::strings(rows).cast(TypeId::LargeString);
+    const CapGuard guard(cap_with(512 * MIB));
+    Threads pool(1);
+    pool.on_pass = [&](std::int64_t n) {
+        if (n == GROUPS)
+            memory::configure(
+                CapGuard::with(memory::explicit_hard_cap(), 20 * MIB));
+    };
+    const auto got = group_agg(key, {}, {AggSpec{AggOp::Count, -1, "n"}}, "k");
+    REQUIRE(memory::config().budget == 20 * MIB);
+    REQUIRE(got.has_value());
+    REQUIRE(got->num_rows() == GROUPS);
+    CHECK(got->columns[0].type() == TypeId::LargeString);
+    CHECK(got->columns[0].string_at(GROUPS - 1) == rows.back());
+    CHECK(got->columns[1].data<std::int64_t>()[GROUPS - 1] == 2);
+}
+
+namespace {
+struct WideSum : OneThreadSum {
+    static constexpr const char* NAME = "group_op_wide_sum";
+    static constexpr UdafFlag FLAGS = UdafFlag::ParallelSafe;
+    static dstd::Result<dstd::UniquePtr<WideSum>> bind(UdfBind& bind) {
+        bind.result(TypeId::String);
+        return dstd::make_unique<WideSum>();
+    }
+    dstd::Result<Column> finalize(UdafStateSet<State>& states) const {
+        dstd::Vector<std::int32_t> offsets{0};
+        dstd::String text;
+        for (std::uint64_t i = 0; i < states.size(); ++i) {
+            text.append(96, 'x');
+            dstd::fmt_append<"{}">(text, states[i]->total);
+            offsets.push_back(static_cast<std::int32_t>(text.size()));
+        }
+        return Column::from_strings(std::move(offsets), std::move(text));
+    }
+};
+}  // namespace
+
+TEST_CASE("partitioned group-by admits the work to finish its columns") {
+    constexpr std::int64_t GROUPS = 288'000;
+    constexpr std::int64_t ROWS = 300'000;
+    dstd::Vector<std::int64_t> rows(ROWS);
+    for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = i % GROUPS;
+    const Series key = Series::flat_i64(rows.data(), ROWS);
+    const Series* values[] = {&key, &key};
+    const CapGuard guard(cap_with(512 * MIB));
+    Threads pool(1);
+    auto reg = make_udaf<WideSum>();
+    REQUIRE(reg.has_value());
+    dstd::Optional<dftu_utils_test::ScopedEnv> stitch;
+    dstd::Vector<AggSpec> specs;
+    std::size_t budget = 0;
+    SUBCASE("first rows and the parallel sort") {
+        stitch.emplace("DFTRACER_UTILS_GROUPBY_STITCH", "1");
+        specs.push_back({AggOp::Count, -1, "n"});
+        budget = 20 * MIB;
+    }
+    SUBCASE("a UDAF that returns text") {
+        specs.push_back({AggOp::Udaf, 0, "s"});
+        specs.back().fn = WideSum::NAME;
+        // Two copies of the states and the sort of the groups ask 56 MiB, the
+        // other cells 9 MiB more.
+        budget = 60 * MIB;
+    }
+    SUBCASE("the value copy in the second batch") {
+        specs = {{AggOp::Skew, 0, "s"}, {AggOp::Mean, 1, "m"}};
+        budget = 5 * MIB;
+    }
+    const auto run = [&] { return group_agg(key, values, specs, "k"); };
+    const auto out = ok(run());
+    REQUIRE(out.num_rows() == GROUPS);
+    if (specs[0].op == AggOp::Udaf)
+        REQUIRE(out.columns[1].string_at(0).size() == 97);
+    const auto before = agg_in_place_finalizes();
+    pool.on_pass = [&](std::int64_t n) {
+        // The five input chunks fold together. The second batch sorts the
+        // groups again.
+        if (specs.size() == 1
+                ? n == 5
+                : n == GROUPS && agg_in_place_finalizes() > before)
+            memory::configure(
+                CapGuard::with(memory::explicit_hard_cap(), budget));
+    };
+    const auto got = run();
+    REQUIRE(memory::config().budget == budget);
+    dftu_utils_test::expect_condition(got, dstd::Condition::OutOfMemory);
 }
