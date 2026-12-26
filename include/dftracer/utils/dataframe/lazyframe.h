@@ -444,6 +444,11 @@ class Source {
         (void)bytes;
         return nullptr;
     }
+    /// Whether a read of this source writes to an output that its caller holds.
+    /// A plan inside another plan then reads its batch before the collect goes
+    /// on, not in the background, so no write comes after the collect ended.
+    /// The default is false.
+    virtual bool has_output() const { return false; }
 
     /// Convenience: the schema's column names. Non-virtual; a caller that only
     /// needs names reads this instead of building a full scan.

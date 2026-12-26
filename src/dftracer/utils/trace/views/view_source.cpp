@@ -959,9 +959,13 @@ std::uint64_t smaller_budget(std::uint64_t a, std::uint64_t b) {
 }  // namespace
 
 ViewSession ViewSource::base_session(
-    dstd::Span<const ViewSource* const> members) {
+    dstd::Span<const ViewSource* const> members,
+    dstd::Function<bool()> cancelled) {
     const detail::ViewPlan& p = *members.front()->plan_;
     auto base = dstd::make_shared<detail::ViewPlan>();
+    if (cancelled)
+        base->cancelled =
+            dstd::make_shared<dstd::Function<bool()>>(std::move(cancelled));
     base->files = p.files;
     base->index_snapshots = p.index_snapshots;
     base->all_records = p.all_records;
@@ -1165,14 +1169,19 @@ coro::CoroTask<dstd::Result<void>> run_open_batch(
     dstd::Vector<dataframe::Schema> schemas,
     dstd::Vector<dstd::SharedPtr<coro::UnboundedChannel<dataframe::Morsel>>>
         channels,
-    dstd::Vector<dstd::SharedPtr<coro::AsyncSemaphore>> budgets) {
+    dstd::Vector<dstd::SharedPtr<coro::AsyncSemaphore>> budgets,
+    dstd::Vector<dstd::SharedPtr<std::atomic<bool>>> dropped,
+    dstd::Vector<std::uint8_t> writes) {
     auto executed = session->execute();
     auto ran = co_await std::move(executed);
     if (!ran) co_return ran.error();
     const ExportStats stats = *ran;
     for (std::size_t i = 0; i < frames.size(); ++i) {
-        if (!frames[i]) continue;
-        dataframe::DataFrame f = declared(frames[i](stats), schemas[i]);
+        const bool is_closed = dropped[i]->load();
+        if (!frames[i] || (is_closed && !writes[i])) continue;
+        dataframe::DataFrame frame = frames[i](stats);
+        if (is_closed) continue;
+        dataframe::DataFrame f = declared(std::move(frame), schemas[i]);
         dataframe::Morsel m;
         m.rows = f.num_rows();
         m.columns = std::move(f.columns);
@@ -1202,17 +1211,28 @@ ViewSource::open_batch(
                      [](const ViewSource* v) { return v->can_stream_rows(); }))
         return dstd::nullopt;
 
-    auto session = dstd::make_shared<ViewSession>(base_session(views));
+    dstd::Vector<dstd::SharedPtr<std::atomic<bool>>> dropped;
+    for (std::size_t i = 0; i < views.size(); ++i)
+        dropped.push_back(dstd::make_shared<std::atomic<bool>>(false));
+    // No reader is left once every cursor closed. A member that writes ends
+    // its output all the same.
+    dstd::Function<bool()> cancelled;
+    if (std::none_of(views.begin(), views.end(),
+                     [](const ViewSource* v) { return v->has_output(); }))
+        cancelled = [dropped] {
+            return std::all_of(dropped.begin(), dropped.end(),
+                               [](const auto& flag) { return flag->load(); });
+        };
+    auto session = dstd::make_shared<ViewSession>(
+        base_session(views, std::move(cancelled)));
     dstd::Vector<dstd::SharedPtr<coro::UnboundedChannel<dataframe::Morsel>>>
         channels;
     dstd::Vector<dstd::SharedPtr<coro::AsyncSemaphore>> budgets;
-    dstd::Vector<dstd::SharedPtr<std::atomic<bool>>> dropped;
     const auto share = common::share_spill_budget(memory_budget, views.size());
     dstd::Vector<std::uint8_t> streamed(views.size(), 0);
     for (std::size_t i = 0; i < views.size(); ++i) {
         channels.push_back(coro::make_unbounded_channel<dataframe::Morsel>());
         budgets.push_back(dstd::make_shared<coro::AsyncSemaphore>(share));
-        dropped.push_back(dstd::make_shared<std::atomic<bool>>(false));
         const ViewSource& v = *views[i];
         if (v.can_stream_rows()) {
             detail::add_stream_branch(*session->state_, v.plan_, channels[i],
@@ -1223,11 +1243,15 @@ ViewSource::open_batch(
     dstd::Vector<dstd::Function<dataframe::DataFrame(const ExportStats&)>>
         frames = add_branches(*session, views, streamed);
     dstd::Vector<dataframe::Schema> schemas;
-    for (const ViewSource* v : views) schemas.push_back(v->schema());
+    dstd::Vector<std::uint8_t> writes;
+    for (const ViewSource* v : views) {
+        schemas.push_back(v->schema());
+        writes.push_back(v->has_output());
+    }
 
     dstd::SharedFuture<dstd::Result<void>> producer = spawn_on_current_executor(
         run_open_batch(session, std::move(frames), std::move(schemas), channels,
-                       budgets),
+                       budgets, dropped, std::move(writes)),
         channels);
     dstd::Vector<dstd::UniquePtr<dataframe::Cursor>> cursors;
     cursors.reserve(views.size());
@@ -1237,6 +1261,10 @@ ViewSource::open_batch(
             dstd::Vector<ViewFile>{}, 1.0, dstd::Vector<dstd::String>{}, false,
             nullptr, nullptr));
     return cursors;
+}
+
+bool ViewSource::has_output() const {
+    return output_ == TraceOutput::ExportJson || output_ == TraceOutput::Branch;
 }
 
 bool ViewSource::streams_in_batch() const {

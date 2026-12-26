@@ -6,6 +6,9 @@
 #include <coro/failing.h>
 #include <dataframe/expr_ok.h>
 #include <dataframe/frame_values.h>
+#include <dftracer/utils/coro/async_event.h>
+#include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/coro/stop_token.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -19,11 +22,13 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <task_result.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -483,6 +488,7 @@ namespace {
 struct BatchLog {
     bool fail_batch = false;
     bool fail_open = false;
+    bool undeclared = false;
     int opened = 0;
     int scans = 0;
     int batches = 0;
@@ -508,6 +514,7 @@ class KeyedSource final : public Source {
     }
     dstd::Optional<dstd::String> batch_key() const override { return key_; }
     bool streams_in_batch() const override { return streams_; }
+    bool undeclared_columns() const override { return log_->undeclared; }
     dstd::Result<dstd::Optional<
         dstd::Vector<dstd::UniquePtr<dftracer::utils::dataframe::Cursor>>>>
     open_batch(dstd::Vector<dstd::SharedPtr<const Source>> members,
@@ -617,6 +624,19 @@ TEST_SUITE("batched leaves") {
             run(make_df().lazy().select({"g", "a"}).collect());
         CHECK(out[0].names == want.names);
         CHECK(ints(out[0], "a") == ints(want, "a"));
+        CHECK(out[1].num_rows() == 6);
+    }
+
+    TEST_CASE("a lone member that finds its columns shares one read") {
+        auto log = dstd::make_shared<BatchLog>();
+        log->undeclared = true;
+        const auto rows = keyed("k", log);
+        const auto out = run(dftracer::utils::dataframe::collect_all(
+            {rows, keyed("k", log, false)}));
+        CHECK(log->batches == 1);
+        CHECK(log->opened == 0);
+        CHECK(log->scans == 0);
+        CHECK(out[0].num_rows() == 6);
         CHECK(out[1].num_rows() == 6);
     }
 
@@ -848,6 +868,70 @@ LazyFrame faulty(SourceFault fault) {
     return LazyFrame::scan(dstd::make_shared<FaultySource>(fault));
 }
 
+struct ParkLog {
+    std::atomic<int> alive{0};
+    std::atomic<int> parked{0};
+    std::atomic<std::size_t> read_at_once{0};
+    std::uint64_t budget = 0;
+    coro::StopSource stop;
+    coro::AsyncEvent never;
+};
+
+// Waits for ever in next(). The last of a pair to get there stops the query.
+class ParkedCursor final : public dftracer::utils::dataframe::Cursor {
+   public:
+    explicit ParkedCursor(dstd::SharedPtr<ParkLog> log) : log_(std::move(log)) {
+        ++log_->alive;
+    }
+    ~ParkedCursor() override { --log_->alive; }
+    coro::CoroTask<MorselResult> next(std::int64_t) override {
+        if (++log_->parked == 2) log_->stop.request_stop();
+        co_await log_->never.wait();
+        co_return MorselResult(dstd::nullopt);
+    }
+
+   private:
+    dstd::SharedPtr<ParkLog> log_;
+};
+
+// A batch source that finds columns as it reads.
+class ParkedSource final : public Source {
+   public:
+    explicit ParkedSource(dstd::SharedPtr<ParkLog> log, bool has_output = false)
+        : log_(std::move(log)), has_output_(has_output) {}
+    bool has_output() const override { return has_output_; }
+    coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_batch(
+        dstd::Vector<dstd::SharedPtr<const Source>> members) const override {
+        log_->read_at_once = members.size();
+        co_return dftracer::utils::common::make_error<"read at once">(
+            dftracer::utils::common::ErrorCode::Io);
+    }
+    Schema schema() const override {
+        return {{dftracer::utils::dataframe::Field{
+            "a", dftracer::utils::dataframe::scalar(TypeId::Int64), true}}};
+    }
+    bool undeclared_columns() const override { return true; }
+    dstd::Optional<dstd::String> batch_key() const override { return "k"; }
+    dstd::Result<ScanResult> scan(const ScanRequest&) const override {
+        return dftracer::utils::common::make_error<"not one batch">(
+            dftracer::utils::common::ErrorCode::Io);
+    }
+    dstd::Result<dstd::Optional<
+        dstd::Vector<dstd::UniquePtr<dftracer::utils::dataframe::Cursor>>>>
+    open_batch(dstd::Vector<dstd::SharedPtr<const Source>> members,
+               std::uint64_t budget) const override {
+        log_->budget = budget;
+        dstd::Vector<dstd::UniquePtr<dftracer::utils::dataframe::Cursor>> out;
+        for (std::size_t i = 0; i < members.size(); ++i)
+            out.push_back(dstd::make_unique<ParkedCursor>(log_));
+        return out;
+    }
+
+   private:
+    dstd::SharedPtr<ParkLog> log_;
+    bool has_output_;
+};
+
 }  // namespace
 
 TEST_SUITE("source that fails") {
@@ -909,6 +993,17 @@ TEST_SUITE("source that fails") {
             collected, dftracer::utils::common::ErrorCode::Io, "scan boom");
     }
 
+    TEST_CASE("two plans that fail in one collect end it with an error") {
+        const auto collected =
+            dftracer::utils::default_runtime()
+                .submit(dftracer::utils::dataframe::collect_all(
+                    {faulty(SourceFault::ScanFails),
+                     faulty(SourceFault::ScanFails)}))
+                .get();
+        dftu_utils_test::expect_error(
+            collected, dftracer::utils::common::ErrorCode::Io, "scan boom");
+    }
+
     TEST_CASE("an open_batch that fails ends the collect with its error") {
         auto log = dstd::make_shared<BatchLog>();
         log->fail_open = true;
@@ -935,6 +1030,72 @@ TEST_SUITE("source that fails") {
         REQUIRE_FALSE(collected.has_value());
         CHECK(dstd::String(collected.error().c_str()).find("batch boom") !=
               dstd::String::npos);
+    }
+
+    TEST_CASE("a stopped join of one batch leaves no cursor behind") {
+        auto log = dstd::make_shared<ParkLog>();
+        const auto leaf = LazyFrame::scan(dstd::make_shared<ParkedSource>(log));
+        auto joining = leaf.join(leaf, {"a"}).collect();
+        const auto collected = dftracer::utils::default_runtime()
+                                   .submit(coro::with_stop_token(
+                                       std::move(joining), log->stop.token()))
+                                   .get();
+        CHECK(log->parked == 2);
+        CHECK(log->alive == 0);
+        REQUIRE_FALSE(collected.has_value());
+        CHECK(collected.error().condition() == dstd::Condition::Cancelled);
+    }
+
+    TEST_CASE("a join over a source with an output reads it before it ends") {
+        auto log = dstd::make_shared<ParkLog>();
+        const auto leaf =
+            LazyFrame::scan(dstd::make_shared<ParkedSource>(log, true));
+        auto joining = leaf.join(leaf, {"a"}).collect();
+        const auto got = dftracer::utils::default_runtime()
+                             .submit(coro::with_stop_token(std::move(joining),
+                                                           log->stop.token()))
+                             .get();
+        REQUIRE_FALSE(got.has_value());
+        CHECK(dstd::String(got.error().c_str()).find("read at once") !=
+              dstd::String::npos);
+        CHECK(log->parked == 0);
+    }
+
+    TEST_CASE("a budget keeps one read for a nested plan and an output") {
+        auto log = dstd::make_shared<ParkLog>();
+        const auto leaf =
+            LazyFrame::scan(dstd::make_shared<ParkedSource>(log, true));
+        const auto got = dftracer::utils::default_runtime()
+                             .submit(coro::with_stop_token(
+                                 dftracer::utils::dataframe::collect_all(
+                                     {frame({"a"}, i64s({1}))
+                                          .lazy()
+                                          .concat(leaf.memory_budget(4096)),
+                                      leaf}),
+                                 log->stop.token()))
+                             .get();
+        REQUIRE_FALSE(got.has_value());
+        CHECK(log->read_at_once == 2);
+    }
+
+    TEST_CASE("the plans in a plan that must not spill get no limit") {
+        constexpr std::uint64_t NO_SPILL =
+            dftracer::utils::memory::NO_SPILL_BUDGET;
+        const auto given = [](std::uint64_t budget) {
+            auto log = dstd::make_shared<ParkLog>();
+            const auto leaf =
+                LazyFrame::scan(dstd::make_shared<ParkedSource>(log));
+            auto collecting = leaf.concat(leaf).memory_budget(budget).collect();
+            const auto got = dftracer::utils::default_runtime()
+                                 .submit(coro::with_stop_token(
+                                     std::move(collecting), log->stop.token()))
+                                 .get();
+            CHECK_FALSE(got.has_value());
+            CHECK(log->parked == 2);
+            return log->budget;
+        };
+        CHECK(given(NO_SPILL) == NO_SPILL);
+        CHECK(given(std::uint64_t{64} << 20) < std::uint64_t{64} << 20);
     }
 
     TEST_CASE("a source that stops ends the collect stopped") {

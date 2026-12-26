@@ -165,6 +165,8 @@ class ViewSource : public dftracer::utils::dataframe::Source {
 
     /// False for a row query whose rows cannot stream as a branch.
     bool streams_in_batch() const override;
+    /// True for an export into a sink and for a caller's branch.
+    bool has_output() const override;
 
     struct Batch {
         dstd::Vector<dftracer::utils::dataframe::DataFrame> frames;
@@ -187,9 +189,10 @@ class ViewSource : public dftracer::utils::dataframe::Source {
 
    private:
     /// The session every member of a batch shares: their files and scan
-    /// settings, with the smallest budget and no member's own shape.
-    static ViewSession base_session(
-        dstd::Span<const ViewSource* const> members);
+    /// settings, with the smallest budget and no member's own shape. The scan
+    /// ends early once `cancelled` returns true.
+    static ViewSession base_session(dstd::Span<const ViewSource* const> members,
+                                    dstd::Function<bool()> cancelled = {});
 
     /// Register each member not in `skip` as a branch of `session`; the i-th
     /// call reads member i's frame once the session has executed.

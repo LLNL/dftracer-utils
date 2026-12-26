@@ -2,11 +2,14 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/peak_sampler.h>
 #include <dftracer/utils/coro/async_event.h>
+#include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/coro/stop_token.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
@@ -30,6 +33,7 @@
 #include <algorithm>
 #include <fstream>
 #include <memory>
+#include <thread>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::internal;
@@ -221,13 +225,14 @@ dstd::Pair<std::size_t, std::int64_t> stream_counts(
             .get());
 }
 
-views::detail::scan::ScanPlan wide_plan(TestEnvironment& env) {
+views::detail::scan::ScanPlan wide_plan(TestEnvironment& env,
+                                        std::size_t file_count = 16) {
     const auto gz = create_mixed_trace(env, 8192, 0);
     const auto idx = determine_index_path(gz);
     StringSink sink;
     ok(View::from_file(gz, idx).sink_json(sink).get());
     return views::detail::scan::from_files(
-        dstd::Vector<ViewFile>(16, ViewFile{gz, idx}));
+        dstd::Vector<ViewFile>(file_count, ViewFile{gz, idx}));
 }
 
 views::detail::scan::ScanPlan shared_plan() {
@@ -266,6 +271,106 @@ TEST_SUITE("trace scan - streaming row query") {
     }
 
 #if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a stop during a same-trace join releases both scans") {
+        TestEnvironment env(200);
+        const auto rows =
+            views::detail::scan::collect(wide_plan(env)).select({"ts"});
+        const auto plan = rows.join(rows, {"ts"}, dataframe::JoinHow::Semi)
+                              .memory_budget(4096);
+        static dstd::Optional<coro::StopSource> stop;
+        static std::atomic<bool> has_stopped;
+        stop.emplace();
+        has_stopped = false;
+        views::detail::g_scan_unit_probe =
+            [](const views::detail::ScanUnit& unit, bool sealed) {
+                if (!sealed || unit.seq != 1) return;
+                stop->request_stop();
+                has_stopped = true;
+                has_stopped.notify_all();
+            };
+        auto reset = dstd::defer([] {
+            views::detail::g_scan_unit_probe = nullptr;
+            default_runtime().wait_all();
+            // The query can end before the call that stopped it returns.
+            if (stop->token().stop_requested()) has_stopped.wait(false);
+            stop.reset();
+        });
+        auto& runtime = default_runtime();
+        auto result =
+            runtime.submit(coro::with_stop_token(plan.collect(), stop->token()))
+                .get();
+        CHECK(stop->token().stop_requested());
+        expect_condition(result, dstd::Condition::Cancelled);
+    }
+
+    TEST_CASE("a batch that lost every reader ends its scan") {
+        TestEnvironment env(200);
+        const auto counter = dstd::make_shared<ScanCounter>();
+        const auto plan =
+            views::detail::scan::count_scans(wide_plan(env), counter);
+        static std::atomic<bool> is_closed;
+        static std::atomic<int> sealed_units;
+        for (const bool has_tree : {false, true}) {
+            CAPTURE(has_tree);
+            is_closed = false;
+            sealed_units = 0;
+            // Each unit waits after its first rows until no reader is left.
+            views::detail::g_scan_unit_probe =
+                [](const views::detail::ScanUnit&, bool sealed) {
+                    if (sealed)
+                        ++sealed_units;
+                    else
+                        is_closed.wait(false);
+                };
+            const auto reset = dstd::defer([] {
+                is_closed = true;
+                is_closed.notify_all();
+                views::detail::g_scan_unit_probe = nullptr;
+            });
+            const auto rows = dstd::make_shared<const ViewSource>(plan);
+            const dstd::Vector<dstd::SharedPtr<const dataframe::Source>>
+                members = {rows, has_tree ? dstd::make_shared<const ViewSource>(
+                                                plan, TraceOutput::CallTree)
+                                          : rows};
+            const auto holders = counter.use_count();
+            auto opened = ok(rows->open_batch(members, std::uint64_t{1} << 20));
+            REQUIRE(opened);
+            opened->clear();
+            is_closed = true;
+            is_closed.notify_all();
+            // The scan holds the counter until it ends.
+            while (counter.use_count() > holders) std::this_thread::yield();
+            CHECK(sealed_units == 0);
+        }
+    }
+
+    TEST_CASE("an export that lost its reader still flushes its sink") {
+        struct CountingSink : StringSink {
+            std::atomic<int> flushes = 0;
+            void flush() override { ++flushes; }
+        };
+        TestEnvironment env(200);
+        const auto counter = dstd::make_shared<ScanCounter>();
+        const auto plan =
+            views::detail::scan::count_scans(wide_plan(env, 1), counter);
+        const auto sink = dstd::make_shared<CountingSink>();
+        const auto rows = dstd::make_shared<const ViewSource>(plan);
+        const dstd::Vector<dstd::SharedPtr<const dataframe::Source>> members = {
+            rows, dstd::make_shared<const ViewSource>(
+                      plan, TraceOutput::ExportJson, ContainmentArgs{}, sink)};
+        const auto holders = counter.use_count();
+        auto opened = ok(rows->open_batch(members, std::uint64_t{1} << 20));
+        REQUIRE(opened);
+        opened->clear();
+        // The scan holds the counter until it ends.
+        while (sink->flushes == 0 && counter.use_count() > holders)
+            std::this_thread::yield();
+        // The flush comes after the last line, so the lines are safe to read.
+        REQUIRE(sink->flushes == 1);
+        CHECK(sink->lines().size() == 8192);
+        while (counter.use_count() > holders) std::this_thread::yield();
+    }
+
     TEST_CASE("a slow first unit bounds the live bytes of late rows") {
         TestEnvironment env(200);
         ViewSource source(wide_plan(env));
@@ -304,6 +409,32 @@ TEST_SUITE("trace scan - streaming row query") {
         CHECK(peak < (128ULL << 20));
     }
 #endif
+
+    TEST_CASE("a same-trace join keeps arguments missing from some batches") {
+        TestEnvironment env(200);
+        const auto plan = mixed_args_scan(env);
+        const auto rows = views::detail::scan::collect(plan);
+        const auto joined = rows.join(rows.select({"ts"}), {"ts"});
+        const auto result = run(joined.memory_budget(4096).collect());
+        REQUIRE(result.num_rows() == 50);
+        CHECK(row_key_set(result) ==
+              row_key_set(run(views::detail::scan::collect_frame(plan))));
+    }
+
+    TEST_CASE("a same-trace semi join bounds both inputs") {
+        TestEnvironment env(200);
+        constexpr int FILE_COUNT = 32;
+        const auto rows =
+            views::detail::scan::collect(wide_plan(env, FILE_COUNT));
+        const auto plan = rows.join(rows, {"ts"}, dataframe::JoinHow::Semi)
+                              .memory_budget(16ULL << 20);
+        const auto peak = peak_of([&] {
+            const auto result = run(plan.collect());
+            CHECK(result.num_rows() == FILE_COUNT * 8192);
+        });
+        MESSAGE("semi join peak bytes ", peak);
+        CHECK(peak < (64ULL << 20));
+    }
 
     TEST_CASE("row branches share one queue budget and survive a peer drop") {
         TestEnvironment env(200);
