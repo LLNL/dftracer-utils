@@ -169,6 +169,40 @@ inline void run_over_traces(dftracer::utils::dstd::CStringView var,
           0);
 }
 
+inline void check_report_roots(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> totals) {
+    TestEnvironment env(100);
+    REQUIRE(env.is_valid());
+    const auto left = env.dir() / "left";
+    const auto right = env.dir() / "right";
+    REQUIRE(dftracer::utils::dstd::fs::create_directories(left).has_value());
+    REQUIRE(dftracer::utils::dstd::fs::create_directories(right).has_value());
+    const auto a = create_pfw_gz(env, 10, 0, left);
+    REQUIRE(!a.empty());
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args;
+    SUBCASE("folder and subfolder") {
+        REQUIRE(!create_pfw_gz(env, 20, 1).empty());
+        args = {cli_arg(env.dir())};
+    }
+    SUBCASE("files in sibling folders") {
+        const auto b = create_pfw_gz(env, 20, 1, right);
+        REQUIRE(!b.empty());
+        args = {cli_arg(a), cli_arg(b)};
+    }
+    SUBCASE("one index for both folders") {
+        REQUIRE(!create_pfw_gz(env, 20, 1, right).empty());
+        args = {cli_arg(env.dir()), "--index-dir", cli_arg(env.dir() / "idx")};
+    }
+    for (int run = 0; run < 2; ++run) {
+        CAPTURE(run);
+        const auto result = run_tool_result(binary, args);
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+        check_all(result.text, totals);
+    }
+}
+
 /// The tool must read a fresh index once its trace is rewritten with more
 /// events: the number after `key` in its output over the env folder grows.
 /// `extra` goes after the folder.

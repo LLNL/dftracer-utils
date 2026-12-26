@@ -80,4 +80,19 @@ bool is_data_transfer_op(dstd::StringView cat, dstd::StringView name) {
     return false;
 }
 
+IndexGroups group_by_index_root(dstd::Span<const dstd::Path> files,
+                                dstd::PathView index_dir) {
+    IndexGroups groups;
+    for (std::size_t i = 0; i < files.size();) {
+        const auto parent = files[i].view().parent().str();
+        auto& positions = groups[determine_index_path(files[i], index_dir)];
+        do {
+            positions.push_back(i++);
+        } while (
+            i < files.size() &&
+            (!index_dir.empty() || files[i].view().parent().str() == parent));
+    }
+    return groups;
+}
+
 }  // namespace dftracer::utils::trace::internal
