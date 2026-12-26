@@ -1237,7 +1237,8 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
     def stream(self, batch_size: int = 0) -> Iterator[DataFrame]:
         """Run the pipeline and yield its rows as :class:`DataFrame` chunks of
         about ``batch_size`` rows (``0`` is auto), holding a bounded amount in
-        memory. Each chunk carries its own schema. Starts on the first pull."""
+        memory. Each chunk carries its own schema. The run starts at once and
+        stops when the iterator is dropped."""
         return (chunk for chunk in _ext.LazyFrame.stream(self, batch_size, self._runtime))
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:

@@ -78,9 +78,7 @@ int bind_runtime_arg(T *self, PyObject *runtime_arg) {
 inline dftracer::utils::dstd::SharedPtr<dftracer::utils::Runtime>
 runtime_from_arg(PyObject *runtime_arg) {
     if (!runtime_arg || runtime_arg == Py_None)
-        return dftracer::utils::dstd::SharedPtr<dftracer::utils::Runtime>(
-            dftracer::utils::dstd::SharedPtr<void>(),
-            dftracer::utils::python::runtime::get_default_runtime());
+        return dftracer::utils::default_runtime_shared();
     if (PyObject_TypeCheck(runtime_arg, &RuntimeType))
         return ((RuntimeObject *)runtime_arg)->runtime;
     PyObject *native = PyObject_GetAttrString(runtime_arg, "_native");

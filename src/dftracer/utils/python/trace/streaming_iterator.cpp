@@ -28,12 +28,13 @@ static PyObject* ArrowStreamingIterator_new(PyTypeObject* type,
 
 static void ArrowStreamingIterator_dealloc(ArrowStreamingIteratorObject* self) {
     if (self->cpp_state) {
-        // Cancel the stream if still running
-        if (self->cpp_state->cancel) {
-            self->cpp_state->cancel();
-        }
-        delete self->cpp_state;
+        ArrowStreamingIteratorState* state = self->cpp_state;
         self->cpp_state = nullptr;
+        // The producer can need the GIL before it lets go of the stream.
+        Py_BEGIN_ALLOW_THREADS;
+        if (state->cancel) state->cancel();
+        delete state;
+        Py_END_ALLOW_THREADS;
     }
     Py_TYPE(self)->tp_free((PyObject*)self);
 }

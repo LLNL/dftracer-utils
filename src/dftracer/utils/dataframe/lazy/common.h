@@ -1341,6 +1341,9 @@ class InMemoryCursor : public Cursor {
         : frame_(std::move(frame)), n_(frame_->num_rows()) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        // A chain over a resident frame has no wait where a stop could end it.
+        const bool stopping = co_await coro::this_coro::stop_requested;
+        if (stopping) co_await coro::stop_here();
         dstd::Optional<Morsel> out;
         auto filled = fill(max_rows, out);
         if (!filled) co_return filled.error();

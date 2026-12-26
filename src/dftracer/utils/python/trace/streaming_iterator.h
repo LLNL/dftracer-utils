@@ -9,12 +9,12 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/function.h>
-#include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/queue.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <exception>
@@ -40,15 +40,24 @@ class StreamingState {
     explicit StreamingState(std::size_t memory_budget_bytes)
         : memory_budget_bytes_(memory_budget_bytes) {}
 
+    /// False once the stream is cancelled or the executor shuts down.
     bool push(ItemT item, std::size_t item_bytes) {
         // Before the lock, so a worker takes no lock while it hands off.
         dftracer::utils::coro::BlockingRegion block;
+        dstd::SharedPtr<std::atomic<bool>> shutdown;
+        if (auto* executor = dftracer::utils::coro::Executor::current())
+            shutdown = executor->shutdown_token();
         std::unique_lock<std::mutex> lock(mtx_);
-        cv_producer_.wait(lock, [this] {
+        // A shutdown waits for this call and wakes no condition variable, so
+        // the wait looks for one.
+        while (!cv_producer_.wait_for(lock, SHUTDOWN_POLL, [this] {
             return bytes_in_queue_.load(std::memory_order_acquire) <
                        memory_budget_bytes_ ||
                    cancelled_.load(std::memory_order_acquire);
-        });
+        })) {
+            if (shutdown && shutdown->load(std::memory_order_acquire))
+                return false;
+        }
         if (cancelled_.load(std::memory_order_acquire)) {
             return false;
         }
@@ -77,7 +86,10 @@ class StreamingState {
     }
 
     void cancel() {
-        cancelled_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            cancelled_.store(true, std::memory_order_release);
+        }
         cv_producer_.notify_all();
         cv_consumer_.notify_all();
     }
@@ -109,6 +121,7 @@ class StreamingState {
 
     dftracer::utils::dstd::Optional<dftracer::utils::dstd::Error> error()
         const {
+        std::lock_guard<std::mutex> lock(mtx_);
         return error_;
     }
 
@@ -116,19 +129,21 @@ class StreamingState {
         return cancelled_.load(std::memory_order_acquire);
     }
 
+    /// Set by @ref cancel, for the cancel_source of the producer's task. It
+    /// lives as long as this state.
+    const std::atomic<bool>* cancel_flag() const { return &cancelled_; }
+
     bool done() const { return done_.load(std::memory_order_acquire); }
 
-    void set_task_future(dstd::SharedFuture<void> future) {
-        task_future_ = std::move(future);
-    }
-
    private:
+    static constexpr std::chrono::milliseconds SHUTDOWN_POLL{100};
+
     struct QueueEntry {
         ItemT item;
         std::size_t size;
     };
     dstd::Queue<QueueEntry> queue_;
-    std::mutex mtx_;
+    mutable std::mutex mtx_;
     std::condition_variable cv_producer_;
     std::condition_variable cv_consumer_;
     dftracer::utils::dstd::Optional<dftracer::utils::dstd::Error> error_;
@@ -136,7 +151,6 @@ class StreamingState {
     std::atomic<bool> done_{false};
     std::size_t memory_budget_bytes_;
     std::atomic<std::size_t> bytes_in_queue_{0};
-    dstd::SharedFuture<void> task_future_;
 };
 
 using dftracer::utils::arrow::Batch;
