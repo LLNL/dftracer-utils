@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/internal/cell_ops.h>  // shared cell helpers
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series, BufferView
 #include <dftracer/utils/dataframe/internal/column_read.h>  // read_u64
+#include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
@@ -17,6 +18,7 @@
 #include <dftracer/utils/dataframe/internal/rest_column.h>  // struct_of_length
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
+#include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
@@ -253,9 +255,7 @@ Series null_column_like(const Series& like, std::int64_t n) {
         }
         return Series{with_null_rows(out)};
     }
-    Series flat = t == TypeId::LargeString || t == TypeId::LargeBinary
-                      ? Series::nulls(narrow_varwidth_type(t), n).cast(t)
-                      : Series::nulls(t, n);
+    Series flat = Series::nulls(t, n);
     if (flat.valid()) adopt_type_from(*flat.handle(), h);
     return flat;
 }
@@ -632,6 +632,206 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats);
 dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
                                   bool child);
 
+dstd::Optional<DataType> concat_type(DataType a, const DataType& b) {
+    if (!is_nested(a.id) && a == b) return a;
+    const auto unit = finer_unit(a.time_unit(), b.time_unit());
+    const auto is_time = [](TypeId t) {
+        return t == TypeId::Time32 || t == TypeId::Time64;
+    };
+    if (is_time(a.id) && is_time(b.id)) return time_of(unit);
+    if (a.id != b.id || a.timezone_id() != b.timezone_id())
+        return dstd::nullopt;
+    if (a.id == TypeId::Timestamp || a.id == TypeId::Duration)
+        return a.set_time_unit(unit);
+    if (a.id == TypeId::Decimal128 || a.id == TypeId::Decimal256) {
+        const auto scale = std::max(a.decimal_scale(), b.decimal_scale());
+        const auto digits = [scale](const DataType& t) {
+            return std::int64_t{scale} - t.decimal_scale() +
+                   t.decimal_precision();
+        };
+        const auto limit = a.id == TypeId::Decimal128
+                               ? DECIMAL128_MAX_PRECISION
+                               : DECIMAL256_MAX_PRECISION;
+        return a.set_decimal(static_cast<std::int32_t>(std::min<std::int64_t>(
+                                 limit, std::max(digits(a), digits(b)))),
+                             scale);
+    }
+    if (!is_nested(a.id) || a.fixed_size() != b.fixed_size() ||
+        a.fields.size() != b.fields.size())
+        return dstd::nullopt;
+    for (std::size_t i = 0; i < a.fields.size(); ++i) {
+        auto& f = a.fields[i];
+        if (f.name != b.fields[i].name) return dstd::nullopt;
+        auto child = concat_type(std::move(f.type), b.fields[i].type);
+        if (!child) return dstd::nullopt;
+        // Series::data_type() cannot preserve Arrow's required field flag.
+        f.nullable = true;
+        f.type = std::move(*child);
+    }
+    return a;
+}
+
+namespace {
+
+Series child_rows(const Series& child, std::int64_t first, std::int64_t count);
+
+bool concat_types_differ(const dftu_series& a, const dftu_series& b) {
+    return a.type != b.type || a.time_unit() != b.time_unit() ||
+           a.params.timezone_id(a.type) != b.params.timezone_id(b.type) ||
+           a.decimal_scale() != b.decimal_scale() ||
+           a.decimal_precision() != b.decimal_precision();
+}
+
+dstd::Result<void> mask_concat_nulls(Series& column) {
+    if (!column.null_count()) return {};
+    dstd::Vector<std::int64_t> rows;
+    rows.reserve(static_cast<std::size_t>(column.length()));
+    for (std::int64_t i = 0; i < column.length(); ++i)
+        rows.push_back(column.is_null(i) ? -1 : i);
+    column = column.take(rows);
+    if (!column.valid())
+        return invalid_argument<"concat: cannot gather nested rows">();
+    return {};
+}
+
+// `part`, the values below a nested column, with a null in each row that
+// `hidden` marks. Every other value keeps its type and place.
+Series hide_rows(const Series& part, dstd::Span<const std::uint8_t> hidden) {
+    if (!part.valid()) return Series{};
+    Series out = part.is_flat() ? part.share() : part.materialize();
+    if (!out.valid()) return out;
+    const std::int64_t rows = out.length();
+    const auto bytes = static_cast<std::size_t>((rows + 7) / 8);
+    BufferView validity = new_buffer(bytes);
+    std::uint8_t* bits = writable(validity);
+    std::memset(bits, 0, bytes);
+    std::int64_t nulls = 0;
+    for (std::int64_t i = 0; i < rows; ++i) {
+        if (hidden[static_cast<std::size_t>(i)] || out.is_null(i))
+            ++nulls;
+        else
+            bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    }
+    out.handle()->validity = std::move(validity);
+    out.handle()->null_count = nulls;
+    return out;
+}
+
+// Whether the values below a nested column join once those under its null
+// rows, which no row shows, are left out.
+bool can_hide_rows(const dstd::Result<Series>& joined,
+                   dstd::Span<const Series> parents) {
+    return !joined && !joined.error().is(dstd::Condition::OutOfMemory) &&
+           std::any_of(parents.begin(), parents.end(),
+                       [](const Series& m) { return m.null_count() > 0; });
+}
+
+template <class Off>
+void trim_list_child(Series& column, Series& child,
+                     dstd::Span<const Off> offsets) {
+    const Off first = offsets.empty() ? 0 : offsets.front();
+    const Off last = offsets.empty() ? 0 : offsets.back();
+    if (first == 0 && last == child.length()) return;
+    child = child_rows(child, first, last - first);
+    if (first == 0) return;
+    auto rebased = new_buffer(offsets.size_bytes());
+    auto* out = reinterpret_cast<Off*>(writable(rebased));
+    for (Off offset : offsets) *out++ = offset - first;
+    column.handle()->offsets = std::move(rebased);
+}
+
+}  // namespace
+
+dstd::Result<void> cast_concat(Series& column, const DataType& target) {
+    const auto from = column.data_type();
+    if (from == target) return {};
+    if (concat_type(from, target) != target)
+        return invalid_argument<"concat: incompatible batch type">();
+    const auto overflow = [] {
+        return invalid_argument<
+            "concat: value does not fit the finer unit or scale">();
+    };
+    if (target.id == TypeId::Timestamp || target.id == TypeId::Duration) {
+        column = column.dt_as_unit(target.time_unit());
+        if (!column.valid()) return overflow();
+        return {};
+    }
+    if (!column.is_flat()) column = column.materialize();
+    if (!column.valid())
+        return invalid_argument<"concat: cannot materialize column">();
+    if (is_nested(target.id)) {
+        DFTRACER_UTILS_TRY_VOID(mask_concat_nulls(column));
+        for (std::size_t i = 0; i < target.fields.size(); ++i) {
+            auto& field = column.handle()->nested[i];
+            Series child{dftu_series_share(field.series.get())};
+            if (target.id == TypeId::LargeList)
+                trim_list_child(column, child, column.offsets64_span());
+            else if (target.id == TypeId::List || target.id == TypeId::Map)
+                trim_list_child(column, child, column.offsets_span());
+            if (!child.valid())
+                return invalid_argument<"concat: cannot slice list child">();
+            DFTRACER_UTILS_TRY_VOID(cast_concat(child, target.fields[i].type));
+            field.series = adopt_series(child.release());
+        }
+        return {};
+    }
+    if (from.id == target.id &&
+        from.decimal_scale() == target.decimal_scale() &&
+        from.time_unit() == target.time_unit()) {
+        column.handle()->params = target.params;
+        return {};
+    }
+    Series out{new_flat_like(*column.handle(), target.id,
+                             buffer_bytes(target.id, column.length()))};
+    out.handle()->params = target.params;
+    const auto width = byte_width(target.id).value();
+    auto* data = writable(out.handle()->data);
+    const auto scale = target.decimal_scale();
+    const auto delta = std::int64_t{scale} - from.decimal_scale();
+    const auto ratio =
+        nanos_per_unit(from.time_unit()) / nanos_per_unit(target.time_unit());
+    for (std::int64_t i = 0; i < column.length(); ++i) {
+        const auto at = static_cast<std::size_t>(i) * width;
+        auto* dst = data + at;
+        if (column.is_null(i)) {
+            std::memset(dst, 0, width);
+            continue;
+        }
+        if (target.id == TypeId::Decimal128) {
+            const auto value = load_i128(column.data<char>() + at);
+            if (delta > DECIMAL128_MAX_PRECISION && value != 0)
+                return overflow();
+            auto v = rescale_up_i128(value, from.decimal_scale(), scale);
+            if (!v || !i128_fits_precision(*v, target.decimal_precision()))
+                return overflow();
+            store_i128(dst, *v);
+        } else if (target.id == TypeId::Decimal256) {
+            const auto value = load_limbs256(column.data<char>() + at);
+            if (delta > DECIMAL256_MAX_PRECISION) {
+                if (value != Limbs256{}) return overflow();
+                store_limbs256(dst, value);
+                continue;
+            }
+            auto v = rescale_up_256(value, from.decimal_scale(), scale);
+            if (!v || !limbs256_fits_precision(*v, target.decimal_precision()))
+                return overflow();
+            store_limbs256(dst, *v);
+        } else {
+            std::int64_t v;
+            if (dstd::bits::mul_overflow(read_i64(column, i), ratio, &v))
+                return overflow();
+            if (target.id == TypeId::Time32) {
+                if (v < INT32_MIN || v > INT32_MAX) return overflow();
+                *reinterpret_cast<std::int32_t*>(dst) =
+                    static_cast<std::int32_t>(v);
+            } else
+                std::memcpy(dst, &v, sizeof(v));
+        }
+    }
+    column = std::move(out);
+    return {};
+}
+
 namespace {
 
 // A scalar type whose value has a JSON form, so a clash among such types can
@@ -664,6 +864,8 @@ dstd::Optional<ColumnKind> wide_type_of(ColumnKind a, ColumnKind b) {
         return ColumnKind{TypeId::LargeString, false};
     if (differ_in(TypeId::Binary, TypeId::LargeBinary))
         return ColumnKind{TypeId::LargeBinary, false};
+    if (differ_in(TypeId::Time32, TypeId::Time64))
+        return ColumnKind{TypeId::Time64, false};
     return dstd::nullopt;
 }
 
@@ -750,6 +952,24 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
     dstd::Vector<const Series*> ptrs;
     for (const Series& k : kids) ptrs.push_back(&k);
     dstd::Result<Series> child = concat_parts(ptrs, true);
+    const bool has_hidden = can_hide_rows(child, mats);
+    if (has_hidden) {
+        for (std::size_t p = 0; p < mats.size(); ++p) {
+            const Series& m = mats[p];
+            if (m.null_count() == 0 || !kids[p].valid()) continue;
+            const auto* o =
+                reinterpret_cast<const Off*>(m.handle()->offsets.data());
+            dstd::Vector<std::uint8_t> hidden;
+            hidden.reserve(static_cast<std::size_t>(kids[p].length()));
+            for (std::int64_t i = 0; i < m.length(); ++i)
+                hidden.insert(
+                    hidden.end(),
+                    static_cast<std::size_t>(fixed ? size : o[i + 1] - o[i]),
+                    m.is_null(i) ? 1 : 0);
+            kids[p] = hide_rows(kids[p], hidden);
+        }
+        child = concat_parts(ptrs, true);
+    }
     if (!child) return child.error();
     auto* col = new dftu_series();
     col->type = t;
@@ -769,7 +989,10 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
         col->null_count = null_count;
     }
     col->set_child(adopt_series(child->release()));
-    return Series{col};
+    Series out{col};
+    // The hidden items are nulls now, which an entry of a map cannot be.
+    if (has_hidden) DFTRACER_UTILS_TRY_VOID(mask_concat_nulls(out));
+    return out;
 }
 
 // A Struct concat: the fields joined by name, then the null rows gathered as
@@ -1242,7 +1465,7 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     const auto typed =
         std::find_if(mats.begin(), mats.end(),
                      [&](const Series& m) { return !all_null(m); });
-    const TypeId t = typed == mats.end() ? mats.front().type() : typed->type();
+    TypeId t = typed == mats.end() ? mats.front().type() : typed->type();
     const bool nested = is_nested(t);
     if (typed != mats.end() && !nested && !typed->is_json())
         for (Series& m : mats)
@@ -1254,6 +1477,41 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
                         "concat: column type '{}' is unsupported">(
                         type_name(t));
             }
+    const auto differs = [&](const Series& m) {
+        return concat_types_differ(*mats.front().handle(), *m.handle());
+    };
+    if ((is_temporal_type(t) || t == TypeId::Decimal128 ||
+         t == TypeId::Decimal256) &&
+        std::any_of(mats.begin() + 1, mats.end(), differs)) {
+        const auto no_values = [](const Series& m) {
+            return m.null_count() == m.length();
+        };
+        if (t == TypeId::Timestamp) {
+            auto zone = std::find_if_not(mats.begin(), mats.end(), no_values);
+            if (zone == mats.end())
+                zone = std::find_if(
+                    mats.begin(), mats.end(), [t](const Series& m) {
+                        return m.type() == TypeId::Timestamp &&
+                               m.handle()->params.timezone_id(t) != 0;
+                    });
+            if (zone != mats.end() && zone->type() == TypeId::Timestamp)
+                for (Series& m : mats)
+                    if (m.type() == TypeId::Timestamp && no_values(m) &&
+                        m.handle()->params.timezone_id(t) !=
+                            zone->handle()->params.timezone_id(t))
+                        m.handle()->set_timezone(zone->handle()->timezone());
+        }
+        auto target = mats.front().data_type();
+        for (const Series& m : mats) {
+            auto next = concat_type(target, m.data_type());
+            if (!next)
+                return invalid_argument<
+                    "concat: incompatible types or time zones">();
+            target = std::move(*next);
+        }
+        for (Series& m : mats) DFTRACER_UTILS_TRY_VOID(cast_concat(m, target));
+        t = target.id;
+    }
     // String and LargeString (64-bit offsets, as Dask writes its strings) are
     // one family: a column may hold either, alone or mixed. Binary and
     // LargeBinary are the other one.
@@ -1322,11 +1580,11 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
             copy_bits(validity.data(), i, h->validity.data(), true);
         }
     }
-    if (t == TypeId::Struct) return concat_struct(mats, total, any_null);
     if (nested) {
         std::int64_t nulls = 0;
         for (const Series& m : mats) nulls += m.null_count();
         const std::uint8_t* bits = any_null ? validity.data() : nullptr;
+        if (t == TypeId::Struct) return concat_struct(mats, total, any_null);
         return t == TypeId::LargeList
                    ? concat_list_family<std::int64_t>(mats, total, bits, nulls)
                    : concat_list_family<std::int32_t>(mats, total, bits, nulls);
@@ -1888,13 +2146,9 @@ dstd::Result<dstd::Vector<Series>> diagonal_parts(
                 dstd::Result<Series> part = json_part(src);
                 if (!part) return part.error();
                 owned.push_back(std::move(*part));
-            } else if (src.type() == target)
-                owned.push_back(src.share());
-            else if (target == TypeId::LargeString &&
-                     src.type() == TypeId::String)
-                owned.push_back(src.share());  // concat_columns widens
-            else if (target == TypeId::LargeBinary &&
-                     src.type() == TypeId::Binary)
+            } else if (src.type() == target ||
+                       wide_type_of({src.type(), src.is_json()},
+                                    {target, false}))
                 owned.push_back(src.share());
             else if (target == TypeId::String)
                 owned.push_back(to_string_series(src));
@@ -1938,10 +2192,21 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
     DiagonalSchema schema = std::move(*found);
     dstd::Vector<Series> fields;
     for (std::size_t c = 0; c < schema.names.size(); ++c) {
-        const auto owned = diagonal_parts(
-            parts, schema.names[c], schema.types[c], schema.json[c], &rows);
+        auto owned = diagonal_parts(parts, schema.names[c], schema.types[c],
+                                    schema.json[c], &rows);
         if (!owned) return owned.error();
         dstd::Result<Series> field = concat_owned(*owned, true);
+        if (can_hide_rows(field, mats)) {
+            for (std::size_t i = 0; i < mats.size(); ++i) {
+                if (mats[i].null_count() == 0) continue;
+                dstd::Vector<std::uint8_t> hidden;
+                hidden.reserve(static_cast<std::size_t>(rows[i]));
+                for (std::int64_t r = 0; r < rows[i]; ++r)
+                    hidden.push_back(mats[i].is_null(r) ? 1 : 0);
+                (*owned)[i] = hide_rows((*owned)[i], hidden);
+            }
+            field = concat_owned(*owned, true);
+        }
         if (!field) return field.error();
         fields.push_back(std::move(*field));
     }
@@ -1986,6 +2251,12 @@ dstd::Result<ConcatPlan> ConcatPlan::make(
 
 dstd::Result<Series> ConcatPlan::column(std::size_t c) const {
     if (parts_.size() == 1) return parts_.front()->columns[c].share();
+    if (!diagonal_) {
+        dstd::Vector<const Series*> cols;
+        cols.reserve(parts_.size());
+        for (const DataFrame* p : parts_) cols.push_back(&p->columns[c]);
+        return concat_columns(cols);
+    }
     const auto owned = chunks(c);
     if (!owned) return owned.error();
     return concat_owned(*owned);

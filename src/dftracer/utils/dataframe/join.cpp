@@ -1072,6 +1072,18 @@ dstd::Result<dstd::Vector<Field>> join_out_fields(
     auto names = join_out_names<dstd::String>(left_names, right_names, left_on,
                                               right_on, how, suffix);
     if (!names) return names.error();
+    for (std::size_t i = 0; i < left_on.size() && i < right_on.size(); ++i) {
+        const auto& a =
+            left[index_of<dstd::String>(left_names, left_on[i])].type;
+        const auto& b =
+            right[index_of<dstd::String>(right_names, right_on[i])].type;
+        if (a.id == b.id && (a.time_unit() != b.time_unit() ||
+                             a.timezone_id() != b.timezone_id() ||
+                             a.decimal_scale() != b.decimal_scale()))
+            return invalid_argument<
+                "join: key '{}' has different units, zones or scales">(
+                left_on[i]);
+    }
     dstd::Vector<Field> out;
     out.reserve(left.size() + right.size());
     for (const Field& f : left) out.push_back(Field{f.name, f.type, true});

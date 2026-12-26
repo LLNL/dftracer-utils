@@ -272,11 +272,6 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
         col->null_count = rows;
         return Series{col};
     }
-    if (large)
-        return Series::nulls(dt.id == TypeId::LargeString ? TypeId::String
-                                                          : TypeId::Binary,
-                             rows)
-            .cast(dt.id);
     Series s = Series::nulls(dt.id, rows);
     s.handle()->params = dt.params;
     return s;
