@@ -14,6 +14,7 @@ apt-get -o APT::Sandbox::User=root install -y -qq \
   curl ca-certificates \
   zlib1g-dev libzstd-dev libsqlite3-dev libopenmpi-dev openmpi-bin \
   python3 python3-pip python3-venv python3-dev "$@"
+pip3 install --quiet --break-system-packages uv==0.14.0
 echo ">>> toolchain ready"
 cmake --version
 
