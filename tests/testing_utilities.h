@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -158,6 +159,14 @@ inline int valgrind_threads(int n) {
     VALGRIND_CLO_CHANGE("--leak-check=no");
 #endif
     ::_exit(code);
+}
+
+/// The file descriptors of this process that are open now, below 1024.
+inline int open_descriptor_count() {
+    int open = 0;
+    for (int fd = 0; fd < 1024; ++fd)
+        if (::fcntl(fd, F_GETFD) != -1) ++open;
+    return open;
 }
 
 /// Removes `path` when this process exits normally, so a test that never

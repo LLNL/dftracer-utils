@@ -274,6 +274,8 @@ struct IndexAccess {
 
     static dstd::PathView root(const Index& index);
     static bool is_current(const Index& index);
+    /// Whether no thread holds the lock of `index`.
+    static bool is_idle(const Index& index) noexcept;
     static bool same(const Index& a, const Index& b);
     /// Opens the store, which creates its directory.
     static dstd::Expected<dftracer::utils::store::Store, dstd::Error>

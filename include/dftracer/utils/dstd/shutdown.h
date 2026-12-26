@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DSTD_SHUTDOWN_H
 #define DFTRACER_UTILS_DSTD_SHUTDOWN_H
 
+#include <atomic>
 #include <cstdint>
 
 namespace dftracer::utils::dstd {
@@ -24,6 +25,17 @@ enum class ShutdownStage : std::uint8_t {
 /// the memory exit check counts. Safe from any thread. A hook beyond the fixed
 /// table of 24 per stage aborts the process.
 bool add_shutdown_hook(ShutdownStage stage, void (*hook)() noexcept);
+
+/// @ref add_shutdown_hook for a hook that each call of a function asks for:
+/// only the first calls take the lock of the hook table. It has no static that
+/// a fork can copy while it is half made.
+template <ShutdownStage Stage, void (*Hook)() noexcept>
+void add_shutdown_hook_once() {
+    static std::atomic<bool> is_added{false};
+    if (is_added.load(std::memory_order_acquire)) return;
+    add_shutdown_hook(Stage, Hook);
+    is_added.store(true, std::memory_order_release);
+}
 
 /// Makes a fork wait for the hook table, so no child gets it locked. Prepare
 /// handlers run last registered first, so whoever adds a hook under a lock that

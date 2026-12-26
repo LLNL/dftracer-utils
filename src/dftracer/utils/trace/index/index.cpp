@@ -9,8 +9,7 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
-#include <dftracer/utils/dstd/shutdown.h>
-#include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -28,6 +27,7 @@
 #include <cstdint>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <utility>
 
@@ -232,6 +232,12 @@ dstd::PathView IndexAccess::root(const Index& index) {
 
 bool IndexAccess::is_current(const Index& index) {
     return index.impl_->is_current();
+}
+
+bool IndexAccess::is_idle(const Index& index) noexcept {
+    if (!index.impl_->mutex.try_lock()) return false;
+    index.impl_->mutex.unlock();
+    return true;
 }
 
 bool IndexAccess::same(const Index& a, const Index& b) {
@@ -1017,7 +1023,7 @@ class RetainedRoots {
         // The stat of the check runs outside the lock.
         if (candidate && IndexAccess::is_current(*candidate)) return *candidate;
         dstd::Path real = real_root(root);
-        std::lock_guard<std::shared_mutex> lock(mutex_);
+        const ChangeLock lock(*this);
         const auto known = find(root);
         if (known != roots_.end()) {
             if (!candidate || !IndexAccess::same(known->index, *candidate)) {
@@ -1043,7 +1049,7 @@ class RetainedRoots {
 
     void clear() {
         Held dropped;
-        std::lock_guard<std::shared_mutex> lock(mutex_);
+        const ChangeLock lock(*this);
         dropped.swap(roots_);
     }
 
@@ -1051,7 +1057,7 @@ class RetainedRoots {
     void forget(dstd::PathView root) {
         const dstd::Path real = real_root(root);
         Held dropped;
-        std::lock_guard<std::shared_mutex> lock(mutex_);
+        const ChangeLock lock(*this);
         for (auto it = roots_.begin(); it != roots_.end();) {
             const auto next = std::next(it);
             if (it->root.str() == root.str() || it->real == real)
@@ -1060,7 +1066,41 @@ class RetainedRoots {
         }
     }
 
+    /// In the child of a fork, where a thread that is gone may hold a lock. The
+    /// roots stay, so the next open of one closes the files that the child got
+    /// from the parent.
+    void renew_in_child() noexcept {
+        Held kept;
+        if (!is_changing_.load(std::memory_order_acquire)) kept.swap(roots_);
+        const std::uint64_t tick = tick_.load(std::memory_order_relaxed);
+        new (this) RetainedRoots();
+        tick_.store(tick, std::memory_order_relaxed);
+        for (auto it = kept.begin(); it != kept.end();) {
+            const auto next = std::next(it);
+            if (IndexAccess::is_idle(it->index))
+                roots_.splice(roots_.end(), kept, it);
+            it = next;
+        }
+        // An index that a thread was changing is left as it is, not destroyed.
+        new (&kept) Held();
+    }
+
    private:
+    /// The lock of a thread that changes the list. The child of a fork reads
+    /// the flag, as it cannot try a shared_mutex that a thread is locking.
+    class ChangeLock {
+       public:
+        explicit ChangeLock(RetainedRoots& table)
+            : lock_(table.mutex_), is_changing_(table.is_changing_) {
+            is_changing_.exchange(true, std::memory_order_acquire);
+        }
+        ~ChangeLock() { is_changing_.store(false, std::memory_order_release); }
+
+       private:
+        std::lock_guard<std::shared_mutex> lock_;
+        std::atomic<bool>& is_changing_;
+    };
+
     struct Entry {
         Entry(dstd::PathView key, dstd::Path folder, Index handle,
               std::uint64_t tick)
@@ -1095,21 +1135,18 @@ class RetainedRoots {
     }
 
     std::shared_mutex mutex_;
+    std::atomic<bool> is_changing_{false};
     std::atomic<std::uint64_t> tick_{0};
     Held roots_;
 };
 
 RetainedRoots& retained_roots() {
-    RetainedRoots& roots = dstd::Singleton<RetainedRoots>::get();
-    [[maybe_unused]] static const bool hooked = [] {
-        dftracer::utils::store::Store::register_shutdown_close();
-        dstd::add_shutdown_hook(
-            dstd::ShutdownStage::CloseStores,
-            []() noexcept { dstd::Singleton<RetainedRoots>::get().clear(); });
-        return true;
-    }();
-    return roots;
+    dftracer::utils::store::Store::register_shutdown_close();
+    return dstd::singleton_closed_at_shutdown<RetainedRoots>();
 }
+
+[[maybe_unused]] const bool FORK_HOOKED =
+    dstd::renew_singleton_in_child<RetainedRoots>();
 
 }  // namespace
 
