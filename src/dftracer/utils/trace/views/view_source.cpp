@@ -146,15 +146,21 @@ bool same_names(dstd::Span<const dstd::String> a,
 // token is `fnames[ci]`, or nullopt when it cannot be pushed: an out-of-range
 // column, one the scan computes, or ts/dur under a time_scale (the streamed
 // morsel is scaled, the query matches the raw field).
-dstd::Optional<dstd::String> pushable_field(
-    std::int32_t ci, dstd::Span<const dstd::String> fnames, double time_scale) {
+dstd::Optional<dstd::StringView> pushable_field(
+    std::int32_t ci, dstd::Span<const dstd::String> fnames,
+    const detail::ViewPlan& plan) {
     if (ci < 0 || static_cast<std::size_t>(ci) >= fnames.size())
         return dstd::nullopt;
-    const dstd::String& col = fnames[static_cast<std::size_t>(ci)];
-    if ((col == "ts" || col == "dur") && time_scale != 1.0)
+    const dstd::StringView col = fnames[static_cast<std::size_t>(ci)];
+    if ((col == "ts" || col == "dur") && plan.time_scale != 1.0)
         return dstd::nullopt;
-    if (detail::select_source_field(col) != dstd::StringView(col))
-        return dstd::nullopt;
+    using Kind = detail::RowKeySource::Kind;
+    const auto kind =
+        detail::row_key_source(col, detail::plan_by_path(plan)).kind;
+    // The column maps a phase letter such as "X" to a number.
+    if (kind == Kind::Ph || kind == Kind::Refused) return dstd::nullopt;
+    for (const auto& c : plan.computed)
+        if (c.name == col) return dstd::nullopt;
     return col;
 }
 
@@ -166,13 +172,13 @@ dstd::Optional<dstd::String> pushable_field(
 // worth a wrong answer.
 dstd::Optional<Pushable> translate_str_pred(
     const dataframe::Expr& e, dstd::Span<const dstd::String> fnames,
-    double time_scale) {
+    const detail::ViewPlan& plan) {
     std::int32_t ci = -1;
     dataframe::StrPredOp op{};
     dstd::StringView pattern;
     if (!dataframe::expr_as_col_str_pred(e, &ci, &op, &pattern))
         return dstd::nullopt;
-    dstd::Optional<dstd::String> field = pushable_field(ci, fnames, time_scale);
+    const auto field = pushable_field(ci, fnames, plan);
     if (!field) return dstd::nullopt;
     auto escape_like = [](dstd::StringView s) {
         dstd::String out;
@@ -234,11 +240,11 @@ dstd::Optional<dstd::Vector<std::int64_t>> int_values(
 // A `col is_in values` leaf: exact for an integer or String value set.
 dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
                                          dstd::Span<const dstd::String> fnames,
-                                         double time_scale) {
+                                         const detail::ViewPlan& plan) {
     std::int32_t ci = -1;
     dataframe::Series values;
     if (!dataframe::expr_as_col_is_in(e, &ci, &values)) return dstd::nullopt;
-    dstd::Optional<dstd::String> field = pushable_field(ci, fnames, time_scale);
+    const auto field = pushable_field(ci, fnames, plan);
     if (!field) return dstd::nullopt;
     if (values.null_count() != 0) return dstd::nullopt;
     if (dstd::Optional<dstd::Vector<std::int64_t>> v = int_values(values))
@@ -259,21 +265,17 @@ dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
 // arithmetic), which the engine applies itself.
 dstd::Optional<duql::Expr> translate_leaf(const dataframe::Expr& e,
                                           dstd::Span<const dstd::String> fnames,
-                                          double time_scale) {
+                                          const detail::ViewPlan& plan) {
     std::int32_t ci = -1;
     dataframe::CmpOp op{};
     dataframe::Scalar rhs;
     if (!dataframe::expr_as_col_cmp(e, &ci, &op, &rhs)) return dstd::nullopt;
-    dstd::Optional<dstd::String> pushed =
-        pushable_field(ci, fnames, time_scale);
-    if (!pushed) return dstd::nullopt;
-    const dstd::String field = std::move(*pushed);
-
-    const duql::CompareOp qop = trace::internal::compare_of(op);
     auto lit = trace::internal::literal_of(rhs, false);
     if (!lit) return dstd::nullopt;
-
-    return duql::field_cmp(field, qop, std::move(*lit));
+    const auto field = pushable_field(ci, fnames, plan);
+    if (!field) return dstd::nullopt;
+    return duql::field_cmp(*field, trace::internal::compare_of(op),
+                           std::move(*lit));
 }
 
 // The whole predicate tree, pushing as much of it as is sound:
@@ -287,12 +289,12 @@ dstd::Optional<duql::Expr> translate_leaf(const dataframe::Expr& e,
 //         subset, which drops rows.
 dstd::Optional<Pushable> translate_pred(const dataframe::Expr& e,
                                         dstd::Span<const dstd::String> fnames,
-                                        double time_scale) {
+                                        const detail::ViewPlan& plan) {
     dataframe::LogicalOp lop{};
     dataframe::Expr lhs, rhs;
     if (dataframe::expr_as_logical(e, &lop, &lhs, &rhs)) {
-        dstd::Optional<Pushable> a = translate_pred(lhs, fnames, time_scale);
-        dstd::Optional<Pushable> b = translate_pred(rhs, fnames, time_scale);
+        dstd::Optional<Pushable> a = translate_pred(lhs, fnames, plan);
+        dstd::Optional<Pushable> b = translate_pred(rhs, fnames, plan);
         if (lop == dataframe::LogicalOp::And) {
             if (a && b)
                 return Pushable{
@@ -309,14 +311,14 @@ dstd::Optional<Pushable> translate_pred(const dataframe::Expr& e,
 
     dataframe::Expr inner;
     if (dataframe::expr_as_not(e, &inner)) {
-        dstd::Optional<Pushable> a = translate_pred(inner, fnames, time_scale);
+        dstd::Optional<Pushable> a = translate_pred(inner, fnames, plan);
         if (!a || !a->exact) return dstd::nullopt;
         return Pushable{duql::negate(std::move(a->expr)), true};
     }
 
-    if (auto sp = translate_str_pred(e, fnames, time_scale)) return sp;
-    if (auto in = translate_is_in(e, fnames, time_scale)) return in;
-    dstd::Optional<duql::Expr> leaf = translate_leaf(e, fnames, time_scale);
+    if (auto sp = translate_str_pred(e, fnames, plan)) return sp;
+    if (auto in = translate_is_in(e, fnames, plan)) return in;
+    dstd::Optional<duql::Expr> leaf = translate_leaf(e, fnames, plan);
     if (!leaf) return dstd::nullopt;
     return Pushable{std::move(*leaf), true};
 }
@@ -400,6 +402,15 @@ dftracer::utils::dataframe::Morsel slice_morsel(
     return out;
 }
 
+// `plan` without its stop predicate: what that holds lives as long as the
+// scan, not as long as a cursor.
+detail::ScanPlan without_stop(const detail::ScanPlan& plan) {
+    if (!plan->cancelled) return plan;
+    auto out = dstd::make_shared<detail::ViewPlan>(*plan);
+    out->cancelled.reset();
+    return out;
+}
+
 // Pulls morsels off the channel, releasing each one's share of `budget_` back
 // to the fold's producers once it is handed off; surfaces the producer's
 // error, if any, once the channel drains. A caller-supplied `max_rows`
@@ -415,21 +426,16 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         dstd::SharedFuture<dstd::Result<void>> producer,
         dstd::SharedPtr<std::atomic<bool>> stop,
         dstd::SharedPtr<detail::DynamicPrune> dyn_prune,
-        dstd::Vector<ViewFile> files, double time_scale,
-        dstd::Vector<dstd::String> fnames, bool metadata_rows,
-        dstd::SharedPtr<detail::ScanWindow> gate,
-        const trace::index::RecordSchema* read_as)
+        const detail::ScanPlan& plan, dstd::Vector<dstd::String> fnames,
+        dstd::SharedPtr<detail::ScanWindow> gate)
         : channel_(std::move(channel)),
           budget_(std::move(budget)),
           producer_(std::move(producer)),
           stop_(std::move(stop)),
           dyn_prune_(std::move(dyn_prune)),
-          files_(std::move(files)),
-          time_scale_(time_scale),
+          plan_(without_stop(plan)),
           fnames_(std::move(fnames)),
-          metadata_rows_(metadata_rows),
-          gate_(std::move(gate)),
-          read_as_(read_as) {}
+          gate_(std::move(gate)) {}
 
     ~StreamViewCursor() override { close(); }
 
@@ -496,9 +502,9 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
     // row this cursor still yields is filtered again by the engine.
     coro::CoroTask<bool> narrow(
         const dftracer::utils::dataframe::Expr& predicate) override {
-        if (!dyn_prune_ || files_.empty()) co_return false;
+        if (!dyn_prune_ || plan_->files.empty()) co_return false;
         dstd::Optional<Pushable> pushed =
-            translate_pred(predicate, fnames_, time_scale_);
+            translate_pred(predicate, fnames_, *plan_);
         if (!pushed) co_return false;
         auto built = std::move(pushed->expr).build();
         if (!built.has_value()) co_return false;
@@ -506,7 +512,9 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         bool any = false;
         dstd::Map<dstd::Path, dftracer::utils::trace::index::Snapshot>
             snapshots;
-        for (const ViewFile& f : files_) {
+        const auto* read_as = &detail::plan_record_schema(*plan_);
+        const bool metadata_rows = detail::metadata_rows(*plan_);
+        for (const ViewFile& f : plan_->files) {
             // One snapshot per index for the whole call. A failed open leaves
             // none, and prune_file reports it.
             const dftracer::utils::trace::index::Snapshot* snapshot = nullptr;
@@ -525,10 +533,10 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
                 .file_path = f.file_path,
                 .query = &built.value(),
                 .snapshot = snapshot,
-                .metadata = metadata_rows_
+                .metadata = metadata_rows
                                 ? trace::index::plan::MetadataUse::Records
                                 : trace::index::plan::MetadataUse::None,
-                .read_as = read_as_};
+                .read_as = read_as};
             auto out =
                 co_await trace::index::plan::prune_file(std::move(prune_req));
             if (!out->file_may_match) {
@@ -629,18 +637,13 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
     dstd::SharedFuture<dstd::Result<void>> producer_;
     dstd::SharedPtr<std::atomic<bool>> stop_;
     dstd::SharedPtr<detail::DynamicPrune> dyn_prune_;
-    dstd::Vector<ViewFile> files_;
-    double time_scale_ = 1.0;
+    detail::ScanPlan plan_;
     dstd::Vector<dstd::String> fnames_;
-    // The rows are metadata records, which data evidence says nothing about.
-    bool metadata_rows_ = false;
     dstd::Optional<dftracer::utils::dataframe::Morsel> pending_;
     std::int64_t offset_ = 0;
     std::uint64_t pending_bytes_ = 0;
     std::int64_t next_index_ = 0;
     dstd::SharedPtr<detail::ScanWindow> gate_;
-    // Of the scan; the index of a file made with another prunes nothing.
-    const trace::index::RecordSchema* read_as_ = nullptr;
     std::size_t head_ = 0;
     dstd::Map<std::size_t, dstd::Deque<Morsel>> held_;
     dstd::HashSet<std::size_t> ended_;
@@ -699,9 +702,8 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::apply_filter(
     if (std::find(applied_filters_.begin(), applied_filters_.end(), fp) !=
         applied_filters_.end())
         return dstd::nullopt;
-    dstd::Optional<Pushable> pushed =
-        translate_pred(predicate, select_tokens(*plan_, trace_names(names())),
-                       plan_->time_scale);
+    dstd::Optional<Pushable> pushed = translate_pred(
+        predicate, select_tokens(*plan_, trace_names(names())), *plan_);
     if (!pushed) return dstd::nullopt;
     auto built = std::move(pushed->expr).build();
     if (!built.has_value()) return dstd::nullopt;
@@ -1258,8 +1260,7 @@ ViewSource::open_batch(
     for (std::size_t i = 0; i < views.size(); ++i)
         cursors.push_back(dstd::make_unique<StreamViewCursor>(
             channels[i], budgets[i], producer, dropped[i], nullptr,
-            dstd::Vector<ViewFile>{}, 1.0, dstd::Vector<dstd::String>{}, false,
-            nullptr, nullptr));
+            views[i]->plan_, dstd::Vector<dstd::String>{}, nullptr));
     return cursors;
 }
 
@@ -1708,9 +1709,8 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
         spawn_on_current_executor(std::move(task), {channel});
     return dstd::make_unique<StreamViewCursor>(
         std::move(channel), std::move(budget), std::move(producer),
-        std::move(stop), std::move(dyn_prune), v->files, time_scale,
-        std::move(fnames), detail::metadata_rows(*v), std::move(gate),
-        &detail::plan_record_schema(*v));
+        std::move(stop), std::move(dyn_prune), v, std::move(fnames),
+        std::move(gate));
 }
 
 dstd::Result<dftracer::utils::dataframe::ScanResult> ViewSource::scan(
@@ -1743,11 +1743,10 @@ dstd::Result<dftracer::utils::dataframe::ScanResult> ViewSource::scan(
     // fold harvests only those columns.
     const dstd::Vector<dstd::String> fnames = select_tokens(
         *plan_, trace_names(req.projection.empty() ? names() : req.projection));
-    const double time_scale = plan_->time_scale;
     detail::ScanPlan v = plan_;
     for (std::size_t i = 0; i < req.filters.size(); ++i) {
         dstd::Optional<Pushable> pushed =
-            translate_pred(req.filters[i], fnames, time_scale);
+            translate_pred(req.filters[i], fnames, *plan_);
         if (!pushed) continue;
         auto built = std::move(pushed->expr).build();
         if (!built.has_value()) continue;
