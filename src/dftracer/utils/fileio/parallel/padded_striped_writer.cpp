@@ -17,6 +17,7 @@
 #include <fcntl.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -294,7 +295,7 @@ class PaddedStripedWriter : public ParallelWriter {
         if (fd < 0) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open padded output: {}",
                                      s.path.str());
-            co_return -1;
+            co_return static_cast<int>(fd);
         }
         s.file = dstd::File::from_native_handle(static_cast<int>(fd));
         s.next_stripe_idx.store(0, std::memory_order_relaxed);
@@ -308,7 +309,7 @@ class PaddedStripedWriter : public ParallelWriter {
         const auto pwrite_bytes_rc =
             co_await s.pwrite_bytes(pad.data(), pad.size(), 0);
         if (pwrite_bytes_rc != 0) {
-            co_return -1;
+            co_return pwrite_bytes_rc;
         }
 
         // Set up the chunk channel + N pre-registered producers (one per
@@ -339,7 +340,7 @@ class PaddedStripedWriter : public ParallelWriter {
             DFTRACER_UTILS_LOG_ERROR(
                 "padded writer: header {} + pad overhead exceeds stripe {}",
                 data.size(), s.stripe_size);
-            co_return -1;
+            co_return -EINVAL;
         }
         dstd::Vector<std::uint8_t> buf;
         buf.reserve(s.stripe_size);
@@ -356,7 +357,7 @@ class PaddedStripedWriter : public ParallelWriter {
         if (worker_idx >= s.producers.size()) {
             DFTRACER_UTILS_LOG_ERROR("padded writer: worker_idx {} >= {}",
                                      worker_idx, s.producers.size());
-            co_return -1;
+            co_return -EINVAL;
         }
         Chunk c;
         c.data.assign(
@@ -365,9 +366,9 @@ class PaddedStripedWriter : public ParallelWriter {
         c.ack = coro::make_channel<MemberSpan>(1);
         auto ack = c.ack;
         bool ok = co_await s.producers[worker_idx].send(std::move(c));
-        if (!ok) co_return -1;
+        if (!ok) co_return -EPIPE;
         auto span = co_await ack->receive();
-        if (!span) co_return -1;
+        if (!span) co_return -EPIPE;
         per_worker_last_[worker_idx] = *span;
         co_return 0;
     }
@@ -375,7 +376,7 @@ class PaddedStripedWriter : public ParallelWriter {
     coro::CoroTask<int> write_footer(dstd::ByteView data) override {
         PaddedStripedImpl& s = *impl_;
         const auto drain_rc = co_await s.drain_packer();
-        if (drain_rc != 0) co_return -1;
+        if (drain_rc != 0) co_return drain_rc;
         const auto stripes = s.next_stripe_idx.load(std::memory_order_relaxed);
         const auto offset = (stripes + 1) * s.stripe_size;  // +1 for header
         co_return co_await s.pwrite_bytes(
@@ -391,7 +392,7 @@ class PaddedStripedWriter : public ParallelWriter {
                 co_await ::dftracer::utils::runtime::io::close(
                     s.file.release());
             }
-            co_return -1;
+            co_return drain_packer_rc;
         }
         if (!s.file.is_open()) co_return 0;
         auto rc =

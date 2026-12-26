@@ -260,7 +260,7 @@ dstd::Result<void> check_failures(const build::ResolverResult& r) {
 
 dstd::Unexpected<dstd::Error> failed(dstd::StringView what,
                                      const dstd::Error& error) {
-    return common::make_error<"{}: {}">(common::ErrorCode::Io, what,
+    return common::make_error<"{}: {}">(common::errorcode_of(error), what,
                                         error.message());
 }
 
@@ -404,13 +404,15 @@ coro::CoroTask<dstd::Result<void>> build_format_files(
         auto opened = formats[i].factory->open(path, "");
         if (!opened)
             co_return common::make_error<"failed to index {}: {}">(
-                common::ErrorCode::Io, path.str(), opened.error().message());
+                common::errorcode_of(opened.error()), path.str(),
+                opened.error().message());
         const dstd::Path root =
             trace::internal::determine_index_path(path, options.index_dir);
         auto index = Index::open(normalize_index_root(root));
         if (!index)
             co_return common::make_error<"failed to index {}: {}">(
-                common::ErrorCode::Io, path.str(), index.error().message());
+                common::errorcode_of(index.error()), path.str(),
+                index.error().message());
         SourceStat recorded = *stat;
         recorded.hash = fileio::calculate_file_hash(path);
         auto building =
@@ -419,7 +421,8 @@ coro::CoroTask<dstd::Result<void>> build_format_files(
         auto built = co_await std::move(building);
         if (!built)
             co_return common::make_error<"failed to index {}: {}">(
-                common::ErrorCode::Io, path.str(), built.error().message());
+                common::errorcode_of(built.error()), path.str(),
+                built.error().message());
     }
     co_return dstd::Result<void>{};
 }

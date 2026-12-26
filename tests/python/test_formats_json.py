@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from dftracer.utils.errors import DFTUtilsIOError
+from dftracer.utils.errors import DFTUtilsNotFoundError
 from dftracer.utils.formats import json as fjson
 from dftracer.utils.formats import yaml as fyaml
 
@@ -589,7 +589,7 @@ def test_writer_rejects_bad_options(tmp_path):
         fjson.Writer(tmp_path / "a.jsonl", member_size=0)
     with pytest.raises(TypeError):
         fjson.Writer(123)
-    with pytest.raises(DFTUtilsIOError):
+    with pytest.raises(DFTUtilsNotFoundError):
         fjson.Writer(tmp_path / "no" / "such" / "dir.jsonl")
     with pytest.raises(ValueError):
         list(fjson.read_records(tmp_path / "a.jsonl", batch_bytes=0))

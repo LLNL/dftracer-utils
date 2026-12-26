@@ -8,11 +8,13 @@
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/fileio/types/streaming.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <utility>
 
@@ -27,7 +29,7 @@ namespace dftracer::utils::fileio {
  * auto writer = StreamingFileWriterUtility::open("/output.gz");
  * if (!writer) return writer.error();
  * co_await writer->process(ByteView(data, len));
- * writer->close();
+ * return writer->close();
  * @endcode
  */
 class StreamingFileWriterUtility {
@@ -63,14 +65,13 @@ class StreamingFileWriterUtility {
         writer.file_.reset(
             std::fopen(writer.path_.c_str(), append ? "ab" : "wb"));
         if (!writer.file_) {
-            return common::make_error<"Cannot open file for writing: {}">(
-                common::ErrorCode::Io, writer.path_.str());
+            return writer.file_error(errno, "Cannot open file for writing");
         }
         writer.opened_ = true;
         return writer;
     }
 
-    ~StreamingFileWriterUtility() { close(); }
+    ~StreamingFileWriterUtility() = default;
 
     /// Non-copyable
     StreamingFileWriterUtility(const StreamingFileWriterUtility&) = delete;
@@ -110,8 +111,7 @@ class StreamingFileWriterUtility {
 
         if (std::fwrite(chunk.as<char>(), 1, chunk.size(), file_.get()) !=
             chunk.size()) {
-            co_return common::make_error<"Error writing to file: {}">(
-                common::ErrorCode::Io, path_.str());
+            co_return file_error(errno, "Error writing to file");
         }
 
         total_bytes_ += chunk.size();
@@ -122,13 +122,14 @@ class StreamingFileWriterUtility {
     }
 
     /**
-     * @brief Flush and close the file.
+     * @brief Flush and close the file, reporting a buffered write failure.
      */
-    void close() {
-        if (opened_) {
-            file_.reset();
-            opened_ = false;
-        }
+    dstd::Result<void> close() {
+        if (!opened_) return {};
+        opened_ = false;
+        if (::fclose(file_.release()) != 0)
+            return file_error(errno, "Cannot finish file");
+        return {};
     }
 
     std::size_t total_bytes() const { return total_bytes_; }
@@ -139,6 +140,11 @@ class StreamingFileWriterUtility {
    private:
     explicit StreamingFileWriterUtility(dstd::PathView path)
         : path_(path.str()) {}
+
+    dstd::Error file_error(int error, dstd::StringView what) const {
+        return dstd::internal::errno_error(
+            error, dstd::fmt<"{}: {}">(what, path_.str()));
+    }
 
     dstd::ScopedFile file_;
     dstd::Path path_;

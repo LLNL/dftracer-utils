@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/streaming_file_writer_utility.h>
 #include <doctest/doctest.h>
+#include <small_files.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -33,7 +34,7 @@ auto write_chunks(const dstd::Path& path,
         StreamingFileWriterUtility::open(dstd::PathView(path.str()), append));
     for (const dstd::ByteView chunk : chunks)
         dftu_utils_test::ok(writer.process(chunk).get());
-    writer.close();
+    dftu_utils_test::ok(writer.close());
     return writer;
 }
 
@@ -181,7 +182,7 @@ TEST_CASE("StreamingFileWriterUtility - Directory Creation") {
                 true));  // create_dirs=true
             dftu_utils_test::ok(
                 writer.process(dstd::ByteView("Content")).get());
-            writer.close();
+            dftu_utils_test::ok(writer.close());
         }
 
         CHECK(dstd::fs::exists(test_file).value());
@@ -205,7 +206,7 @@ TEST_CASE("StreamingFileWriterUtility - Error Handling") {
         dstd::Path test_file = make_unique_test_path("test_closed_writer.txt");
         auto writer = dftu_utils_test::ok(
             StreamingFileWriterUtility::open(dstd::PathView(test_file.str())));
-        writer.close();
+        dftu_utils_test::ok(writer.close());
 
         auto written = writer.process(dstd::ByteView("Data")).get();
         REQUIRE(!written);
@@ -240,7 +241,7 @@ TEST_CASE("StreamingFileWriterUtility - Large Files") {
                     writer.process(dstd::ByteView(chunk.data(), chunk.size()))
                         .get());
             }
-            writer.close();
+            dftu_utils_test::ok(writer.close());
 
             CHECK(writer.total_bytes() == 1024 * 1024);
             CHECK(writer.total_chunks() == 1024);
@@ -261,7 +262,7 @@ TEST_CASE("StreamingFileWriterUtility - Large Files") {
             for (int i = 0; i < 10000; ++i) {
                 dftu_utils_test::ok(writer.process(dstd::ByteView("x")).get());
             }
-            writer.close();
+            dftu_utils_test::ok(writer.close());
 
             CHECK(writer.total_bytes() == 10000);
             CHECK(writer.total_chunks() == 10000);
@@ -284,7 +285,7 @@ TEST_CASE("StreamingFileWriterUtility - Round Trip") {
                 dftu_utils_test::ok(writer.process(dstd::ByteView(line)).get());
                 original_data += line;
             }
-            writer.close();
+            dftu_utils_test::ok(writer.close());
         }
 
         // Read back
@@ -348,7 +349,7 @@ TEST_CASE("StreamingFileWriterUtility - Different Data Types") {
                     writer.process(dstd::ByteView(data.data(), data.size()))
                         .get());
             }
-            writer.close();
+            dftu_utils_test::ok(writer.close());
         }
 
         // Verify pattern
@@ -389,11 +390,30 @@ TEST_CASE("StreamingFileWriterUtility - Path Information") {
         CHECK_FALSE(writer.is_closed());
 
         dftu_utils_test::ok(writer.process(dstd::ByteView("Data")).get());
-        writer.close();
+        dftu_utils_test::ok(writer.close());
 
         CHECK(writer.is_closed());
         CHECK(writer.path().str() == test_file.str());
     }
 
     dstd::fs::remove(test_file).has_value();
+}
+
+TEST_CASE("streaming reports the cause of open and write failures") {
+    TestEnvironment env(0);
+    auto directory = StreamingFileWriterUtility::open(env.dir());
+    REQUIRE_FALSE(directory);
+    CHECK(directory.error().message().find("Is a directory") !=
+          dstd::StringView::npos);
+    const auto path = env.dir() / "out";
+    auto writer = StreamingFileWriterUtility::open(path);
+    REQUIRE(writer);
+    const dstd::String bytes(1 << 20, 'x');
+    const SmallFiles guard(1);
+    auto result =
+        writer->process(dstd::ByteView(bytes.data(), bytes.size())).get();
+    REQUIRE_FALSE(result);
+    CHECK(result.error().message().find("File too large") !=
+          dstd::StringView::npos);
+    CHECK(result.error().message().find(path.str()) != dstd::StringView::npos);
 }

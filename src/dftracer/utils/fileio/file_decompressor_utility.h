@@ -179,8 +179,7 @@ class FileDecompressorUtility {
                 dstd::ByteView((*chunk)->data(), (*chunk)->size()));
             if (!wrote) co_return wrote.error();
         }
-        writer.close();
-        co_return dstd::Result<void>{};
+        co_return writer.close();
     }
 };
 

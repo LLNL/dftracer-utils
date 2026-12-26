@@ -26,6 +26,7 @@
 #include <plugins/c_test_frame.h>
 #include <plugins/host_fixture.h>
 #include <plugins/test_abi_ctx.h>
+#include <small_files.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
 
@@ -301,4 +302,26 @@ TEST_CASE(
     CHECK(fx.ctx_.message().find("boom") != dstd::String::npos);
     CHECK(calls == 1);
     CHECK(h.trace_read(gz.c_str(), [&](const dftu_dataframe*) {}).has_value());
+}
+
+TEST_CASE("trace_close reports the cause of a failed write") {
+    HostFixture fx;
+    dftu_utils_test::TestEnvironment env(0);
+    const auto path = env.dir() / "out.pfw.gz";
+    auto& host = fx.host();
+    const auto* tr = static_cast<const dftu_svc_trace*>(
+        host.get_service(host.h, DFTU_SVC_TRACE));
+    REQUIRE(tr != nullptr);
+    dftu_trace_writer* writer = nullptr;
+    REQUIRE(tr->trace_open_write(fx.ctx(), host.h, path.c_str(), &writer) ==
+            DFTU_OK);
+    REQUIRE(writer != nullptr);
+    const auto frame = plugin_test::trace_test_frame(1);
+    REQUIRE(frame.df != nullptr);
+    REQUIRE(tr->trace_write(fx.ctx(), host.h, writer, frame.df) == DFTU_OK);
+    const dftu_utils_test::SmallFiles guard(1);
+    CHECK(tr->trace_close(fx.ctx(), host.h, writer) == DFTU_E_IO);
+    const auto message = fx.ctx_.message();
+    CHECK(message.find("File too large") != dstd::StringView::npos);
+    CHECK(message.find(path.str()) != dstd::StringView::npos);
 }

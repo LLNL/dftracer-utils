@@ -128,16 +128,6 @@ io_fault::WriteKind fault_kind_of(RecordKind kind) {
                                       : io_fault::WriteKind::Record;
 }
 
-dstd::Expected<void, dstd::Error> pwrite_all(const dstd::File& file,
-                                             const std::uint8_t* data,
-                                             std::size_t size,
-                                             std::uint64_t offset) {
-    auto written = file.write_all_at(
-        offset, {reinterpret_cast<const std::byte*>(data), size});
-    if (!written) return io_error();
-    return {};
-}
-
 dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> pread_all(
     const dstd::File& file, std::uint64_t offset, std::size_t size) {
     dstd::Vector<std::uint8_t> out(size);
@@ -890,7 +880,7 @@ void DataFileWriter::latch(const dstd::Error& error) {
 
 dstd::Expected<void, dstd::Error> DataFileWriter::pwrite_latched(
     const std::uint8_t* data, std::size_t size, std::uint64_t offset) {
-    auto written = pwrite_all(fd_, data, size, offset);
+    auto written = fd_.write_all_at(offset, {data, size});
     if (!written) latch(written.error());
     return written;
 }

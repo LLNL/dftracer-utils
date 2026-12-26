@@ -80,7 +80,7 @@ std::uint64_t u64_at(dstd::ByteView b, std::size_t at) {
 
 dstd::Unexpected<dstd::Error> io_error(dstd::StringView what,
                                        const dstd::Error& error) {
-    return common::make_error<"{}: {}">(common::ErrorCode::Io, what,
+    return common::make_error<"{}: {}">(common::errorcode_of(error), what,
                                         error.format());
 }
 

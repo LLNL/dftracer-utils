@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cerrno>
+
 namespace dftracer::utils::fileio::parallel {
 
 namespace {
@@ -33,9 +35,10 @@ class ShardedWriter final : public ParallelWriter {
             ssize_t fd = co_await ::dftracer::utils::runtime::io::open(
                 shard_paths_[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (fd < 0) {
+                failed_ = i;
                 DFTRACER_UTILS_LOG_ERROR("Failed to open shard: {}",
                                          shard_paths_[i].str());
-                co_return -1;
+                co_return static_cast<int>(fd);
             }
             shard_fds_[i] = static_cast<int>(fd);
         }
@@ -43,7 +46,7 @@ class ShardedWriter final : public ParallelWriter {
     }
 
     coro::CoroTask<int> write_header(dstd::ByteView data) override {
-        if (shard_fds_.empty()) co_return -1;
+        if (shard_fds_.empty()) co_return -EINVAL;
         auto rc = co_await write_all(shard_fds_.front(), data);
         if (rc == 0) shard_offsets_.front() += data.size();
         co_return rc;
@@ -51,7 +54,7 @@ class ShardedWriter final : public ParallelWriter {
 
     coro::CoroTask<int> write_chunk(std::size_t worker_idx,
                                     dstd::ByteView data) override {
-        if (worker_idx >= shard_fds_.size()) co_return -1;
+        if (worker_idx >= shard_fds_.size()) co_return -EINVAL;
         const auto base = shard_offsets_[worker_idx];
         auto rc = co_await write_all(shard_fds_[worker_idx], data);
         if (rc != 0) co_return rc;
@@ -61,7 +64,7 @@ class ShardedWriter final : public ParallelWriter {
     }
 
     coro::CoroTask<int> write_footer(dstd::ByteView data) override {
-        if (shard_fds_.empty()) co_return -1;
+        if (shard_fds_.empty()) co_return -EINVAL;
         auto rc = co_await write_all(shard_fds_.back(), data);
         if (rc == 0) shard_offsets_.back() += data.size();
         co_return rc;
@@ -69,13 +72,24 @@ class ShardedWriter final : public ParallelWriter {
 
     coro::CoroTask<int> close() override {
         int status = 0;
-        for (auto& fd : shard_fds_) {
+        for (std::size_t i = 0; i < shard_fds_.size(); ++i) {
+            auto& fd = shard_fds_[i];
             if (fd < 0) continue;
             auto rc = co_await ::dftracer::utils::runtime::io::close(fd);
-            if (rc < 0) status = -1;
+            if (rc < 0 && status == 0) {
+                status = static_cast<int>(rc);
+                failed_ = i;
+            }
             fd = -1;
         }
         co_return status;
+    }
+
+    dstd::PathView failed_shard(
+        dstd::Optional<std::size_t> worker) const override {
+        const auto i = worker.value_or(failed_);
+        if (i >= shard_paths_.size()) return {};
+        return shard_paths_[i];
     }
 
     dstd::Vector<dstd::Path> output_paths() const override {
@@ -108,13 +122,14 @@ class ShardedWriter final : public ParallelWriter {
                 fd, bytes + written, data.size() - written);
             if (n <= 0) {
                 DFTRACER_UTILS_LOG_ERROR("write failed on shard fd={}", fd);
-                co_return -1;
+                co_return n < 0 ? static_cast<int>(n) : -EIO;
             }
             written += static_cast<std::size_t>(n);
         }
         co_return 0;
     }
 
+    std::size_t failed_ = 0;
     dstd::Path base_path_;
     dstd::Vector<dstd::Path> shard_paths_;
     dstd::Vector<int> shard_fds_;

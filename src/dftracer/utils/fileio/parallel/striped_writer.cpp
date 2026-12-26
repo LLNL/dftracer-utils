@@ -31,7 +31,7 @@ class StripedWriter final : public ParallelWriter {
         if (fd < 0) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open striped output: {}",
                                      path_.str());
-            co_return -1;
+            co_return static_cast<int>(fd);
         }
         fd_ = static_cast<int>(fd);
         offset_.store(0, std::memory_order_relaxed);
