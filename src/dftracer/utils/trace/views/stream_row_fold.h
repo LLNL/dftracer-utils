@@ -42,6 +42,7 @@ struct ScanWindow {
     coro::AsyncSemaphore units;
     dstd::Deque<coro::AsyncEvent> turns;
     coro::AsyncSemaphore head{1};
+    coro::AsyncEvent stop;
 };
 
 std::uint64_t morsel_bytes(const dataframe::Morsel& m);

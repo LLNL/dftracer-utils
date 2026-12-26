@@ -221,7 +221,6 @@ dstd::Pair<std::size_t, std::int64_t> stream_counts(
             .get());
 }
 
-#if DFTRACER_UTILS_TEST_PROBES
 views::detail::scan::ScanPlan wide_plan(TestEnvironment& env) {
     const auto gz = create_mixed_trace(env, 8192, 0);
     const auto idx = determine_index_path(gz);
@@ -230,8 +229,6 @@ views::detail::scan::ScanPlan wide_plan(TestEnvironment& env) {
     return views::detail::scan::from_files(
         dstd::Vector<ViewFile>(16, ViewFile{gz, idx}));
 }
-
-#endif
 
 views::detail::scan::ScanPlan shared_plan() {
     const auto& s = shared_trace();
@@ -307,6 +304,29 @@ TEST_SUITE("trace scan - streaming row query") {
         CHECK(peak < (128ULL << 20));
     }
 #endif
+
+    TEST_CASE("row branches share one queue budget and survive a peer drop") {
+        TestEnvironment env(200);
+        auto plan = wide_plan(env);
+        auto source = dstd::make_shared<ViewSource>(views::detail::scan::select(
+            views::detail::scan::memory_budget(plan, 48ULL << 20),
+            dstd::Vector<dstd::String>(128, "pid")));
+        const auto peak = peak_of([&] {
+            auto batch = ok(source->open_batch({source, source, source, source},
+                                               48ULL << 20));
+            REQUIRE(batch);
+            auto& cursor = batch->front();
+            auto first = run(cursor->next(0));
+            REQUIRE(first);
+            auto rows = first->rows;
+            ::usleep(800000);
+            batch->resize(1);
+            while (auto part = run(cursor->next(0))) rows += part->rows;
+            CHECK(rows == 16 * 8192);
+        });
+        MESSAGE("shared scan peak bytes ", peak);
+        CHECK(peak < (128ULL << 20));
+    }
 
     TEST_CASE("a select-all frame holds only its own trace's args columns") {
         TestEnvironment env(200);

@@ -166,7 +166,7 @@ class AsyncGenerator {
                 awaiter_executor = detail::current_executor();
             }
             p.continuation_executor = awaiter_executor;
-            if (p.executor == nullptr) p.executor = awaiter_executor;
+            p.executor = awaiter_executor;
             handle_.resume();
             if (!p.handoff.exchange(true, std::memory_order_acq_rel))
                 return true;
