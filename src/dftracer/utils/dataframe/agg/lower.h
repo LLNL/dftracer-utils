@@ -15,6 +15,28 @@
 
 namespace dftracer::utils::dataframe {
 
+// A worker needs the domains of the other shards before it can tell
+// whether its own integer sums fit.
+struct AggSeedDomain {
+    FieldStatDomain empty = FieldStatDomain::F64;
+    bool has_i64 = false, has_u64 = false, has_f64 = false,
+         has_negative = false;
+
+    void add(const FieldStat& f) {
+        if (!f.n) {
+            empty = f.domain;
+            return;
+        }
+        has_i64 |= f.domain == FieldStatDomain::I64;
+        has_u64 |= f.domain == FieldStatDomain::U64;
+        has_f64 |= f.domain == FieldStatDomain::F64;
+        has_negative |= f.domain == FieldStatDomain::I64 && f.emin < 0;
+    }
+};
+
+void agg_seed_finalize(dstd::Span<AggState* const> states,
+                       dstd::Span<const AggSeedDomain> other);
+
 /// Whether `specs` hold a UDAF that must not run on two threads at once (one
 /// without DFTU_AGG_PARALLEL_SAFE, or one that is not registered): no callback
 /// of it, bind and deserialize included. A parallel driver then leaves every

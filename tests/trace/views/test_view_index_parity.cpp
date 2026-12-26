@@ -771,6 +771,19 @@ TEST_SUITE("ViewIndexParity") {
         check_shards(shards, "offset", offset);
     }
 
+    TEST_CASE("merged partials keep a sum past int64 in either order") {
+        const auto half = record(
+            3, R"("dft_cnt":2,"offset_sum":4611686018427387904)", READ_TOTALS);
+        const dstd::Vector<dstd::String> shards[] = {
+            {half, half},
+            {record(3, R"("dft_cnt":2,"offset_sum":9223372036854775809)",
+                    OPEN)}};
+        const Want want[] = {
+            {"sum",
+             "uint64 open=9223372036854775809 read=9223372036854775808"}};
+        check_shards(shards, "offset", want);
+    }
+
     TEST_CASE("a shard with no value keeps the type of the other") {
         const dstd::String open = record(1, "", OPEN);
         const dstd::Vector<dstd::String> shards[] = {

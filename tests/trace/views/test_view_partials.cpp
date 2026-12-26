@@ -814,6 +814,158 @@ TEST_SUITE("ViewPartials") {
               Rows{{"read|", {{"n", 9}, {"us", 90}}}});
     }
 
+    TEST_CASE(
+        "even an empty shard keeps the scan type of a mixed integer sum") {
+        TestEnvironment env;
+        const auto gz = indexed_files_helpers::write_gz_file(
+            env, 0, MEMBER_BYTES, [](dftu_utils_test::FileOut& out) {
+                out << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":1,"args":{"offset":5}}
+{"ph":1,"name":"write","cat":"POSIX","pid":1,"tid":1,"ts":1001,"dur":1,"args":{"offset":9223372036854775809}}
+)";
+            });
+        const auto query = [&](dstd::Path root) {
+            return View::from_file(gz, std::move(root))
+                .group_by({GroupKey::cat()})
+                .agg({{AggOp::Sum, "offset", "total"}});
+        };
+        const auto scan = run(query({}).collect());
+        REQUIRE(scan.num_rows() == 1);
+        const auto& total = scan.column("total");
+        REQUIRE(total.type() == dataframe::TypeId::Float64);
+        REQUIRE_FALSE(total.is_null(0));
+        CHECK(total.data<double>()[0] == 0x1p63);
+        trace::index::IndexerOptions options;
+        options.index_dir = env.dir() / "idx";
+        const dstd::Path files[] = {gz};
+        const auto indexed =
+            query(indexed_files_helpers::index_files(files, options));
+        const auto check = [&](int begin, int end) {
+            const auto records = run(indexed.collect_index_records(begin, end));
+            const auto& sums = records.regular.column("total");
+            REQUIRE(sums.type() == total.type());
+            if (records.regular.num_rows()) {
+                CHECK_FALSE(sums.is_null(0));
+                CHECK(sums.data<double>()[0] == total.data<double>()[0]);
+            }
+            return records.regular.num_rows();
+        };
+        CHECK(check(0, 4096) == 1);
+        CHECK(check(0, 2048) + check(2048, 4096) == 1);
+    }
+
+    TEST_CASE("each index shard keeps the whole column's integer sums") {
+        TestEnvironment env;
+        constexpr std::uint64_t HALF = std::uint64_t{1} << 62;
+        const auto gz = indexed_files_helpers::write_gz_file(
+            env, 0, MEMBER_BYTES, [&](dftu_utils_test::FileOut& out) {
+                for (int i = 0; i < 16; ++i)
+                    for (int j = 0; j < (i ? 2 : 1); ++j)
+                        out << R"({"ph":3,"name":"read)" << i
+                            << R"(","cat":"POSIX","pid":1,"tid":1,"ts":1000,)"
+                            << R"("args":{"dft_cnt":2,"offset_sum":)"
+                            << (i ? HALF : 2 * HALF + 1) << "}}\n";
+            });
+        trace::index::IndexerOptions options;
+        options.index_dir = env.dir() / "idx";
+        const dstd::Path files[] = {gz};
+        const auto root = indexed_files_helpers::index_files(files, options);
+        const auto query = View::from_files({{gz, root}})
+                               .group_by({GroupKey::name()})
+                               .agg({{AggOp::Sum, "offset", "total"}});
+        const auto check = [&](int begin, int end) {
+            const auto records = dftu_utils_test::ok(
+                query.collect_index_records(begin, end).get());
+            const auto& frame = records.regular;
+            REQUIRE(frame.num_rows() > 0);
+            const auto& sums = frame.column("total");
+            CHECK(sums.type() == dataframe::TypeId::Uint64);
+            for (std::int64_t i = 0; i < frame.num_rows(); ++i) {
+                CHECK_FALSE(sums.is_null(i));
+                if (sums.type() == dataframe::TypeId::Uint64)
+                    CHECK(sums.data<std::uint64_t>()[i] ==
+                          2 * HALF + (bstr(frame, i, "name") == "read0"));
+            }
+            return frame.num_rows();
+        };
+        REQUIRE(check(0, 4096) == 16);
+        CHECK(check(0, 2048) + check(2048, 4096) == 16);
+    }
+
+    TEST_CASE("partials of a float column merge exact integer sums") {
+        TestEnvironment env;
+        const char* const reads[][2] = {{"9007199254740993", "2"}, {"-2", "0"}};
+        dstd::Vector<dstd::String> partials;
+        dstd::Optional<View> last;
+        for (int file = 0; file < 2; ++file) {
+            const auto gz = indexed_files_helpers::write_gz_file(
+                env, file, MEMBER_BYTES, [&](dftu_utils_test::FileOut& out) {
+                    const auto add = [&](dstd::StringView name,
+                                         dstd::StringView total) {
+                        out << R"({"ph":3,"cat":"POSIX","pid":1,"tid":1,"ts":1000,"name":")"
+                            << name << R"(","args":{"dft_cnt":2,"offset_sum":)"
+                            << total << "}}\n";
+                    };
+                    for (const char* total : reads[file]) add("read", total);
+                    add("write", "-5");
+                    add("write", "9223372036854775809");
+                });
+            trace::index::IndexerOptions options;
+            options.index_dir = env.dir() / dstd::fmt<"idx{}">(file);
+            const dstd::Path files[] = {gz};
+            last =
+                View::from_files(
+                    {{gz, indexed_files_helpers::index_files(files, options)}})
+                    .group_by({GroupKey::name()})
+                    .agg({{AggOp::Sum, "offset", "total"}});
+            partials.push_back(
+                dftu_utils_test::ok(last->aggregate_partial().collect().get()));
+        }
+        const dstd::StringView views[] = {partials[0], partials[1]};
+        const auto merged = dftu_utils_test::ok(last->merge_partials(views));
+        const auto& sums = merged.column("total");
+        REQUIRE(sums.type() == dataframe::TypeId::Float64);
+        REQUIRE(merged.num_rows() == 2);
+        const std::int64_t row = bstr(merged, 0, "name") == "read" ? 0 : 1;
+        CHECK(sums.data<double>()[row] == 9007199254740992.0);
+    }
+
+    TEST_CASE("a shard of a float column keeps each exact integer sum") {
+        TestEnvironment env;
+        const auto gz = indexed_files_helpers::write_gz_file(
+            env, 0, MEMBER_BYTES, [](dftu_utils_test::FileOut& out) {
+                for (
+                    const char* event :
+                    {R"("read","args":{"dft_cnt":2,"offset_sum":9007199254740993})",
+                     R"("read","args":{"dft_cnt":2,"offset_sum":1})",
+                     R"("write","args":{"dft_cnt":2,"offset_sum":-5})",
+                     R"("write","args":{"dft_cnt":2,"offset_sum":9223372036854775809})"})
+                    out << R"({"ph":3,"cat":"POSIX","pid":1,"tid":1,"ts":1000,"name":)"
+                        << event << "}\n";
+            });
+        trace::index::IndexerOptions options;
+        options.index_dir = env.dir() / "idx";
+        const dstd::Path files[] = {gz};
+        const auto root = indexed_files_helpers::index_files(files, options);
+        const auto query = View::from_files({{gz, root}})
+                               .group_by({GroupKey::name()})
+                               .agg({{AggOp::Sum, "offset", "total"}});
+        int seen = 0;
+        for (const auto& [begin, end] :
+             {dstd::Pair{0, 4096}, dstd::Pair{0, 2048},
+              dstd::Pair{2048, 4096}}) {
+            const auto records = dftu_utils_test::ok(
+                query.collect_index_records(begin, end).get());
+            const auto& sums = records.regular.column("total");
+            REQUIRE(sums.type() == dataframe::TypeId::Float64);
+            for (std::int64_t i = 0; i < records.regular.num_rows(); ++i) {
+                if (bstr(records.regular, i, "name") != "read") continue;
+                ++seen;
+                CHECK(sums.data<double>()[i] == 9007199254740994.0);
+            }
+        }
+        CHECK(seen == 2);
+    }
+
     TEST_CASE("a name used as an event and as a counter splits by kind") {
         Fixture fx(/*extras=*/false, /*mixed=*/true);
         fx.delete_traces();

@@ -269,10 +269,10 @@ struct FieldStat {
     bool spread_lost() const { return no_spread; }
 
     /// The exact integer sum when it fits, so it does not depend on the order
-    /// of adds and merges. Otherwise `sum`.
+    /// of adds and merges. Otherwise @ref total.
     double exact_sum() const {
         if (n == 0 || !esum_fits() || domain == FieldStatDomain::F64)
-            return sum;
+            return total();
         if (domain == FieldStatDomain::U64)
             return static_cast<double>(std::bit_cast<std::uint64_t>(esum));
         return static_cast<double>(esum);

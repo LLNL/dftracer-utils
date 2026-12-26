@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/string.h>
@@ -486,33 +487,36 @@ void agg_seed_finalize(AggState& st) {
 }
 
 void agg_seed_finalize(dstd::Span<AggState* const> states) {
+    agg_seed_finalize(states, {});
+}
+
+void agg_seed_finalize(dstd::Span<AggState* const> states,
+                       dstd::Span<const AggSeedDomain> other) {
     for (AggState* st : states) st->inited = true;
     const std::size_t nf = states.empty() ? 0 : states[0]->nf;
     for (std::size_t fj = 0; fj < nf; ++fj) {
         // As one column of all the values: a group with no value has no part in
         // the domain, and int64 meets uint64 as uint64 while none is negative.
-        bool i64 = false, u64 = false, f64 = false, negative = false;
+        AggSeedDomain seen;
+        if (!other.empty())
+            seen = other[static_cast<std::size_t>(states[0]->field_vc[fj])];
         const auto each = [&](auto&& fn) {
             for (AggState* st : states)
                 for (std::size_t at = fj; at < st->fstats.size(); at += nf)
                     if (st->fstats[at].n > 0) fn(st->fstats[at]);
         };
-        each([&](const FieldStat& f) {
-            i64 |= f.domain == FieldStatDomain::I64;
-            u64 |= f.domain == FieldStatDomain::U64;
-            f64 |= f.domain == FieldStatDomain::F64;
-            negative |= f.domain == FieldStatDomain::I64 && f.emin < 0;
-        });
-        FieldStatDomain dom = f64 || (i64 && u64 && negative)
-                                  ? FieldStatDomain::F64
-                              : u64 ? FieldStatDomain::U64
-                                    : FieldStatDomain::I64;
-        if (!i64 && !u64 && !f64) {
-            dom = states[0]->field_domain[fj];
+        each([&](const FieldStat& f) { seen.add(f); });
+        FieldStatDomain dom =
+            seen.has_f64 || (seen.has_u64 && seen.has_negative)
+                ? FieldStatDomain::F64
+            : seen.has_u64 ? FieldStatDomain::U64
+                           : FieldStatDomain::I64;
+        if (!seen.has_i64 && !seen.has_u64 && !seen.has_f64) {
+            dom = other.empty() ? states[0]->field_domain[fj] : seen.empty;
             for (const AggState* st : states)
                 if (st->ngroups() > 0) dom = st->field_domain[fj];
         }
-        if (i64 && dom == FieldStatDomain::U64)
+        if (seen.has_i64 && dom == FieldStatDomain::U64)
             each([](FieldStat& f) {
                 if (f.domain != FieldStatDomain::I64) return;
                 f.domain = FieldStatDomain::U64;

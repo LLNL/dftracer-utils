@@ -1081,7 +1081,7 @@ static DataFrame finalize_columns(const AggState& st_in,
             auto approx_at = [&](std::int64_t g) -> double {
                 if (direct) return std::bit_cast<double>(word(g));
                 const FieldStat f = fs_at(g);
-                return sp.op == AggOp::Sum   ? f.total()
+                return sp.op == AggOp::Sum   ? f.exact_sum()
                        : sp.op == AggOp::Min ? f.min
                                              : f.max;
             };
@@ -1316,7 +1316,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                         double r = 0.0;
                         switch (d.op) {
                             case AggOp::Sum:
-                                r = f->total();
+                                r = f->exact_sum();
                                 break;
                             case AggOp::Min:
                                 r = f->n ? f->min : 0.0;
