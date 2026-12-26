@@ -90,11 +90,10 @@ std::size_t fold_bytes(const AggState& state, std::int64_t rows,
                        dstd::Span<const Series* const> keys,
                        dstd::Span<const Series* const> values,
                        std::size_t dyn_names, std::size_t dyn_name_bytes);
-/// Bytes of the buffers of `cols` not already in `seen`, which it records:
-/// the memory a frame part adds when parts share buffers. The data buffers a
-/// view column points into are not counted.
+using BufferExtents = dstd::HashMap<const void*, std::size_t, dstd::PtrHash>;
+/// Bytes each part adds, including growth of shared buffers.
 std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
-                             dstd::HashSet<const void*, dstd::PtrHash>& seen);
+                             BufferExtents& seen);
 
 /// Opens the run file at `path`. Access::Read opens an existing file and
 /// Access::Write makes a new file or empties the one there. Other modes are a
@@ -119,7 +118,7 @@ void restore_shared(dftu_series& codes, const dftu_series& original);
 
 /// One collect's spill file. The file is unlinked as soon as it is created, so
 /// nothing stays in the spill directory; the open descriptor and the mappings
-/// keep its data. Each spilled part is a page-aligned region mapped read-only.
+/// keep its data. Each spilled part is mapped read-only.
 class PartFile {
    public:
     /// The Io error of the spill directory or file when it cannot be made.
@@ -130,9 +129,10 @@ class PartFile {
     PartFile(const PartFile&) = delete;
     PartFile& operator=(const PartFile&) = delete;
     /// Flat values, dictionary codes and the views of much repeated text are
-    /// windows over a mapped region of the file; a region is unmapped when the
-    /// last window is released. Constants, the values behind codes and views
-    /// and nested columns stay shared in memory.
+    /// windows over a mapped region of the file. The last window to be released
+    /// unmaps it. A view column of one repeated text has that text in the file
+    /// once. Constants, the values behind codes and other views and nested
+    /// columns stay shared in memory.
     /// A common::spill_error() on a write or mapping failure.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);
 

@@ -86,8 +86,8 @@ dstd::Optional<duql::Cell> cell_of(const dataframe::Series& s, std::int64_t r) {
     }
 }
 
-// The key of a JSON column's cell: its parsed scalar, as a typed column of
-// that value would key it. Containers have none.
+}  // namespace
+
 bool append_json_key(dstd::String& out, dstd::StringView text) {
     thread_local dftracer::utils::json::RecordParser parser;
     simdjson::dom::element el;
@@ -117,6 +117,8 @@ bool append_json_key(dstd::String& out, dstd::StringView text) {
             return false;
     }
 }
+
+namespace {
 
 // Row `r` of a FLAT column as duql orders it; nullopt for null, NaN and
 // containers. A JSON cell's string is kept in `owned`.
@@ -547,10 +549,20 @@ Matches match(const duql::LookupTable& table,
 
 bool same_cell(const dataframe::Series& x, std::int64_t a,
                const dataframe::Series& y, std::int64_t b) {
+    // Text is read in any layout, other values only in a FLAT column.
+    const auto key_of = [](dstd::String& out, const dataframe::Series& s,
+                           std::int64_t r) {
+        if (s.encoding() == dataframe::Encoding::Flat ||
+            s.type() == dataframe::TypeId::String ||
+            s.type() == dataframe::TypeId::LargeString)
+            return append_cell_key(out, s, r);
+        const std::int64_t row[] = {r};
+        return append_cell_key(out, s.take(row).materialize(), 0);
+    };
     dstd::String ka;
     dstd::String kb;
-    const bool ha = append_cell_key(ka, x, a);
-    const bool hb = append_cell_key(kb, y, b);
+    const bool ha = key_of(ka, x, a);
+    const bool hb = key_of(kb, y, b);
     if (!ha || !hb) return ha == hb && x.is_null(a) == y.is_null(b);
     return ka == kb;
 }

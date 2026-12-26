@@ -63,6 +63,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>  // compute_memory_budget
@@ -2712,6 +2713,88 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> named_frames(
 // The right-side rows cross joins have spooled (see cross_join_spooled_rows).
 std::atomic<std::uint64_t> g_cross_spooled_rows{0};
 
+// The names and full types of frames.
+struct Shapes {
+    // The index in `kinds` of the shape of `f`.
+    std::size_t add(const DataFrame& f);
+    // A frame of no rows with the columns and types that a concat of all the
+    // frames has, or of no columns when they have one shape.
+    dstd::Result<DataFrame> common() const;
+
+    // One frame of no rows for each shape. A column that has no value yet has
+    // one null row there, because it does not decide the type of a concat.
+    dstd::Vector<DataFrame> kinds;
+    // The indexes of `kinds`, the one of the latest frame last.
+    dstd::Vector<std::size_t> latest;
+};
+
+std::size_t Shapes::add(const DataFrame& f) {
+    const auto has_values = [](const Series& c) {
+        return c.length() == 0 || c.null_count() < c.length();
+    };
+    std::size_t at = 0;
+    for (; at < kinds.size(); ++at) {
+        const DataFrame& s = kinds[at];
+        if (s.names == f.names &&
+            std::ranges::equal(s.columns, f.columns,
+                               [](const Series& a, const Series& b) {
+                                   return a.is_json() == b.is_json() &&
+                                          a.data_type() == b.data_type();
+                               }))
+            break;
+    }
+    if (at == kinds.size()) kinds.push_back(DataFrame{f.names, {}});
+    if (latest.empty() || latest.back() != at) {
+        std::erase(latest, at);
+        latest.push_back(at);
+    }
+    DataFrame& s = kinds[at];
+    for (std::size_t c = 0; c < f.columns.size(); ++c) {
+        const bool valued = has_values(f.columns[c]);
+        if (c == s.columns.size())
+            s.columns.push_back(null_column_like(f.columns[c], valued ? 0 : 1));
+        else if (valued && !has_values(s.columns[c]))
+            s.columns[c] = null_column_like(f.columns[c], 0);
+    }
+    return at;
+}
+
+dstd::Result<DataFrame> Shapes::common() const {
+    if (kinds.size() < 2) return DataFrame{};
+    dstd::Vector<const DataFrame*> all;
+    for (const DataFrame& s : kinds) all.push_back(&s);
+    // The last frame gives the type of a column that has no value at all.
+    for (const std::size_t at : latest) all.push_back(&kinds[at]);
+    auto out = concat(all, ConcatHow::Diagonal);
+    if (!out) return out;
+    for (Series& c : out->columns) c = null_column_like(c, 0);
+    return out;
+}
+
+// `f` with the columns and types of `shape`, from Shapes::common.
+dstd::Result<DataFrame> aligned(DataFrame f, const DataFrame& shape) {
+    if (shape.names.empty()) return f;
+    const DataFrame* const both[] = {&shape, &f};
+    return concat(both, ConcatHow::Diagonal);
+}
+
+// Right frames kept on disk until the columns of all of them are known.
+struct SpooledFrames {
+    dstd::Result<void> add(DataFrame f) {
+        const std::int64_t rows = f.num_rows();
+        runs.emplace_back(shapes.add(f), rows);
+        if (rows == 0) return {};
+        // An add alone would keep the first frame in memory.
+        auto opened = spool.spill();
+        if (!opened) return opened.error();
+        return spool.add(std::move(f.columns), rows);
+    }
+    spill::Spool spool{0};
+    Shapes shapes;
+    // The shape and the rows of each frame.
+    dstd::Vector<dstd::Pair<std::size_t, std::int64_t>> runs;
+};
+
 class JoinCursor : public EndingCursor {
    public:
     JoinCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
@@ -2864,8 +2947,6 @@ class JoinCursor : public EndingCursor {
         return output_share(has_cap(budget) || cap == 0 ? budget : cap);
     }
 
-    // Reads the right plan into memory, or into a GraceJoin once its rows pass
-    // the budget.
     // The right plan's frames. With a right rest column they keep it, as
     // RIGHT_REST_COLUMN, so every frame has the same columns.
     // With `ordered_right_`, a later op finds rows by their place, so the right
@@ -2947,7 +3028,7 @@ class JoinCursor : public EndingCursor {
     // The right side held in memory as `parts`, or of no rows when there are
     // none.
     coro::CoroTask<dstd::Result<void>> start_from_parts(
-        dstd::Vector<DataFrame> parts) {
+        dstd::Vector<DataFrame> parts, dstd::Optional<JoinIndex> index = {}) {
         if (parts.empty()) {
             auto empty = empty_right();
             if (!empty) co_return empty.error();
@@ -2958,21 +3039,80 @@ class JoinCursor : public EndingCursor {
         if (memory::explicit_hard_cap() != 0) governor_.spilled(0);
         auto merged = merge_morsels(parts);
         if (!merged) co_return merged.error();
-        auto starting = start_in_memory(std::move(*merged));
+        parts.clear();
+        auto starting = start_in_memory(std::move(*merged), index);
         co_return co_await std::move(starting);
+    }
+
+    dstd::Result<void> start_spill(dstd::Span<const dstd::SharedString> names) {
+        dstd::Vector<dstd::String> left_names = sch_;
+        dstd::Vector<dstd::String> right_names = dstd::to_strings(names);
+        if (ordered_) name_row_numbers(left_names, right_names);
+        // The sort of next_sorted runs beside the join.
+        auto made = GraceJoin::make(
+            std::move(left_names), std::move(right_names), left_on_, right_on_,
+            how_, suffix_, ordered_ ? share::chained_sort(budget_) : budget_,
+            nulls_equal_);
+        if (!made) return made.error();
+        grace_ = std::move(*made);
+        return {};
+    }
+
+    // The keys of all `parts` get one type before the split, as a partition can
+    // hold rows of one part only. The lists of a nest need one type too.
+    dstd::Result<void> spill_right(dstd::Span<DataFrame> parts) {
+        Shapes shapes;
+        for (const DataFrame& p : parts) shapes.add(p);
+        const auto shape = shapes.common();
+        if (!shape) return shape.error();
+        for (DataFrame& p : parts) {
+            auto added = add_aligned(std::move(p), *shape);
+            if (!added) return added;
+        }
+        governor_.spilled(0);
+        return {};
+    }
+
+    dstd::Result<void> add_aligned(DataFrame f, const DataFrame& shape) {
+        auto part = aligned(std::move(f), shape);
+        if (!part) return part.error();
+        if (!grace_) {
+            auto started = start_spill(part->names);
+            if (!started) return started;
+        }
+        return add_right(std::move(*part));
+    }
+
+    coro::CoroTask<dstd::Result<void>> split_spooled(SpooledFrames& frames,
+                                                     std::int64_t max_rows) {
+        const auto shape = frames.shapes.common();
+        if (!shape) co_return shape.error();
+        auto reader = frames.spool.reader();
+        if (!reader) co_return reader.error();
+        for (const auto& run : frames.runs) {
+            for (std::int64_t rows = run.second; rows > 0;) {
+                auto reading = (*reader)->next(max_rows);
+                auto m = co_await std::move(reading).or_fail();
+                if (!m) dstd::fatal("join: a spooled right frame is missing");
+                rows -= m->rows;
+                auto added =
+                    add_aligned(DataFrame{frames.shapes.kinds[run.first].names,
+                                          std::move(m->columns)},
+                                *shape);
+                if (!added) co_return added;
+            }
+        }
+        // The join exists even when no frame has rows.
+        if (!grace_)
+            co_return add_aligned(frames.shapes.kinds.front().slice(0, 0),
+                                  *shape);
+        co_return dstd::Result<void>{};
     }
 
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         if (how_ == JoinHow::Cross && has_cap(budget_)) {
             auto crossing = build_cross(max_rows);
             co_return co_await std::move(crossing);
-        }
-        if (!right_rest_ && !ordered_right_ &&
-            (budget_ == memory::NO_SPILL_BUDGET || how_ == JoinHow::Cross)) {
-            auto collecting = other_->collect();
-            DataFrame right = co_await std::move(collecting).or_fail();
-            auto starting = start_in_memory(std::move(right));
-            co_return co_await std::move(starting);
         }
         const bool spill =
             budget_ != memory::NO_SPILL_BUDGET && how_ != JoinHow::Cross;
@@ -2981,46 +3121,71 @@ class JoinCursor : public EndingCursor {
         const std::uint64_t limit = run_.limit();
         const std::uint64_t build_limit =
             limit == 0 ? 0 : limit - output_share(limit);
+        if (!spill && !right_rest_ && !ordered_right_) {
+            auto collecting = other_->collect();
+            DataFrame right = co_await std::move(collecting).or_fail();
+            auto starting = start_in_memory(std::move(right));
+            co_return co_await std::move(starting);
+        }
+        // A nested list needs the union of fields before the first split.
+        const bool should_align =
+            spill && how_ == JoinHow::Nest && can_carry_rest(*other_);
+        SpooledFrames spooled;
         dstd::Vector<DataFrame> parts;
-        std::uint64_t bytes = 0;
+        spill::BufferExtents seen;
+        std::size_t bytes = 0;
         auto gen = right_frames(max_rows);
         for (;;) {
             auto next_df = co_await gen.next();
             if (!next_df) break;
             if (!*next_df) co_return next_df->error();
             DataFrame* df = &**next_df;
-            if (grace_) {
-                auto added = add_right(std::move(*df));
+            if (how_ == JoinHow::Semi || how_ == JoinHow::Anti) {
+                auto keys = df->select(right_on_);
+                if (!keys) co_return keys.error();
+                *df = std::move(*keys);
+            }
+            if (grace_ || !spooled.runs.empty()) {
+                auto added = grace_ ? add_right(std::move(*df))
+                                    : spooled.add(std::move(*df));
                 if (!added) co_return added;
                 continue;
             }
-            bytes += spill::columns_bytes(flat_columns(*df));
+            if (spill)
+                bytes = dstd::bits::add_sat(
+                    bytes, spill::new_buffer_bytes(df->columns, seen));
             parts.push_back(std::move(*df));
             if (!spill || (bytes <= budget_ &&
                            governor_.check(bytes, bytes, build_limit) == 0))
                 continue;
-            dstd::Vector<dstd::String> left_names = sch_;
-            dstd::Vector<dstd::String> right_names =
-                dstd::to_strings(parts.front().names);
-            if (ordered_) name_row_numbers(left_names, right_names);
-            // The sort of next_sorted runs beside the join.
-            auto made = GraceJoin::make(
-                std::move(left_names), std::move(right_names), left_on_,
-                right_on_, how_, suffix_,
-                ordered_ ? share::chained_sort(budget_) : budget_,
-                nulls_equal_);
-            if (!made) co_return made.error();
-            grace_ = std::move(*made);
-            for (DataFrame& p : parts) {
-                auto added = add_right(std::move(p));
+            if (should_align) {
+                for (DataFrame& p : parts) {
+                    auto added = spooled.add(std::move(p));
+                    if (!added) co_return added;
+                }
+                governor_.spilled(0);
+            } else {
+                auto added = spill_right(parts);
                 if (!added) co_return added;
             }
             parts.clear();
-            governor_.spilled(0);
+            seen.clear();
+        }
+        if (!spooled.runs.empty()) {
+            auto splitting = split_spooled(spooled, max_rows);
+            co_return co_await std::move(splitting);
         }
         if (grace_) co_return dstd::Result<void>{};
+        dstd::Optional<JoinIndex> index;
+        if (spill && !parts.empty()) {
+            const auto peak =
+                join_build_peak(parts, bytes, left_fields_, left_on_, right_on_,
+                                how_, nulls_equal_, index.emplace());
+            if (peak > budget_ || governor_.check(peak, peak, build_limit) != 0)
+                co_return spill_right(parts);
+        }
         governor_.settle();
-        auto starting = start_from_parts(std::move(parts));
+        auto starting = start_from_parts(std::move(parts), index);
         co_return co_await std::move(starting);
     }
 
@@ -3207,7 +3372,8 @@ class JoinCursor : public EndingCursor {
         }
     }
 
-    coro::CoroTask<dstd::Result<void>> start_in_memory(DataFrame right) {
+    coro::CoroTask<dstd::Result<void>> start_in_memory(
+        DataFrame right, dstd::Optional<JoinIndex> index = {}) {
         auto predicate = build_side_predicate(right);
         if (!predicate) co_return predicate.error();
         if (dstd::Optional<Expr> pred = std::move(*predicate)) {
@@ -3220,7 +3386,7 @@ class JoinCursor : public EndingCursor {
                            static_cast<std::uint64_t>(right.num_rows())) +
                           64);
         auto made = HashJoin::make(std::move(right), left_on_, right_on_, how_,
-                                   suffix_, nulls_equal_);
+                                   suffix_, nulls_equal_, index);
         if (!made) co_return made.error();
         join_.emplace(std::move(*made));
         co_return dstd::Result<void>{};
@@ -3400,6 +3566,10 @@ class JoinCursor : public EndingCursor {
         if (nulls_equal_ || (how_ != JoinHow::Inner && how_ != JoinHow::Right &&
                              how_ != JoinHow::Semi))
             return dstd::Optional<Expr>(dstd::nullopt);
+        std::size_t remaining = budget_;
+        if (has_cap(budget_))
+            remaining -=
+                std::min(remaining, spill::columns_bytes(right.columns));
         dstd::Optional<Expr> pred;
         for (std::size_t i = 0; i < left_on_.size() && i < right_on_.size();
              ++i) {
@@ -3410,14 +3580,22 @@ class JoinCursor : public EndingCursor {
             const Series& keys =
                 right
                     .columns[static_cast<std::size_t>(r - right.names.begin())];
-            // The filter only saves work, so under a hard cap it is left out
-            // when its copies of the keys and its table have no room.
+            // The filter is optional. Its copies and table must fit too.
             memory::Reservation room;
-            if (memory::explicit_hard_cap() != 0) {
-                room = memory::detail::current_pool().try_reserve(
-                    2 * spill::columns_bytes({&keys, 1}) +
-                    static_cast<std::size_t>(keys.length()) * NARROW_ROW_BYTES);
-                if (!room) continue;
+            if (has_cap(budget_) || memory::explicit_hard_cap() != 0) {
+                const auto need = dstd::bits::add_sat(
+                    dstd::bits::mul_sat<std::size_t>(2,
+                                                     spill::flat_bytes(keys)),
+                    dstd::bits::mul_sat(static_cast<std::size_t>(keys.length()),
+                                        NARROW_ROW_BYTES));
+                if (has_cap(budget_)) {
+                    if (need > remaining) continue;
+                    remaining -= need;
+                }
+                if (memory::explicit_hard_cap() != 0) {
+                    room = memory::detail::current_pool().try_reserve(need);
+                    if (!room) continue;
+                }
             }
             const Expr col =
                 expr_col(static_cast<std::int32_t>(l - sch_.begin()));

@@ -126,7 +126,9 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     set(peak_cases "partitions keep no buffer*" "an open compressed file*")
   elseif(bin_exec STREQUAL "test_join_spill")
     set(peak_cases "a nest over very many keys*" "a nest sizes the rows*"
-                   "a nest holds a list*" "a spilled join in order shares*")
+                   "a nest holds a list*" "a spilled join in order shares*"
+                   "a join counts the build index*" "a nest of undeclared*"
+                   "a skewed anti join*")
   elseif(bin_exec STREQUAL "test_frame_window")
     set(peak_cases "window - one large partition*" "window - a stream dropped*"
                    "window - a wide value that*" "window - hundreds of results*")
