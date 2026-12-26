@@ -227,7 +227,8 @@ def _dv_collect_index_records_task(
     shard_end: int,
     map_fn: Optional[Callable[[Any], object]],
     progress: Optional[str],
-    native: bool = False,
+    native: bool,
+    split_producer_aggregates: bool,
 ) -> object:
     """Worker: one CF shard range of the index records read. The tier is
     index-wide, so every worker sees all files but a distinct shard range of the
@@ -242,7 +243,7 @@ def _dv_collect_index_records_task(
         else worker_progress_forwarder(progress, f"{shard_begin}_{shard_end}")
     )
     records = _make_viewer(files, index_dir, plan).collect_index_records(
-        shard_begin, shard_end, forward
+        shard_begin, shard_end, forward, split_producer_aggregates=split_producer_aggregates
     )
     if native:
         return records if map_fn is None else map_fn(records)
@@ -251,6 +252,7 @@ def _dv_collect_index_records_task(
         records.aggregated.to_arrow(),
         records.counters.to_arrow(),
         records.has_producer_aggregates,
+        records.producer_aggregates.to_arrow() if records.producer_aggregates is not None else None,
     )
     return tables if map_fn is None else map_fn(tables)
 
@@ -517,7 +519,12 @@ class DaskTraceViewer:
 
     @overload
     def index_record_futures(
-        self, map_fn: None = ..., progress: Optional[str] = ..., *, native: Literal[False] = ...
+        self,
+        map_fn: None = ...,
+        progress: Optional[str] = ...,
+        *,
+        native: Literal[False] = ...,
+        split_producer_aggregates: bool = ...,
     ) -> _Futures[IndexRecords[pa.Table]]: ...
     @overload
     def index_record_futures(
@@ -526,10 +533,16 @@ class DaskTraceViewer:
         progress: Optional[str] = ...,
         *,
         native: Literal[False] = ...,
+        split_producer_aggregates: bool = ...,
     ) -> _Futures[_T]: ...
     @overload
     def index_record_futures(
-        self, map_fn: None = ..., progress: Optional[str] = ..., *, native: Literal[True]
+        self,
+        map_fn: None = ...,
+        progress: Optional[str] = ...,
+        *,
+        native: Literal[True],
+        split_producer_aggregates: bool = ...,
     ) -> _Futures[IndexRecords[DataFrame]]: ...
     @overload
     def index_record_futures(
@@ -538,6 +551,7 @@ class DaskTraceViewer:
         progress: Optional[str] = ...,
         *,
         native: Literal[True],
+        split_producer_aggregates: bool = ...,
     ) -> _Futures[_T]: ...
 
     def index_record_futures(
@@ -546,6 +560,7 @@ class DaskTraceViewer:
         progress: Optional[str] = None,
         *,
         native: bool = False,
+        split_producer_aggregates: bool = False,
     ) -> _Futures[Any]:
         """The index records read as one ungathered future per worker.
 
@@ -561,16 +576,9 @@ class DaskTraceViewer:
         future. With ``native`` the records are native
         :class:`~dftracer.utils.DataFrame` frames, which skip the pyarrow
         conversion and pickle their columns out of band; ``map_fn`` then reads
-        those.
+        those. Set ``split_producer_aggregates=True`` to put producer totals in
+        ``producer_aggregates`` on each worker.
         """
-        return self._index_record_futures(map_fn, progress, native=native)
-
-    def _index_record_futures(
-        self,
-        map_fn: Optional[Callable[[Any], object]],
-        progress: Optional[str],
-        native: bool,
-    ) -> _Futures[Any]:
         client = self._resolve_client()
         workers = list((client.nthreads() or {}).keys())
         n = max(1, len(workers))
@@ -591,29 +599,42 @@ class DaskTraceViewer:
                     map_fn,
                     progress,
                     native,
+                    split_producer_aggregates,
                     workers=[workers[i]] if workers else None,
                     pure=False,
                 )
             )
         return futures
 
-    def collect_index_records(self) -> IndexRecords[pa.Table]:
+    def collect_index_records(
+        self, *, split_producer_aggregates: bool = False
+    ) -> IndexRecords[pa.Table]:
         """Distributed one-pass index records read: :meth:`index_record_futures`
         gathered, each family concatenated into one pyarrow Table."""
         parts: List[IndexRecords[DataFrame]] = self._resolve_client().gather(
-            self.index_record_futures(native=True)
+            self.index_record_futures(
+                native=True, split_producer_aggregates=split_producer_aggregates
+            )
         )
 
         def cat(frames: List[DataFrame]) -> pa.Table:
             # Diagonal concat unifies system's dynamic per-metric columns across
             # shards; the pyarrow Table this returns shares the native columns.
-            return frames[0].concat(*frames[1:], how="diagonal").to_arrow()
+            # A frame with no rows has no real types, so it takes no part.
+            filled = [f for f in frames if f.num_rows] or frames[:1]
+            return filled[0].concat(*filled[1:], how="diagonal").to_arrow()
 
+        producers = None
+        if split_producer_aggregates:
+            producers = cat(
+                [p.producer_aggregates for p in parts if p.producer_aggregates is not None]
+            )
         return IndexRecords(
             cat([p.regular for p in parts]),
             cat([p.aggregated for p in parts]),
             cat([p.counters for p in parts]),
             any(p.has_producer_aggregates for p in parts),
+            producers,
         )
 
     def _coordinator(self) -> TraceViewer:

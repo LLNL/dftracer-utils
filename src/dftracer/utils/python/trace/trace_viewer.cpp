@@ -941,20 +941,25 @@ PyObject* tv_aggregate_partial(PyObject* self, PyObject*) {
 }
 
 PyObject* tv_index_records(PyObject* self, PyObject* args, PyObject* kwds) {
-    int shard_begin = 0, shard_end = 0;
+    int shard_begin = 0, shard_end = 0, split = 0;
     PyObject* progress = nullptr;
     PyObject* runtime_arg = nullptr;
-    if (!parse_kw<"|iiOO">(args, kwds,
-                           {"shard_begin", "shard_end", "progress", "runtime"},
-                           &shard_begin, &shard_end, &progress, &runtime_arg))
+    if (!parse_kw<"|iiOOp">(args, kwds,
+                            {"shard_begin", "shard_end", "progress", "runtime",
+                             "split_producer_aggregates"},
+                            &shard_begin, &shard_end, &progress, &runtime_arg,
+                            &split))
         return nullptr;
+    using trace::views::ProducerAggregates;
+    const auto producers =
+        split ? ProducerAggregates::Split : ProducerAggregates::Merge;
     trace::views::IndexRecords records;
     trace::views::ProgressFn fn = progress_from(progress);
     if (!run_on(
             runtime_arg,
             [&] {
-                return tv_of(self).collect_index_records(shard_begin, shard_end,
-                                                         std::move(fn));
+                return tv_of(self).collect_index_records(
+                    shard_begin, shard_end, std::move(fn), producers);
             },
             records))
         return nullptr;
@@ -964,24 +969,13 @@ PyObject* tv_index_records(PyObject* self, PyObject* args, PyObject* kwds) {
         python::frame::wrap_dataframe(std::move(records.aggregated));
     PyObject* counters =
         python::frame::wrap_dataframe(std::move(records.counters));
-    if (!regular || !aggregated || !counters) {
-        Py_XDECREF(regular);
-        Py_XDECREF(aggregated);
-        Py_XDECREF(counters);
-        return nullptr;
-    }
-    PyObject* out = PyTuple_New(4);
-    if (!out) {
-        Py_DECREF(regular);
-        Py_DECREF(aggregated);
-        Py_DECREF(counters);
-        return nullptr;
-    }
-    PyTuple_SET_ITEM(out, 0, regular);
-    PyTuple_SET_ITEM(out, 1, aggregated);
-    PyTuple_SET_ITEM(out, 2, counters);
-    PyTuple_SET_ITEM(out, 3, PyBool_FromLong(records.has_producer_aggregates));
-    return out;
+    PyObject* totals = records.producer_aggregates
+                           ? python::frame::wrap_dataframe(
+                                 std::move(*records.producer_aggregates))
+                           : Py_NewRef(Py_None);
+    return Py_BuildValue("(NNNON)", regular, aggregated, counters,
+                         records.has_producer_aggregates ? Py_True : Py_False,
+                         totals);
 }
 
 PyObject* tv_materialize(PyObject* self, PyObject* args, PyObject* kwds) {

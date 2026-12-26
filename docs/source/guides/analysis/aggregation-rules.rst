@@ -120,7 +120,9 @@ Producer aggregates
 -------------------
 
 DFTracer can write one ``ph: 3`` record for several calls.
-Its ``dft_cnt`` arg is the number of calls.
+The call count comes from ``dft_cnt``, or from ``dftu_cnt`` if ``dft_cnt`` is absent.
+If both are absent or the count is zero, the record counts as one call.
+Its phase still marks it as a producer aggregate.
 A trace aggregation counts the record as that many calls and takes the duration, size and offset statistics from its args.
 
 * ``dur_sum``, ``dur_min`` and ``dur_max`` are the totals of all the calls. The same holds for ``ret`` and ``offset``.
@@ -150,6 +152,12 @@ Run such a metric in a query of its own.
 A call whose ``ret`` is 0 or negative, such as a failed one, has no size, and a negative ``offset`` keeps its sign, with and without an index.
 
 ``phase("events")`` selects only the complete calls and ``phase("aggregated")`` only the producer aggregates, one row each.
+
+For both groups in one index read, use ``collect_index_records(split_producer_aggregates=True)``.
+The complete calls in ``regular`` keep their own percentiles and standard deviation.
+For a metric stored as totals in ``producer_aggregates``, its percentiles and standard deviation are null.
+Profile counters stay in ``aggregated`` and system counters stay in ``counters``.
+See :doc:`../../api/trace_viewer` for the default and raw scan results.
 
 Pre-aggregated counter records
 ------------------------------

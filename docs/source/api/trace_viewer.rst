@@ -293,25 +293,49 @@ the columnar engine (see :doc:`../concepts/columnar-engine`):
        .collect()                        # -> DataFrame
    )
 
-``collect_index_records`` does a single pass over an aggregation index and
-returns its three record families at once as an
-:class:`~dftracer.utils.trace.IndexRecords`, useful for building several frames from
-one scan:
+``collect_index_records()`` returns an :class:`~dftracer.utils.trace.IndexRecords` in one pass.
+By default, an index read combines complete calls and producer totals in ``regular``.
+To get the two groups separately, set ``split_producer_aggregates=True`` on the read.
+The same index serves both reads without an extra group key.
 
 .. code-block:: python
 
-   records = TraceViewer(files).group_by("name").agg("count", "sum:dur").collect_index_records()
-   regular    = records.regular      # complete calls and producer aggregates
-   aggregated = records.aggregated   # non-system profile counters
-   counters   = records.counters     # ph=2 counters (incl. system)
+   query = TraceViewer(files, index_dir=index_dir).group_by("name").agg("count", "sum:dur")
+   merged = query.collect_index_records()
+   split = query.collect_index_records(split_producer_aggregates=True)
+   calls = split.regular
+   totals = split.producer_aggregates
 
-Index rollups use the counts and totals stored in producer aggregates. For a
-raw scan, producer aggregate rows appear in ``aggregated``. In either case,
-``has_producer_aggregates`` reports whether the result includes producer
-aggregates.
+For one complete read of 150 us and two producer records for six reads totaling 63 us, ``merged.regular`` gives seven calls and 213 us.
+The split gives one call and 150 us in ``calls`` and six calls and 63 us in ``totals``.
 
-``collect_index_records`` runs now; ``index_records(...)`` is its lazy form, a
-:class:`~dftracer.utils.LazyResult`.
+.. list-table::
+   :header-rows: 1
+
+   * - Field with the split on
+     - Aggregation index
+     - Raw scan
+   * - ``regular``
+     - Complete calls grouped by the query
+     - One row per complete call
+   * - ``producer_aggregates``
+     - Producer totals grouped by the same keys
+     - One row per ``ph=3`` record
+   * - ``aggregated``
+     - Non-system profile counters
+     - Empty
+   * - ``counters``
+     - System counters
+     - All ``ph=2`` records
+
+A family with no matching records has an empty frame.
+With the split off, ``producer_aggregates`` is ``None`` and a raw scan puts producer records in ``aggregated``.
+In both modes, ``has_producer_aggregates`` reports whether the result contains any producer records.
+A raw scan returns individual records when the index cannot answer a row query.
+A grouped query requires a suitable index.
+
+``index_records()`` takes the same options and returns a :class:`~dftracer.utils.LazyResult`.
+See the :doc:`aggregation rules <../guides/analysis/aggregation-rules>` for missing counts and spread, and the :doc:`distributed guide <../guides/scale/distributed-aggregation>` for shard ranges and Dask.
 
 Other terminals:
 

@@ -6,6 +6,7 @@ raw scan, and name, percentile, skew and group-key resolution."""
 import dataclasses
 import gzip
 import itertools
+import json
 import subprocess
 import sys
 
@@ -297,9 +298,8 @@ _MIXED_READS = (
 )
 
 
-def _mixed_viewer(tmp_path, text=_MIXED_READS, *, indexed=True):
+def _mixed_trace(tmp_path, text, *, indexed):
     from dftracer.utils.index import AggregationConfig, Indexer
-    from dftracer.utils.trace import TraceViewer
 
     trace = str(tmp_path / "mixed.pfw.gz")
     with gzip.open(trace, "wt") as output:
@@ -309,7 +309,183 @@ def _mixed_viewer(tmp_path, text=_MIXED_READS, *, indexed=True):
         config = AggregationConfig(time_interval_ms=1)
         with Indexer(files=[trace], index_dir=index, aggregation_config=config) as ix:
             ix.ensure()
-    return TraceViewer(trace, index_dir=index)
+    return [trace], index
+
+
+def _mixed_viewer(tmp_path, text=_MIXED_READS, *, indexed=True):
+    return dftu_utils.trace.TraceViewer(*_mixed_trace(tmp_path, text, indexed=indexed))
+
+
+@pytest.fixture
+def producer_index(tmp_path):
+    text = (
+        '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000000,"dur":150}\n'
+        '{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000000,'
+        '"args":{"dft_cnt":4,"dur_sum":40,"dur_min":5,"dur_max":20}}\n'
+        '{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000000,'
+        '"args":{"dft_cnt":2,"dur_sum":23,"dur_min":3,"dur_max":20}}\n'
+        '{"ph":3,"name":"writev","cat":"POSIX","pid":1,"tid":1,"ts":1000000,'
+        '"args":{"dur_sum":17}}\n'
+        '{"ph":2,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000000,'
+        '"args":{"dftu_cnt":9,"dur_sum":90}}\n'
+        '{"ph":2,"name":"cpu","cat":"sys","pid":0,"tid":0,"ts":1000000,'
+        '"args":{"user_pct":41}}\n'
+    )
+    return _mixed_trace(tmp_path, text, indexed=True)
+
+
+def test_split_index_records(producer_index):
+    viewer = dftu_utils.trace.TraceViewer(*producer_index)
+    query = viewer.group_by("name").agg("count", "sum:dur")
+    merged = query.collect_index_records()
+    assert sorted(merged.regular.to_dicts(), key=lambda r: r["name"]) == [
+        {"name": "read", "count": 7, "sum_dur": 213},
+        {"name": "writev", "count": 1, "sum_dur": 17},
+    ]
+    assert merged.producer_aggregates is None
+    split = query.index_records(split_producer_aggregates=True).collect()
+    _check_split_records([split])
+    assert split.aggregated.to_dicts() == [{"name": "read", "count": 9, "sum_dur": 90}]
+    assert split.counters["user_pct"].to_list() == [41]
+
+    raw = viewer.filter("ts >= 0").collect_index_records(split_producer_aggregates=True)
+    assert raw.regular["ph"].to_list() == [1]
+    assert raw.has_producer_aggregates
+    assert raw.producer_aggregates["ph"].to_list() == [3, 3, 3]
+    assert raw.aggregated.num_rows == 0
+    assert raw.counters["ph"].to_list() == [2, 2]
+
+
+def _check_split_records(parts):
+    import pyarrow as pa
+
+    for part in parts:
+        assert part.producer_aggregates is not None
+        assert part.has_producer_aggregates == (part.producer_aggregates.num_rows > 0)
+    assert [r for p in parts for r in pa.table(p.regular).to_pylist()] == [
+        {"name": "read", "count": 1, "sum_dur": 150}
+    ]
+    totals = [r for p in parts for r in pa.table(p.producer_aggregates).to_pylist()]
+    assert sorted(totals, key=lambda r: r["name"]) == [
+        {"name": "read", "count": 6, "sum_dur": 63},
+        {"name": "writev", "count": 1, "sum_dur": 17},
+    ]
+
+
+def test_split_index_record_shards(producer_index):
+    query = dftu_utils.trace.TraceViewer(*producer_index).group_by("name").agg("count", "sum:dur")
+    parts = [
+        query.collect_index_records(i, i + 1024, split_producer_aggregates=True)
+        for i in range(0, 4096, 1024)
+    ]
+    _check_split_records(parts)
+    assert sum(p.has_producer_aggregates for p in parts) == 2
+    reads = next(p for p in parts if p.regular.num_rows)
+    assert reads.producer_aggregates["name"].to_list() == ["read"]
+    assert sum(p.counters.num_rows for p in parts) == 1
+    assert sum(p.aggregated.num_rows for p in parts) == 1
+
+    raw = dftu_utils.trace.TraceViewer(*producer_index).filter("ts >= 0")
+    scans = [
+        raw.collect_index_records(i, i + 2048, split_producer_aggregates=True) for i in (0, 2048)
+    ]
+    assert sum(p.producer_aggregates.num_rows for p in scans) == 3
+    assert sum(p.regular.num_rows for p in scans) == 1
+    assert sum(p.counters.num_rows for p in scans) == 2
+
+
+@pytest.mark.skipif(not DASK_AVAILABLE, reason="Dask not available")
+def test_dask_split_index_records(producer_index):
+    pytest.importorskip("distributed")
+    from dask.distributed import Client, LocalCluster
+
+    from dftracer.utils.dask import DaskTraceViewer
+
+    with (
+        LocalCluster(
+            processes=False, n_workers=2, threads_per_worker=1, dashboard_address=":0"
+        ) as cluster,
+        Client(cluster) as client,
+    ):
+        query = (
+            DaskTraceViewer(*producer_index, client=client).group_by("name").agg("count", "sum:dur")
+        )
+        for native in (False, True):
+            parts = client.gather(
+                query.index_record_futures(native=native, split_producer_aggregates=True)
+            )
+            assert len(parts) == 2
+            _check_split_records(parts)
+        gathered = query.collect_index_records(split_producer_aggregates=True)
+        _check_split_records([gathered])
+        # One worker has no row of the group, which must not change the types.
+        whole = (
+            dftu_utils.trace.TraceViewer(*producer_index).group_by("name").agg("count", "sum:dur")
+        ).collect_index_records(split_producer_aggregates=True)
+        for family in ("regular", "producer_aggregates"):
+            want = getattr(whole, family).to_arrow().schema
+            got = getattr(gathered, family).schema
+            for column in ("count", "sum_dur"):
+                assert got.field(column).type == want.field(column).type
+        assert gathered.aggregated["count"].to_pylist() == [9]
+        assert gathered.counters["user_pct"].to_pylist() == [41]
+        merged = query.collect_index_records()
+        assert merged.producer_aggregates is None
+        assert sorted(merged.regular["count"].to_pylist()) == [1, 7]
+
+        raw = DaskTraceViewer(*producer_index, client=client).filter("ts >= 0")
+        scan = raw.collect_index_records(split_producer_aggregates=True)
+        assert scan.producer_aggregates["ph"].to_pylist() == [3, 3, 3]
+        assert scan.aggregated.num_rows == 0
+
+
+@pytest.mark.parametrize(
+    "totals",
+    [[{"offset_sum": 2**62}] * 2, [{"offset_sum": 1, "offset_min": -1, "offset_max": 2}]],
+    ids=["past int64", "negative"],
+)
+def test_split_keeps_the_sums_of_the_merged_form(tmp_path, totals):
+    row = '{"ph":%d,"name":"%s","cat":"POSIX","pid":1,"tid":1,"ts":1000000,"args":%s}\n'
+    text = "".join(row % (3, "writev", json.dumps(args)) for args in totals)
+    text += row % (1, "lseek", '{"offset":%d}' % (2**64 - 1))
+    query = _mixed_viewer(tmp_path, text).group_by("name").agg("sum:offset")
+    merged = query.collect_index_records().regular
+    split = query.collect_index_records(split_producer_aggregates=True)
+    assert merged["sum_offset"].null_count == 0
+    for name, frame in (("writev", split.producer_aggregates), ("lseek", split.regular)):
+        assert frame["sum_offset"].dtype == merged["sum_offset"].dtype
+        assert frame.to_dicts() == [r for r in merged.to_dicts() if r["name"] == name]
+
+
+def test_split_types_a_column_with_no_value(tmp_path):
+    text = '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":1}\n'
+    query = _mixed_viewer(tmp_path, text).group_by("name").agg("sum:offset")
+    merged = query.collect_index_records().regular
+    split = query.collect_index_records(split_producer_aggregates=True)
+    assert split.regular["sum_offset"].dtype == merged["sum_offset"].dtype
+    assert split.producer_aggregates["sum_offset"].dtype == merged["sum_offset"].dtype
+
+
+@pytest.mark.parametrize("phase", [1, 3])
+def test_split_index_records_with_one_kind(tmp_path, phase):
+    text = "".join(row for row in _MIXED_READS.splitlines(True) if f'"ph":{phase}' in row)
+    query = _mixed_viewer(tmp_path, text).group_by("name").agg("count")
+    split = query.collect_index_records(split_producer_aggregates=True)
+    assert split.has_producer_aggregates == (phase == 3)
+    assert split.regular.to_dicts() == ([{"name": "read", "count": 1}] if phase == 1 else [])
+    assert split.producer_aggregates.to_dicts() == (
+        [{"name": "read", "count": 3}] if phase == 3 else []
+    )
+
+
+def test_split_index_records_keep_complete_call_spread(tmp_path):
+    text = _MIXED_READS + '{"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":9}\n'
+    query = _mixed_viewer(tmp_path, text).group_by("name").agg("std:dur", "p50:dur")
+    split = query.collect_index_records(split_producer_aggregates=True)
+    assert split.regular["std_dur"].to_list() == pytest.approx([8**0.5])
+    assert split.regular["p50_dur"].to_list() == pytest.approx([5], rel=0.02)
+    assert split.producer_aggregates["std_dur"].to_list() == [None]
+    assert split.producer_aggregates["p50_dur"].to_list() == [None]
 
 
 _NARROWED = {

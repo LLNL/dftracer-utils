@@ -323,16 +323,19 @@ class ExportSink {
     std::mutex mutex_;
 };
 
-/// The three record families read in a single pass. Index rollups combine
-/// complete calls and producer aggregates in `regular` and put non-system
-/// counters in `aggregated`. Raw scans put producer aggregates in
-/// `aggregated`. `counters` holds ph=2 records, including system counters.
-/// Returned by @ref View::collect_index_records.
+enum class ProducerAggregates { Merge, Split };
+
+/// @ref View::collect_index_records groups complete calls in `regular`,
+/// profile counters in `aggregated` and system counters in `counters`.
+/// A raw scan puts all counters in `counters`. By default, producer totals
+/// join `regular` on an index read and go to `aggregated` on a raw scan.
 struct IndexRecords {
     dftracer::utils::dataframe::DataFrame regular;
     dftracer::utils::dataframe::DataFrame aggregated;
     dftracer::utils::dataframe::DataFrame counters;
     bool has_producer_aggregates = false;
+    /// Only set for @ref ProducerAggregates::Split, even if no ph=3 rows match.
+    dstd::Optional<dataframe::DataFrame> producer_aggregates;
 };
 
 /// Progress callback for a shard-range read: called with (done, total) shard
@@ -964,13 +967,13 @@ class View : public dataframe::LazyOps<View> {
     dstd::Result<dataframe::DataFrame> merge_partials(
         dstd::Span<const dstd::StringView> partials) const;
 
-    /// The aggregation index's record families.
+    /// @ref ProducerAggregates::Split puts ph=3 groups in their own frame.
     dataframe::LazyResult<IndexRecords> index_records(
-        int shard_begin = 0, int shard_end = 4096,
-        ProgressFn progress = {}) const;
+        int shard_begin = 0, int shard_end = 4096, ProgressFn progress = {},
+        ProducerAggregates producers = ProducerAggregates::Merge) const;
     coro::CoroTask<dstd::Result<IndexRecords>> collect_index_records(
-        int shard_begin = 0, int shard_end = 4096,
-        ProgressFn progress = {}) const;
+        int shard_begin = 0, int shard_end = 4096, ProgressFn progress = {},
+        ProducerAggregates producers = ProducerAggregates::Merge) const;
 
     /// Sinks run when awaited; the LAZY overloads defer for collect_all() or
     /// a session. sink_json writes the selected events (their projection when

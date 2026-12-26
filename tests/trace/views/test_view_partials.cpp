@@ -618,6 +618,44 @@ TEST_SUITE("ViewPartials") {
         same_rows(events_by("step"), expected[1], {"name", "step"});
     }
 
+    TEST_CASE("an index read can split producer totals from complete calls") {
+        TestEnvironment env{10};
+        indexed_files_helpers::IndexedFiles files;
+        files.gz.push_back(indexed_files_helpers::write_gz_file(
+            env, 0, 0, [](dftu_utils_test::FileOut& out) {
+                out << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000000,"dur":150}
+{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000000,"args":{"dft_cnt":4,"dur_sum":40,"dur_min":5,"dur_max":20}}
+{"ph":3,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000000,"args":{"dft_cnt":2,"dur_sum":23,"dur_min":3,"dur_max":20}}
+{"ph":3,"name":"write","cat":"POSIX","pid":1,"tid":1,"ts":1000000,"args":{"dur_sum":17}}
+{"ph":2,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000000,"args":{"dftu_cnt":9,"dur_sum":90}}
+)";
+            }));
+        trace::index::IndexerOptions opts;
+        opts.index_dir = env.dir() / "idx";
+        files.index_path = indexed_files_helpers::index_files(files.gz, opts);
+        files.delete_traces();
+        const auto view =
+            files.view()
+                .group_by({GroupKey::name()})
+                .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "us"}});
+        const auto merged = run(view.collect_index_records());
+        CHECK(rows_of(merged.regular, {"name"}).at("read|").at("n") == 7);
+        CHECK(rows_of(merged.regular, {"name"}).at("read|").at("us") == 213);
+
+        const auto split =
+            run(view.index_records(0, 4096, {}, ProducerAggregates::Split)
+                    .collect());
+        CHECK(split.has_producer_aggregates);
+        CHECK(rows_of(split.regular, {"name"}) ==
+              Rows{{"read|", {{"n", 1}, {"us", 150}}}});
+        REQUIRE(split.producer_aggregates.has_value());
+        CHECK(rows_of(*split.producer_aggregates, {"name"}) ==
+              Rows{{"read|", {{"n", 6}, {"us", 63}}},
+                   {"write|", {{"n", 1}, {"us", 17}}}});
+        CHECK(rows_of(split.aggregated, {"name"}) ==
+              Rows{{"read|", {{"n", 9}, {"us", 90}}}});
+    }
+
     TEST_CASE("a name used as an event and as a counter splits by kind") {
         Fixture fx(/*extras=*/false, /*mixed=*/true);
         fx.delete_traces();

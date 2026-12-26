@@ -810,15 +810,6 @@ dstd::Result<detail::scan::ScanPlan> timed_plan(
     return detail::scan::timed(*v);
 }
 
-coro::CoroTask<dstd::Result<IndexRecords>> run_index_records(
-    detail::scan::ScanPlan v, int shard_begin, int shard_end,
-    dstd::SharedPtr<ProgressFn> progress) {
-    auto records = detail::scan::collect_index_records(
-        v, shard_begin, shard_end,
-        progress && *progress ? progress.get() : nullptr);
-    co_return co_await std::move(records);
-}
-
 coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
     detail::scan::ScanPlan v, dstd::SharedPtr<ProgressFn> progress) {
     auto ran =
@@ -936,24 +927,28 @@ dstd::Result<dataframe::DataFrame> View::merge_partials(
 }
 
 dataframe::LazyResult<IndexRecords> View::index_records(
-    int shard_begin, int shard_end, ProgressFn progress) const {
+    int shard_begin, int shard_end, ProgressFn progress,
+    ProducerAggregates producers) const {
     auto v = absorbed("index_records", Need::Any);
     if (!v) return failed_result<IndexRecords>(lf_, v.error());
     return {{},
             [v = std::move(*v), shard_begin, shard_end,
-             progress = dstd::make_shared<ProgressFn>(std::move(progress))](
-                dstd::Vector<dataframe::DataFrame>) {
-                return run_index_records(v, shard_begin, shard_end, progress);
+             progress = dstd::make_shared<ProgressFn>(std::move(progress)),
+             producers](dstd::Vector<dataframe::DataFrame>) {
+                return detail::scan::collect_index_records(
+                    v, shard_begin, shard_end, progress, producers);
             }};
 }
 
 coro::CoroTask<dstd::Result<IndexRecords>> View::collect_index_records(
-    int shard_begin, int shard_end, ProgressFn progress) const {
+    int shard_begin, int shard_end, ProgressFn progress,
+    ProducerAggregates producers) const {
     auto v = absorbed("collect_index_records", Need::Any);
     if (!v) return failed_task<IndexRecords>(v.error());
-    return run_index_records(
+    return detail::scan::collect_index_records(
         std::move(*v), shard_begin, shard_end,
-        dstd::make_shared<ProgressFn>(std::move(progress)));
+        progress ? dstd::make_shared<ProgressFn>(std::move(progress)) : nullptr,
+        producers);
 }
 
 coro::CoroTask<dstd::Result<ExportStats>> View::sink_json(

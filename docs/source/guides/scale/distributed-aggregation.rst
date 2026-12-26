@@ -156,14 +156,12 @@ instead of a plain in-memory merge:
 Reading a distributed aggregation index in shard ranges
 ---------------------------------------------------------
 
-``collect_index_records(shard_begin, shard_end, progress)`` reads an already-built
-aggregation index's three record families (``regular``, ``aggregated``,
-``counters``) in one pass over a shard range.
-Distributed callers can fan disjoint shard ranges across workers and
-concatenate the results.
-Then no worker reads the whole index.
-Counters are only read when the range starts at shard 0.
-They are not shard-partitioned the same way.
+``collect_index_records`` reads a range of shards from an aggregation index.
+Give each worker a disjoint range and concatenate the results for each family.
+By default ``regular`` combines complete calls with producer totals.
+To separate them, request the split on every worker.
+Complete calls and producer totals for the same group go to the same shard.
+The index assigns system counters to shards by their own keys.
 
 .. tab-set::
 
@@ -171,24 +169,26 @@ They are not shard-partitioned the same way.
 
       .. code-block:: cpp
 
-         // Each worker reads a disjoint shard range of the same index.
-         IndexRecords part = v.collect_index_records(/*shard_begin=*/0,
-                                                     /*shard_end=*/2048).get();
-         // part.regular / part.aggregated / part.counters (DataFrame each)
+         auto part = v.collect_index_records(0, 2048, {}, ProducerAggregates::Split).get();
+         if (part) {
+             const auto& calls = part->regular;
+             const auto& totals = *part->producer_aggregates;
+         }
 
    .. tab-item:: Python
 
       .. code-block:: python
 
-         result = v.collect_index_records(shard_begin=0, shard_end=2048)
-         result.regular      # DataFrame
-         result.aggregated   # DataFrame
-         result.counters     # DataFrame (only populated when shard_begin == 0)
+         part = v.collect_index_records(0, 2048, split_producer_aggregates=True)
+         calls = part.regular
+         totals = part.producer_aggregates
 
-``shard_end`` defaults to covering every shard (4096 in C++; ``<= 0`` in
-Python). ``progress`` is a ``(done, total)`` callback over shard units.
+The range includes ``shard_begin`` and excludes ``shard_end``.
+The default end covers all 4096 shards.
+The ``progress`` callback takes ``(done, total)`` in shard units.
+When a split row query requires a raw scan, only the range that starts at zero returns rows.
 
-On a Dask cluster, ``DaskTraceViewer.index_record_futures(map_fn=None, progress=None, *, native=False)`` does this split for you.
+On a Dask cluster, ``DaskTraceViewer.index_record_futures()`` assigns the ranges.
 It gives one future per worker (``client.nthreads()``), each over a disjoint shard range, and does not gather them.
 
 .. list-table::
@@ -203,6 +203,9 @@ It gives one future per worker (``client.nthreads()``), each over a disjoint sha
        It must be a top-level function a process cluster can pickle.
    * - ``progress``
      - Names a phase that the workers publish their progress under, for a ``ProgressAggregator``.
+   * - ``split_producer_aggregates=True``
+     - Returns producer totals in ``producer_aggregates`` and complete calls in ``regular``.
+       Profile counters stay in ``aggregated`` and system counters in ``counters``.
    * - ``native=True``
      - The records are native ``DataFrame`` frames, with no pyarrow conversion on the worker.
        ``map_fn`` reads those.
@@ -215,6 +218,7 @@ It gives one future per worker (``client.nthreads()``), each over a disjoint sha
    def row_counts(records):  # runs on the worker
        return {
            "regular": records.regular.num_rows,
+           "producer_aggregates": records.producer_aggregates.num_rows,
            "aggregated": records.aggregated.num_rows,
            "counters": records.counters.num_rows,
        }
@@ -222,11 +226,12 @@ It gives one future per worker (``client.nthreads()``), each over a disjoint sha
    files = discover_trace_files("/path/to/traces", recursive=True)
    viewer = DaskTraceViewer(files, index_dir, client=client)
    with ProgressAggregator(client, lambda done, total, phase: print(phase, done, total)):
-       futures = viewer.index_record_futures(map_fn=row_counts, progress="Reading traces")
+       futures = viewer.index_record_futures(
+           map_fn=row_counts, progress="Reading traces", split_producer_aggregates=True
+       )
        counts = client.gather(futures)
 
-``collect_index_records()`` on the Dask viewer gathers the same futures without
-a ``map_fn`` and concatenates each record family.
+``viewer.collect_index_records(split_producer_aggregates=True)`` gathers the same futures without a ``map_fn`` and concatenates each family into one Arrow table.
 
 ``discover_trace_files(path, recursive=False)`` lists the files the indexer
 reads.

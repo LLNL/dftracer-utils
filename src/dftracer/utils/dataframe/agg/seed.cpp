@@ -481,18 +481,21 @@ void agg_seed_group(AggState& st, dstd::Span<const dstd::String> str_keys,
 }
 
 void agg_seed_finalize(AggState& st) {
-    st.inited = true;
-    const std::int64_t ng = st.ngroups();
-    for (std::size_t fj = 0; fj < st.nf; ++fj) {
+    AggState* const one[] = {&st};
+    agg_seed_finalize(one);
+}
+
+void agg_seed_finalize(dstd::Span<AggState* const> states) {
+    for (AggState* st : states) st->inited = true;
+    const std::size_t nf = states.empty() ? 0 : states[0]->nf;
+    for (std::size_t fj = 0; fj < nf; ++fj) {
         // As one column of all the values: a group with no value has no part in
         // the domain, and int64 meets uint64 as uint64 while none is negative.
         bool i64 = false, u64 = false, f64 = false, negative = false;
         const auto each = [&](auto&& fn) {
-            for (std::int64_t g = 0; g < ng; ++g) {
-                FieldStat& f =
-                    st.fstats[static_cast<std::size_t>(g) * st.nf + fj];
-                if (f.n > 0) fn(f);
-            }
+            for (AggState* st : states)
+                for (std::size_t at = fj; at < st->fstats.size(); at += nf)
+                    if (st->fstats[at].n > 0) fn(st->fstats[at]);
         };
         each([&](const FieldStat& f) {
             i64 |= f.domain == FieldStatDomain::I64;
@@ -500,18 +503,22 @@ void agg_seed_finalize(AggState& st) {
             f64 |= f.domain == FieldStatDomain::F64;
             negative |= f.domain == FieldStatDomain::I64 && f.emin < 0;
         });
-        if (!i64 && !u64 && !f64) continue;
-        const FieldStatDomain dom = f64 || (i64 && u64 && negative)
-                                        ? FieldStatDomain::F64
-                                    : u64 ? FieldStatDomain::U64
-                                          : FieldStatDomain::I64;
+        FieldStatDomain dom = f64 || (i64 && u64 && negative)
+                                  ? FieldStatDomain::F64
+                              : u64 ? FieldStatDomain::U64
+                                    : FieldStatDomain::I64;
+        if (!i64 && !u64 && !f64) {
+            dom = states[0]->field_domain[fj];
+            for (const AggState* st : states)
+                if (st->ngroups() > 0) dom = st->field_domain[fj];
+        }
         if (i64 && dom == FieldStatDomain::U64)
             each([](FieldStat& f) {
                 if (f.domain != FieldStatDomain::I64) return;
                 f.domain = FieldStatDomain::U64;
                 if (f.esum < 0) --f.ecarry;  // the sum passed INT64_MAX
             });
-        st.field_domain[fj] = dom;
+        for (AggState* st : states) st->field_domain[fj] = dom;
     }
 }
 

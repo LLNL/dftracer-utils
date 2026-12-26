@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -691,6 +692,7 @@ class Seeder {
         lowered_ = dataframe::lower_group_aggs(spec_.gaggs);
         cols_ = value_cols(plan, lowered_.value_names);
         sketches_.resize(cols_.size());
+        values_.reserve(cols_.size());
         // finalize_engine_result skips the resolver for a transformed key, so
         // it resolves at seed time. A plain resolved key resolves at finalize.
         for (const auto& gk : plan.group_by)
@@ -732,10 +734,9 @@ class Seeder {
     void seed(dataframe::AggState& state, dstd::Span<const dstd::String> keys,
               dstd::Span<const std::uint8_t> nulls,
               const trace::index::schemas::dft::agg::AggPartial& p) {
-        dstd::Vector<dataframe::AggSeedValue> values;
-        values.reserve(cols_.size());
+        values_.clear();
         for (std::size_t i = 0; i < cols_.size(); ++i) {
-            dataframe::AggSeedValue v;
+            auto& v = values_.emplace_back();
             v.value_col = cols_[i].value_col;
             v.stat = field_stat(cols_[i].field, p, domain_);
             const trace::index::schemas::dft::agg::QuantileStore* q = nullptr;
@@ -750,9 +751,8 @@ class Seeder {
                 q->add_to(sketches_[i]);
                 v.sketch = &sketches_[i];
             }
-            values.push_back(std::move(v));
         }
-        dataframe::agg_seed_group(state, keys, nulls, p.count, values);
+        dataframe::agg_seed_group(state, keys, nulls, p.count, values_);
     }
 
    private:
@@ -827,6 +827,7 @@ class Seeder {
     dataframe::LoweredGroupAggs lowered_;
     dstd::Vector<ValueCol> cols_;
     dstd::Vector<dataframe::DDSketch> sketches_;
+    dstd::Vector<dataframe::AggSeedValue> values_;
     dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
         resolver_;
 };
@@ -1022,7 +1023,7 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
     if (!spec) co_return spec.error();
     auto ran = co_await run_agg_query(prep.query);
     if (!ran) co_return ran.error();
-    AggQueryResult result = std::move(*ran);
+    const auto& result = *ran;
     log_answer(result.stats);
     if (result.stats.unanswered != 0) {
         log_declined(
@@ -1040,6 +1041,7 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
                   prep.query.quantiles, result.strings());
     auto events = seeder.new_state();
     auto profiles = seeder.new_state();
+    auto producers = out.producer_aggregates ? seeder.new_state() : nullptr;
     dstd::Vector<dstd::String> keys;
     dstd::Vector<std::uint8_t> nulls;
     dstd::String joined;
@@ -1058,18 +1060,30 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
                                  static_cast<std::uint64_t>(shards));
             if (shard < shard_begin || shard >= shard_end) continue;
         }
-        has_producer_aggregates |= key.kind == AggKind::Aggregated;
-        seeder.seed(key.kind == AggKind::Profile ? *profiles : *events, keys,
-                    nulls, partial);
+        auto* state =
+            key.kind == AggKind::Profile ? profiles.get() : events.get();
+        if (key.kind == AggKind::Aggregated) {
+            has_producer_aggregates = true;
+            if (producers) state = producers.get();
+        }
+        seeder.seed(*state, keys, nulls, partial);
     }
-    dataframe::agg_seed_finalize(*events);
+    // A split must not change the type of a column, so its two states share it.
+    dataframe::AggState* const shared[] = {events.get(), producers.get()};
+    dataframe::agg_seed_finalize(
+        dstd::Span<dataframe::AggState* const>(shared, producers ? 2 : 1));
     dataframe::agg_seed_finalize(*profiles);
-    auto regular = finalize_engine_result(*events, plan);
-    if (!regular) co_return regular.error();
-    auto aggregated = finalize_engine_result(*profiles, plan);
-    if (!aggregated) co_return aggregated.error();
-    out.regular = std::move(*regular);
-    out.aggregated = std::move(*aggregated);
+    const auto finish = [&](dataframe::AggState& state,
+                            dataframe::DataFrame& frame) -> dstd::Result<void> {
+        DFTRACER_UTILS_TRY(frame, finalize_engine_result(state, plan));
+        return {};
+    };
+    if (auto r = finish(*events, out.regular); !r) co_return r.error();
+    if (auto r = finish(*profiles, out.aggregated); !r) co_return r.error();
+    if (producers) {
+        if (auto r = finish(*producers, *out.producer_aggregates); !r)
+            co_return r.error();
+    }
     out.has_producer_aggregates = has_producer_aggregates;
     if (progress && *progress) (*progress)(total, total);
     co_return true;

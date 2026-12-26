@@ -2387,9 +2387,9 @@ class TraceViewer:
         shard_end: int = 0,
         progress: Callable[[int, int], None] | None = None,
         runtime: RuntimeArg = None,
-    ) -> tuple[DataFrame, DataFrame, DataFrame, bool]:
-        """The three record frames and producer aggregate presence flag over
-        shard range ``[shard_begin, shard_end)`` (0 = all). Runs now."""
+        split_producer_aggregates: bool = False,
+    ) -> tuple[PublicDataFrame, PublicDataFrame, PublicDataFrame, bool, PublicDataFrame | None]:
+        """Regular, profile and counter frames, producer presence and optional producer frame."""
         ...
     def materialize(
         self,
