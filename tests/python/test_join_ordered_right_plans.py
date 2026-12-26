@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -2666,31 +2667,90 @@ def test_explain_analyze_reports_each_side_that_the_plan_collects():
     assert concat.count("scan [k, on, w]") >= 2, concat
 
 
-def _nested_concat_collect_time(depth, right):
-    """Best of three seconds to collect `depth` concats nested to the right
-    (the new leaf first) or to the left."""
-    best = None
-    for _ in range(3):
-        plan = _plain()
-        for _ in range(depth):
-            plan = _plain().concat(plan) if right else plan.concat(_plain())
-        start = time.perf_counter()
-        frame = plan.collect()
-        took = time.perf_counter() - start
-        assert frame.num_rows == 3 * (depth + 1)
-        best = took if best is None else min(best, took)
-    return best
+def _nested_concat(depth, right, first=None):
+    """`depth` concats nested to the right (the new leaf first) or to the left.
+    `first` is the leaf that the deepest concat adds."""
+    plan = _plain()
+    for at in range(depth):
+        leaf = first if at == 0 and first is not None else _plain()
+        plan = leaf.concat(plan) if right else plan.concat(leaf)
+    return plan
+
+
+def _nested_concat_times(right):
+    """The best seconds to collect 500 and 8000 nested concats. The runs take
+    turns, and more follow while a busy machine keeps the ratio high."""
+    plans = {depth: _nested_concat(depth, right) for depth in (500, 8000)}
+    best = dict.fromkeys(plans, float("inf"))
+    for run in range(40):
+        for depth, plan in plans.items():
+            start = time.perf_counter()
+            frame = plan.collect()
+            best[depth] = min(best[depth], time.perf_counter() - start)
+            assert frame.num_rows == 3 * (depth + 1)
+        if run >= 4 and best[8000] < 64 * best[500]:
+            break
+    return [best[500], best[8000]]
+
+
+def _nested_concat_times_right():
+    return _nested_concat_times(True)
+
+
+def _nested_concat_times_left():
+    return _nested_concat_times(False)
 
 
 @_TIMES
 @pytest.mark.serial
-@pytest.mark.parametrize("right", [True, False])
-def test_collecting_a_deeply_nested_concat_grows_with_its_depth_not_faster(right):
-    """Eight times the depth costs a small multiple of the time: a right-nested
-    plan costs what a left-nested one does."""
-    shallow = _nested_concat_collect_time(50, right)
-    deep = _nested_concat_collect_time(400, right)
-    assert deep < 24 * shallow + 0.02, (shallow, deep)
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_collecting_a_deeply_nested_concat_grows_with_its_depth_not_faster(side):
+    """Sixteen times the depth is 16 times the work, and 256 times when the work
+    grows with the square of the depth."""
+    shallow, deep = _in_a_child(f"_nested_concat_times_{side}")
+    assert deep < 64 * shallow, (shallow, deep)
+
+
+def _deep_concat_runs():
+    import weakref
+
+    import numpy as np
+
+    out = {}
+    for right in (True, False):
+        # The leaf of the deepest concat reads this array in place, so the
+        # array goes only with the native ops of the plan.
+        keys = np.arange(3)
+        buffer = weakref.ref(keys)
+        leaf = _lz({"k": Series.from_numpy(keys), "v": [10, 20, 30]})
+        plan = _nested_concat(10000, right, leaf)
+        del keys, leaf
+        text = plan.explain(analyze=True)
+        done = [
+            plan.collect().num_rows,
+            plan.head(4).collect().num_rows,
+            sum(frame.num_rows for frame in plan.stream()),
+            plan.explain().count("concat"),
+            "rows out 30003," in text,
+        ]
+        done.append(buffer() is not None)
+        # The plan goes on a thread of the default stack size.
+        held = [plan]
+        del plan
+        thread = threading.Thread(target=held.clear)
+        thread.start()
+        thread.join()
+        done.append(buffer() is None)
+        out["right" if right else "left"] = done
+    return out
+
+
+def test_a_plan_of_ten_thousand_nested_concats_runs_explains_and_is_freed():
+    pytest.importorskip("numpy")
+    assert _in_a_child("_deep_concat_runs") == {
+        "right": [30003, 4, 30003, 1, True, True, True],
+        "left": [30003, 4, 30003, 10000, True, True, True],
+    }
 
 
 class _Marker(Exception):

@@ -515,12 +515,26 @@ struct PlanFlags {
     bool rest_from_source = false;
     /// A pivot, to_dummies or describe is in the plan or in a plan it reads.
     bool names_columns = false;
+    /// Like `names_columns`, without the plans that a semi, anti or nest join
+    /// or a frame op reads.
+    bool has_data_names = false;
+    /// An op waits for the frame its input collects to, or reads a plan that
+    /// has to be collected first.
+    bool should_run_first = false;
+    /// A mask step is in the plan or in a plan it concatenates.
+    bool has_mask_step = false;
     SchemaState schema = SchemaState::Source;
 };
 }  // namespace detail
 
 class LazyFrame {
    public:
+    LazyFrame(const LazyFrame&) = default;
+    LazyFrame(LazyFrame&&) noexcept = default;
+    LazyFrame& operator=(const LazyFrame&) = default;
+    LazyFrame& operator=(LazyFrame&&) noexcept = default;
+    ~LazyFrame();
+
     static LazyFrame scan(dstd::SharedPtr<const Source> source);
 
     /// A plan over the file at `path`, opened by the reader with the highest

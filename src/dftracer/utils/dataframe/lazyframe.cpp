@@ -63,10 +63,10 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>  // compute_memory_budget
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/allocator.h>
@@ -83,6 +83,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -2607,6 +2608,11 @@ bool can_carry_rest(const LazyFrame& lf, bool from_source = true);
 bool data_named(const LazyFrame& lf);
 bool schema_is_empty(const LazyFrame& lf);
 
+// The names of an index, in order; empty when there is none.
+using IndexList = dstd::Vector<dstd::String>;
+
+IndexList plan_index(const LazyFrame& lf);
+
 // Whether a join adds columns of a right plan that names them only when it
 // runs (pivot, to_dummies): the plan schema has none of them.
 bool names_right_from_data(const LazyFrame& other, JoinHow how) {
@@ -3516,68 +3522,121 @@ class JoinCursor : public EndingCursor {
     std::int64_t right_seen_ = 0;
 };
 
-// Vertical concatenation: every morsel of the left plan, then every morsel
-// of the right one, which is opened only when the left is drained. Both plans
-// share a schema (checked when the op is built), so morsels pass through.
+// What an EXPLAIN ANALYZE run measured at one stage of the chain.
+struct StageStats {
+    dstd::String label;
+    // The counts leave out what the stage before it gave: a concat hands those
+    // rows on as they are.
+    bool is_past_input = false;
+    std::atomic<std::uint64_t> rows{0};
+    std::atomic<std::uint64_t> ns{0};
+
+    void note(std::uint64_t start, const MorselResult& out) {
+        ns.fetch_add(dstd::steady_now_ns() - start, std::memory_order_relaxed);
+        if (out && *out)
+            rows.fetch_add(static_cast<std::uint64_t>((*out)->rows),
+                           std::memory_order_relaxed);
+    }
+};
+
+// Every morsel of the input, then those of each side in turn, opened only when
+// the ones before it are drained. The plans share a schema, so morsels pass
+// through. A concat below this one gives its parts to this one, so a morsel
+// passes one cursor however deep the plan nests its concats.
 class ConcatCursor : public EndingCursor {
    public:
-    ConcatCursor(dstd::UniquePtr<Cursor> in, LazyFrame other, bool rest,
-                 RowPick pick)
-        : in_(std::move(in)),
-          other_(std::move(other)),
-          rest_(rest),
-          pick_(pick) {}
+    ConcatCursor(dstd::UniquePtr<Cursor> in, bool rest, RowPick pick)
+        : in_(std::move(in)), rest_(rest), pick_(pick) {}
+
+    // `stats`, when not null, measures the side.
+    void add(LazyFrame side, StageStats* stats) {
+        sides_.push_back({std::move(side), stats});
+    }
 
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
-        if (in_) {
+        for (;;) {
+            std::uint64_t start = stats_ ? dstd::steady_now_ns() : 0;
+            if (!in_) {
+                if (sides_.empty()) co_return MorselResult(dstd::nullopt);
+                start = dstd::steady_now_ns();
+                auto opened = open_side();
+                if (!opened) co_return opened.error();
+            }
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (m) {
                 m->ordering = Ordering::Unordered;
-                number(*m, left_seen_, 0);
-                co_return MorselResult(std::move(m));
+                number(*m);
             }
+            MorselResult out(std::move(m));
+            if (stats_) stats_->note(start, out);
+            if (*out) co_return out;
             in_.reset();
-            left_end_ = end_;
-            auto side = concat_side(*other_, rest_, pick_);
-            if (!side) co_return side.error();
-            right_ = std::move(*side);
+            base_ = end_;
+            seen_ = 0;
         }
-        auto right_task = right_->next(max_rows);
-        auto m = co_await std::move(right_task).or_fail();
-        if (!m) co_return MorselResult(dstd::nullopt);
-        m->ordering = Ordering::Unordered;
-        number(*m, right_seen_, left_end_);
-        co_return MorselResult(std::move(m));
     }
 
     void close() override {
         in_.reset();
         // The plan holds the source that its cursor reads.
-        right_.reset();
-        other_.reset();
+        plan_.reset();
+        sides_ = dstd::Vector<Side>();
     }
 
    private:
-    // Each side numbers its rows from 0, so the right side's row ids move
-    // past every row id of the left side. Rows with no id come after the ones
-    // before them.
-    void number(Morsel& m, std::int64_t& seen, std::int64_t base) {
-        if (!m.numbered) m.set_row_id(seen);
-        seen = std::max(seen, m.row_id() + m.rows);
-        m.set_row_id(m.row_id() + base);
+    struct Side {
+        LazyFrame plan;
+        StageStats* stats;
+    };
+
+    // Out of line, to keep the stack of pull() small: concats with a step
+    // between them still nest.
+    DFTRACER_UTILS_NOINLINE dstd::Result<void> open_side() {
+        if (!is_next_last_) {
+            std::reverse(sides_.begin(), sides_.end());
+            is_next_last_ = true;
+        }
+        plan_ = std::move(sides_.back().plan);
+        stats_ = sides_.back().stats;
+        sides_.pop_back();
+        auto opened = concat_side(*plan_, rest_, pick_);
+        if (!opened) return opened.error();
+        in_ = std::move(*opened);
+        if (auto* inner = dynamic_cast<ConcatCursor*>(in_.get())) {
+            for (; !inner->sides_.empty(); inner->sides_.pop_back())
+                sides_.push_back(
+                    {std::move(inner->sides_.back().plan), stats_});
+            in_ = dstd::UniquePtr<Cursor>(std::move(inner->in_));
+        }
+        return {};
+    }
+
+    // Each part numbers its rows from 0, so its row ids move past every row id
+    // of the parts before it. Rows with no id come after the ones before them.
+    void number(Morsel& m) {
+        if (!m.numbered) m.set_row_id(seen_);
+        seen_ = std::max(seen_, m.row_id() + m.rows);
+        m.set_row_id(m.row_id() + base_);
         end_ = std::max(end_, m.row_id() + m.rows);
     }
 
+    // The plan and the stats of the side being read, none for the input. The
+    // plan is before `in_`, to go after it: it holds the source of that cursor.
+    dstd::Optional<LazyFrame> plan_;
+    StageStats* stats_ = nullptr;
+    // The part being read.
     dstd::UniquePtr<Cursor> in_;
-    dstd::Optional<LazyFrame> other_;
+    // The sides not read yet: in order until the first one is opened, then the
+    // next one is the last.
+    dstd::Vector<Side> sides_;
+    bool is_next_last_ = false;
     bool rest_;
     RowPick pick_;
-    dstd::UniquePtr<Cursor> right_;
-    std::int64_t left_seen_ = 0;
-    std::int64_t right_seen_ = 0;
-    std::int64_t left_end_ = 0;
+    // Of the part being read.
+    std::int64_t seen_ = 0;
+    std::int64_t base_ = 0;
     std::int64_t end_ = 0;
 };
 
@@ -3927,11 +3986,13 @@ struct ConcatOp {
     // once, not once per path to it.
     bool other_named = false;
     bool other_rest = false;
+    IndexList other_index{};
 };
 
 void read_other(ConcatOp& concat) {
     concat.other_named = data_named(concat.other);
     concat.other_rest = can_carry_rest(concat.other);
+    concat.other_index = plan_index(concat.other);
 }
 
 void set_other(ConcatOp& concat, LazyFrame other) {
@@ -4318,8 +4379,6 @@ dstd::Vector<dstd::String> out_schema(const LazyOp& op,
         op.node);
 }
 
-using IndexList = dstd::Vector<dstd::String>;
-
 IndexList index_present(IndexList index,
                         dstd::Span<const dstd::String> columns) {
     if (columns.empty()) return index;
@@ -4332,8 +4391,6 @@ IndexList index_present(IndexList index,
                 index.end());
     return index;
 }
-
-IndexList plan_index(const LazyFrame& lf);
 
 // The name of a frame op without its "dftu.frame." prefix, which is how the
 // index rules and the native twins name it; null when it has none.
@@ -4407,8 +4464,8 @@ IndexList index_through(const LazyOp& op, IndexList index,
                            : IndexList{};
             },
             [&](const ConcatOp& o) {
-                const IndexList other = plan_index(o.other);
-                return index_same<dstd::String, dstd::String>(index, other)
+                return index_same<dstd::String, dstd::String>(index,
+                                                              o.other_index)
                            ? index
                            : IndexList{};
             },
@@ -5109,6 +5166,57 @@ dstd::Vector<const LazyFrame*> operands_of(const LazyOp& op) {
     return out;
 }
 
+// Whether the plan of an operand has to be collected before the plan that
+// reads it runs.
+bool must_collect_first(const LazyFrame& other) {
+    const detail::PlanFlags& flags = detail::PlanAccess::flags(other);
+    return flags.names_columns || flags.should_run_first;
+}
+
+// Whether `op` reads a plan that has to be collected first.
+bool collects_operand(const LazyOp& op) {
+    if (const auto* j = std::get_if<JoinOp>(&op.node))
+        return must_collect_first(j->other);
+    if (const auto* c = std::get_if<ConcatOp>(&op.node))
+        return must_collect_first(c->other);
+    const auto* f = std::get_if<FrameOp>(&op.node);
+    return f && f->args &&
+           std::any_of(f->args->frames().begin(), f->args->frames().end(),
+                       must_collect_first);
+}
+
+// Whether the columns of the output of `op` are named by the data its plan
+// reads, when `is_named` says so of its input.
+bool names_after(bool is_named, const LazyOp& op) {
+    const LazyFrame* added = added_plan(op);
+    return is_named || names_by_data(op) ||
+           (added && detail::PlanAccess::flags(*added).names_columns);
+}
+
+// Whether `op` runs on a frame, not on a chain of cursors, after a plan of
+// `flags`: a deferred op, a concat of a plan that has to be collected first or
+// after a plan that names its columns by data, or any op but a filter after one
+// that names its columns by data.
+bool waits_after(const detail::PlanFlags& flags, const LazyOp& op) {
+    if (std::holds_alternative<DeferredOp>(op.node)) return true;
+    if (flags.has_data_names && !std::holds_alternative<FilterOp>(op.node))
+        return true;
+    // The test of LazyFrame::concat: a plan that holds a pivot, to_dummies or
+    // describe before this op, also in a plan a semi, anti or nest join reads,
+    // is joined by name here.
+    return std::holds_alternative<ConcatOp>(op.node) &&
+           (flags.names_columns || collects_operand(op));
+}
+
+// Whether `op` is a mask step, or concats a plan that holds one. A mask of the
+// wrong length shows only when its input ends, which a slice above it can stop
+// short of.
+bool holds_mask_step(const LazyOp& op) {
+    if (std::holds_alternative<FilterMaskOp>(op.node)) return true;
+    const auto* c = std::get_if<ConcatOp>(&op.node);
+    return c && detail::PlanAccess::flags(c->other).has_mask_step;
+}
+
 // The flags of a plan after `op` is added to it. Each is the state of a walk
 // over the ops: a column set that opens at an op, and closes at one that names
 // its whole output (a select of names, a group by), as its rest rule says.
@@ -5133,6 +5241,9 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
         flags.rest = false;
         flags.rest_from_source = false;
     }
+    flags.should_run_first = flags.should_run_first || waits_after(flags, op) ||
+                             collects_operand(op);
+    flags.has_data_names = names_after(flags.has_data_names, op);
     flags.names_columns = flags.names_columns || names_by_data(op);
     const auto reads = [&flags](const LazyFrame& operand) {
         flags.names_columns = flags.names_columns ||
@@ -5142,6 +5253,7 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
     if (const auto* c = std::get_if<ConcatOp>(&op.node)) reads(c->other);
     if (const auto* f = std::get_if<FrameOp>(&op.node); f && f->args)
         for (const LazyFrame& frame : f->args->frames()) reads(frame);
+    flags.has_mask_step = flags.has_mask_step || holds_mask_step(op);
     const std::uint64_t listed = listed_after(op, flags);
     flags.schema = schema_after(op, flags.schema, listed != 0);
     flags.listed = listed;
@@ -5973,18 +6085,6 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
     return dstd::Optional<DataFrame>(std::move(out));
 }
 
-// Whether `ops` hold a mask step, or concat a plan that holds one. A mask of
-// the wrong length shows only when its input ends, which a slice above it can
-// stop short of.
-bool has_mask_step(dstd::Span<const dstd::SharedPtr<const LazyOp>> ops) {
-    for (const auto& op : ops) {
-        if (std::holds_alternative<FilterMaskOp>(op->node)) return true;
-        if (const auto* c = std::get_if<ConcatOp>(&op->node))
-            if (has_mask_step(detail::PlanAccess::ops(c->other))) return true;
-    }
-    return false;
-}
-
 // A plan inside another one, which runs under the budget of the outer plan
 // unless it sets its own.
 LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget) {
@@ -5997,14 +6097,15 @@ LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget) {
 // `own_rest`: the rest column of `sch` comes from the input, not from a
 // partner plan of `op`. `pick`: how the ops after a join or a concat find its
 // rows.
-// `mask_below`: a mask step runs below `op` (see has_mask_step).
+// `stats` measures what a concat adds to its input.
+// `mask_below`: a mask step runs below `op` (see holds_mask_step).
 CursorResult make_cursor(
     const LazyOp& op, dstd::UniquePtr<Cursor> in,
     dstd::Span<const dstd::String> sch, std::uint64_t budget, bool own_rest,
     const dstd::SharedPtr<RunCounters>& counters, RowPick pick = RowPick::Any,
     bool mask_below = false,
     const dstd::SharedPtr<const dstd::Vector<dstd::String>>& left_held = {},
-    TypedInput typed = {}) {
+    TypedInput typed = {}, StageStats* stats = nullptr) {
     const auto own_sch = [&] {
         return dstd::Vector<dstd::String>(sch.begin(), sch.end());
     };
@@ -6184,11 +6285,16 @@ CursorResult make_cursor(
                     budget, o.nulls_equal, own_rest, left_held, pick);
             },
             [&](const ConcatOp& o) -> CursorResult {
-                return dstd::make_unique<ConcatCursor>(
-                    std::move(in),
+                // A concat keeps the columns and the order of its input, so a
+                // side of a second one reads as a side of the first.
+                if (!dynamic_cast<ConcatCursor*>(in.get()))
+                    in = dstd::make_unique<ConcatCursor>(std::move(in),
+                                                         has_rest(sch), pick);
+                static_cast<ConcatCursor*>(in.get())->add(
                     detail::PlanAccess::with_run(within_budget(o.other, budget),
                                                  counters),
-                    has_rest(sch), pick);
+                    stats);
+                return std::move(in);
             },
             [&](const TapOp& o) -> CursorResult {
                 return dstd::make_unique<TapCursor>(std::move(in), own_sch(),
@@ -6626,6 +6732,50 @@ LazyFrame::LazyFrame(dstd::SharedPtr<const Source> source,
       error_(std::move(error)),
       index_(std::move(index)),
       flags_(fold_flags(*source_, ops_)) {}
+
+namespace {
+
+// How deep a plan in a plan drops its ops by plain recursion.
+constexpr int PLAIN_DROP_DEPTH = 32;
+thread_local int t_drop_depth = 0;
+// The ops that the call past that depth has left to drop, or null.
+thread_local dstd::Vector<dstd::SharedPtr<const LazyOp>>* t_dropping = nullptr;
+
+// Drops `ops`. Plans nested past PLAIN_DROP_DEPTH add their ops to one list, so
+// the depth takes no stack. A drop must not need memory, which a hard cap may
+// refuse: with no room for the list, those ops go by recursion too. Out of
+// line, as a coroutine must not keep the address of a thread local.
+DFTRACER_UTILS_NOINLINE void drop_ops(
+    dstd::Vector<dstd::SharedPtr<const LazyOp>> ops) {
+    if (t_dropping) {
+        auto& list = *t_dropping;
+        if (list.empty()) {
+            list.swap(ops);
+            return;
+        }
+        const std::size_t need = list.size() + ops.size();
+        if (need <= list.capacity() ||
+            dstd::try_reserve(list, std::max(need, 2 * list.capacity()))) {
+            std::move(ops.begin(), ops.end(), std::back_inserter(list));
+            return;
+        }
+    }
+    const bool is_list = !t_dropping && t_drop_depth == PLAIN_DROP_DEPTH;
+    if (is_list) t_dropping = &ops;
+    ++t_drop_depth;
+    while (!ops.empty()) {
+        const dstd::SharedPtr<const LazyOp> last = std::move(ops.back());
+        ops.pop_back();
+    }
+    --t_drop_depth;
+    if (is_list) t_dropping = nullptr;
+}
+
+}  // namespace
+
+LazyFrame::~LazyFrame() {
+    if (!ops_.empty()) drop_ops(std::move(ops_));
+}
 
 LazyFrame LazyFrame::with_op(LazyOp op) const {
     const detail::PlanFlags flags = flags_after(flags_, op);
@@ -7651,6 +7801,18 @@ RowPick row_pick(dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
     return after;
 }
 
+// How `ops`, and `after` them a reader of their output, find the output of each
+// of `ops`.
+dstd::Vector<RowPick> output_picks(
+    dstd::Span<const dstd::SharedPtr<const LazyOp>> ops, RowPick after) {
+    dstd::Vector<RowPick> picks(ops.size());
+    for (std::size_t i = ops.size(); i-- > 0;) {
+        picks[i] = after;
+        after = input_pick(*ops[i], after);
+    }
+    return picks;
+}
+
 // How `op` finds the rows of a plan it reads beside its input, when a later op
 // finds its output by `need`.
 RowPick operand_pick(const LazyOp& op, RowPick need) {
@@ -7905,13 +8067,6 @@ class GuardCursor final : public Cursor {
     dstd::UniquePtr<Cursor> in_;
 };
 
-// What an EXPLAIN ANALYZE run measured at one stage of the chain.
-struct StageStats {
-    dstd::String label;
-    std::atomic<std::uint64_t> rows{0};
-    std::atomic<std::uint64_t> ns{0};
-};
-
 // What an EXPLAIN ANALYZE run measured: each stage of the chain, from the scan
 // up, and the votes the source gave the filters it was offered.
 struct AnalyzeRun {
@@ -7937,14 +8092,14 @@ class StatsCursor final : public Cursor {
         const std::uint64_t start = dstd::steady_now_ns();
         auto task = in_->next(max_rows);
         MorselResult out = co_await std::move(task);
-        note(start, out);
+        stats_->note(start, out);
         co_return std::move(out);
     }
 
     bool try_next(std::int64_t max_rows, MorselResult& out) override {
         const std::uint64_t start = dstd::steady_now_ns();
         if (!in_->try_next(max_rows, out)) return false;
-        note(start, out);
+        stats_->note(start, out);
         return true;
     }
 
@@ -7967,14 +8122,6 @@ class StatsCursor final : public Cursor {
     }
 
    private:
-    void note(std::uint64_t start, const MorselResult& out) {
-        stats_->ns.fetch_add(dstd::steady_now_ns() - start,
-                             std::memory_order_relaxed);
-        if (out && *out)
-            stats_->rows.fetch_add(static_cast<std::uint64_t>((*out)->rows),
-                                   std::memory_order_relaxed);
-    }
-
     dstd::UniquePtr<Cursor> in_;
     StageStats* stats_;
 };
@@ -7983,11 +8130,12 @@ class StatsCursor final : public Cursor {
 // of filters after it into the scan, then stack every op the source did not
 // apply exactly. This is the plan's lowering (b); the driver below runs it.
 
-// The names of every column plan `lf` returns, declared or not, when its
-// source and each op can list them before a scan, else none. A join adds the
-// right side's names, with the suffix on a name the plan already holds.
-dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(
-    const LazyFrame& lf) {
+dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(const LazyFrame& lf);
+
+// The names of every column of the source and the first `op_count` ops of `lf`,
+// as plan_held_names gives them.
+dstd::Optional<dstd::Vector<dstd::String>> held_names_before(
+    const LazyFrame& lf, std::size_t op_count) {
     const Source& src = detail::PlanAccess::source(lf);
     const std::uint64_t budget = detail::PlanAccess::memory_budget(lf);
     dstd::Vector<dstd::String> out;
@@ -8003,7 +8151,9 @@ dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(
             if (dstd::StringView{held} == name) return;
         out.push_back(dstd::String{name});
     };
-    for (const auto& op : detail::PlanAccess::ops(lf)) {
+    for (const auto& op : dstd::Span<const dstd::SharedPtr<const LazyOp>>(
+                              detail::PlanAccess::ops(lf))
+                              .first(op_count)) {
         if (const auto* c = std::get_if<ConcatOp>(&op->node)) {
             auto other = plan_held_names(within_budget(c->other, budget));
             if (!other) return dstd::nullopt;
@@ -8034,6 +8184,35 @@ dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(
                        op->node)) {
             return dstd::nullopt;
         }
+    }
+    return out;
+}
+
+// The names of every column `lf` returns, declared or not, when its source and
+// each op can list them before a scan, else none. A join adds the right side's
+// names, with the suffix on a name the plan already holds. The plans that `lf`
+// concatenates last are read in turn, so nested concats take no stack.
+dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(
+    const LazyFrame& lf) {
+    dstd::Vector<dstd::String> out;
+    dstd::Vector<LazyFrame> pending{lf};
+    while (!pending.empty()) {
+        const LazyFrame plan = std::move(pending.back());
+        pending.pop_back();
+        const auto& ops = detail::PlanAccess::ops(plan);
+        std::size_t last = ops.size();
+        while (last > 0 &&
+               std::holds_alternative<ConcatOp>(ops[last - 1]->node))
+            --last;
+        auto held = held_names_before(plan, last);
+        if (!held) return dstd::nullopt;
+        for (dstd::String& name : *held)
+            if (std::find(out.begin(), out.end(), name) == out.end())
+                out.push_back(std::move(name));
+        for (std::size_t i = ops.size(); i-- > last;)
+            pending.push_back(
+                within_budget(std::get<ConcatOp>(ops[i]->node).other,
+                              detail::PlanAccess::memory_budget(plan)));
     }
     return out;
 }
@@ -8134,6 +8313,7 @@ dstd::Result<CursorChain> lower_cursor_chain(
     dstd::Optional<dstd::Vector<dstd::String>> held_now;
     if (listed) held_now = *listed;
     bool mask_below = false;
+    const dstd::Vector<RowPick> picks = output_picks(ops, after);
     for (std::size_t i = 0; i < ops.size(); ++i) {
         if (drop[i]) continue;
         const bool own_rest = has_rest(chain.schema);
@@ -8159,9 +8339,8 @@ dstd::Result<CursorChain> lower_cursor_chain(
         }
         // A join and a concat keep their output, and the rows of the plan they
         // read, as the ops after them find them.
-        const RowPick pick = holds_any<JoinOp, ConcatOp>(ops[i]->node)
-                                 ? row_pick(ops.subspan(i + 1), after)
-                                 : RowPick::Any;
+        const RowPick pick =
+            holds_any<JoinOp, ConcatOp>(ops[i]->node) ? picks[i] : RowPick::Any;
         const dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held =
             own_rest && held_now
                 ? dstd::make_shared<const dstd::Vector<dstd::String>>(*held_now)
@@ -8209,16 +8388,19 @@ dstd::Result<CursorChain> lower_cursor_chain(
                 return typed_input(*src, *shared_ops, i);
             };
         }
+        StageStats* stage =
+            analyze ? analyze->add_stage(describe_op(*ops[i])) : nullptr;
+        const bool is_concat = std::holds_alternative<ConcatOp>(ops[i]->node);
+        if (stage) stage->is_past_input = is_concat;
         auto made = make_cursor(*ops[i], std::move(chain.cursor), chain.schema,
                                 budget, own_rest, counters, pick, mask_below,
-                                left_held, std::move(typed));
+                                left_held, std::move(typed), stage);
         if (!made) return made.error();
-        mask_below = mask_below || has_mask_step(ops.subspan(i, 1));
+        mask_below = mask_below || holds_mask_step(*ops[i]);
         chain.cursor = std::move(*made);
-        if (analyze)
-            chain.cursor = dstd::make_unique<StatsCursor>(
-                std::move(chain.cursor),
-                analyze->add_stage(describe_op(*ops[i])));
+        if (stage && !is_concat)
+            chain.cursor =
+                dstd::make_unique<StatsCursor>(std::move(chain.cursor), stage);
         if (const auto* front = std::get_if<FrontOp>(&ops[i]->node))
             chain.rest_named.erase(
                 std::remove_if(chain.rest_named.begin(), chain.rest_named.end(),
@@ -8418,100 +8600,24 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_plan(
 
 namespace {
 
-// What the ops of a plan say about waiting, found in one pass over its ops.
-// A plan that several ops share is read once, however many paths reach it, so
-// a plan that concatenates itself level on level costs its size and not two
-// to the power of its depth.
-struct WaitFacts {
-    // A pivot, to_dummies or describe is in `lf` or in a plan it joins or
-    // concatenates: some columns of the plan are named by its data.
-    bool names_columns = false;
-    // The place of the first op that runs on a frame, not on a chain of
-    // cursors: a deferred op, a concat of a plan that has to be collected
-    // first or after a plan that names its columns by data, or any op but a
-    // filter after one that names its columns by data. Their count when there
-    // is none.
-    std::size_t first_waiting = 0;
-    // `lf` holds an op that waits for its input frame, or reads a plan that
-    // has to be collected first.
-    bool needs_run = false;
-
-    // Whether a plan that reads `lf` has to collect it first.
-    bool must_collect() const { return names_columns || needs_run; }
-};
-
-// The facts of each plan an op reads, by the place of the plan in its op: the
-// op is shared by every plan that holds it, so the place is the same on every
-// path to it.
-using WaitMemo = dstd::HashMap<const LazyFrame*, WaitFacts, dstd::PtrHash>;
-
-WaitFacts wait_facts(const LazyFrame& lf, WaitMemo& memo) {
-    const auto& ops = detail::PlanAccess::ops(lf);
-    WaitFacts facts;
-    facts.first_waiting = ops.size();
-    bool named = false;
-    for (std::size_t i = 0; i < ops.size(); ++i) {
-        const LazyOp& op = *ops[i];
-        // The test of LazyFrame::concat: a plan that holds a pivot,
-        // to_dummies or describe before this op, also in a plan a semi, anti
-        // or nest join reads, is joined by name here.
-        const bool named_before = facts.names_columns;
-        bool collects_operand = false;
-        bool first_operand_named = false;
-        bool first = true;
-        for (const LazyFrame* other : operands_of(op)) {
-            const auto known = memo.find(other);
-            const WaitFacts read =
-                known != memo.end() ? known->second : wait_facts(*other, memo);
-            memo.emplace(other, read);
-            facts.names_columns = facts.names_columns || read.names_columns;
-            collects_operand = collects_operand || read.must_collect();
-            if (first) first_operand_named = read.names_columns;
-            first = false;
-        }
-        facts.names_columns = facts.names_columns || names_by_data(op);
-        facts.needs_run = facts.needs_run || collects_operand;
-        if (facts.first_waiting == ops.size() &&
-            (std::holds_alternative<DeferredOp>(op.node) ||
-             (named && !std::holds_alternative<FilterOp>(op.node)) ||
-             (std::holds_alternative<ConcatOp>(op.node) &&
-              (collects_operand || named_before))))
-            facts.first_waiting = i;
-        named = named || names_by_data(op) ||
-                (added_plan(op) && first_operand_named);
-    }
-    facts.needs_run = facts.needs_run || facts.first_waiting < ops.size();
-    return facts;
-}
-
-WaitFacts wait_facts(const LazyFrame& lf) {
-    WaitMemo memo;
-    return wait_facts(lf, memo);
-}
-
-bool names_columns_by_data(const LazyFrame& lf) {
-    return detail::PlanAccess::flags(lf).names_columns;
-}
-
-// Whether the columns of the output of `op` are named by the data its plan
-// reads, when `named` says so of its input.
-bool names_after(bool named, const LazyOp& op) {
-    const LazyFrame* added = added_plan(op);
-    return named || names_by_data(op) ||
-           (added && names_columns_by_data(*added));
-}
-
+// The place of the first op of `lf` that waits (see waits_after), or their
+// count when there is none.
 std::size_t first_waiting_op(const LazyFrame& lf) {
-    return wait_facts(lf).first_waiting;
+    const auto& ops = detail::PlanAccess::ops(lf);
+    if (!detail::PlanAccess::flags(lf).should_run_first) return ops.size();
+    detail::PlanFlags flags;
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        if (waits_after(flags, *ops[i])) return i;
+        flags = flags_after(flags, *ops[i]);
+    }
+    return ops.size();
 }
 
-// Whether the plan of an operand has to be collected before the plan that
-// reads it runs.
-bool must_collect_first(const LazyFrame& other) {
-    return wait_facts(other).must_collect();
+// Whether `lf` holds an op that waits for its input frame, or reads a plan that
+// has to be collected first.
+bool needs_run_first(const LazyFrame& lf) {
+    return detail::PlanAccess::flags(lf).should_run_first;
 }
-
-bool needs_run_first(const LazyFrame& lf) { return wait_facts(lf).needs_run; }
 
 LazyFrame with_added_op(const LazyFrame& lf, dstd::SharedPtr<const LazyOp> op) {
     using detail::PlanAccess;
@@ -8587,16 +8693,14 @@ coro::CoroTask<dstd::Result<LazyFrame>> collect_others(
     RowPick after) {
     using detail::PlanAccess;
     dstd::Vector<dstd::SharedPtr<const LazyOp>> ops = PlanAccess::ops(lf);
+    const dstd::Vector<RowPick> picks = output_picks(ops, after);
     bool changed = false;
     for (std::size_t i = 0; i < ops.size(); ++i) {
         auto& op = ops[i];
         // A concat of such a plan is run by run_first, as the union of frames.
         if (std::holds_alternative<ConcatOp>(op->node)) continue;
         const dstd::Vector<const LazyFrame*> operands = operands_of(*op);
-        const RowPick pick = frame_pick(operand_pick(
-            *op, row_pick(dstd::Span<const dstd::SharedPtr<const LazyOp>>(ops)
-                              .subspan(i + 1),
-                          after)));
+        const RowPick pick = frame_pick(operand_pick(*op, picks[i]));
         dstd::Vector<LazyFrame> swapped;
         bool any = false;
         for (const LazyFrame* other : operands) {
@@ -9068,20 +9172,22 @@ dstd::String analyze_lines(const AnalyzeRun& run) {
         text += dstd::fmt<"\n  pushed filter {}: {}">(
             i, vote_name[static_cast<std::size_t>(run.votes[i])]);
     std::uint64_t rows_in = 0;
+    std::uint64_t ns_in = 0;
     for (std::size_t i = 0; i < run.stages.size(); ++i) {
         const StageStats& st = *run.stages[i];
-        const std::uint64_t rows_out = st.rows.load(std::memory_order_relaxed);
+        const std::uint64_t rows_out = st.rows.load(std::memory_order_relaxed) +
+                                       (st.is_past_input ? rows_in : 0);
+        const std::uint64_t ns = st.ns.load(std::memory_order_relaxed) +
+                                 (st.is_past_input ? ns_in : 0);
         text +=
             i == 0
                 ? dstd::fmt<"\n  {}: rows out {}, time (incl. inputs) {} ms">(
-                      st.label, rows_out,
-                      format_millis(st.ns.load(std::memory_order_relaxed)))
+                      st.label, rows_out, format_millis(ns))
                 : dstd::fmt<
                       "\n  {}: rows in {}, rows out {}, time (incl. inputs) {} "
-                      "ms">(
-                      st.label, rows_in, rows_out,
-                      format_millis(st.ns.load(std::memory_order_relaxed)));
+                      "ms">(st.label, rows_in, rows_out, format_millis(ns));
         rows_in = rows_out;
+        ns_in = ns;
     }
     for (const CounterTotal& c : run.counters->totals())
         text += dstd::fmt<"\n  counter {}.{}: {}">(c.owner, c.name, c.value);
@@ -9481,43 +9587,67 @@ coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(LazyFrame lf,
 
 namespace {
 
-// A plan optimized at every level: its own source and ops, and each child
-// plan (a join's or concat's other side, a frame op's frame operands) keyed
-// by the op that holds it.
-struct PlannedTree {
+// A plan optimized at its own level: its source and ops, and the plans each op
+// reads (a join's or concat's other side, a frame op's frame operands), by the
+// place of the op, as places in the PlannedTree.
+struct PlannedNode {
     PlanParts parts;
     std::uint64_t memory_budget = 0;
     // How the reader of the plan finds its rows.
     RowPick after = RowPick::Any;
-    dstd::Vector<dstd::Pair<std::size_t, dstd::Vector<PlannedTree>>> children;
+    dstd::Vector<dstd::Pair<std::size_t, dstd::Vector<std::size_t>>> children;
 };
+
+// A plan optimized at every level, in one list, so the depth of the plan takes
+// no stack: the plan itself first, each plan before the ones its ops read.
+using PlannedTree = dstd::Vector<PlannedNode>;
 
 PlannedTree plan_tree(const LazyFrame& lf, RowPick after = RowPick::Any) {
     using detail::PlanAccess;
-    const std::uint64_t budget = PlanAccess::memory_budget(lf);
-    PlannedTree t{
-        optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf), after),
-        budget,
-        after,
-        {}};
-    const dstd::Span<const dstd::SharedPtr<const LazyOp>> ops = t.parts.ops;
-    for (std::size_t i = 0; i < ops.size(); ++i) {
-        const dstd::Vector<const LazyFrame*> operands = operands_of(*ops[i]);
-        if (operands.empty()) continue;
-        const RowPick pick =
-            operand_pick(*ops[i], row_pick(ops.subspan(i + 1), after));
-        dstd::Vector<PlannedTree> kids;
-        for (const LazyFrame* child : operands)
-            kids.push_back(plan_tree(within_budget(*child, budget), pick));
-        t.children.emplace_back(i, std::move(kids));
+    // A plan to add, and where its place goes: children[child].second[slot] of
+    // the node at `parent`.
+    struct Pending {
+        LazyFrame plan;
+        RowPick after;
+        std::size_t parent, child, slot;
+    };
+    PlannedTree tree;
+    dstd::Vector<Pending> pending;
+    const auto add = [&](const LazyFrame& plan, RowPick pick_after) {
+        const std::uint64_t budget = PlanAccess::memory_budget(plan);
+        PlannedNode node{optimize_parts(PlanAccess::source_ptr(plan),
+                                        PlanAccess::ops(plan), pick_after),
+                         budget,
+                         pick_after,
+                         {}};
+        const auto& ops = node.parts.ops;
+        const dstd::Vector<RowPick> picks = output_picks(ops, pick_after);
+        // Last first, so the plans leave `pending` in the order of the ops.
+        for (std::size_t i = ops.size(); i-- > 0;) {
+            const dstd::Vector<const LazyFrame*> operands =
+                operands_of(*ops[i]);
+            if (operands.empty()) continue;
+            const RowPick pick = operand_pick(*ops[i], picks[i]);
+            for (std::size_t k = operands.size(); k-- > 0;)
+                pending.push_back({within_budget(*operands[k], budget), pick,
+                                   tree.size(), node.children.size(), k});
+            node.children.emplace_back(
+                i, dstd::Vector<std::size_t>(operands.size()));
+        }
+        tree.push_back(std::move(node));
+    };
+    add(lf, after);
+    while (!pending.empty()) {
+        const Pending next = std::move(pending.back());
+        pending.pop_back();
+        tree[next.parent].children[next.child].second[next.slot] = tree.size();
+        add(next.plan, next.after);
     }
-    return t;
+    return tree;
 }
 
-void tree_leaves(PlannedTree& t, dstd::Vector<PlannedTree*>& out) {
-    out.push_back(&t);
-    for (auto& [idx, kids] : t.children)
-        for (PlannedTree& k : kids) tree_leaves(k, out);
+void add_nodes(PlannedTree& tree, dstd::Vector<PlannedNode*>& out) {
+    for (PlannedNode& node : tree) out.push_back(&node);
 }
 
 // A source over one cursor a batch already opened; scanned exactly once.
@@ -9620,11 +9750,9 @@ class CollectedSource final : public Source {
     dstd::Vector<std::uint32_t> ids_;
 };
 
-// Sets `op` to a copy of it that reads the plans `rebuilt`. Out of line, as
-// finish_tree recurses once per nested plan and a copy of an op in its frame
-// overflows the stack of a worker thread on a deep plan.
-DFTRACER_UTILS_NOINLINE void set_children(dstd::SharedPtr<const LazyOp>& op,
-                                          dstd::Vector<LazyFrame> rebuilt) {
+// Sets `op` to a copy of it that reads the plans `rebuilt`.
+void set_children(dstd::SharedPtr<const LazyOp>& op,
+                  dstd::Vector<LazyFrame> rebuilt) {
     const auto replace_op = [&op](auto next) {
         op = dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
     };
@@ -9645,20 +9773,24 @@ DFTRACER_UTILS_NOINLINE void set_children(dstd::SharedPtr<const LazyOp>& op,
                op->node);
 }
 
-// The tree's own parts with every child op pointing at its rebuilt child.
-PlanParts finish_tree(PlannedTree t) {
-    for (auto& [idx, kids] : t.children) {
-        dstd::Vector<LazyFrame> rebuilt;
-        rebuilt.reserve(kids.size());
-        for (PlannedTree& k : kids) {
-            const std::uint64_t budget = k.memory_budget;
-            PlanParts p = finish_tree(std::move(k));
-            rebuilt.push_back(detail::PlanAccess::make(
-                std::move(p.source), std::move(p.ops), budget));
+// The parts of the plan of `tree`, with every op that reads a plan pointing at
+// the one rebuilt from its node.
+PlanParts finish_tree(PlannedTree tree) {
+    // Last first: a plan is whole before the one that reads it.
+    for (std::size_t at = tree.size(); at-- > 0;) {
+        for (const auto& [op, kids] : tree[at].children) {
+            dstd::Vector<LazyFrame> rebuilt;
+            rebuilt.reserve(kids.size());
+            for (const std::size_t kid : kids) {
+                PlannedNode& k = tree[kid];
+                rebuilt.push_back(detail::PlanAccess::make(
+                    std::move(k.parts.source), std::move(k.parts.ops),
+                    k.memory_budget));
+            }
+            set_children(tree[at].parts.ops[op], std::move(rebuilt));
         }
-        set_children(t.parts.ops[idx], std::move(rebuilt));
     }
-    return std::move(t.parts);
+    return std::move(tree.front().parts);
 }
 
 // Leaves whose sources share a batch key (within one source type) read their
@@ -9668,15 +9800,15 @@ PlanParts finish_tree(PlannedTree t) {
 // Source::collect_batch(), each leaf then scanning its result from memory.
 // Either way a leaf keeps its remaining ops above its source.
 coro::CoroTask<dstd::Result<void>> batch_leaves(
-    dstd::Vector<PlannedTree*> leaves, dstd::Vector<PlannedTree*> roots = {}) {
+    dstd::Vector<PlannedNode*> leaves, dstd::Vector<PlannedNode*> roots = {}) {
     struct Group {
         std::type_index type;
         dstd::String key;
-        dstd::Vector<PlannedTree*> members;
+        dstd::Vector<PlannedNode*> members;
     };
     // Whether the leading projection of `m`, if any, names only declared
     // columns: the source can read them itself.
-    auto declared_select = [](const PlannedTree* m) {
+    auto declared_select = [](const PlannedNode* m) {
         if (m->parts.ops.empty()) return true;
         const auto* s = std::get_if<SelectOp>(&m->parts.ops.front()->node);
         if (!s) return true;
@@ -9686,11 +9818,11 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
                 return std::find(all.begin(), all.end(), n) != all.end();
             });
     };
-    const auto is_root = [&](const PlannedTree* m) {
+    const auto is_root = [&](const PlannedNode* m) {
         return std::find(roots.begin(), roots.end(), m) != roots.end();
     };
     dstd::Vector<Group> groups;
-    for (PlannedTree* leaf : leaves) {
+    for (PlannedNode* leaf : leaves) {
         dstd::Optional<dstd::String> key = leaf->parts.source->batch_key();
         if (!key) continue;
         // A shared read hands the rows of each member out as they come, so a
@@ -9716,13 +9848,13 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
     }
     // A member streams when it is a root: the opened source projects its
     // leading projection itself.
-    auto sources_of = [](dstd::Span<PlannedTree* const> members) {
+    auto sources_of = [](dstd::Span<PlannedNode* const> members) {
         dstd::Vector<dstd::SharedPtr<const Source>> out;
         out.reserve(members.size());
-        for (PlannedTree* m : members) out.push_back(m->parts.source);
+        for (PlannedNode* m : members) out.push_back(m->parts.source);
         return out;
     };
-    auto collect_buffered = [&sources_of](dstd::Vector<PlannedTree*> members)
+    auto collect_buffered = [&sources_of](dstd::Vector<PlannedNode*> members)
         -> coro::CoroTask<dstd::Result<void>> {
         auto sources = sources_of(members);
         auto collecting = sources.front()->collect_batch(sources);
@@ -9749,11 +9881,11 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
     // buffered, as one read. Every buffered read runs before any opened read
     // starts: an opened read waits on cursors that nobody drains until the
     // caller starts draining, and a buffered read never waits on a cursor.
-    dstd::Vector<dstd::Vector<PlannedTree*>> to_open;
+    dstd::Vector<dstd::Vector<PlannedNode*>> to_open;
     for (Group& g : groups) {
         if (g.members.size() < 2) continue;
-        dstd::Vector<PlannedTree*> stream, buffered;
-        for (PlannedTree* m : g.members)
+        dstd::Vector<PlannedNode*> stream, buffered;
+        for (PlannedNode* m : g.members)
             (is_root(m) && m->parts.source->streams_in_batch() ? stream
                                                                : buffered)
                 .push_back(m);
@@ -9768,10 +9900,10 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
         }
         if (!stream.empty()) to_open.push_back(std::move(stream));
     }
-    for (dstd::Vector<PlannedTree*>& members : to_open) {
+    for (dstd::Vector<PlannedNode*>& members : to_open) {
         auto sources = sources_of(members);
         std::uint64_t budget = memory::NO_SPILL_BUDGET;
-        for (const PlannedTree* m : members)
+        for (const PlannedNode* m : members)
             budget = std::min(budget,
                               memory::resolve_spill_budget(m->memory_budget));
         auto opened = sources.front()->open_batch(sources, budget);
@@ -9817,9 +9949,9 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
     }
     const IndexList index = plan_index(plan);
     PlannedTree tree = plan_tree(plan, after);
-    if (!tree.children.empty()) {
-        dstd::Vector<PlannedTree*> leaves;
-        tree_leaves(tree, leaves);
+    if (tree.size() > 1) {
+        dstd::Vector<PlannedNode*> leaves;
+        add_nodes(tree, leaves);
         auto batching = batch_leaves(std::move(leaves));
         auto batched = co_await std::move(batching);
         if (!batched) co_return batched.error();
@@ -9920,11 +10052,11 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
         indexes.push_back(plan_index(lf));
         trees.push_back(plan_tree(lf));
     }
-    dstd::Vector<PlannedTree*> leaves;
-    dstd::Vector<PlannedTree*> roots;
+    dstd::Vector<PlannedNode*> leaves;
+    dstd::Vector<PlannedNode*> roots;
     for (PlannedTree& t : trees) {
-        roots.push_back(&t);
-        tree_leaves(t, leaves);
+        roots.push_back(&t.front());
+        add_nodes(t, leaves);
     }
     auto batching = batch_leaves(std::move(leaves), std::move(roots));
     auto batched = co_await std::move(batching);
@@ -9937,7 +10069,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
     for (std::size_t i = 0; i < trees.size(); ++i) {
         PlannedTree& t = trees[i];
         const std::uint64_t budget =
-            common::share_spill_budget(t.memory_budget, trees.size());
+            common::share_spill_budget(t.front().memory_budget, trees.size());
         runs.push_back(collect_plan(finish_tree(std::move(t)), budget, 0,
                                     nullptr, plans[i]));
     }
