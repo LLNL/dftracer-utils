@@ -203,6 +203,31 @@ inline void check_report_roots(
     }
 }
 
+/// The tool reports an indexed trace beside one whose index cannot be written:
+/// `totals` are in its output, the other file is named and the exit code is 1.
+inline void check_unwritable_root(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> totals) {
+    OneTrace one(30);
+    const auto closed = one.env.dir() / "closed";
+    REQUIRE(dftracer::utils::dstd::fs::create_directories(closed).has_value());
+    const auto other = cli_arg(create_pfw_gz(one.env, 20, 1, closed));
+    REQUIRE(run_tool(binary, {one.trace}) == 0);
+    // A plain file where the index folder belongs stops root too.
+    REQUIRE(dftracer::utils::dstd::fs::write_file(closed / ".dftindex", "x")
+                .has_value());
+    for (const char* stage : {"never", "always"}) {
+        CAPTURE(stage);
+        ::setenv("DFTRACER_UTILS_INDEX_STAGE", stage, 1);
+        const auto result = run_tool_result(binary, {one.trace, other});
+        ::unsetenv("DFTRACER_UTILS_INDEX_STAGE");
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 1);
+        CHECK(has(result.text, other));
+        check_all(result.text, totals);
+    }
+}
+
 /// The tool must read a fresh index once its trace is rewritten with more
 /// events: the number after `key` in its output over the env folder grows.
 /// `extra` goes after the folder.

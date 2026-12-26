@@ -410,6 +410,10 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
         // If any file failed, surface the first error.
         if (result.failed > 0) {
             for (const auto &r : result.results) {
+                if (r.index_error) {
+                    dftracer::utils::python::core::set_py_error(*r.index_error);
+                    return false;
+                }
                 if (!r.success) {
                     PyErr_SetString(dftracer::utils::python::core::g_dft_error,
                                     r.error_message.c_str());

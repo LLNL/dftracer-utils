@@ -53,6 +53,11 @@ struct ResolveAndBuildInput {
     trace::index::schemas::dft::agg::AggregationConfig aggregation_config =
         trace::index::schemas::dft::agg::standard_aggregation_config();
 
+    /// Give the error of an index that cannot be written as a failure of each
+    /// of its files. Off, the call returns that error after it built the
+    /// others.
+    bool report_failed_roots = false;
+
     /// See IndexBuildBatchConfig::memory_budget.
     std::uint64_t memory_budget = 0;
     /// See IndexBuildBatchConfig::schema.

@@ -21,6 +21,7 @@
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/io/ops.h>
+#include <dftracer/utils/trace/index/build/aggregation_run.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/build/file_admission.h>
 #include <dftracer/utils/trace/index/build/file_group.h>
@@ -1226,16 +1227,54 @@ static coro::CoroTask<IndexBuildBatchResult> run_single_batch(
     co_return partial;
 }
 
+static IndexBuildBatchResult failed_root(dstd::Vector<dstd::Path> files,
+                                         dstd::PathView root,
+                                         const dstd::Error& error) {
+    IndexBuildBatchResult out;
+    out.failed = files.size();
+    out.results.resize(files.size());
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        auto& result = out.results[i];
+        result.file_path = std::move(files[i]);
+        result.index_path = dstd::Path(root);
+        result.error_message = dstd::String(error.message());
+        result.index_error = error;
+    }
+    return out;
+}
+
 static coro::CoroTask<IndexBuildBatchResult> run_batch_write_pipeline(
-    dstd::SharedPtr<IndexBuildBatchConfig> config_ptr) {
+    dstd::SharedPtr<IndexBuildBatchConfig> config_ptr, dstd::PathView root,
+    const schemas::dft::agg::AggregationConfig* aggregation) {
     IndexBuildBatchConfig config = std::move(*config_ptr);
     config_ptr.reset();
+    dstd::Optional<AggRun> run;
+    if (aggregation) {
+        auto started = start_aggregation(root, *aggregation);
+        if (!started)
+            co_return failed_root(std::move(config.file_paths), root,
+                                  started.error());
+        run.emplace(std::move(*started));
+        config.agg_fold_factory = std::move(run->factory);
+    }
     auto result = co_await run_single_batch(std::move(config));
+    if (run) {
+        auto finished = finish_aggregation(*run, result);
+        if (!finished) {
+            dstd::Vector<dstd::Path> files;
+            files.reserve(result.results.size());
+            for (auto& built : result.results)
+                files.push_back(std::move(built.file_path));
+            co_return failed_root(std::move(files), root, finished.error());
+        }
+        result.agg_outputs.clear();
+    }
     co_return result;
 }
 
 coro::CoroTask<IndexBuildBatchResult> BatchBuilder::process(
-    dstd::SharedPtr<IndexBuildBatchConfig> config_ptr) {
+    dstd::SharedPtr<IndexBuildBatchConfig> config_ptr,
+    const schemas::dft::agg::AggregationConfig* aggregation) {
     DFTRACER_UTILS_TRACE_SCOPE("build index batch");
     if (!config_ptr || config_ptr->file_paths.empty()) {
         co_return IndexBuildBatchResult{};
@@ -1243,21 +1282,15 @@ coro::CoroTask<IndexBuildBatchResult> BatchBuilder::process(
     // The pipeline writes one index; files whose indexes live in different
     // roots build one root at a time, each into its own.
     const IndexBuildBatchConfig& config = *config_ptr;
-    dstd::Vector<dstd::Path> roots;
-    dstd::Vector<std::size_t> root_of(config.file_paths.size());
-    for (std::size_t i = 0; i < config.file_paths.size(); ++i) {
-        const dstd::Path root =
-            determine_index_path(config.file_paths[i], config.index_dir);
-        auto it = std::find(roots.begin(), roots.end(), root);
-        root_of[i] = static_cast<std::size_t>(it - roots.begin());
-        if (it == roots.end()) roots.push_back(root);
-    }
-    if (roots.size() <= 1)
-        co_return co_await run_batch_write_pipeline(std::move(config_ptr));
+    const auto groups = trace::internal::group_by_index_root(config.file_paths,
+                                                             config.index_dir);
+    if (groups.size() == 1)
+        co_return co_await run_batch_write_pipeline(
+            std::move(config_ptr), groups.begin()->first, aggregation);
 
     IndexBuildBatchResult out;
     out.results.resize(config.file_paths.size());
-    for (std::size_t r = 0; r < roots.size(); ++r) {
+    for (const auto& [root, at] : groups) {
         auto part = dstd::make_shared<IndexBuildBatchConfig>();
         part->index_dir = config.index_dir;
         copy_build_options(*part, config);
@@ -1273,17 +1306,15 @@ coro::CoroTask<IndexBuildBatchResult> BatchBuilder::process(
                                                            std::size_t total) {
                 (*progress)(done, total);
             };
-        dstd::Vector<std::size_t> at;
-        for (std::size_t i = 0; i < config.file_paths.size(); ++i) {
-            if (root_of[i] != r) continue;
-            at.push_back(i);
+        for (auto i : at) {
             part->file_paths.push_back(config.file_paths[i]);
             if (!config.input_fds.empty())
                 part->input_fds.push_back(std::move(config_ptr->input_fds[i]));
             if (!config.file_costs.empty())
                 part->file_costs.push_back(config.file_costs[i]);
         }
-        auto got = co_await run_batch_write_pipeline(std::move(part));
+        auto got = co_await run_batch_write_pipeline(std::move(part), root,
+                                                     aggregation);
         for (std::size_t k = 0; k < at.size() && k < got.results.size(); ++k)
             out.results[at[k]] = std::move(got.results[k]);
         out.indexed += got.indexed;

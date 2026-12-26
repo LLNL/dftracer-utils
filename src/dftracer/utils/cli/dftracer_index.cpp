@@ -175,12 +175,7 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
     const auto force_rebuild = cli->indexing.force;
     const auto checkpoint_size = cli->indexing.checkpoint_size;
     const auto executor_threads = cli->runtime_args.executor_threads;
-    // Without --index-dir the index goes next to the input data, where
-    // determine_index_path(file, "") puts each file's index. The top-level
-    // scanner is non-recursive, so all input files share log_dir.
-    const dstd::Path index_dir = cli->indexing.index_dir.empty()
-                                     ? log_dir
-                                     : dstd::Path(cli->indexing.index_dir);
+    const dstd::Path index_dir(cli->indexing.index_dir);
     const auto expected_entries = cli->expected_entries;
     const auto false_positive_rate = cli->false_positive_rate;
 
@@ -379,18 +374,22 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
         common::estimate_per_file_bytes(scanned_sizes) * scanned_sizes.size();
     cli::warn_if_memory_tight(required_bytes);
 
-    const dstd::Path agg_index =
-        trace::internal::determine_index_path(input_files.front(), index_dir);
     for (const auto& root : stale_tiers) {
         auto cleared = clear_aggregation(root);
         if (!cleared) co_return cli::report_error(cleared.error());
     }
-    if (force_rebuild && !stale_tiers.contains(agg_index)) {
-        auto agg_exists = dstd::fs::exists(agg_index);
-        if (!agg_exists.has_value())
-            co_return cli::report_error(agg_exists.error());
-        if (*agg_exists) {
-            auto cleared = clear_aggregation_files(agg_index, input_files);
+    if (force_rebuild) {
+        const auto groups =
+            trace::internal::group_by_index_root(input_files, index_dir);
+        for (const auto& [root, positions] : groups) {
+            if (stale_tiers.contains(root)) continue;
+            auto exists = dstd::fs::exists(root);
+            if (!exists.has_value())
+                co_return cli::report_error(exists.error());
+            if (!*exists) continue;
+            dstd::Vector<dstd::Path> files;
+            for (auto i : positions) files.push_back(input_files[i]);
+            auto cleared = clear_aggregation_files(root, files);
             if (!cleared) co_return cli::report_error(cleared.error());
         }
     }
@@ -407,25 +406,15 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
     batch_config->memory_budget = cli->memory_budget;
     batch_config->schema = dstd::String(cli->record_schema);
 
-    auto started = start_aggregation(
-        agg_index,
-        trace::index::schemas::dft::agg::standard_aggregation_config());
-    if (!started) co_return cli::report_error(started.error());
-    AggRun agg_run = std::move(*started);
-    batch_config->agg_fold_factory = std::move(agg_run.factory);
-
-    IndexBuildBatchResult batch_result;
+    const auto aggregation =
+        trace::index::schemas::dft::agg::standard_aggregation_config();
     auto built = cli::run_on_pool(
-        "DFTracer Bloom Indexer", cli->runtime_args,
-        [&batch_result, batch_config](coro::Scope&) -> coro::CoroTask<void> {
-            batch_result =
-                co_await BatchBuilder::process(std::move(batch_config));
+        "DFTracer Bloom Indexer", cli->runtime_args, [&](coro::Scope&) {
+            return BatchBuilder::process(std::move(batch_config), &aggregation);
         });
     if (!built) co_return cli::report_error(built.error());
+    const auto& batch_result = *built;
     log_stage("build");
-    auto finished = finish_aggregation(agg_run, batch_result);
-    if (!finished) co_return cli::report_error(finished.error());
-    log_stage("aggregate");
     DFTRACER_UTILS_LOG_DEBUG(
         "dftracer_index: thread_ms parse={:.2f} schema={:.2f} "
         "sink_commit={:.2f} files_in_flight_max={} files_spilled={} "
@@ -448,7 +437,7 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
 
     for (const auto& r : batch_result.results) {
         if (!r.success && !r.was_skipped) {
-            DFTRACER_UTILS_LOG_ERROR("Failed to index {}: {}",
+            DFTRACER_UTILS_LOG_ERROR("Error: failed to index {}: {}",
                                      r.file_path.str(), r.error_message);
         }
     }

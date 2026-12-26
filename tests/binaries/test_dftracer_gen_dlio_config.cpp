@@ -224,6 +224,23 @@ TEST_SUITE("DFTracerGenDlioConfig") {
                                "preprocess_time:", "type:", "max_bound:"});
     }
 
+    TEST_CASE("DLIO reads the ranks in a subfolder too") {
+        DlioCase c;
+        c.make_trace(1, 200);
+        const auto sub = c.env.dir() / "sub";
+        REQUIRE(dstd::fs::create_directories(sub).has_value());
+        REQUIRE(dstd::fs::rename(create_dlio_pfw_gz(c.env, 1, 3, 200),
+                                 sub / "more.pfw.gz")
+                    .has_value());
+        const auto result = dftu_utils_test::run_tool_result(
+            c.binary,
+            {dftu_utils_test::cli_arg(c.env.dir()), "-o",
+             dftu_utils_test::cli_arg(c.out), "--simulation-iterations", "2"});
+        CHECK(result.exit_code == 0);
+        CHECK(dftu_utils_test::has(result.text, "Loaded 3 rank(s)"));
+        check_yaml_has(c.out, {"train:", "reader:"});
+    }
+
     TEST_CASE("custom event cat/name overrides map onto DLIO components") {
         DlioCase c;
         if (c.binary.empty()) return;

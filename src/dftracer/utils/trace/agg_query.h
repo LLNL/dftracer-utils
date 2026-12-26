@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -44,6 +45,9 @@ struct AggQuerySource {
     /// index its caller checked.
     dstd::SharedPtr<const trace::index::Snapshot> snapshot;
 };
+
+dstd::Vector<AggQuerySource> make_agg_sources(
+    dstd::Span<const dstd::Path> files, dstd::PathView index_dir);
 
 /// The parts of a row that a query keeps. A part left out reads as absent and
 /// is not decoded from a stored partial or carried through the merges.

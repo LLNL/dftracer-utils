@@ -113,7 +113,7 @@ dstd::Vector<dstd::Vector<double>> flatten_per_rank(
 }  // namespace
 
 dstd::Result<AggregatedTraces> load_aggregated_traces(
-    dstd::PathView index_path, dstd::Span<const dstd::Path> files,
+    dstd::PathView index_dir, dstd::Span<const dstd::Path> files,
     const trace::index::schemas::dft::agg::AggregationConfig& config,
     const TraceLoaderOptions& options) {
     AggregatedTraces out;
@@ -123,10 +123,7 @@ dstd::Result<AggregatedTraces> load_aggregated_traces(
         &options.fetch_block, &options.fetch_iter, &options.preprocess,
         &options.item};
     trace::AggQuery query;
-    trace::AggQuerySource source;
-    source.index_path = dstd::Path(index_path);
-    source.files.assign(files.begin(), files.end());
-    query.sources.push_back(std::move(source));
+    query.sources = trace::make_agg_sources(files, index_dir);
     query.config = config;
     query.by_pid = true;
     query.window_us = config.time_interval_us;

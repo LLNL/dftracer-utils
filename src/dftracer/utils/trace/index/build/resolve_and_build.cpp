@@ -34,6 +34,28 @@ namespace dftracer::utils::trace::index::build {
 
 namespace {
 
+// Adds the failed files of `results` to `failures`, or gives the error of a
+// failed index when the caller wants no report of it.
+dstd::Result<void> take_failures(
+    dstd::Span<const IndexBuildResult> results,
+    const ResolveAndBuildInput& input,
+    dstd::Vector<ResolverResult::Failure>& failures) {
+    for (const auto& r : results) {
+        if (r.success || r.was_skipped) continue;
+        if (r.index_error && !input.report_failed_roots) return *r.index_error;
+        failures.push_back({r.file_path, r.error_message});
+    }
+    return {};
+}
+
+// The files in `failures`, as views of their paths.
+dstd::HashSet<dstd::StringView> failed_files(
+    dstd::Span<const ResolverResult::Failure> failures) {
+    dstd::HashSet<dstd::StringView> out;
+    for (const auto& failure : failures) out.insert(failure.file_path.str());
+    return out;
+}
+
 // Rewrites only `tier` for files whose members are current, leaving their
 // members, hash tables and aggregation as they are. `tier` holds the union of
 // the files' stale extensions; rewriting a current one is correct, only
@@ -56,20 +78,16 @@ coro::CoroTask<dstd::Result<dstd::Vector<ResolverResult::Failure>>> build_tier(
                             config->file_paths.size());
     auto batch = co_await BatchBuilder::process(std::move(config));
     dstd::Vector<ResolverResult::Failure> failures;
-    for (const auto& r : batch.results)
-        if (!r.success && !r.was_skipped)
-            failures.push_back({r.file_path, r.error_message});
+    auto taken = take_failures(batch.results, input, failures);
+    if (!taken) co_return taken.error();
     co_return failures;
 }
 
 // Aggregates files whose members are current, leaving every other extension.
 coro::CoroTask<dstd::Result<dstd::Vector<ResolverResult::Failure>>>
 build_aggregation(dstd::Vector<dstd::Path> files,
-                  const ResolveAndBuildInput& input, dstd::Path index_path,
-                  dstd::String schema, std::size_t parallelism) {
-    auto started = start_aggregation(index_path, input.aggregation_config);
-    if (!started) co_return started.error();
-    AggRun run = std::move(*started);
+                  const ResolveAndBuildInput& input, dstd::String schema,
+                  std::size_t parallelism) {
     auto config = dstd::make_shared<IndexBuildBatchConfig>();
     config->file_paths = std::move(files);
     config->index_dir = input.index_dir;
@@ -79,15 +97,12 @@ build_aggregation(dstd::Vector<dstd::Path> files,
     config->build_bloom = false;
     config->memory_budget = input.memory_budget;
     config->schema = std::move(schema);
-    config->agg_fold_factory = std::move(run.factory);
     DFTRACER_UTILS_LOG_INFO("Aggregating {} files", config->file_paths.size());
-    auto batch = co_await BatchBuilder::process(std::move(config));
-    auto finished = finish_aggregation(run, batch);
-    if (!finished) co_return finished.error();
+    auto batch = co_await BatchBuilder::process(std::move(config),
+                                                &input.aggregation_config);
     dstd::Vector<ResolverResult::Failure> failures;
-    for (const auto& r : batch.results)
-        if (!r.success && !r.was_skipped)
-            failures.push_back({r.file_path, r.error_message});
+    auto taken = take_failures(batch.results, input, failures);
+    if (!taken) co_return taken.error();
     co_return failures;
 }
 
@@ -185,7 +200,6 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
             agg_by_schema[item.schema].push_back(item.file_path);
         for (auto& [schema, files] : agg_by_schema) {
             auto failures = co_await build_aggregation(std::move(files), input,
-                                                       result.index_path,
                                                        schema, parallelism);
             if (!failures) co_return failures.error();
             for (auto& f : *failures) result.failures.push_back(std::move(f));
@@ -202,28 +216,22 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
         // destination is a slow filesystem, then publish it back. Incremental
         // and multi-root builds run in place.
         dstd::Path build_index_dir = input.index_dir;
-        dstd::Path build_index_path = result.index_path;
+        dstd::Path build_index_path;
         dstd::Path staged_final_path;
         dstd::Optional<common::ScratchSession> scratch;
-        // should_stage is cheap for the common local destination and short
-        // circuits before any mount probing; only a network destination reaches
-        // the single-root and size checks below.
-        const dstd::Path result_store_path =
-            trace::index::store_dir(result.index_path);
-        auto checking_store = runtime::fs::exists(result_store_path);
-        auto has_result_store_checked = co_await std::move(checking_store);
-        if (!has_result_store_checked.has_value())
-            co_return has_result_store_checked.error();
-        const bool has_result_store = *has_result_store_checked;
-        if (!has_result_store && common::should_stage(result.index_path)) {
-            dstd::Set<dstd::Path> roots;
-            for (const auto& f : files_needing_work)
-                roots.insert(
-                    trace::internal::determine_index_path(f, input.index_dir));
-            if (roots.size() == 1) {
+        const auto root = trace::internal::determine_index_path(
+            files_needing_work.front(), input.index_dir);
+        if (common::should_stage(root) &&
+            trace::internal::group_by_index_root(files_needing_work,
+                                                 input.index_dir)
+                    .size() == 1) {
+            const auto store = trace::index::store_dir(root);
+            auto exists = co_await runtime::fs::exists(store);
+            if (!exists.has_value()) co_return exists.error();
+            if (!*exists) {
                 auto staged = common::staged_build_scratch(files_needing_work);
                 if (staged) {
-                    staged_final_path = *roots.begin();
+                    staged_final_path = root;
                     build_index_dir = staged->dir();
                     build_index_path = trace::internal::determine_index_path(
                         files_needing_work.front(), build_index_dir);
@@ -236,12 +244,6 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
         }
         const bool staging = scratch && scratch->valid();
 
-        auto started =
-            start_aggregation(build_index_path, input.aggregation_config);
-        if (!started) co_return started.error();
-        dstd::Optional<AggRun> agg_run{std::move(*started)};
-
-        auto agg_factory = std::move(agg_run->factory);
         const auto make_batch_config = [&]() {
             auto batch_config =
                 dstd::make_shared<trace::index::build::IndexBuildBatchConfig>();
@@ -272,16 +274,11 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
                 input.bloom_config.extra_dimensions.begin(),
                 input.bloom_config.extra_dimensions.end());
 
-            batch_config->agg_fold_factory =
-                [factory = &agg_factory](dstd::StringIntern& intern) {
-                    return (*factory)(intern);
-                };
             return batch_config;
         };
-        auto batch_config = make_batch_config();
-
-        auto batch_result = co_await trace::index::build::BatchBuilder::process(
-            std::move(batch_config));
+        auto building = BatchBuilder::process(make_batch_config(),
+                                              &input.aggregation_config);
+        auto batch_result = co_await std::move(building);
         // New members with a false header or a hole cost a second inflate here
         // only: the walk keeps those before the first bad one.
         auto walk_config = make_batch_config();
@@ -292,36 +289,47 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
             if (r.needs_member_walk)
                 walk_config->file_paths.push_back(r.file_path);
         if (!walk_config->file_paths.empty()) {
-            auto walked = co_await trace::index::build::BatchBuilder::process(
-                std::move(walk_config));
-            for (auto& r : walked.results) {
-                if (!r.success && !r.was_skipped)
-                    result.failures.push_back({r.file_path, r.error_message});
+            std::erase_if(batch_result.results,
+                          [](const auto& r) { return r.needs_member_walk; });
+            auto walked = co_await BatchBuilder::process(
+                std::move(walk_config), &input.aggregation_config);
+            auto taken = take_failures(walked.results, input, result.failures);
+            if (!taken) co_return taken.error();
+            for (const auto& r : walked.results)
                 if (r.was_appended) ++result.appended_count;
-            }
-            for (auto& out : walked.agg_outputs)
-                batch_result.agg_outputs.push_back(std::move(out));
         }
-        for (const auto& r : batch_result.results) {
-            if (!r.success && !r.was_skipped && !r.needs_member_walk)
-                result.failures.push_back({r.file_path, r.error_message});
+        auto taken =
+            take_failures(batch_result.results, input, result.failures);
+        if (!taken) co_return taken.error();
+        for (const auto& r : batch_result.results)
             if (r.was_appended) ++result.appended_count;
-        }
-
-        auto finished = finish_aggregation(*agg_run, batch_result);
-        if (!finished) co_return finished.error();
 
         // Publish once every handle to the staged store is closed, so the
         // re-resolve below reads the destination.
         if (staging) {
-            agg_run.reset();
             trace::index::release_root(build_index_path);
             trace::index::release_root(staged_final_path);
+        }
+        // A failed index leaves no store to publish, and each of its files is a
+        // failure already.
+        const bool has_store = std::none_of(
+            batch_result.results.begin(), batch_result.results.end(),
+            [](const auto& r) { return r.index_error.has_value(); });
+        if (staging && has_store) {
             auto installed = trace::index::install_store_dir(
                 trace::index::store_dir(build_index_path),
                 trace::index::store_dir(staged_final_path), input.in_shard_run);
-            if (!installed.has_value()) co_return installed.error();
-            if (!*installed) {
+            if (!installed.has_value()) {
+                if (!input.report_failed_roots) co_return installed.error();
+                dstd::Vector<ResolverResult::Failure> unwritten;
+                const auto failed = failed_files(result.failures);
+                for (const auto& file : files_needing_work)
+                    if (!failed.contains(file.str()))
+                        unwritten.push_back(
+                            {file, dstd::String(installed.error().message())});
+                for (auto& f : unwritten)
+                    result.failures.push_back(std::move(f));
+            } else if (!*installed) {
                 // Another process installed its store first. Its store is
                 // the one to use: resolve every file again against it, in
                 // place, so only the files it does not hold are built.
@@ -372,9 +380,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
 }  // namespace
 
 dstd::Vector<dstd::Path> files_without_failure(const ResolverResult& result) {
-    dstd::HashSet<dstd::StringView> failed;
-    for (const auto& failure : result.failures)
-        failed.insert(failure.file_path.str());
+    const auto failed = failed_files(result.failures);
     dstd::Vector<dstd::Path> files;
     files.reserve(result.all_files.size());
     for (const auto& file : result.all_files)

@@ -36,6 +36,7 @@
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
+#include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/parse_inflated.h>
 #include <dftracer/utils/trace/reader/file_process_types.h>
 #include <dftracer/utils/trace/reader/indexed_file_reader_utility.h>
@@ -50,6 +51,20 @@
 #include <utility>
 
 namespace dftracer::utils::trace {
+
+dstd::Vector<AggQuerySource> make_agg_sources(
+    dstd::Span<const dstd::Path> files, dstd::PathView index_dir) {
+    const auto groups = internal::group_by_index_root(files, index_dir);
+    dstd::Vector<AggQuerySource> sources;
+    sources.reserve(groups.size());
+    for (const auto& [root, positions] : groups) {
+        auto& source = sources.emplace_back();
+        source.index_path = root;
+        source.files.reserve(positions.size());
+        for (auto i : positions) source.files.push_back(files[i]);
+    }
+    return sources;
+}
 
 namespace {
 

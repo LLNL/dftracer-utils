@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/trace/index/indexer.h>
 #include <doctest/doctest.h>
 #include <span_list.h>
 #include <sys/wait.h>
@@ -265,6 +266,19 @@ TEST_SUITE("DFTracerEventCount") {
                          idx_dir, "-f"});
             CHECK(parse_event_count(forced) == expected);
         }
+    }
+
+    TEST_CASE(
+        "count includes files indexed with another aggregation interval") {
+        dftu_utils_test::OneTrace one(10);
+        trace::index::IndexerOptions options;
+        options.aggregation.time_interval_us = 50000;
+        auto indexer = trace::index::Indexer::open({one.trace}, options);
+        REQUIRE(indexer.has_value());
+        REQUIRE(indexer->build().has_value());
+        auto count =
+            run_event_count_capture(find_event_count_binary(), {one.trace});
+        CHECK(parse_event_count(count) == 10);
     }
 
     TEST_CASE("a record with two ph members counts by the first one") {

@@ -515,6 +515,25 @@ class TestIndexerDfanalyzerAPIs:
 
                 assert indexer.query_file_pids(gz_file) == {7}
 
+    @pytest.mark.parametrize("shared", [False, True])
+    @pytest.mark.parametrize("query", ["all", "info", "one", "summaries"])
+    def test_queries_across_folders(self, shared, query):
+        with Environment() as env:
+            a = env.create_dft_trace_file_with_pid("left/t.pfw.gz", 3)
+            b = env.create_dft_trace_file_with_pid("right/t.pfw.gz", 5)
+            target = os.path.join(env.temp_dir, "idx") if shared else ""
+            with dftu_utils.index.Indexer(files=[a, b], index_dir=target) as indexer:
+                for _ in range(2):
+                    indexer.ensure()
+                    if query == "all":
+                        assert indexer.query_all_file_pids() == {a: {3}, b: {5}}
+                    elif query == "info":
+                        assert indexer.query_file_info() == {a: {3}, b: {5}}
+                    elif query == "one":
+                        assert indexer.query_file_pids(b) == {5}
+                    else:
+                        assert indexer.summaries(b).to_dict()["path"]
+
     def test_query_file_pids_unindexed_path(self):
         """query_file_pids returns an empty set for a path not in the index"""
         with Environment() as env:
