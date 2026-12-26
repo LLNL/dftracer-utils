@@ -62,9 +62,8 @@ usually means a view that was created before the files changed and then kept.
 
 **Fix**: create the view again after the files change. To rebuild ahead of
 time, call ``ix.ensure()`` (``ix.build(force=True)`` if the files were
-replaced in place). ``dftracer_view --no-auto-index`` only refuses to build a
-*missing* index, so it does not stop the refresh of a stale one. See
-:doc:`core/indexing`.
+replaced in place). ``dftracer_view --no-auto-index`` builds nothing: it names
+each file whose index is missing or stale and stops. See :doc:`core/indexing`.
 
 The process gets killed, or memory climbs during a large group-by
 ------------------------------------------------------------------------

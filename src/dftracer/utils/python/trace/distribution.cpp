@@ -25,7 +25,6 @@
 #include <dftracer/utils/python/trace/distribution.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <dftracer/utils/trace/index/build/aggregation_run.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/build/file_partition.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -326,7 +325,8 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
         scratch;
     dftracer::utils::dstd::Path build_dir{
         dftracer::utils::dstd::StringView(index_dir)};
-    if (!dftracer::utils::python::core::py_unwrap(
+    if (!build_dir.empty() &&
+        !dftracer::utils::python::core::py_unwrap(
             dftracer::utils::dstd::fs::exists(
                 dftracer::utils::trace::index::store_dir(final_root))) &&
         dftracer::utils::common::should_stage(final_root)) {
@@ -386,23 +386,11 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
         IndexBuildBatchResult result;
         batch_config->index_dir = dir;
         if (!run_blocking([&] {
-                auto agg_run = dftracer::utils::python::core::py_unwrap(
-                    dftracer::utils::trace::index::build::start_aggregation(
-                        dir, *agg_config));
-                batch_config->agg_fold_factory = std::move(agg_run.factory);
-                dftracer::utils::python::core::py_unwrap(
+                result = dftracer::utils::python::core::py_unwrap(
                     rt->submit(
-                          dftracer::utils::coro::with_scope(
-                              [cfg = batch_config,
-                               out = &result](dftracer::utils::coro::Scope &)
-                                  -> dftracer::utils::coro::CoroTask<void> {
-                                  *out = co_await BatchBuilder::process(cfg);
-                              }),
+                          BatchBuilder::process(batch_config, &*agg_config),
                           "build-index-batch")
                         .get());
-                dftracer::utils::python::core::py_unwrap(
-                    dftracer::utils::trace::index::build::finish_aggregation(
-                        agg_run, result));
             })) {
             return false;
         }

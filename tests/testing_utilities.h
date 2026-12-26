@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -594,6 +595,19 @@ dftracer::utils::dstd::Vector<ListedEntry> list_dir(
 /// Every descendant of `dir` below it, in walk order, skipping symlinks.
 dftracer::utils::dstd::Vector<ListedEntry> walk_dir(
     dftracer::utils::dstd::PathView dir);
+
+/// The contents of each file below `dir`, by its path.
+inline dftracer::utils::dstd::Map<dftracer::utils::dstd::Path,
+                                  dftracer::utils::dstd::String>
+file_texts(dftracer::utils::dstd::PathView dir) {
+    dftracer::utils::dstd::Map<dftracer::utils::dstd::Path,
+                               dftracer::utils::dstd::String>
+        out;
+    for (const auto& entry : walk_dir(dir))
+        if (entry.kind == dftracer::utils::dstd::fs::FileKind::File)
+            out.emplace(entry.path, read_text(entry.path));
+    return out;
+}
 
 }  // namespace dftu_utils_test
 #endif

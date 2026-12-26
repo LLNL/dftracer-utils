@@ -356,7 +356,9 @@ reads ``shards.json``.
 When it finds a shard set, it routes the query through the shard set instead of
 scanning trace files directly.
 The set of a run that ended before its merge is no such set: an aggregate or
-counter query finishes that merge first, unless you pass ``--no-auto-index``.
+counter query finishes that merge first.
+With ``--no-auto-index`` the query leaves that set alone and needs a current
+index entry for each trace file.
 A shard set only supports aggregate/counter queries:
 
 .. code-block:: bash

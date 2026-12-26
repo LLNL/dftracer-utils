@@ -688,6 +688,35 @@ TEST_SUITE("DFTracerView") {
         CHECK(out.find(R"("ph":4)") == dstd::String::npos);
     }
 
+    TEST_CASE("--no-auto-index reads traces next to a table") {
+        ViewCase v;
+        if (!v.ready()) return;
+        v.trace();
+        dstd::Vector<dstd::String> args = {
+            dftu_utils_test::cli_arg(v.env.dir()), "--group-by", "name",
+            "--agg", "count"};
+        REQUIRE(v.run(args) == 0);
+        auto folder = v.env.dir();
+        SUBCASE("in the same folder") {}
+        SUBCASE("in a folder with no index") {
+            folder /= "sub";
+            REQUIRE(dstd::fs::create_directories(folder).has_value());
+        }
+        REQUIRE(!dftu_utils_test::write_gz_trace(
+                     folder / "table.gz",
+                     R"({"name":"dftu.table","ph":4,"args":{"format":)"
+                     R"("dftu.table","format_version":1,"table":"t","nrows":0,)"
+                     R"("index":[],"index_names":[],"fields":[],"meta":{}}})"
+                     "\n")
+                     .empty());
+        for (const char* arg :
+             {"--no-auto-index", "--checkpoint-size", "65536"})
+            args.emplace_back(arg);
+        const auto before = dftu_utils_test::file_texts(v.env.dir());
+        CHECK(v.run(args) == 0);
+        CHECK(dftu_utils_test::file_texts(v.env.dir()) == before);
+    }
+
     TEST_CASE("--query prints the table of a group with --param") {
         ViewCase v;
         if (!v.ready()) return;
