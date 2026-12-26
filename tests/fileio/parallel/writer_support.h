@@ -89,6 +89,8 @@ int run_writes(Make make, dftracer::utils::dstd::PathView path, Run run,
             const int written = co_await std::move(writing);
             if (written != 0) {
                 result = static_cast<int>(i) + 2;
+                auto closing = w->close();
+                static_cast<void>(co_await closing);
                 co_return;
             }
         }

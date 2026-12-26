@@ -11,6 +11,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <small_files.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <task_result.h>
@@ -315,6 +316,40 @@ TEST_CASE("AsyncIO - sequential writes advance file position") {
     CHECK(text_of(fd, "Hello, World!") == "Hello, World!");
 
     ::unlink(path.c_str());
+}
+
+TEST_CASE(
+    "AsyncIO - a short sequential write moves the position by its count") {
+    dstd::String text = "0123456789";
+    for (const bool is_vectored : {false, true}) {
+        CAPTURE(is_vectored);
+        dstd::String path;
+        const int fd = temp_file(path);
+        ssize_t written = 0;
+        ssize_t last = 0;
+        const auto write_all = [&]() -> coro::CoroTask<void> {
+            while (written < 10) {
+                char* const from = text.data() + written;
+                const auto left = static_cast<std::size_t>(10 - written);
+                struct iovec iov{from, left};
+                last = is_vectored
+                           ? co_await runtime::io::writev(fd, &iov, 1)
+                           : co_await runtime::io::write(fd, from, left);
+                if (last <= 0) break;
+                written += last;
+            }
+        };
+        {
+            Runtime rt(1);
+            const dftu_utils_test::SmallFiles guard(4);
+            dftu_utils_test::ok(rt.submit(write_all()).get());
+        }
+        CHECK(last == -EFBIG);
+        CHECK(written == 4);
+        CHECK(text_of(fd, "0123") == "0123");
+        ::close(fd);
+        ::unlink(path.c_str());
+    }
 }
 
 TEST_CASE("AsyncIO - sequential reads advance file position") {

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -608,6 +609,22 @@ bool runs_on_worker_ring(IoOpKind kind) noexcept {
     }
 }
 
+// Every other descriptor that can be written fails with ENOTTY. The kernel
+// answers this one itself: no file system or driver runs, no lock is taken and
+// no event is raised, so unlike fstat, statx and lseek it cannot wait.
+bool is_regular_file(int fd) noexcept {
+    loff_t bytes = 0;
+    return ::ioctl(fd, FIOQSIZE, &bytes) == 0;
+}
+
+// The ring leaves the file position where it was when a write moves some bytes
+// and then meets an error, such as a full disk, so the next write would land on
+// them. write(2) moves it.
+bool writes_at_file_position(const IoOp& op) noexcept {
+    return (op.kind == IoOpKind::Write || op.kind == IoOpKind::Writev) &&
+           is_regular_file(op.handle);
+}
+
 void prepare(struct io_uring_sqe* sqe, IoOp& op) noexcept {
     // Offset -1 uses the current file position.
     switch (op.kind) {
@@ -874,6 +891,8 @@ IoUringBackend::IoUringBackend(std::size_t pool_size,
                                std::uint64_t masked_kinds,
                                unsigned sq_poll_idle_ms)
     : ThreadPoolFileOps(pool_size, 0, pool_options),
+      file_writes_(pool_size, 0,
+                   {.eager = false, .keepalive = pool_options.keepalive}),
       masked_features_(masked_features),
       masked_kinds_(masked_kinds),
       sq_poll_idle_ms_(sq_poll_idle_ms) {}
@@ -1006,6 +1025,7 @@ void IoUringBackend::stop() {
     wake();
     if (thread_.joinable()) thread_.join();
     pool_.stop();
+    file_writes_.stop();
     ring_.destroy();
     wake_fd_.reset();
     // Every worker has detached. Iterative, as the chain can be long.
@@ -1024,7 +1044,12 @@ std::size_t IoUringBackend::in_flight() const {
         total += worker->in_flight.load(std::memory_order_acquire);
     }
     return total + in_flight_.load(std::memory_order_acquire) +
-           ThreadPoolFileOps::in_flight();
+           ThreadPoolFileOps::in_flight() + file_writes_.tracked();
+}
+
+bool IoUringBackend::grow_threads(std::size_t threads, bool eager) {
+    file_writes_.grow(threads, false);
+    return ThreadPoolFileOps::grow_threads(threads, eager);
 }
 
 void IoUringBackend::attach_thread() {
@@ -1286,6 +1311,17 @@ void IoUringBackend::finish_park(void* token) {
 void IoUringBackend::submit(IoOp& op) {
     if (!has_opcode(op.kind) || !can_fit_request(op)) {
         ThreadPoolFileOps::submit(op);
+        return;
+    }
+    if (writes_at_file_position(op)) {
+        // A process at its thread limit still has the shared pool.
+        IoThreadPool& pool = file_writes_.start() ? file_writes_ : pool_;
+        pool.begin_tracked();
+        pool.submit([&pool, &op] {
+            op.result = run_blocking(op);
+            op.complete(op);
+            pool.end_tracked();
+        });
         return;
     }
     if (WorkerRing* worker = calling_worker_ring(op.kind)) {

@@ -40,8 +40,10 @@ dstd::Result<void> IoThreadPool::start() {
     threads_.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         auto spawned = spawn_locked();
-        if (!spawned.has_value())
+        if (!spawned.has_value()) {
+            running_ = false;
             return dstd::Unexpected<dstd::Error>(spawned.error());
+        }
         if (!*spawned) break;
     }
     return {};

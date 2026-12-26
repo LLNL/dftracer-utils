@@ -770,6 +770,13 @@ void fill_ring_case(RingCase& c, IoOpKind kind, const TempDir& dir) {
             c.op.flags = static_cast<int>(runtime::io::IO_FUTEX_SIZE_U32 |
                                           runtime::io::IO_FUTEX_PRIVATE);
             break;
+        case IoOpKind::Write:
+            c.fds[0] = ::open(c.to.c_str(), O_CREAT | O_WRONLY, 0644);
+            REQUIRE(c.fds[0] >= 0);
+            c.op.handle = c.fds[0];
+            c.op.buffer = &c.word;
+            c.op.length = sizeof(c.word);
+            break;
         case IoOpKind::Listen:
             c.socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
             REQUIRE(c.socket_fd >= 0);
@@ -1053,6 +1060,17 @@ TEST_CASE("io op: file ops end on the ring while the pool thread is busy") {
     if (!kernel.has_opcode(IoOpKind::Mkdir)) {
         MESSAGE("nothing was proved: the kernel has no mkdirat opcode");
     }
+}
+
+TEST_CASE("io op: a sequential file write ends while the pool thread is busy") {
+    if (!has_ring()) {
+        MESSAGE("skipped: needs the io_uring backend");
+        return;
+    }
+    ssize_t written = 0;
+    // Shorter than the hold, so a write that waits for it fails the test.
+    CHECK(ends_while_pool_busy(IoOpKind::Write, 0, 2000, written));
+    CHECK(written == 4);
 }
 
 TEST_CASE(
